@@ -51,7 +51,20 @@ python3 lightllama.py list --remote
 
 CLI-compatible subset today: `run`, `list`, `pull`, `show`, `rm`, `cp`, `create`, `serve`, `ps`, `stop`, `version`.
 
-API subset in `serve`: `/`, `/api/tags`, `/api/generate`, `/api/chat` on port 11434 by default.
+API in `serve` on port 11434 by default, for OpenCode, DSH and other agents:
+
+- Ollama: `/api/tags`, `/api/generate`, `/api/chat` with streaming NDJSON.
+- OpenAI-compatible: `/v1/models`, `/v1/chat/completions`, `/v1/completions` with SSE streaming.
+
+Agent base URL: `http://127.0.0.1:11434/v1`
+
+Interactive run:
+
+```bash
+lightllama run qwen2.5:0.5b
+>>> Hola
+>>> /bye
+```
 
 ## HormigaAI bases
 

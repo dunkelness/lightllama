@@ -36,7 +36,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 HOME = Path(os.environ.get("LIGHTLLAMA_HOME", Path.home() / ".lightllama"))
 REGISTRY_PATH = HOME / "registry.json"
 CACHE_DIR = HOME / "cache"
@@ -315,14 +315,45 @@ def run_model(model: dict[str, Any], prompt: str) -> str:
     proc = subprocess.run(command, text=True, capture_output=True, timeout=1800, stdin=subprocess.DEVNULL)
     if proc.returncode != 0:
         raise RuntimeError(proc.stderr[-4000:] or proc.stdout[-4000:])
-    return proc.stdout.strip()
+    text = proc.stdout
+    if "\n> " in text:
+        text = text.rsplit("\n> ", 1)[-1]
+        text = text.split("\n", 1)[-1] if "\n" in text else text
+    text = re.sub(r"\[ Prompt:.*?\]\s*Exiting\.\.\.", "", text, flags=re.DOTALL)
+    return text.strip()
 
 
 def cmd_run(args: argparse.Namespace) -> int:
     model = resolve_model(args.model)
-    prompt = " ".join(args.prompt) if args.prompt else "Hola, preséntate en una frase."
-    print(run_model(model, prompt))
-    return 0
+    if args.prompt:
+        print(run_model(model, " ".join(args.prompt)))
+        return 0
+    print(f"LightLlama running {args.model} (HormigaAI CDN-first). Type /bye to exit.")
+    history: list[str] = []
+    while True:
+        try:
+            prompt = input(">>> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return 0
+        if not prompt:
+            continue
+        if prompt in {"/bye", "/exit", "exit", "quit"}:
+            return 0
+        if prompt == "/clear":
+            history.clear()
+            print("Cleared session context.")
+            continue
+        if prompt == "/show":
+            print(json.dumps(model, indent=2))
+            continue
+        if prompt.startswith("/set"):
+            print("Session settings are AUTO by HormigaAI memory policy.")
+            continue
+        history.append(f"User: {prompt}")
+        answer = run_model(model, "\n".join(history[-12:]) + "\nAssistant:")
+        history.append(f"Assistant: {answer}")
+        print(answer)
 
 
 def cmd_ps(args: argparse.Namespace) -> int:
@@ -338,22 +369,60 @@ def cmd_stop(args: argparse.Namespace) -> int:
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802
-        if self.path in {"/", "/api/tags"}:
-            models = [{"name": name, "size": int((m.get("size_gb") or 0) * 1e9)} for name, m in ALIASES.items()]
-            self.send_json({"models": models} if self.path == "/api/tags" else {"status": "LightLlama is running"})
+        if self.path in {"/", "/api/tags", "/v1/models"}:
+            models = [{"name": name, "model": name, "size": int((m.get("size_gb") or 0) * 1e9)} for name, m in ALIASES.items()]
+            if self.path == "/v1/models":
+                self.send_json({"object": "list", "data": [{"id": m["name"], "object": "model", "owned_by": "lightllama"} for m in models]})
+            else:
+                self.send_json({"models": models} if self.path == "/api/tags" else {"status": "LightLlama is running"})
             return
         self.send_json({"error": "not found"}, 404)
 
     def do_POST(self) -> None:  # noqa: N802
         length = int(self.headers.get("Content-Length", "0"))
         payload = json.loads(self.rfile.read(length) or b"{}")
-        if self.path in {"/api/generate", "/api/chat"}:
+        if self.path in {"/api/generate", "/api/chat", "/v1/chat/completions", "/v1/completions"}:
             model = resolve_model(payload.get("model", "qwen2.5:0.5b"))
-            prompt = payload.get("prompt") or (payload.get("messages") or [{}])[-1].get("content", "Hola")
+            messages = payload.get("messages") or []
+            prompt = payload.get("prompt") or "\n".join(
+                f"{m.get('role','user')}: {m.get('content','')}" for m in messages
+            ) or "Hola"
             response = run_model(model, prompt)
-            self.send_json({"model": model["name"], "response": response, "done": True})
+            if payload.get("stream"):
+                self.send_stream(model["name"], response, openai=self.path.startswith("/v1/"))
+                return
+            if self.path.startswith("/v1/"):
+                self.send_json({
+                    "id": "chatcmpl-lightllama",
+                    "object": "chat.completion",
+                    "created": int(time.time()),
+                    "model": model["name"],
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": response}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 0, "completion_tokens": len(response.split()), "total_tokens": len(response.split())},
+                })
+            elif self.path == "/api/chat":
+                self.send_json({"model": model["name"], "message": {"role": "assistant", "content": response}, "done": True})
+            else:
+                self.send_json({"model": model["name"], "response": response, "done": True})
             return
         self.send_json({"error": "not found"}, 404)
+
+    def send_stream(self, model: str, response: str, openai: bool = False) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream" if openai else "application/x-ndjson")
+        self.end_headers()
+        for word in response.split(" "):
+            chunk = word + " "
+            if openai:
+                payload = {"id": "chatcmpl-lightllama", "object": "chat.completion.chunk", "created": int(time.time()), "model": model, "choices": [{"index": 0, "delta": {"content": chunk}, "finish_reason": None}]}
+                self.wfile.write(f"data: {json.dumps(payload)}\n\n".encode())
+            else:
+                self.wfile.write((json.dumps({"model": model, "message": {"role": "assistant", "content": chunk}, "response": chunk, "done": False}) + "\n").encode())
+            self.wfile.flush()
+        if openai:
+            self.wfile.write(b"data: [DONE]\n\n")
+        else:
+            self.wfile.write((json.dumps({"model": model, "done": True}) + "\n").encode())
 
     def send_json(self, data: dict[str, Any], status: int = 200) -> None:
         body = json.dumps(data).encode()
@@ -368,8 +437,18 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def cmd_serve(args: argparse.Namespace) -> int:
-    server = ThreadingHTTPServer((args.host, args.port), Handler)
-    print(f"LightLlama serving on http://{args.host}:{args.port}")
+    env_host = os.environ.get("LIGHTLLAMA_HOST") or os.environ.get("OLLAMA_HOST")
+    host, port = args.host, args.port
+    if env_host:
+        if ":" in env_host:
+            host, port_text = env_host.rsplit(":", 1)
+            port = int(port_text)
+        else:
+            host = env_host
+    server = ThreadingHTTPServer((host, port), Handler)
+    print(f"LightLlama serving on http://{host}:{port}")
+    print(f"OpenAI-compatible base URL: http://{host}:{port}/v1")
+    print(f"Ollama-compatible API: http://{host}:{port}/api")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
