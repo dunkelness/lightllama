@@ -44,7 +44,7 @@ make build
 ./lightllama serve
 ```
 
-Release binaries for macOS arm64/amd64, Linux amd64/arm64 and Windows amd64 are built by GitHub Actions on version tags.
+Release binaries for macOS arm64/amd64, Linux amd64/arm64 and Windows amd64 are built with `make release`.
 
 ## Install
 

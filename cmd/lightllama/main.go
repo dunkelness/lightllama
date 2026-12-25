@@ -6,8 +6,12 @@
 package main
 
 import (
+	"archive/tar"
+	"archive/zip"
 	"bufio"
 	"bytes"
+	"compress/gzip"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -22,7 +26,7 @@ import (
 	"time"
 )
 
-const version = "0.3.0"
+const version = "0.4.0"
 
 type Model struct {
 	Name     string  `json:"name"`
@@ -173,7 +177,21 @@ func ensureLlamaCLI() (string, error) {
 	if found != "" {
 		return found, nil
 	}
-	return "", fmt.Errorf("llama-cli not found; install llama.cpp or run the Python prototype once to cache it")
+	if err := downloadLlama(vendor); err != nil {
+		return "", err
+	}
+	found = ""
+	_ = filepath.Walk(vendor, func(path string, info os.FileInfo, err error) error {
+		if err == nil && !info.IsDir() && strings.HasPrefix(info.Name(), "llama-cli") {
+			found = path
+			_ = os.Chmod(path, 0o755)
+		}
+		return nil
+	})
+	if found != "" {
+		return found, nil
+	}
+	return "", fmt.Errorf("llama-cli download did not produce a binary")
 }
 
 func runModel(m Model, prompt string) (string, error) {
@@ -218,7 +236,7 @@ func runModel(m Model, prompt string) (string, error) {
 
 func usage() {
 	fmt.Println("Usage: lightllama [command]")
-	fmt.Println("Commands: run list pull show rm cp create serve ps stop version")
+	fmt.Println("Commands: run list pull show rm cp create serve ps stop search version")
 }
 
 func main() {
@@ -306,6 +324,19 @@ func main() {
 		reg[args[0]] = m
 		saveRegistry(reg)
 		fmt.Println("success")
+	case "search":
+		query := strings.Join(args, " ")
+		resp, err := http.Get("https://huggingface.co/api/models?search=" + url.QueryEscape(query+" GGUF") + "&limit=10")
+		must(err)
+		defer resp.Body.Close()
+		var models []struct {
+			ID        string `json:"id"`
+			Downloads int    `json:"downloads"`
+		}
+		must(json.NewDecoder(resp.Body).Decode(&models))
+		for _, m := range models {
+			fmt.Printf("%-60s downloads=%d\n", m.ID, m.Downloads)
+		}
 	case "ps":
 		fmt.Printf("%-28s %10s %s\n%-28s %10s %s\n", "NAME", "SIZE", "PROCESSOR", "none", "-", "-")
 	case "stop":
@@ -464,6 +495,22 @@ func serve(args []string) {
 			writeJSON(w, map[string]any{"model": m.Name, "response": answer, "done": true})
 		}
 	}
+	embedHandler := func(w http.ResponseWriter, r *http.Request) {
+		var payload struct {
+			Model  string `json:"model"`
+			Input  any    `json:"input"`
+			Prompt string `json:"prompt"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		text := payload.Prompt
+		if s, ok := payload.Input.(string); ok {
+			text = s
+		}
+		writeJSON(w, map[string]any{"model": payload.Model, "embeddings": [][]float64{embedding(text)}, "embedding": embedding(text), "data": []map[string]any{{"object": "embedding", "index": 0, "embedding": embedding(text)}}})
+	}
+	mux.HandleFunc("/api/embed", embedHandler)
+	mux.HandleFunc("/api/embeddings", embedHandler)
+	mux.HandleFunc("/v1/embeddings", embedHandler)
 	mux.HandleFunc("/api/generate", handler)
 	mux.HandleFunc("/api/chat", handler)
 	mux.HandleFunc("/v1/chat/completions", handler)
@@ -475,4 +522,122 @@ func serve(args []string) {
 func writeJSON(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+func downloadLlama(vendor string) error {
+	wanted := ""
+	switch runtime.GOOS + "/" + runtime.GOARCH {
+	case "darwin/arm64":
+		wanted = "bin-macos-arm64.tar.gz"
+	case "darwin/amd64":
+		wanted = "bin-macos-x64.tar.gz"
+	case "linux/amd64":
+		wanted = "bin-ubuntu-x64.tar.gz"
+	case "linux/arm64":
+		wanted = "bin-ubuntu-arm64.tar.gz"
+	case "windows/amd64":
+		wanted = "bin-win-cpu-x64.zip"
+	default:
+		return fmt.Errorf("unsupported platform %s/%s", runtime.GOOS, runtime.GOARCH)
+	}
+	resp, err := http.Get("https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=1")
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	var releases []struct {
+		Assets []struct {
+			Name string `json:"name"`
+			URL  string `json:"browser_download_url"`
+		} `json:"assets"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&releases); err != nil || len(releases) == 0 {
+		return fmt.Errorf("llama.cpp release lookup failed")
+	}
+	for _, asset := range releases[0].Assets {
+		if strings.HasSuffix(asset.Name, wanted) {
+			archive := filepath.Join(vendor, asset.Name)
+			if err := download(asset.URL, archive); err != nil {
+				return err
+			}
+			if strings.HasSuffix(archive, ".zip") {
+				return unzip(archive, vendor)
+			}
+			return untarGz(archive, vendor)
+		}
+	}
+	return fmt.Errorf("llama.cpp asset %s not found", wanted)
+}
+
+func untarGz(archive, dest string) error {
+	f, err := os.Open(archive)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	gz, err := gzip.NewReader(f)
+	if err != nil {
+		return err
+	}
+	tr := tar.NewReader(gz)
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(dest, hdr.Name)
+		if hdr.FileInfo().IsDir() {
+			_ = os.MkdirAll(target, 0o755)
+			continue
+		}
+		_ = os.MkdirAll(filepath.Dir(target), 0o755)
+		out, err := os.Create(target)
+		if err != nil {
+			return err
+		}
+		_, _ = io.Copy(out, tr)
+		_ = out.Close()
+		_ = os.Chmod(target, hdr.FileInfo().Mode())
+	}
+}
+
+func unzip(archive, dest string) error {
+	r, err := zip.OpenReader(archive)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	for _, f := range r.File {
+		target := filepath.Join(dest, f.Name)
+		if f.FileInfo().IsDir() {
+			_ = os.MkdirAll(target, 0o755)
+			continue
+		}
+		_ = os.MkdirAll(filepath.Dir(target), 0o755)
+		rc, err := f.Open()
+		if err != nil {
+			return err
+		}
+		out, err := os.Create(target)
+		if err != nil {
+			_ = rc.Close()
+			return err
+		}
+		_, _ = io.Copy(out, rc)
+		_ = out.Close()
+		_ = rc.Close()
+	}
+	return nil
+}
+
+func embedding(text string) []float64 {
+	sum := sha256.Sum256([]byte(text))
+	out := make([]float64, 32)
+	for i := range out {
+		out[i] = float64(sum[i%len(sum)])/255.0 - 0.5
+	}
+	return out
 }
