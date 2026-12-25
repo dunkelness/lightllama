@@ -26,7 +26,7 @@ import (
 	"time"
 )
 
-const version = "0.5.0"
+const version = "0.6.0"
 
 type Model struct {
 	Name     string  `json:"name"`
@@ -248,7 +248,7 @@ func runModel(m Model, prompt string) (string, error) {
 
 func usage() {
 	fmt.Println("Usage: lightllama [command]")
-	fmt.Println("Commands: run list pull show rm cp create serve ps stop search fetch-experts engine version")
+	fmt.Println("Commands: run list pull show rm cp create serve ps stop search fetch-experts engine inspect cache plan bench version")
 }
 
 func main() {
@@ -336,6 +336,30 @@ func main() {
 		reg[args[0]] = m
 		saveRegistry(reg)
 		fmt.Println("success")
+	case "inspect":
+		m, err := resolve(args[0])
+		must(err)
+		info, err := inspectModel(m)
+		must(err)
+		data, _ := json.MarshalIndent(info, "", "  ")
+		fmt.Println(string(data))
+	case "cache":
+		fmt.Println(cacheStats())
+	case "plan":
+		m, err := resolve(args[0])
+		must(err)
+		fmt.Println(enginePlan(m))
+	case "bench":
+		for _, name := range []string{"qwen2.5:0.5b", "qwen3.5:4b", "qwen4:35b-a3b", "deepseek-v4.1:flash"} {
+			m, _ := resolve(name)
+			start := time.Now()
+			info, err := inspectModel(m)
+			if err != nil {
+				fmt.Printf("%s error=%v time=%.3fs\n", name, err, time.Since(start).Seconds())
+				continue
+			}
+			fmt.Printf("%s tensors=%d metadata=%d expert_tensors=%d header=%d time=%.3fs\n", name, info.TensorCount, info.MetadataCount, info.ExpertTensors, info.HeaderBytes, time.Since(start).Seconds())
+		}
 	case "engine":
 		fmt.Println("llama.cpp: local runnable/cacheable models")
 		fmt.Println("colibri: optional MoE backend via COLI_BIN and COLI_MODEL")
