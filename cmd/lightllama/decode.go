@@ -104,7 +104,7 @@ func nativeDecode(m Model, prompt string, maxNew int, plan ContextPlan) (string,
 	} else {
 		ids, err = tok.EncodeChat([]ChatMessage{{Role: "user", Content: prompt}}, ChatOptions{AddGenerationPrompt: true})
 		if err != nil {
-			// Fallback to raw encoding; only its error is fatal.
+			fmt.Fprintf(os.Stderr, "native-decode: chat template failed (%v); falling back to raw prompt\n", err)
 			ids, err = tok.Encode(prompt, EncodeOptions{})
 		}
 	}
@@ -122,7 +122,10 @@ func nativeDecode(m Model, prompt string, maxNew int, plan ContextPlan) (string,
 		maxNew = capped
 	}
 	sampler := samplerFromEnv()
-	rng := rand.New(rand.NewSource(42))
+	var rng *rand.Rand
+	if sampler.Seed >= 0 {
+		rng = rand.New(rand.NewSource(sampler.Seed))
+	}
 	// Stop on EOS and, when declared, EOT (Glimmer chat ends turns with
 	// eot_token_id 200008, eos is 200001).
 	stop := []int{tok.EOS}

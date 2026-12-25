@@ -13,8 +13,10 @@ import (
 	"compress/gzip"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -24,6 +26,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -120,6 +123,61 @@ func requireModelArg(usage string, args []string) (Model, error) {
 		return Model{}, err
 	}
 	return resolve(args[0])
+}
+
+// requireExactArgs rejects extra positional arguments instead of
+// silently ignoring them (a typo'd second model used to be dropped).
+func requireExactArgs(usage string, args []string, n int) error {
+	if len(args) != n {
+		return fmt.Errorf("usage: %s", usage)
+	}
+	return nil
+}
+
+// removeModel deletes a pulled/created model from the registry. A
+// name that was never pulled (or is a typo) is an error, not a
+// silent "deleted" success.
+func removeModel(name string) error {
+	reg := loadRegistry()
+	if _, ok := reg[name]; !ok {
+		return fmt.Errorf("model '%s' not found (not pulled; try: lightllama list)", name)
+	}
+	delete(reg, name)
+	saveRegistry(reg)
+	return nil
+}
+
+// parseCreateArgs parses `create <name> [-f Modelfile]`: unknown
+// flags, a missing -f value and extra positionals are errors rather
+// than being silently ignored.
+func parseCreateArgs(args []string) (name, modelfile string, err error) {
+	if err := requireArgs("lightllama create <name> [-f Modelfile]", args, 1); err != nil {
+		return "", "", err
+	}
+	name = args[0]
+	for i := 1; i < len(args); i++ {
+		switch args[i] {
+		case "-f", "--file":
+			if i+1 >= len(args) {
+				return "", "", fmt.Errorf("usage: lightllama create <name> [-f Modelfile] (%s needs a value)", args[i])
+			}
+			i++
+			modelfile = args[i]
+		default:
+			return "", "", fmt.Errorf("usage: lightllama create <name> [-f Modelfile] (unexpected %q)", args[i])
+		}
+	}
+	return name, modelfile, nil
+}
+
+// parseNonNegIntArg parses an optional positional integer argument,
+// surfacing typos instead of silently falling back to the default.
+func parseNonNegIntArg(usage, what, s string) (int, error) {
+	n, err := strconv.Atoi(s)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("usage: %s (%s %q, want an integer >= 0)", usage, what, s)
+	}
+	return n, nil
 }
 
 func hfURL(m Model) string {
@@ -440,9 +498,11 @@ func runHello(args []string, out io.Writer, decode nativeDecodeFunc) error {
 	return nativeRunModel("hello", m, prompt, maxNewFromEnv(32), out, decode)
 }
 
-func usage() {
-	fmt.Println("Usage: lightllama [command]")
-	fmt.Println("Commands: run list pull show rm cp create serve ps stop search fetch-experts engine inspect cache prewarm plan bench selftest context load-test fetch-decode memory compact search-memory native index-project project-search context-auto agent write-file doctor arch-map native-run hello hello-compare tokenize version")
+func usage() { usageTo(os.Stdout) }
+
+func usageTo(w io.Writer) {
+	fmt.Fprintln(w, "Usage: lightllama [command]")
+	fmt.Fprintln(w, "Commands: run list pull show rm cp create serve ps stop search fetch-experts engine inspect cache prewarm plan bench selftest context load-test fetch-decode memory compact search-memory native index-project project-search context-auto agent write-file doctor arch-map native-run hello hello-compare tokenize version")
 }
 
 func main() {
@@ -456,14 +516,21 @@ func main() {
 		usage()
 		return
 	}
-	if len(args) > 0 && (args[0] == "--help" || args[0] == "-h") {
+	// `prewarm --help` has its own detailed help; every other
+	// command's leading --help/-h shows the general usage.
+	if len(args) > 0 && (args[0] == "--help" || args[0] == "-h") &&
+		cmd != "prewarm" && cmd != "warm-cache" {
 		usage()
 		return
 	}
 	switch cmd {
 	case "--version", "-v", "version":
+		must(requireExactArgs("lightllama version", args, 0))
 		fmt.Println("lightllama version is", version)
 	case "list":
+		if len(args) > 1 || (len(args) == 1 && args[0] != "--remote") {
+			must(fmt.Errorf("usage: lightllama list [--remote]"))
+		}
 		remote := len(args) > 0 && args[0] == "--remote"
 		reg := loadRegistry()
 		names := []string{}
@@ -491,7 +558,7 @@ func main() {
 			fmt.Printf("%-28s %7.3f GB %-14s %s\n", n, m.SizeGB, m.Kind, mod)
 		}
 	case "pull":
-		must(requireArgs("lightllama pull <model>", args, 1))
+		must(requireExactArgs("lightllama pull <model>", args, 1))
 		m, err := resolve(args[0])
 		must(err)
 		fmt.Println("pulling manifest for", args[0])
@@ -503,19 +570,17 @@ func main() {
 		saveRegistry(reg)
 		fmt.Printf("mapped %d header bytes, magic %s\nsuccess\n", n, magic)
 	case "show":
-		must(requireArgs("lightllama show <model>", args, 1))
+		must(requireExactArgs("lightllama show <model>", args, 1))
 		m, err := resolve(args[0])
 		must(err)
 		data, _ := json.MarshalIndent(m, "", "  ")
 		fmt.Println(string(data))
 	case "rm":
-		must(requireArgs("lightllama rm <model>", args, 1))
-		reg := loadRegistry()
-		delete(reg, args[0])
-		saveRegistry(reg)
+		must(requireExactArgs("lightllama rm <model>", args, 1))
+		must(removeModel(args[0]))
 		fmt.Printf("deleted '%s'\n", args[0])
 	case "cp":
-		must(requireArgs("lightllama cp <model> <new-name>", args, 2))
+		must(requireExactArgs("lightllama cp <model> <new-name>", args, 2))
 		m, err := resolve(args[0])
 		must(err)
 		m.Name = args[1]
@@ -524,28 +589,27 @@ func main() {
 		saveRegistry(reg)
 		fmt.Printf("copied '%s' to '%s'\n", args[0], args[1])
 	case "create":
-		must(requireArgs("lightllama create <name> [-f Modelfile]", args, 1))
+		name, modelfile, err := parseCreateArgs(args)
+		must(err)
 		source := "qwen2.5:0.5b"
-		for i, a := range args {
-			if (a == "-f" || a == "--file") && i+1 < len(args) {
-				data, err := os.ReadFile(args[i+1])
-				must(err)
-				for _, line := range strings.Split(string(data), "\n") {
-					if strings.HasPrefix(line, "FROM ") {
-						source = strings.TrimSpace(strings.TrimPrefix(line, "FROM "))
-					}
+		if modelfile != "" {
+			data, err := os.ReadFile(modelfile)
+			must(err)
+			for _, line := range strings.Split(string(data), "\n") {
+				if strings.HasPrefix(line, "FROM ") {
+					source = strings.TrimSpace(strings.TrimPrefix(line, "FROM "))
 				}
 			}
 		}
 		m, err := resolve(source)
 		must(err)
-		m.Name = args[0]
+		m.Name = name
 		reg := loadRegistry()
-		reg[args[0]] = m
+		reg[name] = m
 		saveRegistry(reg)
 		fmt.Println("success")
 	case "inspect":
-		must(requireArgs("lightllama inspect <model>", args, 1))
+		must(requireExactArgs("lightllama inspect <model>", args, 1))
 		m, err := resolve(args[0])
 		must(err)
 		// Merged view over every shard: shard 1 alone misses the
@@ -564,17 +628,19 @@ func main() {
 		data, _ := json.MarshalIndent(out, "", "  ")
 		fmt.Println(string(data))
 	case "cache":
+		must(requireExactArgs("lightllama cache", args, 0))
 		fmt.Println(cacheStats())
 	case "prewarm", "warm-cache":
 		// Offline deterministic + LM-head cache warming, resumable
 		// and byte-capped; see prewarm.go / `prewarm --help`.
 		must(runPrewarmCommand(args, os.Stdout, os.Stderr))
 	case "plan":
-		must(requireArgs("lightllama plan <model>", args, 1))
+		must(requireExactArgs("lightllama plan <model>", args, 1))
 		m, err := resolve(args[0])
 		must(err)
 		fmt.Println(enginePlan(m))
 	case "bench":
+		must(requireExactArgs("lightllama bench", args, 0))
 		for _, name := range []string{"qwen2.5:0.5b", "qwen3.5:4b", "qwen4:35b-a3b", "deepseek-v4.1:flash"} {
 			m, _ := resolve(name)
 			start := time.Now()
@@ -587,6 +653,7 @@ func main() {
 			fmt.Printf("%s shards=%d tensors=%d metadata=%d expert_tensors=%d header=%d time=%.3fs\n", name, set.shardCount(), info.TensorCount, info.MetadataCount, info.ExpertTensors, info.HeaderBytes, time.Since(start).Seconds())
 		}
 	case "load-test":
+		must(requireExactArgs("lightllama load-test <model>", args, 1))
 		m, err := requireModelArg("lightllama load-test <model>", args)
 		must(err)
 		set, err := inspectShardModel(m)
@@ -606,12 +673,17 @@ func main() {
 		// so choices prove the path, not model behaviour.
 		m, err := resolve(args[0])
 		must(err)
+		if len(args) > 3 {
+			must(fmt.Errorf("usage: lightllama fetch-decode <model> [layer] [topk]"))
+		}
 		layer, topK := 0, 0
 		if len(args) > 1 {
-			fmt.Sscan(args[1], &layer)
+			layer, err = parseNonNegIntArg("lightllama fetch-decode <model> [layer] [topk]", "layer", args[1])
+			must(err)
 		}
 		if len(args) > 2 {
-			fmt.Sscan(args[2], &topK)
+			topK, err = parseNonNegIntArg("lightllama fetch-decode <model> [layer] [topk]", "topk", args[2])
+			must(err)
 		}
 		set, err := inspectShardModel(m)
 		must(err)
@@ -635,8 +707,10 @@ func main() {
 		}
 		fmt.Printf("moe forward ok out_norm=%.4f out[:4]=%v bytes=%d cache_hits=%d\n", vecNorm(out), out[:min(4, len(out))], stats.Bytes, stats.CacheHits)
 	case "memory":
+		must(requireExactArgs("lightllama memory", args, 0))
 		fmt.Printf("records=%d path=%s\n", len(loadMemory()), memoryPath())
 	case "compact":
+		must(requireExactArgs("lightllama compact", args, 0))
 		before, after := compactMemory()
 		fmt.Printf("compacted memory %d -> %d records\n", before, after)
 	case "search-memory":
@@ -644,10 +718,11 @@ func main() {
 			fmt.Println(r.Role+":", r.Text)
 		}
 	case "native":
+		must(requireExactArgs("lightllama native", args, 0))
 		fmt.Println("LightLlama native engine: GGUF parser, weight loader, CDN/SSD expert fetch, kernels, forward block, sampler, RAG memory")
 		fmt.Println(forwardSelfTest())
 	case "index-project":
-		must(requireArgs("lightllama index-project <dir>", args, 1))
+		must(requireExactArgs("lightllama index-project <dir>", args, 1))
 		files, chunks, tokens, err := indexProject(args[0])
 		must(err)
 		fmt.Printf("indexed project=%s files=%d chunks=%d estimated_tokens=%d index=%s\n", args[0], files, chunks, tokens, projectIndexPath(args[0]))
@@ -671,8 +746,10 @@ func main() {
 		must(safeWriteProjectFile(args[0], args[1], strings.Join(args[2:], " ")))
 		fmt.Println("wrote", args[1])
 	case "doctor":
+		must(requireExactArgs("lightllama doctor", args, 0))
 		fmt.Print(doctor())
 	case "arch-map":
+		must(requireExactArgs("lightllama arch-map <model>", args, 1))
 		m, err := requireModelArg("lightllama arch-map <model>", args)
 		must(err)
 		set, err := inspectShardModel(m)
@@ -686,6 +763,7 @@ func main() {
 	case "tokenize":
 		must(runTokenize(args))
 	case "hello-compare":
+		must(requireExactArgs("lightllama hello-compare", args, 0))
 		for _, name := range []string{"qwen4:35b-a3b", "deepseek-v4.1:flash", "muse-glimmer:30b"} {
 			m, _ := resolve(name)
 			start := time.Now()
@@ -698,12 +776,14 @@ func main() {
 			fmt.Printf("%s size=%.3fGB kind=%s shards=%d tensors=%d experts=%d context=%d kv=%s time=%.3fs err=%v\n", name, m.SizeGB, m.Kind, shards, tensors, experts, plan.ContextTokens, plan.KVType, time.Since(start).Seconds(), err)
 		}
 	case "context":
+		must(requireExactArgs("lightllama context", args, 0))
 		fmt.Println("LightLlama context/memory policy")
 		fmt.Println("context: automatic smallest tier fitting prompt + retrieved RAG + output reserve (LIGHTLLAMA_CONTEXT overrides, max 1048576); whole project/memory is virtual context served by RAG, not KV")
 		fmt.Println("KV cache: q8_0 K/V by default, q4_0 when the KV RAM budget (25% RAM or LIGHTLLAMA_KV_BUDGET_MB) requires it; native cache is really quantized with sliding-window cap; flash attention on, mmap weights")
 		fmt.Println("1M context estimate: depends on layers/KV heads/head dim; q8_0 halves KV vs f16, q4_0 quarters it with quality risk")
 		fmt.Println("HormigaAI rule: weights SSD/CDN, hot experts SSD/RAM, context/KV in RAM, cold experts never resident")
 	case "selftest":
+		must(requireExactArgs("lightllama selftest", args, 0))
 		fmt.Println(nativeSelfTest())
 		fmt.Println(nativeSelfTest2())
 		fmt.Println(forwardSelfTest())
@@ -711,11 +791,12 @@ func main() {
 		fmt.Println(dequantSelfTest())
 		fmt.Println(tokenizerSelfTest())
 	case "engine":
+		must(requireExactArgs("lightllama engine", args, 0))
 		fmt.Println("llama.cpp: local runnable/cacheable models")
 		fmt.Println("colibri: optional MoE backend via COLI_BIN and COLI_MODEL")
 		fmt.Println("hormigaai: CDN map, chunk planner, SSD cache, memory policy")
 	case "fetch-experts":
-		must(requireArgs("lightllama fetch-experts <model>", args, 1))
+		must(requireExactArgs("lightllama fetch-experts <model>", args, 1))
 		m, err := resolve(args[0])
 		must(err)
 		n, magic, err := remoteHeader(m)
@@ -723,6 +804,7 @@ func main() {
 		fmt.Printf("mapped %s: %d header bytes, magic %s\n", m.Name, n, magic)
 		fmt.Println("Expert chunks are fetched on demand by HormigaAI chunk planner/store; set COLI_BIN/COLI_MODEL for Colibri MoE generation.")
 	case "search":
+		must(requireArgs("lightllama search <query...>", args, 1))
 		query := strings.Join(args, " ")
 		resp, err := http.Get("https://huggingface.co/api/models?search=" + url.QueryEscape(query+" GGUF") + "&limit=10")
 		must(err)
@@ -736,9 +818,12 @@ func main() {
 			fmt.Printf("%-60s downloads=%d\n", m.ID, m.Downloads)
 		}
 	case "ps":
+		must(requireExactArgs("lightllama ps", args, 0))
 		fmt.Printf("%-28s %10s %s\n%-28s %10s %s\n", "NAME", "SIZE", "PROCESSOR", "none", "-", "-")
 	case "stop":
-		must(requireArgs("lightllama stop <model>", args, 1))
+		must(requireExactArgs("lightllama stop <model>", args, 1))
+		_, err := resolve(args[0])
+		must(err)
 		fmt.Printf("stopped '%s'\n", args[0])
 	case "run":
 		must(requireArgs("lightllama run <model> [prompt...]", args, 1))
@@ -752,10 +837,14 @@ func main() {
 		}
 		fmt.Printf("LightLlama running %s (HormigaAI CDN-first). Type /bye to exit.\n", args[0])
 		scanner := bufio.NewScanner(os.Stdin)
+		// Default scanner cap is 64KiB/line: a longer pasted prompt
+		// used to end the session silently, as if EOF.
+		scanner.Buffer(make([]byte, 0, 64*1024), 10*1024*1024)
 		history := []string{}
 		for {
 			fmt.Print(">>> ")
 			if !scanner.Scan() {
+				must(scanner.Err())
 				fmt.Println()
 				return
 			}
@@ -778,9 +867,10 @@ func main() {
 			fmt.Println(answer)
 		}
 	case "serve":
-		serve(args)
+		must(serve(args))
 	default:
-		usage()
+		fmt.Fprintf(os.Stderr, "Error: unknown command %q\n", cmd)
+		usageTo(os.Stderr)
 		os.Exit(1)
 	}
 }
@@ -792,121 +882,499 @@ func must(err error) {
 	}
 }
 
-func serve(args []string) {
-	host, port := "127.0.0.1", "11434"
-	if v := os.Getenv("LIGHTLLAMA_HOST"); v != "" {
-		if strings.Contains(v, ":") {
-			parts := strings.Split(v, ":")
-			host, port = parts[0], parts[1]
-		} else {
-			host = v
+// --- serve: Ollama + OpenAI compatible APIs --------------------------------
+
+// serveRunner is runModel's signature; the mux takes it as a parameter
+// so API validation is testable without downloading a model.
+type serveRunner func(m Model, prompt string) (string, error)
+
+const serveUsage = "lightllama serve [--host HOST] [--port PORT]"
+
+// splitHostPortArg parses a HOST[:PORT] value (env or --host). A bare
+// host (including a bare IPv6 literal) keeps the current port; a
+// scheme or path is a clear error, not a listen failure later.
+func splitHostPortArg(value, host, port string) (string, string, error) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return "", "", fmt.Errorf("serve: empty host (usage: %s)", serveUsage)
+	}
+	if strings.Contains(value, "://") || strings.Contains(value, "/") {
+		return "", "", fmt.Errorf("serve: host %q, want HOST[:PORT] without scheme/path (usage: %s)", value, serveUsage)
+	}
+	if h, p, err := net.SplitHostPort(value); err == nil {
+		if h != "" {
+			host = h
 		}
-	} else if v := os.Getenv("OLLAMA_HOST"); v != "" {
-		if strings.Contains(v, ":") {
-			parts := strings.Split(v, ":")
-			host, port = parts[0], parts[1]
-		} else {
-			host = v
+		if p != "" {
+			port = p
+		}
+		return host, port, nil
+	}
+	// No (valid) port part: bare hostname/IP, or bracketed IPv6.
+	host = strings.TrimSuffix(strings.TrimPrefix(value, "["), "]")
+	if host == "" || strings.ContainsAny(host, " \t") {
+		return "", "", fmt.Errorf("serve: host %q (usage: %s)", value, serveUsage)
+	}
+	return host, port, nil
+}
+
+// parseServeArgs resolves host/port from LIGHTLLAMA_HOST / OLLAMA_HOST
+// and --host/--port flags (both `--port N` and `--port=N`). Unknown
+// arguments, missing values and out-of-range ports fail here, before
+// anything is printed or listened on.
+func parseServeArgs(args []string, getenv func(string) string) (host, port string, err error) {
+	host, port = "127.0.0.1", "11434"
+	if v := getenv("LIGHTLLAMA_HOST"); v != "" {
+		if host, port, err = splitHostPortArg(v, host, port); err != nil {
+			return "", "", err
+		}
+	} else if v := getenv("OLLAMA_HOST"); v != "" {
+		if host, port, err = splitHostPortArg(v, host, port); err != nil {
+			return "", "", err
 		}
 	}
-	for i, a := range args {
-		if a == "--host" && i+1 < len(args) {
-			host = args[i+1]
+	for i := 0; i < len(args); i++ {
+		flag, inlineVal, hasInline := args[i], "", false
+		if name, val, ok := strings.Cut(args[i], "="); ok && strings.HasPrefix(args[i], "--") {
+			flag, inlineVal, hasInline = name, val, true
 		}
-		if a == "--port" && i+1 < len(args) {
-			port = args[i+1]
+		next := func() (string, error) {
+			if hasInline {
+				return inlineVal, nil
+			}
+			if i+1 >= len(args) {
+				return "", fmt.Errorf("serve: %s needs a value (usage: %s)", flag, serveUsage)
+			}
+			i++
+			return args[i], nil
+		}
+		var v string
+		switch flag {
+		case "--host":
+			if v, err = next(); err != nil {
+				return "", "", err
+			}
+			if host, port, err = splitHostPortArg(v, host, port); err != nil {
+				return "", "", err
+			}
+		case "--port":
+			if v, err = next(); err != nil {
+				return "", "", err
+			}
+			port = v
+		default:
+			return "", "", fmt.Errorf("serve: unknown argument %q (usage: %s)", args[i], serveUsage)
 		}
 	}
+	n, err := strconv.Atoi(port)
+	if err != nil || n < 0 || n > 65535 {
+		return "", "", fmt.Errorf("serve: port %q, want an integer 0-65535 (usage: %s)", port, serveUsage)
+	}
+	return host, port, nil
+}
+
+func serve(args []string) error {
+	host, port, err := parseServeArgs(args, os.Getenv)
+	if err != nil {
+		return err
+	}
+	// Listen before announcing: a busy/invalid address must not print
+	// "serving" first, and --port 0 reports the real ephemeral port.
+	ln, err := net.Listen("tcp", net.JoinHostPort(host, port))
+	if err != nil {
+		return fmt.Errorf("serve: listen %s: %w", net.JoinHostPort(host, port), err)
+	}
+	addr := ln.Addr().String()
+	fmt.Printf("LightLlama serving on http://%s\nOpenAI-compatible base URL: http://%s/v1\nOllama-compatible API: http://%s/api\n", addr, addr, addr)
+	srv := &http.Server{
+		Handler:           newServeMux(runModel),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		// No WriteTimeout: generation can legitimately take minutes.
+	}
+	return srv.Serve(ln)
+}
+
+// writeAPIError emits the error shape each API family expects:
+// OpenAI {"error":{message,type,code}}, Ollama {"error":message}.
+func writeAPIError(w http.ResponseWriter, r *http.Request, status int, code, msg string) {
+	if strings.HasPrefix(r.URL.Path, "/v1/") {
+		typ := "invalid_request_error"
+		if status >= 500 {
+			typ = "server_error"
+		}
+		writeJSONStatus(w, status, map[string]any{"error": map[string]any{
+			"message": msg, "type": typ, "param": nil, "code": code,
+		}})
+		return
+	}
+	writeJSONStatus(w, status, map[string]any{"error": msg})
+}
+
+// requireMethod enforces the endpoint's method (405 + Allow), instead
+// of running generation for a stray GET.
+func requireMethod(w http.ResponseWriter, r *http.Request, methods ...string) bool {
+	for _, m := range methods {
+		if r.Method == m {
+			return true
+		}
+	}
+	w.Header().Set("Allow", strings.Join(methods, ", "))
+	writeAPIError(w, r, http.StatusMethodNotAllowed, "method_not_allowed",
+		fmt.Sprintf("method %s not allowed, want %s", r.Method, strings.Join(methods, " or ")))
+	return false
+}
+
+const maxServeBodyBytes = 32 << 20 // prompts can be large; unbounded is not ok
+
+// decodeJSONBody decodes exactly one JSON value from the request
+// body. Invalid JSON, wrong field types, an empty body and trailing
+// data are all client errors (400; 413 over the size cap) — never a
+// silently defaulted payload that starts a generation.
+func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, maxServeBodyBytes)
+	dec := json.NewDecoder(r.Body)
+	if err := dec.Decode(dst); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			writeAPIError(w, r, http.StatusRequestEntityTooLarge, "request_too_large",
+				fmt.Sprintf("request body over %d bytes", maxServeBodyBytes))
+			return false
+		}
+		if errors.Is(err, io.EOF) {
+			writeAPIError(w, r, http.StatusBadRequest, "invalid_json", "empty request body, want a JSON object")
+			return false
+		}
+		writeAPIError(w, r, http.StatusBadRequest, "invalid_json", "invalid JSON: "+err.Error())
+		return false
+	}
+	// A second value (or garbage) after the first is also invalid.
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		writeAPIError(w, r, http.StatusBadRequest, "invalid_json", "invalid JSON: trailing data after first JSON value")
+		return false
+	}
+	return true
+}
+
+// flexibleText accepts a JSON string or an array of strings (OpenAI
+// completions prompt / embeddings input forms), joined by newlines
+// for prompt use. Anything else is a decode error -> 400.
+type flexibleText string
+
+func (f *flexibleText) UnmarshalJSON(data []byte) error {
+	if string(data) == "null" {
+		*f = ""
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(data, &s); err == nil {
+		*f = flexibleText(s)
+		return nil
+	}
+	var arr []string
+	if err := json.Unmarshal(data, &arr); err == nil {
+		*f = flexibleText(strings.Join(arr, "\n"))
+		return nil
+	}
+	return fmt.Errorf("want a string or an array of strings")
+}
+
+// flexibleTextList is flexibleText keeping the items separate
+// (embeddings: one vector per input).
+type flexibleTextList []string
+
+func (f *flexibleTextList) UnmarshalJSON(data []byte) error {
+	if string(data) == "null" {
+		*f = nil
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(data, &s); err == nil {
+		*f = []string{s}
+		return nil
+	}
+	var arr []string
+	if err := json.Unmarshal(data, &arr); err == nil {
+		*f = arr
+		return nil
+	}
+	return fmt.Errorf("want a string or an array of strings")
+}
+
+// chatContent accepts a plain string or OpenAI content parts
+// ([{"type":"text","text":"..."}, ...]); non-text parts contribute
+// nothing instead of failing the whole request.
+type chatContent string
+
+func (c *chatContent) UnmarshalJSON(data []byte) error {
+	if string(data) == "null" {
+		*c = ""
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(data, &s); err == nil {
+		*c = chatContent(s)
+		return nil
+	}
+	var parts []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	if err := json.Unmarshal(data, &parts); err == nil {
+		texts := []string{}
+		for _, p := range parts {
+			if p.Text != "" {
+				texts = append(texts, p.Text)
+			}
+		}
+		*c = chatContent(strings.Join(texts, "\n"))
+		return nil
+	}
+	return fmt.Errorf("want a string or an array of content parts")
+}
+
+// serveModels is the sorted union of built-in aliases and registry
+// (pulled/created/copied) models: deterministic order, and models
+// resolve() accepts are also listed.
+func serveModels() []Model {
+	reg := loadRegistry()
+	byName := map[string]Model{}
+	for n, m := range aliases {
+		byName[n] = m
+	}
+	for n, m := range reg {
+		m.Name = n
+		byName[n] = m
+	}
+	names := make([]string, 0, len(byName))
+	for n := range byName {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	out := make([]Model, 0, len(names))
+	for _, n := range names {
+		out = append(out, byName[n])
+	}
+	return out
+}
+
+// splitStreamChunks splits an answer for streaming without losing or
+// inventing whitespace: concatenating the chunks reproduces it exact.
+func splitStreamChunks(answer string) []string {
+	if answer == "" {
+		return []string{""}
+	}
+	var chunks []string
+	start := 0
+	for i, ch := range answer {
+		if ch == ' ' || ch == '\n' || ch == '\t' {
+			chunks = append(chunks, answer[start:i+1])
+			start = i + 1
+		}
+	}
+	if start < len(answer) {
+		chunks = append(chunks, answer[start:])
+	}
+	return chunks
+}
+
+func newServeMux(run serveRunner) *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		// "/" is the catch-all pattern: unknown paths are 404, not a
+		// cheerful 200 that hides client typos.
+		if r.URL.Path != "/" {
+			writeAPIError(w, r, http.StatusNotFound, "not_found", "unknown endpoint "+r.URL.Path)
+			return
+		}
+		if !requireMethod(w, r, http.MethodGet, http.MethodHead) {
+			return
+		}
 		writeJSON(w, map[string]any{"status": "LightLlama is running"})
 	})
 	mux.HandleFunc("/api/tags", func(w http.ResponseWriter, r *http.Request) {
+		if !requireMethod(w, r, http.MethodGet, http.MethodHead) {
+			return
+		}
 		models := []map[string]any{}
-		for n, m := range aliases {
-			models = append(models, map[string]any{"name": n, "model": n, "size": int64(m.SizeGB * 1e9)})
+		for _, m := range serveModels() {
+			models = append(models, map[string]any{"name": m.Name, "model": m.Name, "size": int64(m.SizeGB * 1e9)})
 		}
 		writeJSON(w, map[string]any{"models": models})
 	})
 	mux.HandleFunc("/v1/models", func(w http.ResponseWriter, r *http.Request) {
+		if !requireMethod(w, r, http.MethodGet, http.MethodHead) {
+			return
+		}
 		data := []map[string]any{}
-		for n := range aliases {
-			data = append(data, map[string]any{"id": n, "object": "model", "owned_by": "lightllama"})
+		for _, m := range serveModels() {
+			data = append(data, map[string]any{"id": m.Name, "object": "model", "owned_by": "lightllama"})
 		}
 		writeJSON(w, map[string]any{"object": "list", "data": data})
 	})
+	// Serialize generation: concurrent requests would race the shared
+	// model download (.part file), the llama-cli invocation and the
+	// memory store. Ollama queues too; a queue beats corruption.
+	var runMu sync.Mutex
 	handler := func(w http.ResponseWriter, r *http.Request) {
+		if !requireMethod(w, r, http.MethodPost) {
+			return
+		}
 		var payload struct {
-			Model    string `json:"model"`
-			Prompt   string `json:"prompt"`
-			Stream   bool   `json:"stream"`
+			Model    string       `json:"model"`
+			Prompt   flexibleText `json:"prompt"`
+			Stream   bool         `json:"stream"`
 			Messages []struct {
-				Role    string `json:"role"`
-				Content string `json:"content"`
+				Role    string      `json:"role"`
+				Content chatContent `json:"content"`
 			} `json:"messages"`
 		}
-		_ = json.NewDecoder(r.Body).Decode(&payload)
+		if !decodeJSONBody(w, r, &payload) {
+			return
+		}
 		if payload.Model == "" {
 			payload.Model = "qwen2.5:0.5b"
 		}
 		m, err := resolve(payload.Model)
 		if err != nil {
-			http.Error(w, err.Error(), 404)
+			writeAPIError(w, r, http.StatusNotFound, "model_not_found", err.Error())
 			return
 		}
-		prompt := payload.Prompt
-		if prompt == "" {
+		prompt := string(payload.Prompt)
+		if len(payload.Messages) > 0 {
 			parts := []string{}
+			anyContent := false
 			for _, msg := range payload.Messages {
-				parts = append(parts, msg.Role+": "+msg.Content)
+				if msg.Role == "" {
+					writeAPIError(w, r, http.StatusBadRequest, "invalid_request", "each message needs a role")
+					return
+				}
+				if string(msg.Content) != "" {
+					anyContent = true
+				}
+				parts = append(parts, msg.Role+": "+string(msg.Content))
 			}
-			prompt = strings.Join(parts, "\n")
+			if !anyContent && prompt == "" {
+				writeAPIError(w, r, http.StatusBadRequest, "invalid_request", "messages have no content")
+				return
+			}
+			if prompt == "" {
+				prompt = strings.Join(parts, "\n")
+			}
 		}
-		answer, err := runModel(m, prompt)
-		if err != nil {
-			http.Error(w, err.Error(), 500)
+		if prompt == "" {
+			writeAPIError(w, r, http.StatusBadRequest, "invalid_request", "prompt or messages required")
 			return
+		}
+		runMu.Lock()
+		answer, err := run(m, prompt)
+		runMu.Unlock()
+		if err != nil {
+			writeAPIError(w, r, http.StatusInternalServerError, "generation_failed", err.Error())
+			return
+		}
+		created := time.Now().Unix()
+		flusher, _ := w.(http.Flusher)
+		flush := func() {
+			if flusher != nil {
+				flusher.Flush()
+			}
 		}
 		if payload.Stream {
 			if strings.HasPrefix(r.URL.Path, "/v1/") {
 				w.Header().Set("Content-Type", "text/event-stream")
-				for _, word := range strings.Split(answer, " ") {
-					chunk := map[string]any{"id": "chatcmpl-lightllama", "object": "chat.completion.chunk", "created": time.Now().Unix(), "model": m.Name, "choices": []map[string]any{{"index": 0, "delta": map[string]any{"content": word + " "}, "finish_reason": nil}}}
-					data, _ := json.Marshal(chunk)
-					fmt.Fprintf(w, "data: %s\n\n", data)
+				chat := r.URL.Path == "/v1/chat/completions"
+				obj := "chat.completion.chunk"
+				if !chat {
+					obj = "text_completion"
 				}
+				for _, chunk := range splitStreamChunks(answer) {
+					choice := map[string]any{"index": 0, "finish_reason": nil}
+					if chat {
+						choice["delta"] = map[string]any{"content": chunk}
+					} else {
+						choice["text"] = chunk
+					}
+					data, _ := json.Marshal(map[string]any{"id": "chatcmpl-lightllama", "object": obj, "created": created, "model": m.Name, "choices": []map[string]any{choice}})
+					fmt.Fprintf(w, "data: %s\n\n", data)
+					flush()
+				}
+				// Final chunk carries finish_reason, per OpenAI SSE.
+				choice := map[string]any{"index": 0, "finish_reason": "stop"}
+				if chat {
+					choice["delta"] = map[string]any{}
+				} else {
+					choice["text"] = ""
+				}
+				data, _ := json.Marshal(map[string]any{"id": "chatcmpl-lightllama", "object": obj, "created": created, "model": m.Name, "choices": []map[string]any{choice}})
+				fmt.Fprintf(w, "data: %s\n\n", data)
 				fmt.Fprint(w, "data: [DONE]\n\n")
+				flush()
 			} else {
 				w.Header().Set("Content-Type", "application/x-ndjson")
-				for _, word := range strings.Split(answer, " ") {
-					data, _ := json.Marshal(map[string]any{"model": m.Name, "message": map[string]any{"role": "assistant", "content": word + " "}, "response": word + " ", "done": false})
+				for _, chunk := range splitStreamChunks(answer) {
+					data, _ := json.Marshal(map[string]any{"model": m.Name, "message": map[string]any{"role": "assistant", "content": chunk}, "response": chunk, "done": false})
 					fmt.Fprintln(w, string(data))
+					flush()
 				}
-				data, _ := json.Marshal(map[string]any{"model": m.Name, "done": true})
+				data, _ := json.Marshal(map[string]any{"model": m.Name, "done": true, "done_reason": "stop"})
 				fmt.Fprintln(w, string(data))
+				flush()
 			}
 			return
 		}
-		if strings.HasPrefix(r.URL.Path, "/v1/") {
-			writeJSON(w, map[string]any{"id": "chatcmpl-lightllama", "object": "chat.completion", "created": time.Now().Unix(), "model": m.Name, "choices": []map[string]any{{"index": 0, "message": map[string]any{"role": "assistant", "content": answer}, "finish_reason": "stop"}}})
-		} else if r.URL.Path == "/api/chat" {
-			writeJSON(w, map[string]any{"model": m.Name, "message": map[string]any{"role": "assistant", "content": answer}, "done": true})
-		} else {
-			writeJSON(w, map[string]any{"model": m.Name, "response": answer, "done": true})
+		switch r.URL.Path {
+		case "/v1/chat/completions":
+			writeJSON(w, map[string]any{"id": "chatcmpl-lightllama", "object": "chat.completion", "created": created, "model": m.Name, "choices": []map[string]any{{"index": 0, "message": map[string]any{"role": "assistant", "content": answer}, "finish_reason": "stop"}}})
+		case "/v1/completions":
+			writeJSON(w, map[string]any{"id": "cmpl-lightllama", "object": "text_completion", "created": created, "model": m.Name, "choices": []map[string]any{{"index": 0, "text": answer, "finish_reason": "stop"}}})
+		case "/api/chat":
+			writeJSON(w, map[string]any{"model": m.Name, "message": map[string]any{"role": "assistant", "content": answer}, "done": true, "done_reason": "stop"})
+		default: // /api/generate
+			writeJSON(w, map[string]any{"model": m.Name, "response": answer, "done": true, "done_reason": "stop"})
 		}
 	}
 	embedHandler := func(w http.ResponseWriter, r *http.Request) {
+		if !requireMethod(w, r, http.MethodPost) {
+			return
+		}
 		var payload struct {
-			Model  string `json:"model"`
-			Input  any    `json:"input"`
-			Prompt string `json:"prompt"`
+			Model  string           `json:"model"`
+			Input  flexibleTextList `json:"input"`
+			Prompt string           `json:"prompt"`
 		}
-		_ = json.NewDecoder(r.Body).Decode(&payload)
-		text := payload.Prompt
-		if s, ok := payload.Input.(string); ok {
-			text = s
+		if !decodeJSONBody(w, r, &payload) {
+			return
 		}
-		writeJSON(w, map[string]any{"model": payload.Model, "embeddings": [][]float64{embedding(text)}, "embedding": embedding(text), "data": []map[string]any{{"object": "embedding", "index": 0, "embedding": embedding(text)}}})
+		if payload.Model == "" {
+			payload.Model = "qwen2.5:0.5b"
+		}
+		m, err := resolve(payload.Model)
+		if err != nil {
+			writeAPIError(w, r, http.StatusNotFound, "model_not_found", err.Error())
+			return
+		}
+		inputs := []string(payload.Input)
+		if len(inputs) == 0 && payload.Prompt != "" {
+			inputs = []string{payload.Prompt}
+		}
+		if len(inputs) == 0 {
+			writeAPIError(w, r, http.StatusBadRequest, "invalid_request", "input or prompt required")
+			return
+		}
+		for _, in := range inputs {
+			if in == "" {
+				writeAPIError(w, r, http.StatusBadRequest, "invalid_request", "input must not be empty")
+				return
+			}
+		}
+		embeddings := make([][]float64, len(inputs))
+		data := make([]map[string]any, len(inputs))
+		for i, in := range inputs {
+			embeddings[i] = embedding(in)
+			data[i] = map[string]any{"object": "embedding", "index": i, "embedding": embeddings[i]}
+		}
+		writeJSON(w, map[string]any{"model": m.Name, "embeddings": embeddings, "embedding": embeddings[0], "data": data})
 	}
 	mux.HandleFunc("/api/embed", embedHandler)
 	mux.HandleFunc("/api/embeddings", embedHandler)
@@ -915,12 +1383,14 @@ func serve(args []string) {
 	mux.HandleFunc("/api/chat", handler)
 	mux.HandleFunc("/v1/chat/completions", handler)
 	mux.HandleFunc("/v1/completions", handler)
-	fmt.Printf("LightLlama serving on http://%s:%s\nOpenAI-compatible base URL: http://%s:%s/v1\nOllama-compatible API: http://%s:%s/api\n", host, port, host, port, host, port)
-	must(http.ListenAndServe(host+":"+port, mux))
+	return mux
 }
 
-func writeJSON(w http.ResponseWriter, v any) {
+func writeJSON(w http.ResponseWriter, v any) { writeJSONStatus(w, http.StatusOK, v) }
+
+func writeJSONStatus(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
 }
 

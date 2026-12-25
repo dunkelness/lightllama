@@ -55,6 +55,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -122,6 +123,17 @@ type prewarmOptions struct {
 	Force       bool // fetch even if plan exceeds cache budget
 }
 
+// validatePrewarmOnly is the single --only check, shared by the CLI
+// parser (which must reject a bad value before resolving the model,
+// reading a manifest or touching the CDN) and buildPrewarmPlan.
+func validatePrewarmOnly(only string) error {
+	switch only {
+	case "", "all", prewarmKindDeterministic, prewarmKindLMHead:
+		return nil
+	}
+	return fmt.Errorf("prewarm: --only %q, want all|deterministic|lm-head", only)
+}
+
 func (o prewarmOptions) scope() string {
 	only := o.Only
 	if only == "" {
@@ -158,12 +170,12 @@ func buildPrewarmPlan(set *shardSet, opts prewarmOptions) (*prewarmPlan, error) 
 	if set == nil || len(set.Tensors) == 0 {
 		return nil, fmt.Errorf("prewarm: empty shard set")
 	}
+	if err := validatePrewarmOnly(opts.Only); err != nil {
+		return nil, err
+	}
 	only := opts.Only
 	if only == "" {
 		only = "all"
-	}
-	if only != "all" && only != prewarmKindDeterministic && only != prewarmKindLMHead {
-		return nil, fmt.Errorf("prewarm: --only %q, want all|deterministic|lm-head", opts.Only)
 	}
 	chunkRows := opts.ChunkRows
 	if chunkRows <= 0 {
@@ -359,8 +371,16 @@ func loadPrewarmManifest(path string) (*prewarmManifest, error) {
 	if err := json.Unmarshal(data, &man); err != nil {
 		return nil, fmt.Errorf("prewarm manifest %s corrupt: %w (rerun with --refresh)", path, err)
 	}
-	if man.Version != 1 || len(man.Items) == 0 || man.Fingerprint == "" {
+	// Fingerprint is printed truncated to 12 chars and item sizes feed
+	// byte totals/caps: a hand-edited or truncated manifest must be
+	// rejected here, never panic or plan negative-byte fetches later.
+	if man.Version != 1 || len(man.Items) == 0 || len(man.Fingerprint) < 12 {
 		return nil, fmt.Errorf("prewarm manifest %s unusable (version=%d items=%d); rerun with --refresh", path, man.Version, len(man.Items))
+	}
+	for _, it := range man.Items {
+		if it.Key == "" || it.Bytes <= 0 {
+			return nil, fmt.Errorf("prewarm manifest %s unusable (item %q bytes=%d); rerun with --refresh", path, it.Name, it.Bytes)
+		}
 	}
 	return &man, nil
 }
@@ -774,7 +794,10 @@ func parseByteSize(s string) (int64, error) {
 		}
 	}
 	v, err := strconv.ParseFloat(s, 64)
-	if err != nil || v < 0 {
+	// ParseFloat accepts NaN/Inf, and float->int64 conversion of an
+	// out-of-range value is implementation-defined: reject both
+	// instead of turning them into a bogus byte cap.
+	if err != nil || v < 0 || math.IsNaN(v) || math.IsInf(v, 0) || v*mult > math.MaxInt64 {
 		return 0, fmt.Errorf("invalid size %q", s)
 	}
 	return int64(v * mult), nil
@@ -820,20 +843,67 @@ func runPrewarmCommand(args []string, stdout, stderr io.Writer) error {
 	refresh, asJSON := false, false
 	for i := 0; i < len(args); i++ {
 		a := args[i]
+		// Accept --flag=value as well as --flag value.
+		flag, inlineVal, hasInline := a, "", false
+		if strings.HasPrefix(a, "--") {
+			if name, val, ok := strings.Cut(a, "="); ok {
+				flag, inlineVal, hasInline = name, val, true
+			}
+		}
 		next := func() (string, error) {
+			if hasInline {
+				return inlineVal, nil
+			}
 			if i+1 >= len(args) {
-				return "", fmt.Errorf("prewarm: %s needs a value", a)
+				return "", fmt.Errorf("prewarm: %s needs a value", flag)
 			}
 			i++
 			return args[i], nil
 		}
+		// boolFlag resolves a boolean flag, honouring --flag=true/false.
+		boolFlag := func(dst *bool) error {
+			if !hasInline {
+				*dst = true
+				return nil
+			}
+			v, err := strconv.ParseBool(inlineVal)
+			if err != nil {
+				return fmt.Errorf("prewarm: %s %q, want true|false", flag, inlineVal)
+			}
+			*dst = v
+			return nil
+		}
+		intFlag := func(dst *int) error {
+			v, err := next()
+			if err != nil {
+				return err
+			}
+			n, err := strconv.Atoi(v)
+			if err != nil {
+				return fmt.Errorf("prewarm: %s %q, want an integer >= 0", flag, v)
+			}
+			if n < 0 {
+				return fmt.Errorf("prewarm: %s must be >= 0, got %d", flag, n)
+			}
+			*dst = n
+			return nil
+		}
 		var err error
-		switch a {
+		switch flag {
 		case "--help", "-h", "help":
 			fmt.Fprintln(stdout, prewarmUsage)
 			return nil
 		case "--only":
-			opts.Only, err = next()
+			// Validate now, while parsing: a bad --only must fail
+			// before the model is resolved, a manifest is read or
+			// any shard header is fetched from the CDN.
+			if opts.Only, err = next(); err == nil {
+				if opts.Only == "" {
+					err = fmt.Errorf("prewarm: --only needs a value, want all|deterministic|lm-head")
+				} else {
+					err = validatePrewarmOnly(opts.Only)
+				}
+			}
 		case "--layers":
 			var v string
 			if v, err = next(); err == nil {
@@ -842,33 +912,26 @@ func runPrewarmCommand(args []string, stdout, stderr io.Writer) error {
 		case "--max-bytes":
 			var v string
 			if v, err = next(); err == nil {
-				opts.MaxBytes, err = parseByteSize(v)
+				if opts.MaxBytes, err = parseByteSize(v); err != nil {
+					err = fmt.Errorf("prewarm: --max-bytes %q, want a size like 500MB or 2GiB", v)
+				}
 			}
 		case "--max-items":
-			var v string
-			if v, err = next(); err == nil {
-				opts.MaxItems, err = strconv.Atoi(v)
-			}
+			err = intFlag(&opts.MaxItems)
 		case "--concurrency":
-			var v string
-			if v, err = next(); err == nil {
-				opts.Concurrency, err = strconv.Atoi(v)
-			}
+			err = intFlag(&opts.Concurrency)
 		case "--chunk-rows":
-			var v string
-			if v, err = next(); err == nil {
-				opts.ChunkRows, err = strconv.Atoi(v)
-			}
+			err = intFlag(&opts.ChunkRows)
 		case "--dry-run":
-			opts.DryRun = true
+			err = boolFlag(&opts.DryRun)
 		case "--offline":
-			opts.Offline = true
+			err = boolFlag(&opts.Offline)
 		case "--refresh":
-			refresh = true
+			err = boolFlag(&refresh)
 		case "--force":
-			opts.Force = true
+			err = boolFlag(&opts.Force)
 		case "--json":
-			asJSON = true
+			err = boolFlag(&asJSON)
 		default:
 			if strings.HasPrefix(a, "-") {
 				return fmt.Errorf("prewarm: unknown flag %q\n%s", a, prewarmUsage)
@@ -885,9 +948,6 @@ func runPrewarmCommand(args []string, stdout, stderr io.Writer) error {
 	if modelName == "" {
 		return fmt.Errorf("prewarm: model required\n%s", prewarmUsage)
 	}
-	if opts.MaxItems < 0 || opts.Concurrency < 0 || opts.ChunkRows < 0 {
-		return fmt.Errorf("prewarm: --max-items/--concurrency/--chunk-rows must be >= 0")
-	}
 	m, err := resolve(modelName)
 	if err != nil {
 		return err
@@ -900,7 +960,12 @@ func runPrewarmCommand(args []string, stdout, stderr io.Writer) error {
 	var plan *prewarmPlan
 	fromManifest := false
 	if !refresh {
-		if man, merr := loadPrewarmManifest(manifestPath); merr == nil {
+		// The path hashes repo+file+scope, but a copied/hand-edited
+		// manifest could still describe another model or scope: only
+		// resume from one that matches this exact request, otherwise
+		// fall through and rebuild the plan from shard headers.
+		if man, merr := loadPrewarmManifest(manifestPath); merr == nil &&
+			man.Repo == m.Repo && man.File == m.File && man.Scope == opts.scope() {
 			plan = planFromManifest(man)
 			plan.Model.Name = m.Name
 			fromManifest = true
@@ -1005,7 +1070,7 @@ func runPrewarmCommand(args []string, stdout, stderr io.Writer) error {
 			fmt.Fprintf(stdout, " eta=%.0fs", sum.ETASeconds)
 		}
 		fmt.Fprintf(stdout, "\nmanifest=%s fingerprint=%s budget_ok=%v cache_entries=%d cache_stored=%s cache_cdn_bytes=%d\n",
-			sum.Manifest, sum.Fingerprint[:12], sum.BudgetOK,
+			sum.Manifest, sum.Fingerprint[:min(12, len(sum.Fingerprint))], sum.BudgetOK,
 			sum.Cache.Entries, formatBytes(sum.Cache.StoredBytes), sum.Cache.CDNBytes)
 		for _, e := range sum.Errors {
 			fmt.Fprintln(stderr, "error:", e)

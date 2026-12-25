@@ -17,7 +17,8 @@ LightLlama keeps the familiar Ollama command surface, but changes the storage mo
 
 > A substitute for Ollama for people whose disk/RAM cannot hold monster models.
 
-Version 1.8.0. Linux amd64 binary is ~7.3 MB stripped (measured 2026-12-25).
+Version 1.8.0. Linux amd64 binary is 7,573,764 bytes stripped
+(measured 2026-12-25).
 
 ## Commands
 
@@ -219,6 +220,12 @@ generic dense/MoE architectures, with exact dequant (incl. IQ1–IQ4 and
 Q2_K–Q8_K) and quantized matvec/matmat. It is **slow cold on a small VM**:
 the bottleneck is CDN fetch of the deterministic trunk + first routed
 experts, which is what `prewarm` and the persistent SSD cache are for.
+That includes small models: on 2026-12-25 native `hello`
+(qwen2.5:0.5b, max_new=8, cold chunk cache) did not finish within
+240 s and emitted no text, while the same hello via the llama.cpp
+backend takes ~6–8 s — use `run` for a quick smoke test, `hello` to
+exercise the native path. `go vet`, `go test` (146 tests), `doctor`
+and `selftest` pass; details in `docs/benchmark.md`.
 Measured numbers, extrapolations (labelled as such) and what still has to
 land (GPU kernels, native dense fast enough to retire llama.cpp in
 `run`/`serve`, exactness tests vs llama.cpp, semantic embeddings, signed
