@@ -8,6 +8,7 @@ else
   git clone "$REPO_URL" "$DIR" && cd "$DIR"
 fi
 chmod +x lightllama.py
+if command -v go >/dev/null 2>&1; then go build -trimpath -ldflags="-s -w" -o lightllama ./cmd/lightllama; fi
 echo "LightLlama installed in $(pwd)"
-echo "Try: python3 lightllama.py list --remote"
-python3 lightllama.py list --remote
+echo "Try: ./lightllama list --remote"
+./lightllama list --remote || python3 lightllama.py list --remote

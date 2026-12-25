@@ -33,6 +33,19 @@ lightllama version
 
 `run` uses llama.cpp for runnable local/cached models. Huge MoE models are mapped from CDN and prepared for HormigaAI expert-chunk fetching; full generation needs the router-trace expert-fetch patch.
 
+## Executable
+
+LightLlama is now a Go executable like Ollama, not only a Python script.
+
+```bash
+make build
+./lightllama version
+./lightllama run qwen3.5:4b "Hola"
+./lightllama serve
+```
+
+Release binaries for macOS arm64/amd64, Linux amd64/arm64 and Windows amd64 are built by GitHub Actions on version tags.
+
 ## Install
 
 ```bash
@@ -44,7 +57,7 @@ Or:
 ```bash
 git clone https://github.com/dunkelness/lightllama.git
 cd lightllama
-python3 lightllama.py list --remote
+make build && ./lightllama list --remote
 ```
 
 ## Compatibility

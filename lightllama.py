@@ -51,6 +51,13 @@ ALIASES: dict[str, dict[str, Any]] = {
         "kind": "dense-tiny",
         "runnable": True,
     },
+    "qwen3.5:4b": {
+        "repo": "unsloth/Qwen3.5-4B-GGUF",
+        "file": "Qwen3.5-4B-Q4_K_M.gguf",
+        "size_gb": 2.741,
+        "kind": "dense",
+        "runnable": True,
+    },
     "qwen4:35b-a3b": {
         "repo": "unsloth/Qwen4-35B-A3B-GGUF",
         "file": "UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf",
