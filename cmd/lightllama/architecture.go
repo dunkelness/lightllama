@@ -1,0 +1,1018 @@
+package main
+
+// Architecture assembly: embedding -> per-layer attention/FFN-or-MoE ->
+// final norm -> lm-head, for the Qwen / DeepSeek / Muse-Glimmer families
+// (and any GGUF with the same tensor layout), built only from the pieces
+// that already exist: rmsNorm, ropeHalf, attentionGQA, ffn, moeForward +
+// cdnExpertSource, loadTensorRemote / cacheChunkSized / fetchRange,
+// dequantTensor and sampleLogits.
+//
+// The assembly is presence-driven, not name-driven: the tensor table says
+// what a layer is (dense vs MoE, QK-norms, biases, post-norms, shared
+// expert, gated shared expert, router bias, tied embeddings), metadata
+// supplies scalars (head counts, eps, RoPE base, expert top-k, router
+// mode/scale) and family defaults only fill metadata gaps. Anything the
+// pieces cannot execute exactly fails at assembly time with the offending
+// tensor/key named, instead of producing confident garbage:
+//   - MLA attention (DeepSeek V2/V3 attn_kv_a_mqa / attn_q_a / ...),
+//   - SSM / hybrid / fused-QKV / gated-attention / attention-sink layers,
+//   - YaRN RoPE scaling (linear scaling is implemented),
+//   - attention logit softcapping (final logit softcapping is),
+//   - split GGUFs whose later shards are not mapped (block_count > layers
+//     present in the tensor table),
+//   - per-layer-varying head counts / sliding-window patterns (the GGUF
+//     parser currently keeps only "array[n] first=..." for such keys).
+//
+// Memory shape (HormigaAI): mapping a model loads nothing. Dense/resident
+// weights (attention, norms, router, shared expert, dense FFN) load lazily
+// per layer on first use and stay resident dequantized; routed experts are
+// fetched per token through expertSource; the embedding is fetched one row
+// per token and the lm-head is streamed in row chunks, so neither
+// vocab-sized matrix is ever materialized whole (unless a row is not
+// ggml-block-aligned, where the fallback is one whole-tensor load).
+// Dequantized-f32 residency is the known cost: a quantized-resident matvec
+// does not exist yet, so resident RAM is ~4 bytes/weight, not the on-disk
+// quantized size.
+
+import (
+	"fmt"
+	"math"
+	"math/rand"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+)
+
+// archConfig is everything the forward pass needs that is not a weight.
+// Tensor shapes are authoritative for Hidden/Vocab/Layers; metadata only
+// fills what shapes cannot say (head split, eps, RoPE, router semantics).
+type archConfig struct {
+	Arch   string // general.architecture, raw
+	Family string // "qwen" | "deepseek" | "glimmer" | "generic"
+
+	Hidden int
+	Layers int
+	Vocab  int
+
+	NHead     int
+	NKVHead   int
+	HeadDim   int
+	RopeDim   int // <= HeadDim; partial RoPE rotates only this prefix
+	RopeBase  float64
+	RopeScale float64 // linear scaling factor; 1 = none
+	Eps       float32 // RMSNorm epsilon
+
+	SlidingWindow int // 0 = full attention; applied to every layer
+
+	ExpertCount   int // 0 = dense-only model
+	ExpertTopK    int
+	ExpertInter   int
+	SharedExperts int // metadata count, informational
+	LeadingDense  int // DeepSeek leading_dense_block_count, informational
+
+	RouterMode   string // "softmax" (Qwen) | "sigmoid" (DeepSeek noaux_tc)
+	RouterRenorm bool
+	RouterScale  float32 // routed_scaling_factor / expert_weights_scale
+
+	EmbedScale   float32 // multiplies embedding rows; 1 unless metadata says
+	FinalSoftcap float32 // 0 = none
+	Tied         bool    // no output.weight: lm-head reuses token_embd
+}
+
+func (c archConfig) String() string {
+	return fmt.Sprintf("arch=%s family=%s hidden=%d layers=%d vocab=%d heads=%d/%d head_dim=%d rope_dim=%d rope_base=%g eps=%g experts=%d topk=%d router=%s renorm=%v scale=%g tied=%v sliding=%d",
+		c.Arch, c.Family, c.Hidden, c.Layers, c.Vocab, c.NHead, c.NKVHead, c.HeadDim,
+		c.RopeDim, c.RopeBase, c.Eps, c.ExpertCount, c.ExpertTopK, c.RouterMode,
+		c.RouterRenorm, c.RouterScale, c.Tied, c.SlidingWindow)
+}
+
+// --- GGUF metadata access -------------------------------------------------
+//
+// Keys are "<arch>.<suffix>". The exact arch-prefixed key wins; otherwise a
+// deterministic suffix scan (the arch string in the file and the key prefix
+// occasionally disagree). tokenizer./general. keys never match a suffix.
+
+func archMeta(info *GGUFInfo, arch, suffix string) (string, bool) {
+	if arch != "" {
+		if v, ok := info.Metadata[arch+suffix]; ok {
+			return v, true
+		}
+	}
+	keys := make([]string, 0, len(info.Metadata))
+	for k := range info.Metadata {
+		if strings.HasSuffix(k, suffix) &&
+			!strings.HasPrefix(k, "tokenizer.") && !strings.HasPrefix(k, "general.") {
+			keys = append(keys, k)
+		}
+	}
+	if len(keys) == 0 {
+		return "", false
+	}
+	sort.Strings(keys)
+	return info.Metadata[keys[0]], true
+}
+
+func archMetaInt(info *GGUFInfo, arch, suffix string, fallback int) int {
+	if v, ok := archMeta(info, arch, suffix); ok {
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
+			return n
+		}
+	}
+	return fallback
+}
+
+func archMetaFloat(info *GGUFInfo, arch, suffix string, fallback float64) float64 {
+	if v, ok := archMeta(info, arch, suffix); ok {
+		if f, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil {
+			return f
+		}
+	}
+	return fallback
+}
+
+// archMetaBool reports (value, present). GGUF bools reach us as "1"/"0"
+// (engine.go reads them as uint8); "true"/"false" accepted too.
+func archMetaBool(info *GGUFInfo, arch, suffix string) (bool, bool) {
+	v, ok := archMeta(info, arch, suffix)
+	if !ok {
+		return false, false
+	}
+	return v == "1" || v == "true", true
+}
+
+// archMetaIsArray detects metadata the parser could only keep as
+// "array[n] first=..." — per-layer values we cannot faithfully apply.
+func archMetaIsArray(info *GGUFInfo, arch, suffix string) bool {
+	v, ok := archMeta(info, arch, suffix)
+	return ok && strings.HasPrefix(v, "array[")
+}
+
+func tensorIndex(info *GGUFInfo) map[string]TensorInfo {
+	idx := make(map[string]TensorInfo, len(info.Tensors))
+	for _, t := range info.Tensors {
+		idx[t.Name] = t
+	}
+	return idx
+}
+
+// unsupportedTensors maps tensor-name fragments to why assembly refuses
+// them. Silently ignoring any of these would change the math.
+var unsupportedTensors = []struct{ fragment, why string }{
+	{"attn_kv_a_mqa", "MLA attention (DeepSeek V2/V3 style) not implemented"},
+	{"attn_kv_b", "MLA attention (DeepSeek V2/V3 style) not implemented"},
+	{"attn_q_a", "MLA attention (DeepSeek V2/V3 style) not implemented"},
+	{"attn_q_b", "MLA attention (DeepSeek V2/V3 style) not implemented"},
+	{"ssm_", "SSM/hybrid layers not implemented"},
+	{"shortconv", "hybrid convolution layers not implemented"},
+	{"attn_qkv", "fused QKV tensor not implemented (want attn_q/k/v)"},
+	{"attn_gate", "gated attention not implemented"},
+	{"attn_sinks", "attention sinks not implemented"},
+}
+
+// parseArchConfig derives the config from metadata + tensor shapes and
+// refuses architectures the existing kernels cannot execute exactly.
+func parseArchConfig(info *GGUFInfo) (archConfig, error) {
+	if info == nil {
+		return archConfig{}, fmt.Errorf("architecture: nil GGUF info")
+	}
+	cfg := archConfig{Arch: info.Metadata["general.architecture"], RopeScale: 1, EmbedScale: 1, RouterScale: 1}
+	switch a := strings.ToLower(cfg.Arch); {
+	case strings.Contains(a, "qwen"):
+		cfg.Family = "qwen"
+	case strings.Contains(a, "deepseek"):
+		cfg.Family = "deepseek"
+	case strings.Contains(a, "glimmer") || strings.Contains(a, "muse"):
+		cfg.Family = "glimmer"
+	default:
+		cfg.Family = "generic"
+	}
+	idx := tensorIndex(info)
+	for _, t := range info.Tensors {
+		for _, u := range unsupportedTensors {
+			if strings.Contains(t.Name, u.fragment) {
+				return cfg, fmt.Errorf("architecture %s: tensor %s: %s", cfg.Arch, t.Name, u.why)
+			}
+		}
+	}
+	embd, ok := idx["token_embd.weight"]
+	if !ok || len(embd.Dims) != 2 {
+		return cfg, fmt.Errorf("architecture %s: token_embd.weight missing or dims %v, want [hidden vocab]", cfg.Arch, embd.Dims)
+	}
+	cfg.Hidden, cfg.Vocab = int(embd.Dims[0]), int(embd.Dims[1])
+	if cfg.Hidden <= 0 || cfg.Vocab <= 0 {
+		return cfg, fmt.Errorf("architecture %s: token_embd dims %v", cfg.Arch, embd.Dims)
+	}
+	if out, ok := idx["output.weight"]; ok {
+		if len(out.Dims) != 2 || int(out.Dims[0]) != cfg.Hidden || int(out.Dims[1]) != cfg.Vocab {
+			return cfg, fmt.Errorf("architecture %s: output.weight dims %v, want [%d %d]", cfg.Arch, out.Dims, cfg.Hidden, cfg.Vocab)
+		}
+	} else {
+		cfg.Tied = true
+	}
+	// Layers present vs block_count: a split GGUF mapped shard-1-only (the
+	// current qwen4/deepseek aliases) shows fewer blk.* than block_count.
+	maxLayer := -1
+	for _, t := range info.Tensors {
+		var layer int
+		if _, err := fmt.Sscanf(t.Name, "blk.%d.", &layer); err == nil && layer > maxLayer {
+			maxLayer = layer
+		}
+	}
+	if maxLayer < 0 {
+		return cfg, fmt.Errorf("architecture %s: no blk.* tensors in mapped GGUF", cfg.Arch)
+	}
+	cfg.Layers = maxLayer + 1
+	if bc := archMetaInt(info, cfg.Arch, ".block_count", 0); bc > 0 && bc != cfg.Layers {
+		return cfg, fmt.Errorf("architecture %s: block_count=%d but %d layers in tensor table (split GGUF shard not mapped?)", cfg.Arch, bc, cfg.Layers)
+	}
+	for _, suffix := range []string{".attention.head_count", ".attention.head_count_kv", ".attention.key_length", ".attention.sliding_window"} {
+		if archMetaIsArray(info, cfg.Arch, suffix) {
+			return cfg, fmt.Errorf("architecture %s: metadata %s%s is per-layer array; hybrid layer patterns not implemented", cfg.Arch, cfg.Arch, suffix)
+		}
+	}
+	// Head geometry: metadata first, tensor shapes as cross-check/fallback.
+	q, qok := idx["blk.0.attn_q.weight"]
+	k, kok := idx["blk.0.attn_k.weight"]
+	if !qok || !kok || len(q.Dims) != 2 || len(k.Dims) != 2 {
+		return cfg, fmt.Errorf("architecture %s: blk.0 attn_q/attn_k missing or bad dims (q=%v k=%v)", cfg.Arch, q.Dims, k.Dims)
+	}
+	qRows, kRows := int(q.Dims[1]), int(k.Dims[1])
+	cfg.HeadDim = archMetaInt(info, cfg.Arch, ".attention.key_length", 0)
+	if cfg.HeadDim == 0 {
+		if qn, ok := idx["blk.0.attn_q_norm.weight"]; ok && len(qn.Dims) == 1 {
+			cfg.HeadDim = int(qn.Dims[0]) // Qwen3-style per-head QK-norm
+		}
+	}
+	cfg.NHead = archMetaInt(info, cfg.Arch, ".attention.head_count", 0)
+	cfg.NKVHead = archMetaInt(info, cfg.Arch, ".attention.head_count_kv", 0)
+	if cfg.HeadDim == 0 && cfg.NHead > 0 && qRows%cfg.NHead == 0 {
+		cfg.HeadDim = qRows / cfg.NHead
+	}
+	if cfg.HeadDim <= 0 || qRows%cfg.HeadDim != 0 || kRows%cfg.HeadDim != 0 {
+		return cfg, fmt.Errorf("architecture %s: cannot derive head_dim (q rows=%d k rows=%d metadata head_dim=%d n_head=%d)", cfg.Arch, qRows, kRows, cfg.HeadDim, cfg.NHead)
+	}
+	if cfg.NHead == 0 {
+		cfg.NHead = qRows / cfg.HeadDim
+	}
+	if cfg.NKVHead == 0 {
+		cfg.NKVHead = kRows / cfg.HeadDim
+	}
+	if cfg.NHead*cfg.HeadDim != qRows || cfg.NKVHead*cfg.HeadDim != kRows || cfg.NHead%cfg.NKVHead != 0 {
+		return cfg, fmt.Errorf("architecture %s: heads %d/%d x head_dim %d inconsistent with q/k rows %d/%d", cfg.Arch, cfg.NHead, cfg.NKVHead, cfg.HeadDim, qRows, kRows)
+	}
+	cfg.RopeDim = archMetaInt(info, cfg.Arch, ".rope.dimension_count", cfg.HeadDim)
+	if cfg.RopeDim <= 0 || cfg.RopeDim > cfg.HeadDim || cfg.RopeDim%2 != 0 {
+		return cfg, fmt.Errorf("architecture %s: rope dimension_count=%d, want even in (0,%d]", cfg.Arch, cfg.RopeDim, cfg.HeadDim)
+	}
+	cfg.RopeBase = archMetaFloat(info, cfg.Arch, ".rope.freq_base", 10000)
+	if cfg.RopeBase <= 0 {
+		return cfg, fmt.Errorf("architecture %s: rope freq_base=%g", cfg.Arch, cfg.RopeBase)
+	}
+	if typ, ok := archMeta(info, cfg.Arch, ".rope.scaling.type"); ok {
+		factor := archMetaFloat(info, cfg.Arch, ".rope.scaling.factor", 1)
+		switch strings.ToLower(strings.TrimSpace(typ)) {
+		case "", "none":
+		case "linear":
+			if factor <= 0 {
+				return cfg, fmt.Errorf("architecture %s: rope linear scaling factor=%g", cfg.Arch, factor)
+			}
+			cfg.RopeScale = factor
+		default: // yarn and friends: freq-dependent ramp, not implemented
+			if factor != 1 {
+				return cfg, fmt.Errorf("architecture %s: rope scaling type %q factor %g not implemented (only linear)", cfg.Arch, typ, factor)
+			}
+		}
+	}
+	epsDefault := 1e-5
+	if cfg.Family == "qwen" || cfg.Family == "deepseek" {
+		epsDefault = 1e-6
+	}
+	cfg.Eps = float32(archMetaFloat(info, cfg.Arch, ".attention.layer_norm_rms_epsilon", epsDefault))
+	cfg.SlidingWindow = archMetaInt(info, cfg.Arch, ".attention.sliding_window", 0)
+	if cfg.SlidingWindow < 0 {
+		cfg.SlidingWindow = 0
+	}
+	if v := archMetaFloat(info, cfg.Arch, ".attn_logit_softcapping", 0); v > 0 {
+		return cfg, fmt.Errorf("architecture %s: attn_logit_softcapping=%g not implemented", cfg.Arch, v)
+	}
+	cfg.FinalSoftcap = float32(archMetaFloat(info, cfg.Arch, ".final_logit_softcapping", 0))
+	if v := archMetaFloat(info, cfg.Arch, ".embedding_scale", 0); v > 0 {
+		cfg.EmbedScale = float32(v)
+	}
+	// MoE scalars. Expert geometry comes from the expert tensors when the
+	// metadata is absent; top-k cannot be guessed.
+	for _, t := range info.Tensors {
+		if expertRe.MatchString(t.Name) && len(t.Dims) == 3 {
+			if cfg.ExpertCount == 0 {
+				cfg.ExpertCount = int(t.Dims[2])
+			}
+			if strings.Contains(t.Name, "ffn_gate_exps") && cfg.ExpertInter == 0 {
+				cfg.ExpertInter = int(t.Dims[1])
+			}
+		}
+	}
+	if n := archMetaInt(info, cfg.Arch, ".expert_count", 0); n > 0 {
+		cfg.ExpertCount = n
+	}
+	cfg.ExpertTopK = archMetaInt(info, cfg.Arch, ".expert_used_count", 0)
+	cfg.SharedExperts = archMetaInt(info, cfg.Arch, ".expert_shared_count", 0)
+	cfg.LeadingDense = archMetaInt(info, cfg.Arch, ".leading_dense_block_count", 0)
+	if cfg.ExpertCount > 0 && cfg.ExpertTopK <= 0 {
+		return cfg, fmt.Errorf("architecture %s: %d experts but no expert_used_count metadata; top-k cannot be guessed", cfg.Arch, cfg.ExpertCount)
+	}
+	// Router semantics: explicit metadata > family default. A router bias
+	// tensor (exp_probs_b) additionally forces sigmoid in assembleArch
+	// unless expert_gating_func said otherwise.
+	cfg.RouterMode = "softmax"
+	cfg.RouterRenorm = true
+	switch {
+	case cfg.Family == "deepseek":
+		cfg.RouterMode = "sigmoid"
+	case strings.Contains(strings.ToLower(cfg.Arch), "qwen2"):
+		cfg.RouterRenorm = false // Qwen2-MoE: raw softmax top-k weights
+	}
+	if gf := archMetaInt(info, cfg.Arch, ".expert_gating_func", 0); gf != 0 {
+		switch gf {
+		case 1:
+			cfg.RouterMode = "softmax"
+		case 2:
+			cfg.RouterMode = "sigmoid"
+		default:
+			return cfg, fmt.Errorf("architecture %s: expert_gating_func=%d unknown (1=softmax 2=sigmoid)", cfg.Arch, gf)
+		}
+	}
+	if v, ok := archMetaBool(info, cfg.Arch, ".expert_weights_norm"); ok {
+		cfg.RouterRenorm = v
+	}
+	if v := archMetaFloat(info, cfg.Arch, ".expert_weights_scale", 0); v > 0 {
+		cfg.RouterScale = float32(v)
+	} else if v := archMetaFloat(info, cfg.Arch, ".routed_scaling_factor", 0); v > 0 {
+		cfg.RouterScale = float32(v)
+	}
+	return cfg, nil
+}
+
+// --- assembled model --------------------------------------------------------
+
+// tensorGetter loads one resident tensor by name (CDN/SSD or in-memory).
+type tensorGetter func(name string) ([]float32, error)
+
+type pendingTensor struct {
+	name string
+	dst  *[]float32
+	want int
+}
+
+type archLayer struct {
+	MoE bool
+
+	AttnNorm, PostAttnNorm []float32
+	Wq, Wk, Wv, Wo         []float32
+	Bq, Bk, Bv, Bo         []float32 // optional (Qwen2-style)
+	QNorm, KNorm, VNorm    []float32 // optional per-head norms (Qwen3-style)
+	FFNNorm, PostFFNNorm   []float32
+
+	// Dense FFN (MoE=false).
+	Gate, Up, Down []float32
+	Inter          int
+
+	// MoE FFN (MoE=true). Experts themselves come from archModel.Experts.
+	Router     []float32
+	RouterBias []float32 // exp_probs_b, optional
+	RouterCfg  routerConfig
+	Shared     *expertFFNWeights
+	SharedGate []float32 // optional sigmoid gate (Qwen2-MoE shared expert)
+
+	sharedGateW, sharedUpW, sharedDownW []float32
+	sharedInter                         int
+	pending                             []pendingTensor
+	loadOnce                            sync.Once
+	loadErr                             error
+}
+
+func (l *archLayer) ensureLoaded(get tensorGetter) error {
+	l.loadOnce.Do(func() {
+		for _, p := range l.pending {
+			vals, err := get(p.name)
+			if err != nil {
+				l.loadErr = fmt.Errorf("%s: %w", p.name, err)
+				return
+			}
+			if len(vals) != p.want {
+				l.loadErr = fmt.Errorf("%s: %d values, want %d", p.name, len(vals), p.want)
+				return
+			}
+			*p.dst = vals
+		}
+		l.pending = nil
+		if l.sharedInter > 0 {
+			l.Shared = &expertFFNWeights{Gate: l.sharedGateW, Up: l.sharedUpW, Down: l.sharedDownW, Hidden: len(l.sharedGateW) / l.sharedInter, Inter: l.sharedInter}
+		}
+	})
+	return l.loadErr
+}
+
+type archModel struct {
+	Cfg     archConfig
+	Layers  []*archLayer
+	Experts expertSource // nil for dense-only models
+
+	// KVQuant/KVMax configure NewKV: Quant "" (f32) | "q8_0" | "q4_0";
+	// KVMax 0 = sliding window from metadata, else unbounded.
+	KVQuant string
+	KVMax   int
+
+	finalNorm []float32
+	embedRow  func(token int) ([]float32, error)
+	lmHead    func(h []float32) ([]float32, error) // h is final-normed
+	get       tensorGetter
+	loadOnce  sync.Once
+	loadErr   error
+}
+
+// assembleArch validates every layer against the tensor table and wires
+// lazy resident loads. It performs no I/O itself: get/embedRow/lmHead/
+// experts are the caller's sources (CDN or in-memory).
+func assembleArch(info *GGUFInfo, cfg archConfig, get tensorGetter, experts expertSource,
+	embedRow func(int) ([]float32, error), lmHead func([]float32) ([]float32, error)) (*archModel, error) {
+	if get == nil || embedRow == nil || lmHead == nil {
+		return nil, fmt.Errorf("architecture %s: nil weight source", cfg.Arch)
+	}
+	idx := tensorIndex(info)
+	m := &archModel{Cfg: cfg, Experts: experts, embedRow: embedRow, lmHead: lmHead, get: get}
+	if _, ok := idx["output_norm.weight"]; !ok {
+		return nil, fmt.Errorf("architecture %s: output_norm.weight missing", cfg.Arch)
+	}
+	// want registers a required tensor, validating its GGUF dims against
+	// the config; opt does the same only when the tensor exists.
+	want := func(l *archLayer, name string, dims []uint64, dst *[]float32) error {
+		t, ok := idx[name]
+		if !ok {
+			return fmt.Errorf("architecture %s: required tensor %s missing", cfg.Arch, name)
+		}
+		if len(t.Dims) != len(dims) {
+			return fmt.Errorf("architecture %s: %s dims %v, want %v", cfg.Arch, name, t.Dims, dims)
+		}
+		n := 1
+		for i, d := range dims {
+			if t.Dims[i] != d {
+				return fmt.Errorf("architecture %s: %s dims %v, want %v", cfg.Arch, name, t.Dims, dims)
+			}
+			n *= int(d)
+		}
+		l.pending = append(l.pending, pendingTensor{name, dst, n})
+		return nil
+	}
+	opt := func(l *archLayer, name string, dims []uint64, dst *[]float32) error {
+		if _, ok := idx[name]; !ok {
+			return nil
+		}
+		return want(l, name, dims, dst)
+	}
+	H := uint64(cfg.Hidden)
+	qRows, kvRows := uint64(cfg.NHead*cfg.HeadDim), uint64(cfg.NKVHead*cfg.HeadDim)
+	for i := 0; i < cfg.Layers; i++ {
+		p := fmt.Sprintf("blk.%d.", i)
+		l := &archLayer{}
+		steps := []func() error{
+			func() error { return opt(l, p+"attn_norm.weight", []uint64{H}, &l.AttnNorm) },
+			func() error { return opt(l, p+"post_attention_norm.weight", []uint64{H}, &l.PostAttnNorm) },
+			func() error { return want(l, p+"attn_q.weight", []uint64{H, qRows}, &l.Wq) },
+			func() error { return want(l, p+"attn_k.weight", []uint64{H, kvRows}, &l.Wk) },
+			func() error { return want(l, p+"attn_v.weight", []uint64{H, kvRows}, &l.Wv) },
+			func() error { return want(l, p+"attn_output.weight", []uint64{qRows, H}, &l.Wo) },
+			func() error { return opt(l, p+"attn_q.bias", []uint64{qRows}, &l.Bq) },
+			func() error { return opt(l, p+"attn_k.bias", []uint64{kvRows}, &l.Bk) },
+			func() error { return opt(l, p+"attn_v.bias", []uint64{kvRows}, &l.Bv) },
+			func() error { return opt(l, p+"attn_output.bias", []uint64{H}, &l.Bo) },
+			func() error { return opt(l, p+"attn_q_norm.weight", []uint64{uint64(cfg.HeadDim)}, &l.QNorm) },
+			func() error { return opt(l, p+"attn_k_norm.weight", []uint64{uint64(cfg.HeadDim)}, &l.KNorm) },
+			func() error { return opt(l, p+"attn_v_norm.weight", []uint64{uint64(cfg.HeadDim)}, &l.VNorm) },
+			func() error { return opt(l, p+"ffn_norm.weight", []uint64{H}, &l.FFNNorm) },
+			func() error { return opt(l, p+"post_ffn_norm.weight", []uint64{H}, &l.PostFFNNorm) },
+		}
+		for _, step := range steps {
+			if err := step(); err != nil {
+				return nil, err
+			}
+		}
+		if idx[p+"attn_norm.weight"].Name == "" && idx[p+"post_attention_norm.weight"].Name == "" {
+			return nil, fmt.Errorf("architecture %s: layer %d has neither attn_norm nor post_attention_norm", cfg.Arch, i)
+		}
+		if idx[p+"ffn_norm.weight"].Name == "" && idx[p+"post_ffn_norm.weight"].Name == "" {
+			return nil, fmt.Errorf("architecture %s: layer %d has neither ffn_norm nor post_ffn_norm", cfg.Arch, i)
+		}
+		_, hasExperts := idx[p+"ffn_gate_exps.weight"]
+		_, hasDense := idx[p+"ffn_gate.weight"]
+		switch {
+		case hasExperts:
+			l.MoE = true
+			if experts == nil {
+				return nil, fmt.Errorf("architecture %s: layer %d is MoE but no expert source given", cfg.Arch, i)
+			}
+			if cfg.ExpertCount <= 0 || cfg.ExpertTopK <= 0 {
+				return nil, fmt.Errorf("architecture %s: layer %d MoE but expert_count/topk unknown", cfg.Arch, i)
+			}
+			for _, suffix := range []string{"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"} {
+				t, ok := idx[p+suffix]
+				if !ok || len(t.Dims) != 3 || int(t.Dims[2]) != cfg.ExpertCount {
+					return nil, fmt.Errorf("architecture %s: %s dims %v, want [.. .. %d]", cfg.Arch, p+suffix, t.Dims, cfg.ExpertCount)
+				}
+			}
+			l.RouterCfg = routerConfig{Mode: cfg.RouterMode, Renorm: cfg.RouterRenorm, Scale: cfg.RouterScale}
+			if err := want(l, p+"ffn_gate_inp.weight", []uint64{H, uint64(cfg.ExpertCount)}, &l.Router); err != nil {
+				return nil, err
+			}
+			if err := opt(l, p+"exp_probs_b.bias", []uint64{uint64(cfg.ExpertCount)}, &l.RouterBias); err != nil {
+				return nil, err
+			}
+			if _, hasBias := idx[p+"exp_probs_b.bias"]; hasBias &&
+				archMetaInt(info, cfg.Arch, ".expert_gating_func", 0) == 0 {
+				l.RouterCfg.Mode = "sigmoid" // DeepSeek noaux_tc signature
+			}
+			// Shared expert: all-or-none gate/up/down, optional sigmoid gate.
+			sg, hasShared := idx[p+"ffn_gate_shexp.weight"]
+			if hasShared {
+				if len(sg.Dims) != 2 || int(sg.Dims[0]) != cfg.Hidden {
+					return nil, fmt.Errorf("architecture %s: %s dims %v, want [%d inter]", cfg.Arch, sg.Name, sg.Dims, cfg.Hidden)
+				}
+				l.sharedInter = int(sg.Dims[1])
+				si := uint64(l.sharedInter)
+				for _, s := range []struct {
+					name string
+					dims []uint64
+					dst  *[]float32
+				}{
+					{p + "ffn_gate_shexp.weight", []uint64{H, si}, &l.sharedGateW},
+					{p + "ffn_up_shexp.weight", []uint64{H, si}, &l.sharedUpW},
+					{p + "ffn_down_shexp.weight", []uint64{si, H}, &l.sharedDownW},
+				} {
+					if err := want(l, s.name, s.dims, s.dst); err != nil {
+						return nil, err
+					}
+				}
+				// Shared gate is [hidden] in some conversions, [hidden 1]
+				// in others; accept both, same values either way.
+				if gt, ok := idx[p+"ffn_gate_inp_shexp.weight"]; ok {
+					dims := []uint64{H}
+					if len(gt.Dims) == 2 {
+						dims = []uint64{H, 1}
+					}
+					if err := want(l, p+"ffn_gate_inp_shexp.weight", dims, &l.SharedGate); err != nil {
+						return nil, err
+					}
+				}
+			}
+		case hasDense:
+			gate := idx[p+"ffn_gate.weight"]
+			if len(gate.Dims) != 2 || int(gate.Dims[0]) != cfg.Hidden {
+				return nil, fmt.Errorf("architecture %s: %s dims %v, want [%d inter]", cfg.Arch, gate.Name, gate.Dims, cfg.Hidden)
+			}
+			l.Inter = int(gate.Dims[1])
+			inter := uint64(l.Inter)
+			for _, s := range []struct {
+				name string
+				dims []uint64
+				dst  *[]float32
+			}{
+				{p + "ffn_gate.weight", []uint64{H, inter}, &l.Gate},
+				{p + "ffn_up.weight", []uint64{H, inter}, &l.Up},
+				{p + "ffn_down.weight", []uint64{inter, H}, &l.Down},
+			} {
+				if err := want(l, s.name, s.dims, s.dst); err != nil {
+					return nil, err
+				}
+			}
+		default:
+			return nil, fmt.Errorf("architecture %s: layer %d has neither dense ffn_gate nor MoE ffn_gate_exps (non-SwiGLU FFN?)", cfg.Arch, i)
+		}
+		m.Layers = append(m.Layers, l)
+	}
+	return m, nil
+}
+
+// archModelFromTensors assembles from dequantized in-memory tensors
+// (tests, local files already loaded). Expert weights still come from the
+// expertSource, exactly as in the CDN path.
+func archModelFromTensors(info *GGUFInfo, tensors map[string][]float32, experts expertSource) (*archModel, error) {
+	cfg, err := parseArchConfig(info)
+	if err != nil {
+		return nil, err
+	}
+	embd, ok := tensors["token_embd.weight"]
+	if !ok || len(embd) != cfg.Vocab*cfg.Hidden {
+		return nil, fmt.Errorf("architecture %s: token_embd.weight %d values, want %d", cfg.Arch, len(embd), cfg.Vocab*cfg.Hidden)
+	}
+	head := embd
+	if !cfg.Tied {
+		head, ok = tensors["output.weight"]
+		if !ok || len(head) != cfg.Vocab*cfg.Hidden {
+			return nil, fmt.Errorf("architecture %s: output.weight %d values, want %d", cfg.Arch, len(head), cfg.Vocab*cfg.Hidden)
+		}
+	}
+	get := func(name string) ([]float32, error) {
+		vals, ok := tensors[name]
+		if !ok {
+			return nil, fmt.Errorf("tensor %s not in provided weight map", name)
+		}
+		return vals, nil
+	}
+	embedRow := func(token int) ([]float32, error) {
+		return append([]float32(nil), embd[token*cfg.Hidden:(token+1)*cfg.Hidden]...), nil
+	}
+	lmHead := func(h []float32) ([]float32, error) {
+		return matvecParallel(head, h, cfg.Vocab, cfg.Hidden), nil
+	}
+	return assembleArch(info, cfg, get, experts, embedRow, lmHead)
+}
+
+// --- CDN assembly -----------------------------------------------------------
+
+// tensorRowBytes returns the on-disk size of one [hidden] row of a
+// [hidden rows] tensor and whether rows are ggml-block-aligned (so a row
+// range can be fetched/dequantized independently).
+func tensorRowBytes(t TensorInfo, hidden int) (int64, bool) {
+	gi, ok := ggmlTypes[t.Type]
+	if !ok || hidden%gi.blockElems != 0 {
+		return 0, false
+	}
+	return int64(hidden/gi.blockElems) * int64(gi.blockBytes), true
+}
+
+// tensorRowFetcher fetches/dequantizes row ranges of a [hidden rows]
+// tensor (embedding / lm-head) by HTTP Range through the SSD chunk cache.
+// Unaligned rows fall back to one whole-tensor load, sliced in RAM.
+func tensorRowFetcher(m Model, info *GGUFInfo, t TensorInfo, hidden int) func(start, count int) ([]float32, error) {
+	rowBytes, aligned := tensorRowBytes(t, hidden)
+	if !aligned {
+		var once sync.Once
+		var whole []float32
+		var wholeErr error
+		return func(start, count int) ([]float32, error) {
+			once.Do(func() { whole, _, wholeErr = loadTensorRemote(m, info, t) })
+			if wholeErr != nil {
+				return nil, wholeErr
+			}
+			if (start+count)*hidden > len(whole) {
+				return nil, fmt.Errorf("%s: rows [%d,%d) beyond %d values", t.Name, start, start+count, len(whole))
+			}
+			return append([]float32(nil), whole[start*hidden:(start+count)*hidden]...), nil
+		}
+	}
+	return func(start, count int) ([]float32, error) {
+		length := int64(count) * rowBytes
+		byteStart := info.DataStart + int64(t.Offset) + int64(start)*rowBytes
+		key := fmt.Sprintf("%s/%s:%s:rows:%d:%d:%d:%d", m.Repo, m.File, t.Name, start, count, byteStart, length)
+		data, _, err := cacheChunkSized(key, length, func() ([]byte, error) {
+			return fetchRange(hfURL(m), byteStart, length)
+		})
+		if err != nil {
+			return nil, err
+		}
+		slice := TensorInfo{Name: t.Name, Dims: []uint64{uint64(hidden), uint64(count)}, Type: t.Type}
+		return dequantTensor(slice, data)
+	}
+}
+
+// chunkedLMHead computes logits streaming the head matrix in row chunks:
+// peak extra RAM is one chunk, never vocab x hidden.
+func chunkedLMHead(h []float32, vocab, hidden, chunkRows int,
+	fetchRows func(start, count int) ([]float32, error)) ([]float32, error) {
+	if chunkRows <= 0 {
+		chunkRows = 1024
+	}
+	logits := make([]float32, vocab)
+	for start := 0; start < vocab; start += chunkRows {
+		count := chunkRows
+		if start+count > vocab {
+			count = vocab - start
+		}
+		w, err := fetchRows(start, count)
+		if err != nil {
+			return nil, err
+		}
+		if len(w) != count*hidden {
+			return nil, fmt.Errorf("lm-head rows [%d,%d): %d values, want %d", start, start+count, len(w), count*hidden)
+		}
+		copy(logits[start:], matvecParallel(w, h, count, hidden))
+	}
+	return logits, nil
+}
+
+// loadArchModel maps a remote GGUF into an archModel. It performs no
+// weight I/O: resident tensors load per layer on first Forward, experts
+// per routed token, embedding rows and lm-head chunks per token, all
+// through the SSD chunk cache. Embedding/head dequantizability is checked
+// up front so an IQ-quantized embedding fails here, not mid-generation.
+func loadArchModel(m Model, info *GGUFInfo) (*archModel, error) {
+	cfg, err := parseArchConfig(info)
+	if err != nil {
+		return nil, err
+	}
+	idx := tensorIndex(info)
+	embd := idx["token_embd.weight"]
+	if err := validateDequant(embd); err != nil {
+		return nil, fmt.Errorf("architecture %s: token_embd.weight: %w", cfg.Arch, err)
+	}
+	headTensor := embd
+	if !cfg.Tied {
+		headTensor = idx["output.weight"]
+		if err := validateDequant(headTensor); err != nil {
+			return nil, fmt.Errorf("architecture %s: output.weight: %w", cfg.Arch, err)
+		}
+	}
+	get := func(name string) ([]float32, error) {
+		t, ok := idx[name]
+		if !ok {
+			return nil, fmt.Errorf("tensor %s not in mapped GGUF", name)
+		}
+		vals, _, err := loadTensorRemote(m, info, t)
+		return vals, err
+	}
+	embedRows := tensorRowFetcher(m, info, embd, cfg.Hidden)
+	embedRow := func(token int) ([]float32, error) { return embedRows(token, 1) }
+	headRows := tensorRowFetcher(m, info, headTensor, cfg.Hidden)
+	lmHead := func(h []float32) ([]float32, error) {
+		return chunkedLMHead(h, cfg.Vocab, cfg.Hidden, 1024, headRows)
+	}
+	var experts expertSource
+	if cfg.ExpertCount > 0 {
+		experts = cdnExpertSource(m, info)
+	}
+	return assembleArch(info, cfg, get, experts, embedRow, lmHead)
+}
+
+// --- forward ----------------------------------------------------------------
+
+func (m *archModel) NewKV() []*KVCache {
+	max := m.KVMax
+	if max <= 0 {
+		max = m.Cfg.SlidingWindow
+	}
+	kv := make([]*KVCache, len(m.Layers))
+	for i := range kv {
+		kv[i] = &KVCache{Quant: m.KVQuant, Max: max}
+	}
+	return kv
+}
+
+type archStep struct {
+	Hidden  []float32        // residual stream after the last layer
+	Logits  []float32        // vocab logits (softcapped if configured)
+	Choices [][]ExpertChoice // per layer; nil entry = dense layer
+	Stats   fetchStats       // expert fetch accounting for this token
+}
+
+// Forward runs one token at absolute position pos. kv must come from
+// NewKV and is appended in place, one entry per layer. On error the KV
+// may already hold this token in earlier layers: discard it, do not retry
+// the same position with the same cache.
+func (m *archModel) Forward(token, pos int, kv []*KVCache) (archStep, error) {
+	var step archStep
+	cfg := m.Cfg
+	if token < 0 || token >= cfg.Vocab {
+		return step, fmt.Errorf("architecture %s: token %d out of vocab %d", cfg.Arch, token, cfg.Vocab)
+	}
+	if pos < 0 {
+		return step, fmt.Errorf("architecture %s: negative position %d", cfg.Arch, pos)
+	}
+	if len(kv) != len(m.Layers) {
+		return step, fmt.Errorf("architecture %s: KV cache has %d layers, want %d (use NewKV)", cfg.Arch, len(kv), len(m.Layers))
+	}
+	m.loadOnce.Do(func() {
+		vals, err := m.get("output_norm.weight")
+		if err != nil {
+			m.loadErr = err
+			return
+		}
+		if len(vals) != cfg.Hidden {
+			m.loadErr = fmt.Errorf("output_norm.weight: %d values, want %d", len(vals), cfg.Hidden)
+			return
+		}
+		m.finalNorm = vals
+	})
+	if m.loadErr != nil {
+		return step, m.loadErr
+	}
+	row, err := m.embedRow(token)
+	if err != nil {
+		return step, fmt.Errorf("embedding token %d: %w", token, err)
+	}
+	if len(row) != cfg.Hidden {
+		return step, fmt.Errorf("embedding token %d: %d values, want %d", token, len(row), cfg.Hidden)
+	}
+	x := append([]float32(nil), row...)
+	if cfg.EmbedScale != 1 {
+		for i := range x {
+			x[i] *= cfg.EmbedScale
+		}
+	}
+	step.Choices = make([][]ExpertChoice, len(m.Layers))
+	for i, l := range m.Layers {
+		if err := l.ensureLoaded(m.get); err != nil {
+			return step, fmt.Errorf("layer %d: %w", i, err)
+		}
+		choices, stats, err := m.layerForward(x, l, i, kv[i], pos)
+		step.Stats.add(stats)
+		if err != nil {
+			return step, fmt.Errorf("layer %d: %w", i, err)
+		}
+		step.Choices[i] = choices
+	}
+	step.Hidden = x
+	h := rmsNorm(x, m.finalNorm, cfg.Eps)
+	logits, err := m.lmHead(h)
+	if err != nil {
+		return step, fmt.Errorf("lm-head: %w", err)
+	}
+	if len(logits) != cfg.Vocab {
+		return step, fmt.Errorf("lm-head: %d logits, want vocab %d", len(logits), cfg.Vocab)
+	}
+	if cfg.FinalSoftcap > 0 {
+		for i, v := range logits {
+			logits[i] = cfg.FinalSoftcap * float32(math.Tanh(float64(v/cfg.FinalSoftcap)))
+		}
+	}
+	step.Logits = logits
+	return step, nil
+}
+
+func addBias(dst, bias []float32) {
+	for i := range dst {
+		if i < len(bias) {
+			dst[i] += bias[i]
+		}
+	}
+}
+
+// ropeHead applies half-split RoPE to the first RopeDim values of one head.
+// Scale 1 reuses ropeHalf; linear scaling needs a fractional position.
+func (m *archModel) ropeHead(head []float32, pos int) {
+	cfg := m.Cfg
+	if cfg.RopeScale == 1 {
+		copy(head[:cfg.RopeDim], ropeHalf(head[:cfg.RopeDim], pos, cfg.RopeBase))
+		return
+	}
+	x := head[:cfg.RopeDim]
+	half := len(x) / 2
+	effPos := float64(pos) / cfg.RopeScale
+	orig := append([]float32(nil), x...)
+	for i := 0; i < half; i++ {
+		freq := math.Pow(cfg.RopeBase, -float64(2*i)/float64(len(x)))
+		angle := effPos * freq
+		c, s := float32(math.Cos(angle)), float32(math.Sin(angle))
+		x[i] = orig[i]*c - orig[i+half]*s
+		x[i+half] = orig[i]*s + orig[i+half]*c
+	}
+}
+
+// layerForward runs one block in place on x: pre-norm (or post-norm when
+// only post norms exist) GQA attention with QK/V norms, biases and RoPE,
+// then dense SwiGLU or routed MoE + shared expert.
+func (m *archModel) layerForward(x []float32, l *archLayer, layer int, kv *KVCache, pos int) ([]ExpertChoice, fetchStats, error) {
+	var stats fetchStats
+	cfg := m.Cfg
+	// Attention sub-block.
+	h := x
+	if l.AttnNorm != nil {
+		h = rmsNorm(x, l.AttnNorm, cfg.Eps)
+	}
+	q := matvecParallel(l.Wq, h, cfg.NHead*cfg.HeadDim, cfg.Hidden)
+	k := matvecParallel(l.Wk, h, cfg.NKVHead*cfg.HeadDim, cfg.Hidden)
+	v := matvecParallel(l.Wv, h, cfg.NKVHead*cfg.HeadDim, cfg.Hidden)
+	addBias(q, l.Bq)
+	addBias(k, l.Bk)
+	addBias(v, l.Bv)
+	for head := 0; head < cfg.NHead; head++ {
+		hs := q[head*cfg.HeadDim : (head+1)*cfg.HeadDim]
+		if l.QNorm != nil {
+			copy(hs, rmsNorm(hs, l.QNorm, cfg.Eps))
+		}
+		m.ropeHead(hs, pos)
+	}
+	for head := 0; head < cfg.NKVHead; head++ {
+		ks := k[head*cfg.HeadDim : (head+1)*cfg.HeadDim]
+		if l.KNorm != nil {
+			copy(ks, rmsNorm(ks, l.KNorm, cfg.Eps))
+		}
+		m.ropeHead(ks, pos)
+		if l.VNorm != nil {
+			vs := v[head*cfg.HeadDim : (head+1)*cfg.HeadDim]
+			copy(vs, rmsNorm(vs, l.VNorm, cfg.Eps))
+		}
+	}
+	kv.Append(k, v)
+	attn := attentionGQA(q, kv, cfg.NHead, cfg.NKVHead, cfg.HeadDim)
+	attnOut := matvecParallel(l.Wo, attn, cfg.Hidden, cfg.NHead*cfg.HeadDim)
+	addBias(attnOut, l.Bo)
+	if l.PostAttnNorm != nil {
+		attnOut = rmsNorm(attnOut, l.PostAttnNorm, cfg.Eps)
+	}
+	for i := range x {
+		x[i] += attnOut[i]
+	}
+	// FFN / MoE sub-block.
+	h = x
+	if l.FFNNorm != nil {
+		h = rmsNorm(x, l.FFNNorm, cfg.Eps)
+	}
+	var ffnOut []float32
+	var choices []ExpertChoice
+	if l.MoE {
+		routerCfg := l.RouterCfg
+		routerCfg.Bias = l.RouterBias
+		out, ch, st, err := moeForward(h, l.Router, cfg.ExpertCount, cfg.ExpertTopK, layer, routerCfg, m.Experts)
+		stats.add(st)
+		if err != nil {
+			return ch, stats, err
+		}
+		choices, ffnOut = ch, out
+		if l.Shared != nil {
+			shared := ffn(h, l.Shared.Gate, l.Shared.Up, l.Shared.Down, l.Shared.Hidden, l.Shared.Inter)
+			weight := float32(1)
+			if l.SharedGate != nil { // Qwen2-MoE gated shared expert
+				var dot float64
+				for i := range h {
+					if i < len(l.SharedGate) {
+						dot += float64(l.SharedGate[i] * h[i])
+					}
+				}
+				weight = float32(1 / (1 + math.Exp(-dot)))
+			}
+			for i := range ffnOut {
+				ffnOut[i] += weight * shared[i]
+			}
+		}
+	} else {
+		ffnOut = ffn(h, l.Gate, l.Up, l.Down, cfg.Hidden, l.Inter)
+	}
+	if l.PostFFNNorm != nil {
+		ffnOut = rmsNorm(ffnOut, l.PostFFNNorm, cfg.Eps)
+	}
+	for i := range x {
+		x[i] += ffnOut[i]
+	}
+	return choices, stats, nil
+}
+
+// Generate prefills prompt token-by-token (no batched prefill kernel yet),
+// then samples up to maxNew tokens with sampleLogits, stopping before an
+// EOS token (EOS itself is not returned). Returns generated tokens and
+// total expert fetch stats across prefill+decode.
+func (m *archModel) Generate(prompt []int, maxNew int, cfg SamplerConfig, eos []int, rng *rand.Rand) ([]int, fetchStats, error) {
+	var stats fetchStats
+	if len(prompt) == 0 {
+		return nil, stats, fmt.Errorf("architecture %s: empty prompt", m.Cfg.Arch)
+	}
+	if maxNew < 0 {
+		return nil, stats, fmt.Errorf("architecture %s: maxNew=%d", m.Cfg.Arch, maxNew)
+	}
+	if rng == nil {
+		seed := cfg.Seed
+		if seed < 0 {
+			seed = 1
+		}
+		rng = rand.New(rand.NewSource(seed))
+	}
+	isEOS := make(map[int]bool, len(eos))
+	for _, id := range eos {
+		if id >= 0 {
+			isEOS[id] = true
+		}
+	}
+	kv := m.NewKV()
+	history := append([]int(nil), prompt...)
+	var step archStep
+	var err error
+	for pos, token := range prompt {
+		step, err = m.Forward(token, pos, kv)
+		stats.add(step.Stats)
+		if err != nil {
+			return nil, stats, fmt.Errorf("prefill pos %d: %w", pos, err)
+		}
+	}
+	generated := []int{}
+	pos := len(prompt)
+	for len(generated) < maxNew {
+		next := sampleLogits(step.Logits, cfg, history, rng)
+		if next < 0 {
+			return generated, stats, fmt.Errorf("architecture %s: sampler returned %d", m.Cfg.Arch, next)
+		}
+		if isEOS[next] {
+			break
+		}
+		generated = append(generated, next)
+		history = append(history, next)
+		if len(generated) >= maxNew {
+			break
+		}
+		step, err = m.Forward(next, pos, kv)
+		stats.add(step.Stats)
+		if err != nil {
+			return generated, stats, fmt.Errorf("decode pos %d: %w", pos, err)
+		}
+		pos++
+	}
+	return generated, stats, nil
+}

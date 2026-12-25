@@ -1,0 +1,873 @@
+package main
+
+// Economical expert fetch cache: budgeted LRU over the SSD chunk cache,
+// singleflight dedup, admission-controlled prefetch and byte/hit metrics.
+//
+// Why: cacheChunkSized (loader.go) is unbounded (a 35B MoE decode can fill
+// the disk with cold experts), has no eviction order, fetches the same slice
+// N times when demand and prefetch overlap, and prefetchExperts dequantizes
+// what it warms. This cache fixes the economics without changing the wire
+// format: same directory (home()/cache/chunks) and same sha256(key)+".bin"
+// file names, so chunks already on SSD are reused, then governed by budget.
+//
+// Policy, cheapest first:
+//   - RAM tier (optional, off by default: RAM is for KV/context) holds only
+//     demanded slices; prefetch never pollutes it.
+//   - SSD LRU with a hard byte budget. Demand hits promote; prefetch hits
+//     do not (a prediction must not look hot before it is used).
+//   - Prefetch admission: a prefetch may only evict other unused prefetches,
+//     never a demanded slice, and is skipped *before* any CDN traffic when
+//     it cannot fit that way. Wasted prefetches are accounted in bytes.
+//   - Singleflight: concurrent demand/prefetch of one key = one CDN fetch;
+//     waiters are counted as deduped, not as hits or misses.
+//   - Oversize slices (> budget) are served but never stored.
+//
+// Returned slices may be shared between waiters and the RAM tier: treat
+// them as read-only (dequant does). One cache instance per directory.
+//
+// Wiring (not done here, main/loader untouched): replace cacheChunkSized
+// calls with cachedChunkBudgeted, and after routing layer L call
+// defaultExpertFetchCache().PrefetchNextLayer(m, info, L, choices) so the
+// next layer's predicted experts warm while layer L computes.
+
+import (
+	"container/list"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	defaultFetchCacheBudgetBytes = 8 << 30 // 8 GiB SSD
+	defaultPrefetchConcurrent    = 4
+	defaultFetchCacheTouch       = time.Hour
+	maxHistoryExpertsPerLayer    = 64
+)
+
+type fetchCacheConfig struct {
+	Dir string // default home()/cache/chunks (shared with cacheChunkSized)
+	// BudgetBytes is the hard SSD budget. 0 = env/default, <0 = unlimited.
+	BudgetBytes int64
+	// MemBudgetBytes enables the RAM tier when > 0. Default 0 (off).
+	MemBudgetBytes int64
+	// MaxPrefetchConcurrent bounds async prefetch fetches. 0 = default 4.
+	MaxPrefetchConcurrent int
+	// TouchInterval throttles mtime refresh on demand hits so LRU order
+	// survives restarts without a write syscall per hit. 0 = 1h, <0 = never.
+	TouchInterval time.Duration
+	// FetchRange pulls one CDN slice; nil = fetchRange. Injectable for tests.
+	FetchRange func(rawURL string, start, length int64) ([]byte, error)
+}
+
+// fetchCacheMetrics is a point-in-time snapshot. CDNBytes is the ground
+// truth for cost: bytes actually pulled from the network (leader fetches
+// only; hits, deduped waiters and skipped prefetches cost 0).
+type fetchCacheMetrics struct {
+	Hits                 int64 `json:"hits"`      // demand served from RAM/SSD
+	MemHits              int64 `json:"mem_hits"`  // subset of Hits served from RAM
+	Misses               int64 `json:"misses"`    // demand leader fetches
+	Deduped              int64 `json:"deduped"`   // waiters on an in-flight fetch
+	HitBytes             int64 `json:"hit_bytes"` // demand bytes served from cache
+	ServedBytes          int64 `json:"served_bytes"`
+	CDNBytes             int64 `json:"cdn_bytes"` // bytes fetched from CDN (demand+prefetch)
+	Errors               int64 `json:"errors"`
+	Evictions            int64 `json:"evictions"`
+	EvictedBytes         int64 `json:"evicted_bytes"`
+	Bypassed             int64 `json:"bypassed"` // served but not stored (oversize/full of pinned)
+	BypassedBytes        int64 `json:"bypassed_bytes"`
+	StoreErrors          int64 `json:"store_errors"`
+	PrefetchFetches      int64 `json:"prefetch_fetches"`
+	PrefetchBytes        int64 `json:"prefetch_bytes"`   // CDN bytes spent prefetching
+	PrefetchHits         int64 `json:"prefetch_hits"`    // already cached, zero IO
+	PrefetchSkipped      int64 `json:"prefetch_skipped"` // admission refused, zero CDN
+	PrefetchSkippedBytes int64 `json:"prefetch_skipped_bytes"`
+	PrefetchUsed         int64 `json:"prefetch_used"` // prefetched, then demanded
+	PrefetchUsedBytes    int64 `json:"prefetch_used_bytes"`
+	PrefetchWasted       int64 `json:"prefetch_wasted"` // evicted before any demand
+	PrefetchWastedBytes  int64 `json:"prefetch_wasted_bytes"`
+	MemEvictions         int64 `json:"mem_evictions"`
+	Entries              int   `json:"entries"`
+	StoredBytes          int64 `json:"stored_bytes"`
+	BudgetBytes          int64 `json:"budget_bytes"`
+	MemEntries           int   `json:"mem_entries"`
+	MemStoredBytes       int64 `json:"mem_stored_bytes"`
+	MemBudgetBytes       int64 `json:"mem_budget_bytes"`
+}
+
+// HitRate is the share of demand requests that cost no CDN fetch of their
+// own (cache hits + deduped waiters) over all demand requests.
+func (m fetchCacheMetrics) HitRate() float64 {
+	total := m.Hits + m.Misses + m.Deduped
+	if total == 0 {
+		return 0
+	}
+	return float64(m.Hits+m.Deduped) / float64(total)
+}
+
+func (m fetchCacheMetrics) String() string {
+	return fmt.Sprintf("fetch_cache entries=%d stored=%d budget=%d mem_entries=%d mem_stored=%d hits=%d mem_hits=%d misses=%d deduped=%d hit_rate=%.3f hit_bytes=%d served_bytes=%d cdn_bytes=%d evictions=%d evicted_bytes=%d bypassed=%d prefetch_fetches=%d prefetch_bytes=%d prefetch_hits=%d prefetch_skipped=%d prefetch_used=%d prefetch_used_bytes=%d prefetch_wasted=%d prefetch_wasted_bytes=%d errors=%d",
+		m.Entries, m.StoredBytes, m.BudgetBytes, m.MemEntries, m.MemStoredBytes,
+		m.Hits, m.MemHits, m.Misses, m.Deduped, m.HitRate(), m.HitBytes,
+		m.ServedBytes, m.CDNBytes, m.Evictions, m.EvictedBytes, m.Bypassed,
+		m.PrefetchFetches, m.PrefetchBytes, m.PrefetchHits, m.PrefetchSkipped,
+		m.PrefetchUsed, m.PrefetchUsedBytes, m.PrefetchWasted,
+		m.PrefetchWastedBytes, m.Errors)
+}
+
+type fetchCacheEntry struct {
+	key        string
+	path       string
+	size       int64
+	prefetched bool // admitted by prefetch, not yet proven
+	used       bool // demanded at least once since admission
+	ready      bool // file fully written (false while leader stores it)
+	pins       int  // readers in flight; eviction skips pinned entries
+	mtime      time.Time
+	elem       *list.Element
+}
+
+type fetchMemEntry struct {
+	key  string
+	data []byte
+	elem *list.Element
+}
+
+type fetchCall struct {
+	done     chan struct{}
+	data     []byte
+	err      error
+	prefetch bool
+}
+
+type expertFetchCache struct {
+	cfg fetchCacheConfig
+
+	mu        sync.Mutex
+	scanned   bool
+	lru       *list.List // front = coldest, back = hottest; *fetchCacheEntry
+	index     map[string]*fetchCacheEntry
+	stored    int64
+	memLRU    *list.List // *fetchMemEntry
+	memIndex  map[string]*fetchMemEntry
+	memStored int64
+	inflight  map[string]*fetchCall
+	metrics   fetchCacheMetrics // counters only; sizes filled on snapshot
+	history   map[int][]int     // layer -> experts routed last token
+
+	sem        chan struct{}
+	prefetchWG sync.WaitGroup
+}
+
+func newExpertFetchCache(cfg fetchCacheConfig) *expertFetchCache {
+	if cfg.Dir == "" {
+		cfg.Dir = filepath.Join(home(), "cache", "chunks")
+	}
+	if cfg.BudgetBytes == 0 {
+		cfg.BudgetBytes = defaultFetchCacheBudgetBytes
+	}
+	if cfg.MaxPrefetchConcurrent <= 0 {
+		cfg.MaxPrefetchConcurrent = defaultPrefetchConcurrent
+	}
+	if cfg.TouchInterval == 0 {
+		cfg.TouchInterval = defaultFetchCacheTouch
+	}
+	if cfg.FetchRange == nil {
+		cfg.FetchRange = fetchRange
+	}
+	return &expertFetchCache{
+		cfg:      cfg,
+		lru:      list.New(),
+		index:    map[string]*fetchCacheEntry{},
+		memLRU:   list.New(),
+		memIndex: map[string]*fetchMemEntry{},
+		inflight: map[string]*fetchCall{},
+		history:  map[int][]int{},
+		sem:      make(chan struct{}, cfg.MaxPrefetchConcurrent),
+	}
+}
+
+func fetchCachePath(dir, key string) string {
+	sum := sha256.Sum256([]byte(key))
+	return filepath.Join(dir, hex.EncodeToString(sum[:])+".bin")
+}
+
+// ensureScannedLocked indexes pre-existing chunk files once, oldest mtime
+// coldest, then enforces the budget. Legacy chunks count as used: they were
+// demanded by the old cache, so prefetch may not evict them.
+func (c *expertFetchCache) ensureScannedLocked() {
+	if c.scanned {
+		return
+	}
+	c.scanned = true
+	_ = os.MkdirAll(c.cfg.Dir, 0o755)
+	des, err := os.ReadDir(c.cfg.Dir)
+	if err != nil {
+		return
+	}
+	type found struct {
+		path  string
+		size  int64
+		mtime time.Time
+	}
+	var files []found
+	for _, de := range des {
+		if de.IsDir() || !strings.HasSuffix(de.Name(), ".bin") {
+			continue
+		}
+		if fi, err := de.Info(); err == nil && fi.Mode().IsRegular() {
+			files = append(files, found{filepath.Join(c.cfg.Dir, de.Name()), fi.Size(), fi.ModTime()})
+		}
+	}
+	sort.Slice(files, func(i, j int) bool {
+		if !files[i].mtime.Equal(files[j].mtime) {
+			return files[i].mtime.Before(files[j].mtime)
+		}
+		return files[i].path < files[j].path
+	})
+	for _, f := range files {
+		// Key is unknown for legacy files (name is its hash); index by path
+		// hash so a later demand for the real key finds it via path lookup.
+		key := "\x00path:" + f.path
+		e := &fetchCacheEntry{key: key, path: f.path, size: f.size, used: true, ready: true, mtime: f.mtime}
+		e.elem = c.lru.PushBack(e)
+		c.index[key] = e
+		c.stored += f.size
+	}
+	c.evictLocked(0, false)
+}
+
+// lookupLocked finds an entry by key, adopting a legacy path-indexed entry
+// (same file) under its real key on first demand.
+func (c *expertFetchCache) lookupLocked(key string) *fetchCacheEntry {
+	if e, ok := c.index[key]; ok {
+		return e
+	}
+	path := fetchCachePath(c.cfg.Dir, key)
+	if e, ok := c.index["\x00path:"+path]; ok {
+		delete(c.index, e.key)
+		e.key = key
+		c.index[key] = e
+		return e
+	}
+	return nil
+}
+
+func (c *expertFetchCache) removeEntryLocked(e *fetchCacheEntry, deleteFile bool) {
+	if cur, ok := c.index[e.key]; ok && cur == e {
+		delete(c.index, e.key)
+	}
+	if e.elem != nil {
+		c.lru.Remove(e.elem)
+		e.elem = nil
+	}
+	c.stored -= e.size
+	if deleteFile {
+		_ = os.Remove(e.path) // under lock: no rename race with a refetch
+	}
+}
+
+// victimLocked picks the coldest evictable entry. Unused prefetches go
+// first (they are unproven); when prefetchOnly is set they are the only
+// candidates, so prefetch can never evict demanded data.
+func (c *expertFetchCache) victimLocked(prefetchOnly bool) *fetchCacheEntry {
+	var firstUsed *fetchCacheEntry
+	for el := c.lru.Front(); el != nil; el = el.Next() {
+		e := el.Value.(*fetchCacheEntry)
+		if !e.ready || e.pins > 0 {
+			continue
+		}
+		if e.prefetched && !e.used {
+			return e
+		}
+		if firstUsed == nil {
+			firstUsed = e
+		}
+	}
+	if prefetchOnly {
+		return nil
+	}
+	return firstUsed
+}
+
+// evictLocked frees room for incoming bytes (0 = just enforce budget).
+// Returns false when the budget cannot be met (everything pinned).
+func (c *expertFetchCache) evictLocked(incoming int64, prefetchOnly bool) bool {
+	if c.cfg.BudgetBytes < 0 {
+		return true
+	}
+	for c.stored+incoming > c.cfg.BudgetBytes {
+		v := c.victimLocked(prefetchOnly)
+		if v == nil {
+			return false
+		}
+		c.metrics.Evictions++
+		c.metrics.EvictedBytes += v.size
+		if v.prefetched && !v.used {
+			c.metrics.PrefetchWasted++
+			c.metrics.PrefetchWastedBytes += v.size
+		}
+		c.removeEntryLocked(v, true)
+		// A RAM copy of an evicted slice is still valid data; keep it.
+	}
+	return true
+}
+
+// prefetchFitsLocked reports whether a prefetch of want bytes can be stored
+// by evicting only unused prefetches. Checked before fetching so a refused
+// prefetch costs zero CDN bytes.
+func (c *expertFetchCache) prefetchFitsLocked(want int64) bool {
+	if c.cfg.BudgetBytes < 0 {
+		return true
+	}
+	if want > c.cfg.BudgetBytes {
+		return false
+	}
+	var evictable int64
+	for el := c.lru.Front(); el != nil; el = el.Next() {
+		e := el.Value.(*fetchCacheEntry)
+		if e.ready && e.pins == 0 && e.prefetched && !e.used {
+			evictable += e.size
+		}
+	}
+	return c.stored-evictable+want <= c.cfg.BudgetBytes
+}
+
+func (c *expertFetchCache) memAdmitLocked(key string, data []byte) {
+	if c.cfg.MemBudgetBytes <= 0 || int64(len(data)) > c.cfg.MemBudgetBytes {
+		return
+	}
+	if e, ok := c.memIndex[key]; ok {
+		c.memLRU.MoveToBack(e.elem)
+		return
+	}
+	for c.memStored+int64(len(data)) > c.cfg.MemBudgetBytes {
+		front := c.memLRU.Front()
+		if front == nil {
+			return
+		}
+		old := front.Value.(*fetchMemEntry)
+		c.memLRU.Remove(front)
+		delete(c.memIndex, old.key)
+		c.memStored -= int64(len(old.data))
+		c.metrics.MemEvictions++
+	}
+	e := &fetchMemEntry{key: key, data: data}
+	e.elem = c.memLRU.PushBack(e)
+	c.memIndex[key] = e
+	c.memStored += int64(len(data))
+}
+
+// markUsedLocked records a demand on an entry: promote, and credit the
+// prefetch that brought it in exactly once.
+func (c *expertFetchCache) markUsedLocked(e *fetchCacheEntry) {
+	if e.prefetched && !e.used {
+		c.metrics.PrefetchUsed++
+		c.metrics.PrefetchUsedBytes += e.size
+	}
+	e.used = true
+	if e.elem != nil {
+		c.lru.MoveToBack(e.elem)
+	}
+}
+
+// Get serves key from RAM/SSD or fetches and stores it. Drop-in for
+// cacheChunkSized: hit reports cache service, want>0 validates slice size
+// (a wrong-size cached file is deleted and refetched, never served).
+func (c *expertFetchCache) Get(key string, want int64, fetch func() ([]byte, error)) ([]byte, bool, error) {
+	return c.get(key, want, fetch, false)
+}
+
+// Prefetch warms key without demand semantics: no promotion, no RAM
+// admission, no eviction of demanded data, and no CDN traffic at all when
+// admission would not fit. Returns true when the slice is cached afterwards
+// (already present or stored), false when admission refused it.
+func (c *expertFetchCache) Prefetch(key string, want int64, fetch func() ([]byte, error)) (bool, error) {
+	_, _, err := c.get(key, want, fetch, true)
+	if err != nil {
+		return false, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.ensureScannedLocked()
+	e := c.lookupLocked(key)
+	return e != nil && e.ready, nil
+}
+
+// PrefetchAsync schedules Prefetch on the bounded prefetch pool. Pair with
+// FlushPrefetch; never call FlushPrefetch from inside a fetch function.
+func (c *expertFetchCache) PrefetchAsync(key string, want int64, fetch func() ([]byte, error)) {
+	c.prefetchWG.Add(1)
+	go func() {
+		defer c.prefetchWG.Done()
+		c.sem <- struct{}{}
+		defer func() { <-c.sem }()
+		_, _ = c.Prefetch(key, want, fetch)
+	}()
+}
+
+// FlushPrefetch waits for scheduled prefetches and returns a metrics snapshot.
+func (c *expertFetchCache) FlushPrefetch() fetchCacheMetrics {
+	c.prefetchWG.Wait()
+	return c.Metrics()
+}
+
+func (c *expertFetchCache) get(key string, want int64, fetch func() ([]byte, error), prefetch bool) ([]byte, bool, error) {
+	if fetch == nil {
+		return nil, false, fmt.Errorf("fetch cache %s: nil fetch function", key)
+	}
+	for {
+		c.mu.Lock()
+		c.ensureScannedLocked()
+
+		// RAM tier (demand-admitted only). Prefetch presence here is a hit
+		// with zero IO and no promotion.
+		if e, ok := c.memIndex[key]; ok {
+			if want <= 0 || int64(len(e.data)) == want {
+				data := e.data
+				if prefetch {
+					c.metrics.PrefetchHits++
+					c.mu.Unlock()
+					return nil, true, nil
+				}
+				c.memLRU.MoveToBack(e.elem)
+				if se := c.lookupLocked(key); se != nil && se.ready {
+					c.markUsedLocked(se)
+				}
+				c.metrics.Hits++
+				c.metrics.MemHits++
+				c.metrics.HitBytes += int64(len(data))
+				c.metrics.ServedBytes += int64(len(data))
+				c.mu.Unlock()
+				return data, true, nil
+			}
+			// Wrong size in RAM: drop it and fall through to SSD/CDN.
+			c.memLRU.Remove(e.elem)
+			delete(c.memIndex, key)
+			c.memStored -= int64(len(e.data))
+		}
+
+		// Join an in-flight fetch (demand or prefetch) instead of paying
+		// for a second CDN pull of the same slice.
+		if call, ok := c.inflight[key]; ok {
+			c.mu.Unlock()
+			<-call.done
+			if call.err != nil {
+				return nil, false, call.err
+			}
+			c.mu.Lock()
+			if prefetch {
+				c.metrics.PrefetchHits++
+				c.mu.Unlock()
+				return nil, true, nil
+			}
+			c.metrics.Deduped++
+			c.metrics.ServedBytes += int64(len(call.data))
+			if e := c.lookupLocked(key); e != nil && e.ready {
+				c.markUsedLocked(e)
+			}
+			c.memAdmitLocked(key, call.data)
+			c.mu.Unlock()
+			return call.data, false, nil
+		}
+
+		// SSD hit.
+		if e := c.lookupLocked(key); e != nil && e.ready {
+			if want > 0 && e.size != want {
+				c.removeEntryLocked(e, true) // corrupt/truncated: self-heal
+				c.mu.Unlock()
+				continue
+			}
+			if prefetch {
+				c.metrics.PrefetchHits++ // presence check only: zero IO
+				c.mu.Unlock()
+				return nil, true, nil
+			}
+			e.pins++
+			path, size, mtime := e.path, e.size, e.mtime
+			c.mu.Unlock()
+			data, err := os.ReadFile(path)
+			c.mu.Lock()
+			e.pins--
+			if err != nil || (want > 0 && int64(len(data)) != want) || int64(len(data)) != size {
+				if cur := c.lookupLocked(key); cur == e {
+					c.removeEntryLocked(e, true)
+				}
+				c.mu.Unlock()
+				continue // refetch via CDN below
+			}
+			c.markUsedLocked(e)
+			c.memAdmitLocked(key, data)
+			c.metrics.Hits++
+			c.metrics.HitBytes += int64(len(data))
+			c.metrics.ServedBytes += int64(len(data))
+			touch := c.cfg.TouchInterval >= 0 && time.Since(mtime) > c.cfg.TouchInterval
+			if touch {
+				e.mtime = time.Now()
+			}
+			c.mu.Unlock()
+			if touch {
+				now := time.Now()
+				_ = os.Chtimes(path, now, now)
+			}
+			return data, true, nil
+		}
+
+		// Miss. Prefetch admission is decided now, before CDN traffic.
+		if prefetch && want > 0 && !c.prefetchFitsLocked(want) {
+			c.metrics.PrefetchSkipped++
+			c.metrics.PrefetchSkippedBytes += want
+			c.mu.Unlock()
+			return nil, false, nil
+		}
+		call := &fetchCall{done: make(chan struct{}), prefetch: prefetch}
+		c.inflight[key] = call
+		c.mu.Unlock()
+
+		data, err := fetch()
+		if err == nil && want > 0 && int64(len(data)) != want {
+			err = fmt.Errorf("chunk %s: fetched %d bytes, want %d", key, len(data), want)
+		}
+
+		// Reserve budget and insert a pinned placeholder before writing, so
+		// concurrent readers join this call instead of reading a partial file.
+		var entry *fetchCacheEntry
+		c.mu.Lock()
+		if err != nil {
+			c.metrics.Errors++
+		} else {
+			size := int64(len(data))
+			c.metrics.CDNBytes += size
+			if prefetch {
+				c.metrics.PrefetchFetches++
+				c.metrics.PrefetchBytes += size
+			} else {
+				c.metrics.Misses++
+				c.metrics.ServedBytes += size
+			}
+			switch {
+			case c.cfg.BudgetBytes >= 0 && size > c.cfg.BudgetBytes:
+				c.metrics.Bypassed++
+				c.metrics.BypassedBytes += size
+			case !c.evictLocked(size, prefetch):
+				if prefetch {
+					c.metrics.PrefetchSkipped++
+					c.metrics.PrefetchSkippedBytes += size
+				} else {
+					c.metrics.Bypassed++
+					c.metrics.BypassedBytes += size
+				}
+			default:
+				entry = &fetchCacheEntry{
+					key: key, path: fetchCachePath(c.cfg.Dir, key), size: size,
+					prefetched: prefetch, used: !prefetch, pins: 1, mtime: time.Now(),
+				}
+				entry.elem = c.lru.PushBack(entry)
+				c.index[key] = entry
+				c.stored += size
+			}
+			if !prefetch {
+				c.memAdmitLocked(key, data)
+			}
+		}
+		c.mu.Unlock()
+
+		if entry != nil {
+			if werr := writeChunkAtomic(c.cfg.Dir, entry.path, data); werr != nil {
+				c.mu.Lock()
+				c.metrics.StoreErrors++
+				c.removeEntryLocked(entry, true)
+				c.mu.Unlock()
+				entry = nil
+			} else {
+				c.mu.Lock()
+				entry.ready = true
+				entry.pins--
+				c.mu.Unlock()
+			}
+		}
+
+		c.mu.Lock()
+		delete(c.inflight, key)
+		call.data, call.err = data, err
+		close(call.done)
+		c.mu.Unlock()
+
+		if err != nil {
+			return nil, false, err
+		}
+		if prefetch {
+			return nil, false, nil // warmed; caller does not need the bytes
+		}
+		return data, false, nil
+	}
+}
+
+func writeChunkAtomic(dir, path string, data []byte) error {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".chunk-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	_, werr := tmp.Write(data)
+	cerr := tmp.Close()
+	if werr != nil || cerr != nil {
+		_ = os.Remove(tmpName)
+		if werr != nil {
+			return werr
+		}
+		return cerr
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
+}
+
+// Metrics returns a snapshot, indexing the SSD directory on first use.
+func (c *expertFetchCache) Metrics() fetchCacheMetrics {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.ensureScannedLocked()
+	m := c.metrics
+	m.StoredBytes = c.stored
+	m.BudgetBytes = c.cfg.BudgetBytes
+	m.MemStoredBytes = c.memStored
+	m.MemBudgetBytes = c.cfg.MemBudgetBytes
+	m.MemEntries = len(c.memIndex)
+	for _, e := range c.index {
+		if e.ready {
+			m.Entries++
+		}
+	}
+	return m
+}
+
+// Resize changes the SSD budget and evicts immediately when shrinking.
+func (c *expertFetchCache) Resize(budgetBytes int64) fetchCacheMetrics {
+	c.mu.Lock()
+	c.ensureScannedLocked()
+	c.cfg.BudgetBytes = budgetBytes
+	c.evictLocked(0, false)
+	c.mu.Unlock()
+	return c.Metrics()
+}
+
+// --- Expert slices and next-layer prefetch --------------------------------
+
+// expertSliceGeometry validates one expert slice and returns its CDN range.
+func expertSliceGeometry(info *GGUFInfo, t TensorInfo, expert int) (start, slice int64, err error) {
+	if len(t.Dims) < 3 {
+		return 0, 0, fmt.Errorf("not expert tensor %s dims %v", t.Name, t.Dims)
+	}
+	experts := int64(t.Dims[2])
+	if experts <= 0 || int64(expert) < 0 || int64(expert) >= experts {
+		return 0, 0, fmt.Errorf("%s: expert %d out of range [0,%d)", t.Name, expert, experts)
+	}
+	total := int64(tensorBytes(t))
+	if total <= 0 {
+		return 0, 0, fmt.Errorf("%s: unknown GGUF tensor type %d, cannot size expert slice", t.Name, t.Type)
+	}
+	if total%experts != 0 {
+		return 0, 0, fmt.Errorf("%s: %d bytes not divisible by %d experts", t.Name, total, experts)
+	}
+	slice = total / experts
+	return info.DataStart + int64(t.Offset) + int64(expert)*slice, slice, nil
+}
+
+// FetchExpertSlice is fetchExpertSlice through the budgeted cache.
+func (c *expertFetchCache) FetchExpertSlice(m Model, info *GGUFInfo, t TensorInfo, expert int) ([]byte, bool, error) {
+	start, slice, err := expertSliceGeometry(info, t, expert)
+	if err != nil {
+		return nil, false, err
+	}
+	key := expertCacheKey(m, t, expert, start, slice)
+	return c.Get(key, slice, func() ([]byte, error) {
+		return c.cfg.FetchRange(hfURL(m), start, slice)
+	})
+}
+
+func expertTensorsForLayer(info *GGUFInfo, layer int) []TensorInfo {
+	var out []TensorInfo
+	for _, t := range info.Tensors {
+		if match := expertRe.FindStringSubmatch(t.Name); match != nil && match[1] == strconv.Itoa(layer) {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// FetchLayerExperts raw-fetches gate/up/down for the routed experts of one
+// layer in parallel through the cache (decodeFetchExperts, but budgeted
+// and deduped against any prefetch already in flight).
+func (c *expertFetchCache) FetchLayerExperts(m Model, info *GGUFInfo, layer int, choices []ExpertChoice) (fetchStats, error) {
+	var stats fetchStats
+	tensors := expertTensorsForLayer(info, layer)
+	if len(tensors) == 0 {
+		return stats, fmt.Errorf("no expert tensors for layer %d in mapped GGUF", layer)
+	}
+	type job struct {
+		t      TensorInfo
+		expert int
+	}
+	var jobs []job
+	for _, t := range tensors {
+		for _, ch := range choices {
+			jobs = append(jobs, job{t, ch.Expert})
+		}
+	}
+	per := make([]fetchStats, len(jobs))
+	errs := make([]error, len(jobs))
+	var wg sync.WaitGroup
+	for i, j := range jobs {
+		wg.Add(1)
+		go func(i int, j job) {
+			defer wg.Done()
+			data, hit, err := c.FetchExpertSlice(m, info, j.t, j.expert)
+			per[i].Bytes = int64(len(data))
+			per[i].Slices = 1
+			if hit {
+				per[i].CacheHits = 1
+			} else if err == nil {
+				per[i].CacheMisses = 1
+			}
+			if err != nil {
+				errs[i] = fmt.Errorf("%s expert %d: %w", j.t.Name, j.expert, err)
+			}
+		}(i, j)
+	}
+	wg.Wait()
+	for i := range jobs {
+		stats.add(per[i])
+		if errs[i] != nil {
+			return stats, errs[i]
+		}
+	}
+	return stats, nil
+}
+
+// RecordChoices remembers which experts a layer routed for this token.
+// Last token's choices per layer are the cheapest useful predictor for the
+// next token: routing is far more stable across tokens than across layers.
+func (c *expertFetchCache) RecordChoices(layer int, choices []ExpertChoice) {
+	seen := map[int]bool{}
+	var experts []int
+	for _, ch := range choices {
+		if !seen[ch.Expert] && len(experts) < maxHistoryExpertsPerLayer {
+			seen[ch.Expert] = true
+			experts = append(experts, ch.Expert)
+		}
+	}
+	c.mu.Lock()
+	c.history[layer] = experts
+	c.mu.Unlock()
+}
+
+// PredictExperts predicts a layer's experts: last token's recorded choices
+// for that layer when available, else the current layer's choices.
+func (c *expertFetchCache) PredictExperts(layer int, current []ExpertChoice) []int {
+	c.mu.Lock()
+	if hist := c.history[layer]; len(hist) > 0 {
+		out := append([]int(nil), hist...)
+		c.mu.Unlock()
+		return out
+	}
+	c.mu.Unlock()
+	seen := map[int]bool{}
+	var out []int
+	for _, ch := range current {
+		if !seen[ch.Expert] {
+			seen[ch.Expert] = true
+			out = append(out, ch.Expert)
+		}
+	}
+	return out
+}
+
+// PrefetchLayer schedules async warming of gate/up/down slices for the
+// given experts of one layer. Returns slices scheduled (0 when the layer
+// has no expert tensors, e.g. past the last layer). Raw slices only: no
+// dequant, no RAM admission, admission-controlled against the budget.
+func (c *expertFetchCache) PrefetchLayer(m Model, info *GGUFInfo, layer int, experts []int) int {
+	scheduled := 0
+	for _, t := range expertTensorsForLayer(info, layer) {
+		for _, expert := range experts {
+			start, slice, err := expertSliceGeometry(info, t, expert)
+			if err != nil {
+				continue
+			}
+			key := expertCacheKey(m, t, expert, start, slice)
+			s, n := start, slice
+			c.PrefetchAsync(key, slice, func() ([]byte, error) {
+				return c.cfg.FetchRange(hfURL(m), s, n)
+			})
+			scheduled++
+		}
+	}
+	return scheduled
+}
+
+// PrefetchNextLayer records this layer's routing and warms the predicted
+// experts of layer+1 while the current layer computes. Prediction is last
+// token's choices for layer+1, falling back to this layer's choices.
+// Returns the predicted experts and slices scheduled.
+func (c *expertFetchCache) PrefetchNextLayer(m Model, info *GGUFInfo, layer int, choices []ExpertChoice) ([]int, int) {
+	c.RecordChoices(layer, choices)
+	predicted := c.PredictExperts(layer+1, choices)
+	return predicted, c.PrefetchLayer(m, info, layer+1, predicted)
+}
+
+// --- Process-wide default ---------------------------------------------------
+
+var (
+	defaultFetchCacheOnce sync.Once
+	defaultFetchCache     *expertFetchCache
+)
+
+func fetchCacheEnvMB(name string, fallback int64) int64 {
+	if v := strings.TrimSpace(os.Getenv(name)); v != "" {
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil {
+			return n << 20
+		}
+	}
+	return fallback
+}
+
+// defaultExpertFetchCache builds the shared cache from the environment:
+// LIGHTLLAMA_CACHE_BUDGET_MB (SSD, default 8192; negative = unlimited),
+// LIGHTLLAMA_EXPERT_RAM_CACHE_MB (RAM tier, default 0 = off),
+// LIGHTLLAMA_PREFETCH_CONCURRENT (default 4).
+func defaultExpertFetchCache() *expertFetchCache {
+	defaultFetchCacheOnce.Do(func() {
+		cfg := fetchCacheConfig{
+			BudgetBytes:    fetchCacheEnvMB("LIGHTLLAMA_CACHE_BUDGET_MB", defaultFetchCacheBudgetBytes),
+			MemBudgetBytes: fetchCacheEnvMB("LIGHTLLAMA_EXPERT_RAM_CACHE_MB", 0),
+		}
+		if v := strings.TrimSpace(os.Getenv("LIGHTLLAMA_PREFETCH_CONCURRENT")); v != "" {
+			if n, err := strconv.Atoi(v); err == nil && n > 0 {
+				cfg.MaxPrefetchConcurrent = n
+			}
+		}
+		defaultFetchCache = newExpertFetchCache(cfg)
+	})
+	return defaultFetchCache
+}
+
+// cachedChunkBudgeted is the drop-in replacement for cacheChunkSized.
+func cachedChunkBudgeted(key string, want int64, fetch func() ([]byte, error)) ([]byte, bool, error) {
+	return defaultExpertFetchCache().Get(key, want, fetch)
+}
+
+func expertFetchCacheMetrics() fetchCacheMetrics {
+	return defaultExpertFetchCache().Metrics()
+}

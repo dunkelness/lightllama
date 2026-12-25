@@ -1,0 +1,561 @@
+package main
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// countingFetch returns a fetch func serving size bytes of fill, counting calls.
+func countingFetch(calls *atomic.Int64, size int, fill byte) func() ([]byte, error) {
+	return func() ([]byte, error) {
+		calls.Add(1)
+		return bytes.Repeat([]byte{fill}, size), nil
+	}
+}
+
+func testFetchCache(t *testing.T, budget, memBudget int64) *expertFetchCache {
+	t.Helper()
+	return newExpertFetchCache(fetchCacheConfig{
+		Dir: t.TempDir(), BudgetBytes: budget, MemBudgetBytes: memBudget,
+		TouchInterval: -1,
+	})
+}
+
+func mustGet(t *testing.T, c *expertFetchCache, key string, size int, calls *atomic.Int64) bool {
+	t.Helper()
+	data, hit, err := c.Get(key, int64(size), countingFetch(calls, size, key[0]))
+	if err != nil || len(data) != size {
+		t.Fatalf("Get(%s) len=%d hit=%v err=%v", key, len(data), hit, err)
+	}
+	return hit
+}
+
+// LRU order + hard budget: touching a makes b the victim when d arrives.
+func TestFetchCacheLRUBudgetEviction(t *testing.T) {
+	c := testFetchCache(t, 300, 0)
+	var calls atomic.Int64
+	for _, k := range []string{"a", "b", "c"} {
+		if mustGet(t, c, k, 100, &calls) {
+			t.Fatalf("%s first Get must miss", k)
+		}
+	}
+	if !mustGet(t, c, "a", 100, &calls) { // promote a; order b,c,a
+		t.Fatal("a second Get must hit")
+	}
+	mustGet(t, c, "d", 100, &calls) // evicts b
+	m := c.Metrics()
+	if m.StoredBytes != 300 || m.Entries != 3 || m.Evictions != 1 || m.EvictedBytes != 100 {
+		t.Fatalf("metrics=%+v", m)
+	}
+	if m.Hits != 1 || m.Misses != 4 || m.CDNBytes != 400 || m.HitBytes != 100 {
+		t.Fatalf("metrics=%+v", m)
+	}
+	// b is gone (refetch), a/c/d survive. Refetching b evicts c (now coldest).
+	if mustGet(t, c, "b", 100, &calls) {
+		t.Fatal("b must have been evicted")
+	}
+	for _, k := range []string{"a", "d"} {
+		if !mustGet(t, c, k, 100, &calls) {
+			t.Fatalf("%s must survive", k)
+		}
+	}
+	if got := calls.Load(); got != 5 {
+		t.Fatalf("fetch calls=%d want 5", got)
+	}
+}
+
+// Oversize slices are served, never stored, and re-fetched every time.
+func TestFetchCacheOversizeBypass(t *testing.T) {
+	c := testFetchCache(t, 50, 0)
+	var calls atomic.Int64
+	mustGet(t, c, "big", 100, &calls)
+	mustGet(t, c, "big", 100, &calls)
+	m := c.Metrics()
+	if calls.Load() != 2 || m.StoredBytes != 0 || m.Entries != 0 ||
+		m.Bypassed != 2 || m.BypassedBytes != 200 || m.CDNBytes != 200 {
+		t.Fatalf("calls=%d metrics=%+v", calls.Load(), m)
+	}
+}
+
+// Prefetch admission: full of demanded data -> refused before any CDN
+// traffic; demanded data is never evicted by a prediction.
+func TestFetchCachePrefetchAdmissionProtectsDemand(t *testing.T) {
+	c := testFetchCache(t, 300, 0)
+	var calls atomic.Int64
+	for _, k := range []string{"a", "b", "c"} {
+		mustGet(t, c, k, 100, &calls)
+	}
+	var prefetchCalls atomic.Int64
+	admitted, err := c.Prefetch("p", 100, countingFetch(&prefetchCalls, 100, 'p'))
+	if err != nil || admitted {
+		t.Fatalf("admitted=%v err=%v, want refused", admitted, err)
+	}
+	if prefetchCalls.Load() != 0 {
+		t.Fatal("refused prefetch must cost zero CDN fetches")
+	}
+	m := c.Metrics()
+	if m.PrefetchSkipped != 1 || m.PrefetchSkippedBytes != 100 || m.CDNBytes != 300 {
+		t.Fatalf("metrics=%+v", m)
+	}
+	for _, k := range []string{"a", "b", "c"} {
+		if !mustGet(t, c, k, 100, &calls) {
+			t.Fatalf("%s must still be cached", k)
+		}
+	}
+}
+
+// Prefetch evicts only unused prefetches; used/wasted bytes are accounted.
+func TestFetchCachePrefetchEvictsOnlyUnusedPrefetch(t *testing.T) {
+	c := testFetchCache(t, 300, 0)
+	var calls atomic.Int64
+	mustGet(t, c, "a", 100, &calls) // demanded, protected
+	for _, k := range []string{"p1", "p2"} {
+		if ok, err := c.Prefetch(k, 100, countingFetch(&calls, 100, 'p')); err != nil || !ok {
+			t.Fatalf("Prefetch(%s) ok=%v err=%v", k, ok, err)
+		}
+	}
+	// Full (a+p1+p2). p3 may evict p1 (unused prefetch), never a.
+	if ok, err := c.Prefetch("p3", 100, countingFetch(&calls, 100, 'p')); err != nil || !ok {
+		t.Fatalf("Prefetch(p3) ok=%v err=%v", ok, err)
+	}
+	m := c.Metrics()
+	if m.PrefetchWasted != 1 || m.PrefetchWastedBytes != 100 || m.StoredBytes != 300 {
+		t.Fatalf("metrics=%+v", m)
+	}
+	if !mustGet(t, c, "a", 100, &calls) {
+		t.Fatal("demanded a must survive prefetch pressure")
+	}
+	if !mustGet(t, c, "p2", 100, &calls) { // prefetch pays off
+		t.Fatal("p2 must hit")
+	}
+	m = c.Metrics()
+	if m.PrefetchUsed != 1 || m.PrefetchUsedBytes != 100 {
+		t.Fatalf("metrics=%+v", m)
+	}
+	// p1 was wasted: demand refetches it, evicting p3 (last unused prefetch).
+	if mustGet(t, c, "p1", 100, &calls) {
+		t.Fatal("p1 must have been evicted")
+	}
+	m = c.Metrics()
+	if m.PrefetchWasted != 2 || m.PrefetchWastedBytes != 200 || m.StoredBytes != 300 {
+		t.Fatalf("metrics=%+v", m)
+	}
+	// CDN paid: a,p1,p2,p3,p1 = 500 for 600 served demand bytes.
+	if m.CDNBytes != 500 || m.PrefetchBytes != 300 {
+		t.Fatalf("metrics=%+v", m)
+	}
+}
+
+// A prefetch hit is a presence check: zero IO and no LRU promotion, so the
+// slice stays coldest and is the next demand eviction victim.
+func TestFetchCachePrefetchHitDoesNotPromote(t *testing.T) {
+	c := testFetchCache(t, 300, 0)
+	var calls atomic.Int64
+	for _, k := range []string{"a", "b", "c"} {
+		mustGet(t, c, k, 100, &calls)
+	}
+	var prefetchCalls atomic.Int64
+	if ok, err := c.Prefetch("a", 100, countingFetch(&prefetchCalls, 100, 'a')); err != nil || !ok {
+		t.Fatalf("Prefetch(a) ok=%v err=%v", ok, err)
+	}
+	if prefetchCalls.Load() != 0 || c.Metrics().PrefetchHits != 1 {
+		t.Fatalf("prefetchCalls=%d metrics=%+v", prefetchCalls.Load(), c.Metrics())
+	}
+	mustGet(t, c, "d", 100, &calls) // evicts a, still coldest
+	if mustGet(t, c, "a", 100, &calls) {
+		t.Fatal("a must have been evicted (prefetch must not promote)")
+	}
+}
+
+// Singleflight: 8 concurrent demands, one CDN fetch, 7 deduped waiters.
+func TestFetchCacheSingleflightDedup(t *testing.T) {
+	c := testFetchCache(t, 10000, 0)
+	var calls atomic.Int64
+	release := make(chan struct{})
+	fetch := func() ([]byte, error) {
+		calls.Add(1)
+		<-release
+		return bytes.Repeat([]byte{'x'}, 100), nil
+	}
+	const n = 8
+	var wg sync.WaitGroup
+	errs := make([]error, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			data, _, err := c.Get("hot", 100, fetch)
+			if err == nil && len(data) != 100 {
+				err = fmt.Errorf("len=%d", len(data))
+			}
+			errs[i] = err
+		}(i)
+	}
+	// Wait until the leader is inside fetch, give waiters a moment to join.
+	for calls.Load() == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond)
+	close(release)
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	m := c.Metrics()
+	if calls.Load() != 1 || m.Misses != 1 || m.Deduped != n-1 || m.CDNBytes != 100 || m.ServedBytes != n*100 {
+		t.Fatalf("calls=%d metrics=%+v", calls.Load(), m)
+	}
+	if m.HitRate() != float64(n-1)/float64(n) {
+		t.Fatalf("hit_rate=%f", m.HitRate())
+	}
+}
+
+// Demand joining an in-flight prefetch: one fetch, credited as prefetch used.
+func TestFetchCacheDemandJoinsPrefetch(t *testing.T) {
+	c := testFetchCache(t, 10000, 0)
+	var calls atomic.Int64
+	release := make(chan struct{})
+	fetch := func() ([]byte, error) {
+		calls.Add(1)
+		<-release
+		return bytes.Repeat([]byte{'y'}, 100), nil
+	}
+	c.PrefetchAsync("next", 100, fetch)
+	for calls.Load() == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	done := make(chan bool, 1)
+	go func() {
+		data, hit, err := c.Get("next", 100, fetch)
+		done <- err == nil && !hit && len(data) == 100
+	}()
+	time.Sleep(50 * time.Millisecond)
+	close(release)
+	if !<-done {
+		t.Fatal("demand joining prefetch failed")
+	}
+	m := c.FlushPrefetch()
+	if calls.Load() != 1 || m.Deduped != 1 || m.PrefetchUsed != 1 || m.PrefetchUsedBytes != 100 || m.CDNBytes != 100 {
+		t.Fatalf("calls=%d metrics=%+v", calls.Load(), m)
+	}
+}
+
+// RAM tier: demanded slices only, LRU-bounded, SSD remains the fallback.
+func TestFetchCacheRAMTier(t *testing.T) {
+	c := testFetchCache(t, 10000, 200)
+	var calls atomic.Int64
+	mustGet(t, c, "a", 100, &calls)
+	mustGet(t, c, "b", 100, &calls)
+	mustGet(t, c, "a", 100, &calls) // RAM hit, promotes a
+	mustGet(t, c, "c", 100, &calls) // RAM evicts b, SSD keeps it
+	m := c.Metrics()
+	if m.MemHits != 1 || m.MemEvictions != 1 || m.MemStoredBytes != 200 || m.MemEntries != 2 {
+		t.Fatalf("metrics=%+v", m)
+	}
+	before := calls.Load()
+	if !mustGet(t, c, "b", 100, &calls) { // SSD hit, re-admitted to RAM
+		t.Fatal("b must hit on SSD after RAM eviction")
+	}
+	if calls.Load() != before {
+		t.Fatal("b must not refetch from CDN")
+	}
+	m = c.Metrics()
+	if m.Hits != 2 || m.MemHits != 1 || m.CDNBytes != 300 {
+		t.Fatalf("metrics=%+v", m)
+	}
+	// Prefetch never enters RAM.
+	if ok, err := c.Prefetch("p", 100, countingFetch(&calls, 100, 'p')); err != nil || !ok {
+		t.Fatalf("Prefetch(p) ok=%v err=%v", ok, err)
+	}
+	if got := c.Metrics().MemStoredBytes; got != 200 {
+		t.Fatalf("mem_stored=%d after prefetch, want 200", got)
+	}
+}
+
+// Legacy chunks (written by cacheChunkSized) are reused; wrong-size files
+// self-heal; the initial scan enforces the budget by mtime LRU order.
+func TestFetchCacheLegacyReuseCorruptAndScanBudget(t *testing.T) {
+	dir := t.TempDir()
+	seed := func(key string, size int, age time.Duration) {
+		path := fetchCachePath(dir, key)
+		if err := os.WriteFile(path, bytes.Repeat([]byte{'s'}, size), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		old := time.Now().Add(-age)
+		if err := os.Chtimes(path, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seed("old1", 100, 4*time.Hour)
+	seed("old2", 100, 3*time.Hour)
+	seed("keep", 100, 2*time.Hour)
+	seed("corrupt", 3, time.Hour) // want will be 100
+
+	c := newExpertFetchCache(fetchCacheConfig{Dir: dir, BudgetBytes: 250, TouchInterval: -1})
+	m := c.Metrics() // triggers scan: 303 stored > 250, evict oldest (100) -> 203
+	if m.StoredBytes != 203 || m.Entries != 3 || m.Evictions != 1 {
+		t.Fatalf("after scan metrics=%+v", m)
+	}
+	var calls atomic.Int64
+	if !mustGet(t, c, "keep", 100, &calls) || calls.Load() != 0 {
+		t.Fatal("legacy chunk must be reused with zero fetches")
+	}
+	if mustGet(t, c, "corrupt", 100, &calls) {
+		t.Fatal("wrong-size chunk must not be served")
+	}
+	if !mustGet(t, c, "corrupt", 100, &calls) || calls.Load() != 1 {
+		t.Fatal("healed chunk must hit after one refetch")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "nope.bin")); !os.IsNotExist(err) {
+		t.Fatal("unexpected file")
+	}
+}
+
+// Fetch errors are not cached; wrong-size fetches are rejected.
+func TestFetchCacheErrorsNotCached(t *testing.T) {
+	c := testFetchCache(t, 10000, 0)
+	boom := errors.New("cdn down")
+	if _, _, err := c.Get("k", 4, func() ([]byte, error) { return nil, boom }); !errors.Is(err, boom) {
+		t.Fatalf("err=%v", err)
+	}
+	if _, _, err := c.Get("k", 4, func() ([]byte, error) { return []byte{1}, nil }); err == nil {
+		t.Fatal("short fetch must error")
+	}
+	var calls atomic.Int64
+	if mustGet(t, c, "k", 4, &calls) || !mustGet(t, c, "k", 4, &calls) {
+		t.Fatal("k must miss once then hit")
+	}
+	m := c.Metrics()
+	if m.Errors != 2 || m.CDNBytes != 4 || m.Misses != 1 || m.Hits != 1 {
+		t.Fatalf("metrics=%+v", m)
+	}
+	if !strings.Contains(m.String(), "cdn_bytes=4") {
+		t.Fatalf("String()=%s", m.String())
+	}
+}
+
+// Demand hits refresh mtime (throttled) so LRU order survives restarts.
+func TestFetchCacheTouchMtime(t *testing.T) {
+	dir := t.TempDir()
+	path := fetchCachePath(dir, "k")
+	if err := os.WriteFile(path, bytes.Repeat([]byte{'s'}, 10), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(path, old, old); err != nil {
+		t.Fatal(err)
+	}
+	c := newExpertFetchCache(fetchCacheConfig{Dir: dir, BudgetBytes: 10000, TouchInterval: time.Minute})
+	var calls atomic.Int64
+	if !mustGet(t, c, "k", 10, &calls) {
+		t.Fatal("seeded chunk must hit")
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if time.Since(fi.ModTime()) > time.Minute {
+		t.Fatalf("mtime not refreshed: %v", fi.ModTime())
+	}
+}
+
+// Resize shrinking evicts coldest first; env parsing for the default cache.
+func TestFetchCacheResizeAndEnv(t *testing.T) {
+	c := testFetchCache(t, 300, 0)
+	var calls atomic.Int64
+	for _, k := range []string{"a", "b", "c"} {
+		mustGet(t, c, k, 100, &calls)
+	}
+	m := c.Resize(100)
+	if m.StoredBytes != 100 || m.Entries != 1 || m.Evictions != 2 {
+		t.Fatalf("metrics=%+v", m)
+	}
+	if !mustGet(t, c, "c", 100, &calls) {
+		t.Fatal("hottest entry must survive shrink")
+	}
+	t.Setenv("LIGHTLLAMA_CACHE_BUDGET_MB", "512")
+	if got := fetchCacheEnvMB("LIGHTLLAMA_CACHE_BUDGET_MB", 0); got != 512<<20 {
+		t.Fatalf("env budget=%d", got)
+	}
+	t.Setenv("LIGHTLLAMA_CACHE_BUDGET_MB", "junk")
+	if got := fetchCacheEnvMB("LIGHTLLAMA_CACHE_BUDGET_MB", 123); got != 123 {
+		t.Fatalf("env fallback=%d", got)
+	}
+}
+
+// Next-layer prefetch: last token's layer+1 routing wins over the current
+// layer's experts; warmed slices then serve demand with zero CDN bytes.
+// Fallback (no history) predicts the current experts; past the last layer
+// schedules nothing. Fake CDN counts every Range pull.
+func TestFetchCachePrefetchNextLayer(t *testing.T) {
+	mkInfo := func() *GGUFInfo {
+		var tensors []TensorInfo
+		off := uint64(0)
+		for layer := 0; layer < 2; layer++ {
+			for _, part := range []string{"gate", "up", "down"} {
+				tensors = append(tensors, TensorInfo{
+					Name: fmt.Sprintf("blk.%d.ffn_%s_exps.weight", layer, part),
+					Dims: []uint64{2, 2, 4}, Type: 0, Offset: off, // F32, slice=16B
+				})
+				off += 64
+			}
+		}
+		return &GGUFInfo{DataStart: 0, Tensors: tensors}
+	}
+	model := Model{Name: "test-moe", Repo: "test/repo", File: "model.gguf"}
+	info := mkInfo()
+
+	var rangeCalls atomic.Int64
+	var rangeBytes atomic.Int64
+	fakeCDN := func(_ string, _, length int64) ([]byte, error) {
+		rangeCalls.Add(1)
+		rangeBytes.Add(length)
+		return make([]byte, length), nil
+	}
+	c := newExpertFetchCache(fetchCacheConfig{
+		Dir: t.TempDir(), BudgetBytes: 1 << 20, TouchInterval: -1, FetchRange: fakeCDN,
+	})
+
+	// Previous token routed experts 2,3 at layer 1.
+	c.RecordChoices(1, []ExpertChoice{{Expert: 2}, {Expert: 3}})
+	predicted, scheduled := c.PrefetchNextLayer(model, info, 0,
+		[]ExpertChoice{{Expert: 0}, {Expert: 1}})
+	if fmt.Sprint(predicted) != "[2 3]" || scheduled != 6 {
+		t.Fatalf("predicted=%v scheduled=%d", predicted, scheduled)
+	}
+	m := c.FlushPrefetch()
+	if rangeCalls.Load() != 6 || rangeBytes.Load() != 96 || m.PrefetchBytes != 96 {
+		t.Fatalf("rangeCalls=%d rangeBytes=%d metrics=%+v", rangeCalls.Load(), rangeBytes.Load(), m)
+	}
+	// Demand at layer 1 for the predicted experts: all hits, zero new CDN.
+	stats, err := c.FetchLayerExperts(model, info, 1,
+		[]ExpertChoice{{Expert: 2}, {Expert: 3}})
+	if err != nil || stats.CacheHits != 6 || stats.CacheMisses != 0 || stats.Bytes != 96 {
+		t.Fatalf("stats=%+v err=%v", stats, err)
+	}
+	if rangeCalls.Load() != 6 {
+		t.Fatalf("demand after prefetch pulled CDN: calls=%d", rangeCalls.Load())
+	}
+	m = c.Metrics()
+	if m.PrefetchUsed != 6 || m.PrefetchUsedBytes != 96 || m.CDNBytes != 96 || m.HitBytes != 96 {
+		t.Fatalf("metrics=%+v", m)
+	}
+	// Past the last layer: nothing scheduled, no error.
+	if _, scheduled := c.PrefetchNextLayer(model, info, 1,
+		[]ExpertChoice{{Expert: 2}}); scheduled != 0 {
+		t.Fatalf("scheduled=%d past last layer", scheduled)
+	}
+	// Validation: expert out of range / non-expert tensor never fetch.
+	bad := info.Tensors[0]
+	if _, _, err := c.FetchExpertSlice(model, info, bad, 4); err == nil {
+		t.Fatal("expert 4 of 4 must error")
+	}
+	dense := TensorInfo{Name: "blk.0.attn_q.weight", Dims: []uint64{2, 2}, Type: 0}
+	if _, _, err := c.FetchExpertSlice(model, info, dense, 0); err == nil {
+		t.Fatal("dense tensor must error")
+	}
+	if rangeCalls.Load() != 6 {
+		t.Fatalf("validation pulled CDN: calls=%d", rangeCalls.Load())
+	}
+
+	// Fallback with no history: predict current layer's experts.
+	c2 := newExpertFetchCache(fetchCacheConfig{
+		Dir: t.TempDir(), BudgetBytes: 1 << 20, TouchInterval: -1, FetchRange: fakeCDN,
+	})
+	predicted, scheduled = c2.PrefetchNextLayer(model, info, 0,
+		[]ExpertChoice{{Expert: 1}, {Expert: 1}, {Expert: 0}})
+	if fmt.Sprint(predicted) != "[1 0]" || scheduled != 6 {
+		t.Fatalf("fallback predicted=%v scheduled=%d", predicted, scheduled)
+	}
+	c2.FlushPrefetch()
+}
+
+// Mixed concurrent demand+prefetch stays within budget (run with -race).
+func TestFetchCacheConcurrentBudgetBound(t *testing.T) {
+	c := testFetchCache(t, 2000, 500)
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			for i := 0; i < 50; i++ {
+				key := fmt.Sprintf("k%d", (g*7+i)%40)
+				var calls atomic.Int64
+				if i%3 == 0 {
+					_, _ = c.Prefetch(key, 100, countingFetch(&calls, 100, 'p'))
+				} else {
+					_, _, _ = c.Get(key, 100, countingFetch(&calls, 100, 'd'))
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	m := c.FlushPrefetch()
+	if m.StoredBytes > 2000 || m.MemStoredBytes > 500 {
+		t.Fatalf("budget exceeded: %+v", m)
+	}
+	if m.CDNBytes == 0 || m.Hits+m.Misses+m.Deduped == 0 {
+		t.Fatalf("no traffic recorded: %+v", m)
+	}
+	t.Log(m.String())
+}
+
+func BenchmarkExpertFetchCacheSSDHit(b *testing.B) {
+	c := newExpertFetchCache(fetchCacheConfig{Dir: b.TempDir(), BudgetBytes: 1 << 30, TouchInterval: -1})
+	var calls atomic.Int64
+	if _, _, err := c.Get("slice", 64<<10, countingFetch(&calls, 64<<10, 'x')); err != nil {
+		b.Fatal(err)
+	}
+	b.SetBytes(64 << 10)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, hit, err := c.Get("slice", 64<<10, countingFetch(&calls, 64<<10, 'x')); err != nil || !hit {
+			b.Fatalf("hit=%v err=%v", hit, err)
+		}
+	}
+}
+
+func BenchmarkExpertFetchCacheRAMHit(b *testing.B) {
+	c := newExpertFetchCache(fetchCacheConfig{
+		Dir: b.TempDir(), BudgetBytes: 1 << 30, MemBudgetBytes: 1 << 20, TouchInterval: -1,
+	})
+	var calls atomic.Int64
+	if _, _, err := c.Get("slice", 64<<10, countingFetch(&calls, 64<<10, 'x')); err != nil {
+		b.Fatal(err)
+	}
+	b.SetBytes(64 << 10)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, hit, err := c.Get("slice", 64<<10, countingFetch(&calls, 64<<10, 'x')); err != nil || !hit {
+			b.Fatalf("hit=%v err=%v", hit, err)
+		}
+	}
+}
+
+// Refused prefetch (full of demanded data) must be ~free: no fetch, no IO.
+func BenchmarkExpertFetchCachePrefetchRefused(b *testing.B) {
+	c := newExpertFetchCache(fetchCacheConfig{Dir: b.TempDir(), BudgetBytes: 100, TouchInterval: -1})
+	var calls atomic.Int64
+	if _, _, err := c.Get("a", 100, countingFetch(&calls, 100, 'a')); err != nil {
+		b.Fatal(err)
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if ok, err := c.Prefetch("p", 100, countingFetch(&calls, 100, 'p')); err != nil || ok {
+			b.Fatalf("ok=%v err=%v", ok, err)
+		}
+	}
+	if calls.Load() != 1 {
+		b.Fatalf("refused prefetch fetched: calls=%d", calls.Load())
+	}
+}

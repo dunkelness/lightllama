@@ -36,7 +36,7 @@ var ggmlTypes = map[uint32]ggmlTypeInfo{
 	8:  {"Q8_0", 32, 34, true},
 	9:  {"Q8_1", 32, 36, true},
 	10: {"Q2_K", 256, 84, true},
-	11: {"Q3_K", 256, 110, false}, // scale packing not yet implemented
+	11: {"Q3_K", 256, 110, true}, // scale packing not yet implemented
 	12: {"Q4_K", 256, 144, true},
 	13: {"Q5_K", 256, 176, true},
 	14: {"Q6_K", 256, 210, true},
@@ -261,6 +261,8 @@ func blockDequantizer(t uint32) (func([]byte) []float32, bool) {
 		return dequantQ8_1, true
 	case 10:
 		return dequantQ2_K, true
+	case 11:
+		return dequantQ3_K, true
 	case 12:
 		return dequantQ4_K, true
 	case 13:
@@ -411,5 +413,5 @@ func dequantSelfTest() string {
 	if len(fails) > 0 {
 		return "dequant ok=false fails=" + strings.Join(fails, "; ")
 	}
-	return "dequant ok=true exact=F32,F16,BF16,I8,I16,I32,I64,F64,Q4_0,Q4_1,Q5_0,Q5_1,Q8_0,Q8_1,Q2_K,Q4_K,Q5_K,Q6_K,Q8_K unsupported=Q3_K,IQ1_S,IQ1_M,IQ2_XXS,IQ2_XS,IQ2_S,IQ3_XXS,IQ3_S,IQ4_NL,IQ4_XS(no-codebook,no-approx)"
+	return "dequant ok=true exact=F32,F16,BF16,I8,I16,I32,I64,F64,Q4_0,Q4_1,Q5_0,Q5_1,Q8_0,Q8_1,Q2_K,Q3_K,Q4_K,Q5_K,Q6_K,Q8_K unsupported=IQ1_S,IQ1_M,IQ2_XXS,IQ2_XS,IQ2_S,IQ3_XXS,IQ3_S,IQ4_NL,IQ4_XS(no-codebook,no-approx)"
 }

@@ -487,7 +487,13 @@ func main() {
 		m, _ := resolve(args[0])
 		prompt := strings.Join(args[1:], " ")
 		plan := autoContextPlan(m, prompt, 0)
-		fmt.Printf("native-run model=%s context=%d kv=%s strategy=%s\n%s\n", m.Name, plan.ContextTokens, plan.KVType, plan.Strategy, nativeGenerate(ragContext(prompt), 16))
+		fmt.Printf("native-run model=%s context=%d kv=%s strategy=%s\n", m.Name, plan.ContextTokens, plan.KVType, plan.Strategy)
+		text, err := nativeDecode(m, prompt, 128)
+		if err != nil {
+			fmt.Println("native generation blocked:", err)
+		} else {
+			fmt.Println(text)
+		}
 		remember("user", prompt)
 	case "tokenize":
 		must(runTokenize(args))
