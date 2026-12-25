@@ -2054,13 +2054,20 @@ func ds41LMHead(h []float32, vocab, hidden, chunkRows int,
 
 // Generate prefills prompt token-by-token, then samples up to maxNew
 // tokens, stopping before EOS. Same contract as archModel.Generate.
-func (m *ds41Model) Generate(prompt []int, maxNew int, cfg SamplerConfig, eos []int, rng *rand.Rand) ([]int, fetchStats, error) {
+// GenerateStream is Generate plus a per-token callback: onToken runs
+// for every sampled non-EOS token before the next forward, so serve can
+// stream real tokens and abort (client disconnect, stop sequence) by
+// returning an error. hitEOS distinguishes a natural stop from hitting
+// maxNew (finish_reason stop vs length). Prefill is not interruptible:
+// the first callback fires only after the whole prompt is processed.
+func (m *ds41Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig, eos []int, rng *rand.Rand, onToken func(int) error) ([]int, fetchStats, bool, error) {
 	var stats fetchStats
+	hitEOS := false
 	if len(prompt) == 0 {
-		return nil, stats, fmt.Errorf("deepseek41: empty prompt")
+		return nil, stats, hitEOS, fmt.Errorf("deepseek41: empty prompt")
 	}
 	if maxNew < 0 {
-		return nil, stats, fmt.Errorf("deepseek41: maxNew=%d", maxNew)
+		return nil, stats, hitEOS, fmt.Errorf("deepseek41: maxNew=%d", maxNew)
 	}
 	if rng == nil {
 		seed := cfg.Seed
@@ -2086,7 +2093,7 @@ func (m *ds41Model) Generate(prompt []int, maxNew int, cfg SamplerConfig, eos []
 		logits, fstats, err = m.forwardToken(token, pos, st)
 		stats.add(fstats)
 		if err != nil {
-			return nil, stats, fmt.Errorf("prefill pos %d: %w", pos, err)
+			return nil, stats, hitEOS, fmt.Errorf("prefill pos %d: %w", pos, err)
 		}
 		if m.progress {
 			fmt.Fprintf(os.Stderr, "ds41 prefill %d/%d done expert_bytes=%d hits=%d misses=%d\n",
@@ -2098,12 +2105,18 @@ func (m *ds41Model) Generate(prompt []int, maxNew int, cfg SamplerConfig, eos []
 	for len(generated) < maxNew {
 		next := sampleLogits(logits, cfg, history, rng)
 		if next < 0 {
-			return generated, stats, fmt.Errorf("deepseek41: sampler returned %d", next)
+			return generated, stats, hitEOS, fmt.Errorf("deepseek41: sampler returned %d", next)
 		}
 		if isEOS[next] {
+			hitEOS = true
 			break
 		}
 		generated = append(generated, next)
+		if onToken != nil {
+			if err := onToken(next); err != nil {
+				return generated, stats, hitEOS, err
+			}
+		}
 		history = append(history, next)
 		if len(generated) >= maxNew {
 			break
@@ -2114,9 +2127,15 @@ func (m *ds41Model) Generate(prompt []int, maxNew int, cfg SamplerConfig, eos []
 		logits, fstats, err = m.forwardToken(next, pos, st)
 		stats.add(fstats)
 		if err != nil {
-			return generated, stats, fmt.Errorf("decode pos %d: %w", pos, err)
+			return generated, stats, hitEOS, fmt.Errorf("decode pos %d: %w", pos, err)
 		}
 		pos++
 	}
-	return generated, stats, nil
+	return generated, stats, hitEOS, nil
+}
+
+// Generate is GenerateStream without streaming (CLI/tests).
+func (m *ds41Model) Generate(prompt []int, maxNew int, cfg SamplerConfig, eos []int, rng *rand.Rand) ([]int, fetchStats, error) {
+	out, stats, _, err := m.GenerateStream(prompt, maxNew, cfg, eos, rng, nil)
+	return out, stats, err
 }

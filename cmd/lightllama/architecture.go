@@ -891,7 +891,7 @@ func tensorRowFetcher(m Model, info *GGUFInfo, t TensorInfo, hidden int) func(st
 	return func(start, count int) ([]float32, error) {
 		length := int64(count) * rowBytes
 		byteStart := info.DataStart + int64(t.Offset) + int64(start)*rowBytes
-		key := fmt.Sprintf("%s/%s:%s:rows:%d:%d:%d:%d", m.Repo, m.File, t.Name, start, count, byteStart, length)
+		key := fmt.Sprintf("%s/%s:%s:rows:%d:%d:%d:%d", m.cacheID(), m.File, t.Name, start, count, byteStart, length)
 		data, _, err := cacheChunkSized(key, length, func() ([]byte, error) {
 			return fetchRange(hfURL(m), byteStart, length)
 		})
@@ -944,7 +944,7 @@ func tensorRawRowFetcher(m Model, info *GGUFInfo, t TensorInfo, hidden int) (raw
 		byteStart := info.DataStart + int64(t.Offset) + int64(start)*rowBytes
 		// Same cache key as tensorRowFetcher: raw and dequantized row
 		// loads share SSD chunks.
-		key := fmt.Sprintf("%s/%s:%s:rows:%d:%d:%d:%d", m.Repo, m.File, t.Name, start, count, byteStart, length)
+		key := fmt.Sprintf("%s/%s:%s:rows:%d:%d:%d:%d", m.cacheID(), m.File, t.Name, start, count, byteStart, length)
 		data, _, err := cacheChunkSized(key, length, func() ([]byte, error) {
 			return fetchRange(hfURL(m), byteStart, length)
 		})
@@ -1463,13 +1463,20 @@ func (m *archModel) layerForward(x []float32, l *archLayer, layer int, kv *KVCac
 // to maxNew tokens with sampleLogits, stopping before an EOS token (EOS
 // itself is not returned). Returns generated tokens and total expert
 // fetch stats across prefill+decode.
-func (m *archModel) Generate(prompt []int, maxNew int, cfg SamplerConfig, eos []int, rng *rand.Rand) ([]int, fetchStats, error) {
+// GenerateStream is Generate plus a per-token callback: onToken runs
+// for every sampled non-EOS token before the next forward, so serve can
+// stream real tokens and abort (client disconnect, stop sequence) by
+// returning an error. hitEOS distinguishes a natural stop from hitting
+// maxNew (finish_reason stop vs length). Prefill is not interruptible:
+// the first callback fires only after the whole prompt is processed.
+func (m *archModel) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig, eos []int, rng *rand.Rand, onToken func(int) error) ([]int, fetchStats, bool, error) {
 	var stats fetchStats
+	hitEOS := false
 	if len(prompt) == 0 {
-		return nil, stats, fmt.Errorf("architecture %s: empty prompt", m.Cfg.Arch)
+		return nil, stats, hitEOS, fmt.Errorf("architecture %s: empty prompt", m.Cfg.Arch)
 	}
 	if maxNew < 0 {
-		return nil, stats, fmt.Errorf("architecture %s: maxNew=%d", m.Cfg.Arch, maxNew)
+		return nil, stats, hitEOS, fmt.Errorf("architecture %s: maxNew=%d", m.Cfg.Arch, maxNew)
 	}
 	if rng == nil {
 		seed := cfg.Seed
@@ -1497,7 +1504,7 @@ func (m *archModel) Generate(prompt []int, maxNew int, cfg SamplerConfig, eos []
 		step, err = m.prefillBatch(prompt, kv, progress, genStart)
 		stats.add(step.Stats)
 		if err != nil {
-			return nil, stats, err
+			return nil, stats, hitEOS, err
 		}
 	} else {
 		for pos, token := range prompt {
@@ -1506,7 +1513,7 @@ func (m *archModel) Generate(prompt []int, maxNew int, cfg SamplerConfig, eos []
 			step, err = m.forward(token, pos, kv, pos == len(prompt)-1)
 			stats.add(step.Stats)
 			if err != nil {
-				return nil, stats, fmt.Errorf("prefill pos %d: %w", pos, err)
+				return nil, stats, hitEOS, fmt.Errorf("prefill pos %d: %w", pos, err)
 			}
 			if progress {
 				fmt.Fprintf(os.Stderr, "generate: prefill %d/%d elapsed=%.1fs\n", pos+1, len(prompt), time.Since(genStart).Seconds())
@@ -1518,12 +1525,18 @@ func (m *archModel) Generate(prompt []int, maxNew int, cfg SamplerConfig, eos []
 	for len(generated) < maxNew {
 		next := sampleLogits(step.Logits, cfg, history, rng)
 		if next < 0 {
-			return generated, stats, fmt.Errorf("architecture %s: sampler returned %d", m.Cfg.Arch, next)
+			return generated, stats, hitEOS, fmt.Errorf("architecture %s: sampler returned %d", m.Cfg.Arch, next)
 		}
 		if isEOS[next] {
+			hitEOS = true
 			break
 		}
 		generated = append(generated, next)
+		if onToken != nil {
+			if err := onToken(next); err != nil {
+				return generated, stats, hitEOS, err
+			}
+		}
 		history = append(history, next)
 		if len(generated) >= maxNew {
 			break
@@ -1531,12 +1544,18 @@ func (m *archModel) Generate(prompt []int, maxNew int, cfg SamplerConfig, eos []
 		step, err = m.Forward(next, pos, kv)
 		stats.add(step.Stats)
 		if err != nil {
-			return generated, stats, fmt.Errorf("decode pos %d: %w", pos, err)
+			return generated, stats, hitEOS, fmt.Errorf("decode pos %d: %w", pos, err)
 		}
 		if progress {
 			fmt.Fprintf(os.Stderr, "generate: decode token=%d generated=%d elapsed=%.1fs\n", next, len(generated), time.Since(genStart).Seconds())
 		}
 		pos++
 	}
-	return generated, stats, nil
+	return generated, stats, hitEOS, nil
+}
+
+// Generate is GenerateStream without streaming (CLI/tests).
+func (m *archModel) Generate(prompt []int, maxNew int, cfg SamplerConfig, eos []int, rng *rand.Rand) ([]int, fetchStats, error) {
+	out, stats, _, err := m.GenerateStream(prompt, maxNew, cfg, eos, rng, nil)
+	return out, stats, err
 }

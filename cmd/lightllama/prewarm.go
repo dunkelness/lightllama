@@ -95,19 +95,20 @@ type prewarmItem struct {
 }
 
 type prewarmPlan struct {
-	Model       Model
-	Scope       string // normalized only/layers/chunk-rows, manifest key
-	Items       []prewarmItem
-	TotalBytes  int64
-	DetBytes    int64
-	HeadBytes   int64
-	DetItems    int
-	HeadItems   int
-	SkippedExpN int   // routed expert tensors excluded
-	SkippedExpB int64 // their bytes (never warmed)
-	SkippedRowN int   // row-addressed tensors excluded (embd/PLE)
-	SkippedRowB int64
-	Fingerprint string // sha256 over item keys+sizes, hex
+	Model           Model
+	Scope           string // normalized only/layers/chunk-rows, manifest key
+	Items           []prewarmItem
+	TotalBytes      int64
+	DetBytes        int64
+	HeadBytes       int64
+	DetItems        int
+	HeadItems       int
+	SkippedExpN     int   // routed expert tensors excluded
+	SkippedExpB     int64 // their bytes (never warmed)
+	SkippedRowN     int   // row-addressed tensors excluded (embd/PLE)
+	SkippedRowB     int64
+	SkippedUnknownN int    // tensors whose GGML type cannot be sized (never guessed)
+	Fingerprint     string // sha256 over item keys+sizes, hex
 }
 
 type prewarmOptions struct {
@@ -161,6 +162,40 @@ func tensorLayer(name string) int {
 	return n
 }
 
+// Routed-expert tensor layouts across GGUF writers: the llama.cpp
+// ffn_{gate,up,down}_exps form, fused ffn_gate_up_exps and friends
+// (any *_exps.weight in a block), and per-expert ffn_gate.<id>.weight.
+// Shared experts (ffn_*_shexp.weight) are deterministic and must warm.
+var (
+	routedExpsRe      = regexp.MustCompile(`^blk\.\d+\..*_exps\.weight$`)
+	routedPerExpertRe = regexp.MustCompile(`^blk\.\d+\.ffn_(gate|up|down)\.\d+\.weight$`)
+)
+
+func isRoutedExpertTensor(name string) bool {
+	return expertRe.MatchString(name) || routedExpsRe.MatchString(name) ||
+		routedPerExpertRe.MatchString(name)
+}
+
+// Embedding tensors are row-addressed per token: warming them whole
+// would store a chunk decode never requests. Names vary by writer.
+var embeddingTensors = map[string]bool{
+	"token_embd.weight": true, "per_layer_token_embd.weight": true,
+	"embed_tokens.weight": true, "wte.weight": true,
+}
+
+// lmHeadTensorName picks the LM head of any GGUF layout: output.weight,
+// else lm_head.weight, else the (tied) embedding. "" = no head at all
+// (embedding/vision/mmproj files prewarm their deterministic trunk only).
+func lmHeadTensorName(set *shardSet) string {
+	for _, name := range []string{"output.weight", "lm_head.weight",
+		"token_embd.weight", "embed_tokens.weight", "wte.weight"} {
+		if _, ok := set.tensor(name); ok {
+			return name
+		}
+	}
+	return ""
+}
+
 // buildPrewarmPlan derives the deterministic + LM-head chunk plan from
 // a shard-merged tensor directory. Pure: no I/O. Order is forward
 // order — globals, then layers ascending (name order inside a layer),
@@ -183,12 +218,7 @@ func buildPrewarmPlan(set *shardSet, opts prewarmOptions) (*prewarmPlan, error) 
 	}
 	plan := &prewarmPlan{Model: set.Model, Scope: opts.scope()}
 
-	// Tied LM head: no output.weight, decode reads token_embd rows.
-	_, hasOutput := set.tensor("output.weight")
-	headName := "output.weight"
-	if !hasOutput {
-		headName = "token_embd.weight"
-	}
+	headName := lmHeadTensorName(set)
 
 	type ranked struct {
 		item prewarmItem
@@ -200,12 +230,18 @@ func buildPrewarmPlan(set *shardSet, opts prewarmOptions) (*prewarmPlan, error) 
 		size := int64(tensorBytes(st.Tensor))
 		sm := set.shardModel(st.Shard)
 		switch {
-		case expertRe.MatchString(name):
+		case isRoutedExpertTensor(name):
 			plan.SkippedExpN++
 			plan.SkippedExpB += size
 			continue
-		case name == headName:
+		case headName != "" && name == headName:
 			if only == prewarmKindDeterministic {
+				continue
+			}
+			if size <= 0 {
+				// Unsizable head type: skip and report, never guess
+				// a byte length (a wrong chunk poisons the cache).
+				plan.SkippedUnknownN++
 				continue
 			}
 			items, err := lmHeadItems(sm, st, chunkRows)
@@ -216,7 +252,7 @@ func buildPrewarmPlan(set *shardSet, opts prewarmOptions) (*prewarmPlan, error) 
 				rankedItems = append(rankedItems, ranked{it, 2})
 			}
 			continue
-		case name == "token_embd.weight" || name == "per_layer_token_embd.weight":
+		case embeddingTensors[name]:
 			plan.SkippedRowN++
 			plan.SkippedRowB += size
 			continue
@@ -229,7 +265,10 @@ func buildPrewarmPlan(set *shardSet, opts prewarmOptions) (*prewarmPlan, error) 
 			continue
 		}
 		if size <= 0 {
-			return nil, fmt.Errorf("prewarm: %s: unknown GGUF tensor type %d, cannot size chunk", name, st.Tensor.Type)
+			// One exotic tensor must not block warming the rest of
+			// an arbitrary GGUF: skip it, count it, report it.
+			plan.SkippedUnknownN++
+			continue
 		}
 		start := st.absOffset()
 		rank := 0
@@ -237,7 +276,7 @@ func buildPrewarmPlan(set *shardSet, opts prewarmOptions) (*prewarmPlan, error) 
 			rank = 1
 		}
 		rankedItems = append(rankedItems, ranked{prewarmItem{
-			Key:   fmt.Sprintf("%s/%s:%s:%d:%d", sm.Repo, sm.File, name, start, size),
+			Key:   fmt.Sprintf("%s/%s:%s:%d:%d", sm.cacheID(), sm.File, name, start, size),
 			Name:  name,
 			Kind:  prewarmKindDeterministic,
 			Shard: st.Shard,
@@ -294,7 +333,7 @@ func lmHeadItems(sm Model, st shardTensor, chunkRows int) ([]prewarmItem, error)
 	}
 	start := st.absOffset()
 	whole := []prewarmItem{{
-		Key:   fmt.Sprintf("%s/%s:%s:%d:%d", sm.Repo, sm.File, t.Name, start, size),
+		Key:   fmt.Sprintf("%s/%s:%s:%d:%d", sm.cacheID(), sm.File, t.Name, start, size),
 		Name:  t.Name,
 		Kind:  prewarmKindLMHead,
 		Shard: st.Shard,
@@ -321,7 +360,7 @@ func lmHeadItems(sm Model, st shardTensor, chunkRows int) ([]prewarmItem, error)
 		byteStart := start + int64(row)*rowBytes
 		items = append(items, prewarmItem{
 			Key: fmt.Sprintf("%s/%s:%s:rows:%d:%d:%d:%d",
-				sm.Repo, sm.File, t.Name, row, count, byteStart, length),
+				sm.cacheID(), sm.File, t.Name, row, count, byteStart, length),
 			Name:     t.Name,
 			Kind:     prewarmKindLMHead,
 			Shard:    st.Shard,
@@ -339,26 +378,29 @@ func lmHeadItems(sm Model, st shardTensor, chunkRows int) ([]prewarmItem, error)
 // --- Manifest (resumable progress) -----------------------------------------
 
 type prewarmManifest struct {
-	Version     int              `json:"version"`
-	Model       string           `json:"model"`
-	Repo        string           `json:"repo"`
-	File        string           `json:"file"`
-	Scope       string           `json:"scope"`
-	Fingerprint string           `json:"fingerprint"`
-	PlanItems   int              `json:"plan_items"`
-	PlanBytes   int64            `json:"plan_bytes"`
-	SkippedExpN int              `json:"skipped_expert_tensors"`
-	SkippedExpB int64            `json:"skipped_expert_bytes"`
-	SkippedRowN int              `json:"skipped_row_addressed_tensors"`
-	SkippedRowB int64            `json:"skipped_row_addressed_bytes"`
-	Items       []prewarmItem    `json:"items"` // the plan, so resume needs no header fetch
-	Done        map[string]int64 `json:"done"`  // key -> bytes, verified on disk at save time
-	Complete    bool             `json:"complete"`
-	UpdatedAt   string           `json:"updated_at"`
+	Version         int              `json:"version"`
+	Model           string           `json:"model"`
+	Repo            string           `json:"repo"`
+	File            string           `json:"file"`
+	Revision        string           `json:"revision,omitempty"`
+	URL             string           `json:"url,omitempty"`
+	Scope           string           `json:"scope"`
+	Fingerprint     string           `json:"fingerprint"`
+	PlanItems       int              `json:"plan_items"`
+	PlanBytes       int64            `json:"plan_bytes"`
+	SkippedExpN     int              `json:"skipped_expert_tensors"`
+	SkippedExpB     int64            `json:"skipped_expert_bytes"`
+	SkippedRowN     int              `json:"skipped_row_addressed_tensors"`
+	SkippedRowB     int64            `json:"skipped_row_addressed_bytes"`
+	SkippedUnknownN int              `json:"skipped_unknown_type_tensors,omitempty"`
+	Items           []prewarmItem    `json:"items"` // the plan, so resume needs no header fetch
+	Done            map[string]int64 `json:"done"`  // key -> bytes, verified on disk at save time
+	Complete        bool             `json:"complete"`
+	UpdatedAt       string           `json:"updated_at"`
 }
 
 func prewarmManifestPath(m Model, scope string) string {
-	sum := sha256.Sum256([]byte(m.Repo + "/" + m.File + " " + scope))
+	sum := sha256.Sum256([]byte(m.cacheID() + "/" + m.File + " " + scope))
 	return filepath.Join(home(), "cache", "prewarm", hex.EncodeToString(sum[:])+".json")
 }
 
@@ -415,14 +457,15 @@ func savePrewarmManifest(path string, man *prewarmManifest) error {
 // models are reconstructed from repo+file.
 func planFromManifest(man *prewarmManifest) *prewarmPlan {
 	plan := &prewarmPlan{
-		Model:       Model{Name: man.Model, Repo: man.Repo, File: man.File},
+		Model:       Model{Name: man.Model, Repo: man.Repo, File: man.File, Revision: man.Revision, URL: man.URL},
 		Scope:       man.Scope,
 		Fingerprint: man.Fingerprint,
 		SkippedExpN: man.SkippedExpN, SkippedExpB: man.SkippedExpB,
 		SkippedRowN: man.SkippedRowN, SkippedRowB: man.SkippedRowB,
+		SkippedUnknownN: man.SkippedUnknownN,
 	}
 	for _, it := range man.Items {
-		it.model = Model{Name: man.Model, Repo: man.Repo, File: it.File}
+		it.model = Model{Name: man.Model, Repo: man.Repo, File: it.File, Revision: man.Revision, URL: man.URL}
 		plan.Items = append(plan.Items, it)
 		plan.TotalBytes += it.Bytes
 		if it.Kind == prewarmKindLMHead {
@@ -439,46 +482,47 @@ func planFromManifest(man *prewarmManifest) *prewarmPlan {
 // --- Runner -----------------------------------------------------------------
 
 type prewarmSummary struct {
-	Model          string            `json:"model"`
-	Scope          string            `json:"scope"`
-	Fingerprint    string            `json:"fingerprint"`
-	Manifest       string            `json:"manifest"`
-	FromManifest   bool              `json:"from_manifest"`
-	PlanItems      int               `json:"plan_items"`
-	PlanBytes      int64             `json:"plan_bytes"`
-	DetItems       int               `json:"deterministic_items"`
-	DetBytes       int64             `json:"deterministic_bytes"`
-	HeadItems      int               `json:"lm_head_items"`
-	HeadBytes      int64             `json:"lm_head_bytes"`
-	SkippedExpN    int               `json:"skipped_expert_tensors"`
-	SkippedExpB    int64             `json:"skipped_expert_bytes"`
-	SkippedRowN    int               `json:"skipped_row_addressed_tensors"`
-	SkippedRowB    int64             `json:"skipped_row_addressed_bytes"`
-	CachedItems    int               `json:"cached_items"` // already on SSD at scan
-	CachedBytes    int64             `json:"cached_bytes"`
-	FetchedItems   int               `json:"fetched_items"`  // fetched+stored this run
-	FetchedBytes   int64             `json:"fetched_bytes"`  // CDN bytes this run
-	DeferredItems  int               `json:"deferred_items"` // not fetched: cap/offline/dry-run/interrupt
-	DeferredBytes  int64             `json:"deferred_bytes"`
-	FailedItems    int               `json:"failed_items"`
-	BypassedItems  int               `json:"bypassed_items"` // fetched but not stored (over budget)
-	EvictedItems   int               `json:"evicted_items"`  // done, then evicted during this run (verified at end)
-	EvictedBytes   int64             `json:"evicted_bytes"`
-	DoneItems      int               `json:"done_items"` // cached+fetched, verified on SSD
-	DoneBytes      int64             `json:"done_bytes"`
-	RemainingItems int               `json:"remaining_items"`
-	RemainingBytes int64             `json:"remaining_bytes"`
-	Complete       bool              `json:"complete"`
-	Interrupted    bool              `json:"interrupted"`
-	DryRun         bool              `json:"dry_run"`
-	Offline        bool              `json:"offline"`
-	BudgetBytes    int64             `json:"cache_budget_bytes"`
-	BudgetOK       bool              `json:"budget_ok"`
-	ElapsedSec     float64           `json:"elapsed_sec"`
-	RateMBps       float64           `json:"rate_mb_s"` // CDN bytes / elapsed, this run
-	ETASeconds     float64           `json:"eta_seconds,omitempty"`
-	Errors         []string          `json:"errors,omitempty"`
-	Cache          fetchCacheMetrics `json:"cache"`
+	Model           string            `json:"model"`
+	Scope           string            `json:"scope"`
+	Fingerprint     string            `json:"fingerprint"`
+	Manifest        string            `json:"manifest"`
+	FromManifest    bool              `json:"from_manifest"`
+	PlanItems       int               `json:"plan_items"`
+	PlanBytes       int64             `json:"plan_bytes"`
+	DetItems        int               `json:"deterministic_items"`
+	DetBytes        int64             `json:"deterministic_bytes"`
+	HeadItems       int               `json:"lm_head_items"`
+	HeadBytes       int64             `json:"lm_head_bytes"`
+	SkippedExpN     int               `json:"skipped_expert_tensors"`
+	SkippedExpB     int64             `json:"skipped_expert_bytes"`
+	SkippedRowN     int               `json:"skipped_row_addressed_tensors"`
+	SkippedRowB     int64             `json:"skipped_row_addressed_bytes"`
+	SkippedUnknownN int               `json:"skipped_unknown_type_tensors"`
+	CachedItems     int               `json:"cached_items"` // already on SSD at scan
+	CachedBytes     int64             `json:"cached_bytes"`
+	FetchedItems    int               `json:"fetched_items"`  // fetched+stored this run
+	FetchedBytes    int64             `json:"fetched_bytes"`  // CDN bytes this run
+	DeferredItems   int               `json:"deferred_items"` // not fetched: cap/offline/dry-run/interrupt
+	DeferredBytes   int64             `json:"deferred_bytes"`
+	FailedItems     int               `json:"failed_items"`
+	BypassedItems   int               `json:"bypassed_items"` // fetched but not stored (over budget)
+	EvictedItems    int               `json:"evicted_items"`  // done, then evicted during this run (verified at end)
+	EvictedBytes    int64             `json:"evicted_bytes"`
+	DoneItems       int               `json:"done_items"` // cached+fetched, verified on SSD
+	DoneBytes       int64             `json:"done_bytes"`
+	RemainingItems  int               `json:"remaining_items"`
+	RemainingBytes  int64             `json:"remaining_bytes"`
+	Complete        bool              `json:"complete"`
+	Interrupted     bool              `json:"interrupted"`
+	DryRun          bool              `json:"dry_run"`
+	Offline         bool              `json:"offline"`
+	BudgetBytes     int64             `json:"cache_budget_bytes"`
+	BudgetOK        bool              `json:"budget_ok"`
+	ElapsedSec      float64           `json:"elapsed_sec"`
+	RateMBps        float64           `json:"rate_mb_s"` // CDN bytes / elapsed, this run
+	ETASeconds      float64           `json:"eta_seconds,omitempty"`
+	Errors          []string          `json:"errors,omitempty"`
+	Cache           fetchCacheMetrics `json:"cache"`
 }
 
 type prewarmProgress struct {
@@ -511,7 +555,8 @@ func runPrewarm(plan *prewarmPlan, cache *expertFetchCache, opts prewarmOptions,
 		HeadItems: plan.HeadItems, HeadBytes: plan.HeadBytes,
 		SkippedExpN: plan.SkippedExpN, SkippedExpB: plan.SkippedExpB,
 		SkippedRowN: plan.SkippedRowN, SkippedRowB: plan.SkippedRowB,
-		DryRun: opts.DryRun, Offline: opts.Offline,
+		SkippedUnknownN: plan.SkippedUnknownN,
+		DryRun:          opts.DryRun, Offline: opts.Offline,
 	}
 	if fetch == nil {
 		fetch = func(it prewarmItem) ([]byte, error) {
@@ -559,11 +604,13 @@ func runPrewarm(plan *prewarmPlan, cache *expertFetchCache, opts prewarmOptions,
 
 	man := &prewarmManifest{
 		Version: 1, Model: plan.Model.Name, Repo: plan.Model.Repo,
-		File: plan.Model.File, Scope: plan.Scope, Fingerprint: plan.Fingerprint,
+		File: plan.Model.File, Revision: plan.Model.Revision, URL: plan.Model.URL,
+		Scope: plan.Scope, Fingerprint: plan.Fingerprint,
 		PlanItems: len(plan.Items), PlanBytes: plan.TotalBytes,
 		SkippedExpN: plan.SkippedExpN, SkippedExpB: plan.SkippedExpB,
 		SkippedRowN: plan.SkippedRowN, SkippedRowB: plan.SkippedRowB,
-		Items: plan.Items,
+		SkippedUnknownN: plan.SkippedUnknownN,
+		Items:           plan.Items,
 	}
 	var mu sync.Mutex // guards done/sum counters in phase 2
 	var manMu sync.Mutex
@@ -821,7 +868,7 @@ func parseLayerRange(s string) (lo, hi int, err error) {
 	return lo, hi, nil
 }
 
-const prewarmUsage = `Usage: lightllama prewarm <model> [flags]
+const prewarmUsage = `Usage: lightllama prewarm <model|owner/repo:file.gguf|URL> [flags]
 Warm the deterministic trunk + LM-head row chunks into the SSD cache
 ahead of time (resumable; routed experts stay on CDN until routed).
   --only all|deterministic|lm-head   plan scope (default all)
@@ -965,7 +1012,8 @@ func runPrewarmCommand(args []string, stdout, stderr io.Writer) error {
 		// resume from one that matches this exact request, otherwise
 		// fall through and rebuild the plan from shard headers.
 		if man, merr := loadPrewarmManifest(manifestPath); merr == nil &&
-			man.Repo == m.Repo && man.File == m.File && man.Scope == opts.scope() {
+			man.Repo == m.Repo && man.File == m.File && man.Revision == m.Revision &&
+			man.URL == m.URL && man.Scope == opts.scope() {
 			plan = planFromManifest(man)
 			plan.Model.Name = m.Name
 			fromManifest = true
@@ -989,11 +1037,11 @@ func runPrewarmCommand(args []string, stdout, stderr io.Writer) error {
 		if fromManifest {
 			src = "manifest (no header fetch; --refresh re-inspects)"
 		}
-		fmt.Fprintf(stderr, "prewarm %s scope=%q plan=%d items %s (deterministic %d/%s + lm-head %d/%s) skipped experts=%d/%s row-addressed=%d/%s source=%s\n",
+		fmt.Fprintf(stderr, "prewarm %s scope=%q plan=%d items %s (deterministic %d/%s + lm-head %d/%s) skipped experts=%d/%s row-addressed=%d/%s unknown-type=%d source=%s\n",
 			m.Name, plan.Scope, len(plan.Items), formatBytes(plan.TotalBytes),
 			plan.DetItems, formatBytes(plan.DetBytes), plan.HeadItems, formatBytes(plan.HeadBytes),
 			plan.SkippedExpN, formatBytes(plan.SkippedExpB),
-			plan.SkippedRowN, formatBytes(plan.SkippedRowB), src)
+			plan.SkippedRowN, formatBytes(plan.SkippedRowB), plan.SkippedUnknownN, src)
 		if opts.MaxBytes > 0 {
 			fmt.Fprintf(stderr, "cap: at most %s CDN this run; rerun to resume\n", formatBytes(opts.MaxBytes))
 		}

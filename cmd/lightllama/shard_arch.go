@@ -37,7 +37,7 @@ func (s *shardSet) tensorRawRowFetcher(name string, hidden int) (rawRowFetcher, 
 	return func(start, count int) ([]byte, error) {
 		length := int64(count) * rowBytes
 		byteStart := st.absOffset() + int64(start)*rowBytes
-		key := fmt.Sprintf("%s/%s:%s:rows:%d:%d:%d:%d", sm.Repo, sm.File, name, start, count, byteStart, length)
+		key := fmt.Sprintf("%s/%s:%s:rows:%d:%d:%d:%d", sm.cacheID(), sm.File, name, start, count, byteStart, length)
 		data, _, err := cacheChunkSized(key, length, func() ([]byte, error) {
 			return fetchRange(hfURL(sm), byteStart, length)
 		})
@@ -73,7 +73,7 @@ func (s *shardSet) tensorRowFetcher(name string, hidden int) (func(start, count 
 	return func(start, count int) ([]float32, error) {
 		length := int64(count) * rowBytes
 		byteStart := st.absOffset() + int64(start)*rowBytes
-		key := fmt.Sprintf("%s/%s:%s:rows:%d:%d:%d:%d", sm.Repo, sm.File, name, start, count, byteStart, length)
+		key := fmt.Sprintf("%s/%s:%s:rows:%d:%d:%d:%d", sm.cacheID(), sm.File, name, start, count, byteStart, length)
 		data, _, err := cacheChunkSized(key, length, func() ([]byte, error) {
 			return fetchRange(hfURL(sm), byteStart, length)
 		})

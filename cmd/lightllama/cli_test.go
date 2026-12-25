@@ -510,7 +510,7 @@ func TestServeEmbedArrayAndValidation(t *testing.T) {
 func TestServeModelsSortedWithRegistry(t *testing.T) {
 	cliTestEnv(t)
 	saveRegistry(map[string]Model{
-		"aaa-custom": {"aaa-custom", "repo/x", "x.gguf", 1, "dense", true},
+		"aaa-custom": {Name: "aaa-custom", Repo: "repo/x", File: "x.gguf", SizeGB: 1, Kind: "dense", Runnable: true},
 	})
 	mux := newServeMux((&fakeRunner{}).run)
 	rec := serveReq(mux, http.MethodGet, "/api/tags", "")
@@ -576,7 +576,7 @@ func TestParseServeArgs(t *testing.T) {
 
 func TestRemoveModelCreateArgsNonNegInt(t *testing.T) {
 	cliTestEnv(t)
-	saveRegistry(map[string]Model{"mio": {"mio", "r", "f.gguf", 1, "dense", true}})
+	saveRegistry(map[string]Model{"mio": {Name: "mio", Repo: "r", File: "f.gguf", SizeGB: 1, Kind: "dense", Runnable: true}})
 	if err := removeModel("mio"); err != nil {
 		t.Fatal(err)
 	}

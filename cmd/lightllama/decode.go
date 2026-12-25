@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"math/rand"
 	"os"
@@ -10,6 +11,10 @@ import (
 	"strings"
 	"time"
 )
+
+// errStopGeneration aborts GenerateStream from the token callback
+// (chat Ctrl-C, or a decode failure already recorded by the caller).
+var errStopGeneration = errors.New("generation stopped by caller")
 
 // applyNativeMemoryLimit honours LIGHTLLAMA_MEM_LIMIT_MB as a Go soft
 // memory limit (debug.SetMemoryLimit) so a native forward on a small VM
@@ -72,42 +77,145 @@ func applyContextPlan(arch *archModel, plan ContextPlan) {
 	arch.KVMax = plan.ContextTokens
 }
 
-// Native decode wiring: tokenizer EncodeChat -> architecture Generate -> Decode.
-// Fails explicitly on IQ/shard/MLA blockers; never fabricates text.
-// plan is the context plan the CLI printed; it is applied to the
-// native KV cache / position budget here, not merely reported.
-func nativeDecode(m Model, prompt string, maxNew int, plan ContextPlan) (string, error) {
-	plan, err := normalizeContextPlan(m, prompt, plan)
-	if err != nil {
-		return "", err
-	}
-	start := time.Now()
+// nativeSession is one loaded native model (dense or MoE, any
+// architecture the engine assembles: generic archModel, qwen4exp,
+// deepseek41) kept open across chat turns, so `lightllama run`
+// interactive does not re-inspect shards / re-assemble the trunk per
+// message. Weights still stream from CDN/SSD cache per forward; the
+// KV/state is rebuilt per turn from the full message history (the
+// chat template is re-encoded and re-prefilled), which is correct
+// for every architecture — including SSM/QSA/compressed state that
+// cannot be resumed from a text history — at the cost of re-prefill.
+type nativeSession struct {
+	m        Model
+	info     *GGUFInfo
+	tok      *Tokenizer
+	stop     []int
+	describe string // architecture summary for stderr diagnostics
+	arch     *archModel
+	rng      *rand.Rand
+	generate func(ids []int, maxNew int, cfg SamplerConfig, eos []int, rng *rand.Rand, onToken func(int) error) ([]int, fetchStats, bool, error)
+}
+
+// openNativeSession inspects the (possibly sharded, CDN-mapped) GGUF
+// and assembles the architecture model. It fails explicitly on
+// unsupported architectures/tensors; it never fabricates text.
+func openNativeSession(m Model) (*nativeSession, error) {
 	if limit := applyNativeMemoryLimit(); limit > 0 {
 		fmt.Fprintf(os.Stderr, "native-decode: memory limit %d MiB (LIGHTLLAMA_MEM_LIMIT_MB)\n", limit>>20)
 	}
 	set, err := inspectShardModel(m)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	info := set.Merged
+	if err := detectModelCapabilities(info).unsupportedError(); err != nil {
+		return nil, err
+	}
 	tok, err := tokenizerFromGGUF(info)
+	if err != nil {
+		return nil, err
+	}
+	s := &nativeSession{m: m, info: info, tok: tok}
+	// Stop on EOS and, when declared, EOT (Glimmer chat ends turns with
+	// eot_token_id 200008, eos is 200001).
+	s.stop = []int{tok.EOS}
+	if eot := metadataID(info, "tokenizer.ggml.eot_token_id"); eot >= 0 && eot != tok.EOS {
+		s.stop = append(s.stop, eot)
+	}
+	// Shard-aware assembly: info (merged) is only the metadata/tokenizer
+	// view; weights must be fetched from each tensor's owning shard,
+	// never from shard 1 at merged offsets. qwen4exp has its own trunk
+	// assembly (hyper-connections/QSA/PLE, qwen4exp.go); everything else
+	// goes through the generic architecture assembly.
+	switch {
+	case info.Metadata["general.architecture"] == "deepseek41":
+		model, err := loadDS41ModelShards(set)
+		if err != nil {
+			return nil, fmt.Errorf("native deepseek41 assembly: %w", err)
+		}
+		s.describe = fmt.Sprintf("deepseek41 hidden=%d layers=%d heads=%d experts=%d topk=%d (position budget; compressed state is architecture-defined)",
+			model.cfg.Hidden, model.cfg.Layers, model.cfg.NHead, model.cfg.Experts, model.cfg.TopK)
+		s.generate = model.GenerateStream
+	case isQwen4Exp(info):
+		model, err := loadQwen4ModelShards(set)
+		if err != nil {
+			return nil, fmt.Errorf("native qwen4exp assembly: %w", err)
+		}
+		s.describe = fmt.Sprintf("%s (position budget; QSA/SSM state is architecture-defined)", model.Cfg)
+		if model.Cfg.PLE != nil && model.Cfg.PLE.EOS != tok.EOS {
+			s.stop = append(s.stop, model.Cfg.PLE.EOS)
+		}
+		s.generate = model.GenerateStream
+	default:
+		arch, err := loadArchModelShards(set)
+		if err != nil {
+			return nil, fmt.Errorf("native architecture assembly: %w", err)
+		}
+		if arch.Cfg.ExpertCount > 0 {
+			// Next-layer expert prefetch, shard-aware (fetch_cache.go).
+			arch.prefetchNext = func(layer int, choices []ExpertChoice) {
+				set.prefetchNextLayer(layer, choices)
+			}
+			arch.recordChoices = defaultExpertFetchCache().RecordChoices
+		}
+		s.arch = arch
+		s.describe = fmt.Sprintf("%s", arch.Cfg)
+		s.generate = arch.GenerateStream
+	}
+	return s, nil
+}
+
+// encodeMessages renders the full history with the model's chat
+// template. Fallbacks are explicit on stderr, never silent: a model
+// with no/unknown template gets a plain transcript prompt, and
+// LIGHTLLAMA_RAW_PROMPT (bench mode) encodes a single user message
+// verbatim with no template at all.
+func (s *nativeSession) encodeMessages(messages []ChatMessage) ([]int, error) {
+	if os.Getenv("LIGHTLLAMA_RAW_PROMPT") != "" && len(messages) == 1 && messages[0].Role == "user" {
+		fmt.Fprintf(os.Stderr, "native-decode: raw prompt (LIGHTLLAMA_RAW_PROMPT), no chat template\n")
+		return s.tok.Encode(messages[0].Content, EncodeOptions{})
+	}
+	ids, err := s.tok.EncodeChat(messages, ChatOptions{AddGenerationPrompt: true})
+	if err == nil {
+		return ids, nil
+	}
+	fmt.Fprintf(os.Stderr, "native-decode: chat template failed (%v); falling back to plain transcript prompt\n", err)
+	return s.tok.Encode(transcriptPrompt(messages), EncodeOptions{})
+}
+
+// transcriptPrompt is the template-less rendering of a history, used
+// for the llama.cpp fallback and for native models whose Jinja chat
+// template family is not recognised.
+func transcriptPrompt(messages []ChatMessage) string {
+	var b strings.Builder
+	for _, msg := range messages {
+		switch msg.Role {
+		case "system":
+			b.WriteString("System: " + msg.Content + "\n\n")
+		case "assistant":
+			b.WriteString("Assistant: " + msg.Content + "\n\n")
+		default:
+			b.WriteString("User: " + msg.Content + "\n\n")
+		}
+	}
+	b.WriteString("Assistant:")
+	return b.String()
+}
+
+// generateText generates one assistant reply for the full history.
+// onText, when non-nil, receives decoded text chunks as tokens are
+// sampled (real token streaming via IncrementalDecoder, UTF-8 safe);
+// returning false stops generation at the next token boundary and
+// the partial text is returned with a nil error. On a generation
+// error the partial text generated so far is returned with the error.
+func (s *nativeSession) generateText(messages []ChatMessage, maxNew int, plan ContextPlan, onText func(string) bool) (string, error) {
+	plan, err := normalizeContextPlan(s.m, transcriptPrompt(messages), plan)
 	if err != nil {
 		return "", err
 	}
-	var ids []int
-	if os.Getenv("LIGHTLLAMA_RAW_PROMPT") != "" {
-		// Bench/completion mode: encode the prompt verbatim, no chat
-		// template (a 35B first token is GBs of Range fetches; the
-		// template alone is ~23 prefill tokens on qwen4exp).
-		ids, err = tok.Encode(prompt, EncodeOptions{})
-		fmt.Fprintf(os.Stderr, "native-decode: raw prompt (LIGHTLLAMA_RAW_PROMPT), no chat template\n")
-	} else {
-		ids, err = tok.EncodeChat([]ChatMessage{{Role: "user", Content: prompt}}, ChatOptions{AddGenerationPrompt: true})
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "native-decode: chat template failed (%v); falling back to raw prompt\n", err)
-			ids, err = tok.Encode(prompt, EncodeOptions{})
-		}
-	}
+	start := time.Now()
+	ids, err := s.encodeMessages(messages)
 	if err != nil {
 		return "", fmt.Errorf("native decode: encode prompt: %w", err)
 	}
@@ -122,60 +230,42 @@ func nativeDecode(m Model, prompt string, maxNew int, plan ContextPlan) (string,
 		maxNew = capped
 	}
 	sampler := samplerFromEnv()
-	var rng *rand.Rand
-	if sampler.Seed >= 0 {
-		rng = rand.New(rand.NewSource(sampler.Seed))
+	if s.rng == nil && sampler.Seed >= 0 {
+		s.rng = rand.New(rand.NewSource(sampler.Seed))
 	}
-	// Stop on EOS and, when declared, EOT (Glimmer chat ends turns with
-	// eot_token_id 200008, eos is 200001).
-	stop := []int{tok.EOS}
-	if eot := metadataID(info, "tokenizer.ggml.eot_token_id"); eot >= 0 && eot != tok.EOS {
-		stop = append(stop, eot)
-	}
-	// Shard-aware assembly: info (merged) is only the metadata/tokenizer
-	// view; weights must be fetched from each tensor's owning shard,
-	// never from shard 1 at merged offsets. qwen4exp has its own trunk
-	// assembly (hyper-connections/QSA/PLE, qwen4exp.go); everything else
-	// goes through the generic architecture assembly.
-	var out []int
-	var stats fetchStats
-	if info.Metadata["general.architecture"] == "deepseek41" {
-		// DeepSeek V4.1: hyper-connection streams, shared-KV MLA,
-		// compressed/indexed attention and Engram (deepseek41.go).
-		model, err := loadDS41ModelShards(set)
-		if err != nil {
-			return "", fmt.Errorf("native deepseek41 assembly: %w", err)
-		}
-		fmt.Fprintf(os.Stderr, "native-decode: deepseek41 hidden=%d layers=%d heads=%d experts=%d topk=%d prompt_tokens=%d max_new=%d context=%d kv=%s (position budget; compressed state is architecture-defined)\n",
-			model.cfg.Hidden, model.cfg.Layers, model.cfg.NHead, model.cfg.Experts, model.cfg.TopK, len(ids), maxNew, plan.ContextTokens, plan.KVType)
-		out, stats, err = model.Generate(ids, maxNew, sampler, stop, rng)
-	} else if isQwen4Exp(info) {
-		model, err := loadQwen4ModelShards(set)
-		if err != nil {
-			return "", fmt.Errorf("native qwen4exp assembly: %w", err)
-		}
-		fmt.Fprintf(os.Stderr, "native-decode: %s prompt_tokens=%d max_new=%d context=%d kv=%s (position budget; QSA/SSM state is architecture-defined)\n", model.Cfg, len(ids), maxNew, plan.ContextTokens, plan.KVType)
-		if model.Cfg.PLE != nil && model.Cfg.PLE.EOS != tok.EOS {
-			stop = append(stop, model.Cfg.PLE.EOS)
-		}
-		out, stats, err = model.Generate(ids, maxNew, sampler, stop, rng)
-	} else {
-		arch, err := loadArchModelShards(set)
-		if err != nil {
-			return "", fmt.Errorf("native architecture assembly: %w", err)
-		}
-		if arch.Cfg.ExpertCount > 0 {
-			// Next-layer expert prefetch, shard-aware (fetch_cache.go).
-			arch.prefetchNext = func(layer int, choices []ExpertChoice) {
-				set.prefetchNextLayer(layer, choices)
-			}
-			arch.recordChoices = defaultExpertFetchCache().RecordChoices
-		}
+	if s.arch != nil {
 		// Printed context/KV, applied: quantized KV capped at the
 		// plan window (sliding layers keep their smaller window).
-		applyContextPlan(arch, plan)
-		fmt.Fprintf(os.Stderr, "native-decode: %s prompt_tokens=%d max_new=%d context=%d kv=%s kv_max=%d\n", arch.Cfg, len(ids), maxNew, plan.ContextTokens, arch.KVQuant, arch.KVMax)
-		out, stats, err = arch.Generate(ids, maxNew, sampler, stop, rng)
+		applyContextPlan(s.arch, plan)
+		fmt.Fprintf(os.Stderr, "native-decode: %s prompt_tokens=%d max_new=%d context=%d kv=%s kv_max=%d\n", s.describe, len(ids), maxNew, plan.ContextTokens, s.arch.KVQuant, s.arch.KVMax)
+	} else {
+		fmt.Fprintf(os.Stderr, "native-decode: %s prompt_tokens=%d max_new=%d context=%d kv=%s\n", s.describe, len(ids), maxNew, plan.ContextTokens, plan.KVType)
+	}
+	dec := s.tok.NewIncrementalDecoder(true)
+	var full strings.Builder
+	var decErr error
+	stopped := false
+	out, stats, _, err := s.generate(ids, maxNew, sampler, s.stop, s.rng, func(id int) error {
+		chunk, err := dec.Push([]int{id})
+		if err != nil {
+			decErr = err
+			return errStopGeneration
+		}
+		full.WriteString(chunk)
+		if onText != nil && !onText(chunk) {
+			stopped = true
+			return errStopGeneration
+		}
+		return nil
+	})
+	if stopped || decErr != nil {
+		err = nil // caller-requested stop / decode error reported below
+	}
+	if tail := dec.Flush(); tail != "" {
+		full.WriteString(tail)
+		if onText != nil && err == nil {
+			onText(tail) // completes a split UTF-8 char, even on Ctrl-C
+		}
 	}
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
@@ -190,9 +280,27 @@ func nativeDecode(m Model, prompt string, maxNew int, plan ContextPlan) (string,
 	fmt.Fprintf(os.Stderr, "native-decode: %s prompt_tokens=%d gen_tok_s=%.3f\n",
 		expertFetchCacheMetrics(), len(ids),
 		float64(len(out))/max(elapsed, 1e-9))
+	text := strings.TrimSpace(full.String())
+	if decErr != nil {
+		return text, fmt.Errorf("native decode: decode generated token: %w", decErr)
+	}
+	if err != nil {
+		return text, err
+	}
+	// The streamed chunks are authoritative; if the callback was nil
+	// full already holds the same text. (out is only counted above.)
+	_ = out
+	return text, nil
+}
+
+// Native decode wiring: tokenizer EncodeChat -> architecture Generate -> Decode.
+// Fails explicitly on IQ/shard/MLA blockers; never fabricates text.
+// plan is the context plan the CLI printed; it is applied to the
+// native KV cache / position budget here, not merely reported.
+func nativeDecode(m Model, prompt string, maxNew int, plan ContextPlan) (string, error) {
+	s, err := openNativeSession(m)
 	if err != nil {
 		return "", err
 	}
-	text, err := tok.Decode(out, true)
-	return strings.TrimSpace(text), err
+	return s.generateText([]ChatMessage{{Role: "user", Content: prompt}}, maxNew, plan, nil)
 }

@@ -403,7 +403,7 @@ func (s *shardSet) fetchTensorRaw(name string) ([]byte, bool, error) {
 	}
 	sm := s.shardModel(st.Shard)
 	start := st.absOffset()
-	key := fmt.Sprintf("%s/%s:%s:%d:%d", sm.Repo, sm.File, name, start, length)
+	key := fmt.Sprintf("%s/%s:%s:%d:%d", sm.cacheID(), sm.File, name, start, length)
 	return cacheChunkSized(key, length, func() ([]byte, error) {
 		return fetchRange(hfURL(sm), start, length)
 	})

@@ -8,7 +8,6 @@ package main
 import (
 	"archive/tar"
 	"archive/zip"
-	"bufio"
 	"bytes"
 	"compress/gzip"
 	"crypto/sha256"
@@ -18,7 +17,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -26,31 +24,39 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 )
 
 const version = "1.8.0"
 
+// Model is one catalog entry: a built-in alias, a pulled generic GGUF
+// (owner/repo:file, pinned revision, or direct URL; see catalog.go) or a
+// registry copy. Revision/URL/Source/Architecture/Capabilities are filled
+// by pull's CDN header map; empty means "not mapped yet".
 type Model struct {
-	Name     string  `json:"name"`
-	Repo     string  `json:"repo"`
-	File     string  `json:"file"`
-	SizeGB   float64 `json:"size_gb"`
-	Kind     string  `json:"kind"`
-	Runnable bool    `json:"runnable"`
+	Name         string   `json:"name"`
+	Repo         string   `json:"repo"`
+	File         string   `json:"file"`
+	SizeGB       float64  `json:"size_gb"`
+	Kind         string   `json:"kind"`
+	Runnable     bool     `json:"runnable"`
+	Revision     string   `json:"revision,omitempty"` // "" = main
+	URL          string   `json:"url,omitempty"`      // direct .gguf URL models
+	Source       string   `json:"source,omitempty"`   // alias|huggingface|url
+	Architecture string   `json:"architecture,omitempty"`
+	Capabilities []string `json:"capabilities,omitempty"`
 }
 
 var aliases = map[string]Model{
-	"qwen2.5:0.5b":        {"qwen2.5:0.5b", "bartowski/Qwen2.5-0.5B-Instruct-GGUF", "Qwen2.5-0.5B-Instruct-Q4_K_M.gguf", 0.398, "dense-tiny", true},
-	"qwen3.5:4b":          {"qwen3.5:4b", "unsloth/Qwen3.5-4B-GGUF", "Qwen3.5-4B-Q4_K_M.gguf", 2.741, "dense", true},
-	"qwen3.5:0.8b":        {"qwen3.5:0.8b", "unsloth/Qwen3.5-0.8B-GGUF", "Qwen3.5-0.8B-Q4_K_M.gguf", 0.533, "dense", true},
-	"qwen3.5:2b":          {"qwen3.5:2b", "unsloth/Qwen3.5-2B-GGUF", "Qwen3.5-2B-Q4_K_M.gguf", 1.281, "dense", true},
-	"qwen3.5:1.5b":        {"qwen3.5:1.5b", "unsloth/Qwen3.5-2B-GGUF", "Qwen3.5-2B-Q4_K_M.gguf", 1.281, "dense-closest-2b", true},
-	"qwen4:35b-a3b":       {"qwen4:35b-a3b", "unsloth/Qwen4-35B-A3B-GGUF", "UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf", 21.27, "moe", false},
-	"qwen3:30b-a3b":       {"qwen3:30b-a3b", "unsloth/Qwen3-30B-A3B-GGUF", "Qwen3-30B-A3B-UD-IQ1_S.gguf", 9.04, "moe", false},
-	"muse-glimmer:30b":    {"muse-glimmer:30b", "unsloth/Muse-Glimmer-1.5-30B-GGUF", "Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf", 10.741, "moe", false},
-	"deepseek-v4.1:flash": {"deepseek-v4.1:flash", "unsloth/DeepSeek-V4.1-Flash-1214-GGUF", "UD-IQ1_S/DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00001-of-00005.gguf", 232.98, "moe-huge", false},
+	"qwen2.5:0.5b":        {Name: "qwen2.5:0.5b", Repo: "bartowski/Qwen2.5-0.5B-Instruct-GGUF", File: "Qwen2.5-0.5B-Instruct-Q4_K_M.gguf", SizeGB: 0.398, Kind: "dense-tiny", Runnable: true, Source: "alias"},
+	"qwen3.5:4b":          {Name: "qwen3.5:4b", Repo: "unsloth/Qwen3.5-4B-GGUF", File: "Qwen3.5-4B-Q4_K_M.gguf", SizeGB: 2.741, Kind: "dense", Runnable: true, Source: "alias"},
+	"qwen3.5:0.8b":        {Name: "qwen3.5:0.8b", Repo: "unsloth/Qwen3.5-0.8B-GGUF", File: "Qwen3.5-0.8B-Q4_K_M.gguf", SizeGB: 0.533, Kind: "dense", Runnable: true, Source: "alias"},
+	"qwen3.5:2b":          {Name: "qwen3.5:2b", Repo: "unsloth/Qwen3.5-2B-GGUF", File: "Qwen3.5-2B-Q4_K_M.gguf", SizeGB: 1.281, Kind: "dense", Runnable: true, Source: "alias"},
+	"qwen3.5:1.5b":        {Name: "qwen3.5:1.5b", Repo: "unsloth/Qwen3.5-2B-GGUF", File: "Qwen3.5-2B-Q4_K_M.gguf", SizeGB: 1.281, Kind: "dense-closest-2b", Runnable: true, Source: "alias"},
+	"qwen4:35b-a3b":       {Name: "qwen4:35b-a3b", Repo: "unsloth/Qwen4-35B-A3B-GGUF", File: "UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf", SizeGB: 21.27, Kind: "moe", Runnable: false, Source: "alias"},
+	"qwen3:30b-a3b":       {Name: "qwen3:30b-a3b", Repo: "unsloth/Qwen3-30B-A3B-GGUF", File: "Qwen3-30B-A3B-UD-IQ1_S.gguf", SizeGB: 9.04, Kind: "moe", Runnable: false, Source: "alias"},
+	"muse-glimmer:30b":    {Name: "muse-glimmer:30b", Repo: "unsloth/Muse-Glimmer-1.5-30B-GGUF", File: "Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf", SizeGB: 10.741, Kind: "moe", Runnable: false, Source: "alias"},
+	"deepseek-v4.1:flash": {Name: "deepseek-v4.1:flash", Repo: "unsloth/DeepSeek-V4.1-Flash-1214-GGUF", File: "UD-IQ1_S/DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00001-of-00005.gguf", SizeGB: 232.98, Kind: "moe-huge", Runnable: false, Source: "alias"},
 }
 
 func home() string {
@@ -80,15 +86,31 @@ func loadRegistry() map[string]Model {
 func saveRegistry(models map[string]Model) {
 	_ = os.MkdirAll(home(), 0o755)
 	data, _ := json.MarshalIndent(map[string]any{"models": models}, "", "  ")
-	_ = os.WriteFile(registryPath(), append(data, '\n'), 0o644)
+	// 0600: a pulled direct URL may carry a signed query string.
+	_ = os.WriteFile(registryPath(), append(data, '\n'), 0o600)
 }
 
+// resolve accepts, in order: a registry name (pulled/copied/created), a
+// built-in alias, and any generic GGUF spec (owner/repo:file.gguf,
+// owner/repo@rev:file.gguf, HF resolve/blob URL, direct .gguf URL; see
+// catalog.go). A generic spec resolves without network access; pull maps
+// its CDN headers and registers it.
 func resolve(name string) (Model, error) {
+	name = strings.TrimSpace(name)
 	reg := loadRegistry()
 	if m, ok := reg[name]; ok {
+		if m.Name == "" {
+			m.Name = name
+		}
 		return m, nil
 	}
 	if m, ok := aliases[name]; ok {
+		return m, nil
+	}
+	if m, generic, err := parseModelSpec(name); generic {
+		if err != nil {
+			return Model{}, err
+		}
 		return m, nil
 	}
 	// Clear error: name what was asked for, what exists, and the next
@@ -104,7 +126,7 @@ func resolve(name string) (Model, error) {
 		}
 	}
 	sort.Strings(known)
-	return Model{}, fmt.Errorf("model '%s' not found (known models: %s). Try: lightllama list --remote", name, strings.Join(known, ", "))
+	return Model{}, fmt.Errorf("model '%s' not found (known models: %s). Try: lightllama list --remote, or any GGUF: lightllama pull owner/repo:file.gguf", name, strings.Join(known, ", "))
 }
 
 // requireArgs is the no-panic guard for commands that index args[0..]:
@@ -178,10 +200,6 @@ func parseNonNegIntArg(usage, what, s string) (int, error) {
 		return 0, fmt.Errorf("usage: %s (%s %q, want an integer >= 0)", usage, what, s)
 	}
 	return n, nil
-}
-
-func hfURL(m Model) string {
-	return "https://huggingface.co/" + m.Repo + "/resolve/main/" + url.PathEscape(m.File) + "?download=true"
 }
 
 // parseContentRange parses a 206 Content-Range header
@@ -298,6 +316,9 @@ func remoteHeader(m Model) (int, string, error) {
 			magic = string(chunk[:4])
 		}
 		total += len(chunk)
+	}
+	if magic != "GGUF" {
+		return total, magic, fmt.Errorf("%s: not a GGUF file (magic %q)", hfURL(m), magic)
 	}
 	return total, magic, nil
 }
@@ -558,22 +579,15 @@ func main() {
 			fmt.Printf("%-28s %7.3f GB %-14s %s\n", n, m.SizeGB, m.Kind, mod)
 		}
 	case "pull":
-		must(requireExactArgs("lightllama pull <model>", args, 1))
-		m, err := resolve(args[0])
-		must(err)
-		fmt.Println("pulling manifest for", args[0])
-		fmt.Println("LightLlama does not download the whole model. Mapping CDN header only...")
-		n, magic, err := remoteHeader(m)
-		must(err)
-		reg := loadRegistry()
-		reg[args[0]] = m
-		saveRegistry(reg)
-		fmt.Printf("mapped %d header bytes, magic %s\nsuccess\n", n, magic)
+		// Alias, owner/repo:file.gguf, HF URL or direct .gguf URL:
+		// maps every shard header from the CDN (no weight download),
+		// derives capabilities and registers the model (catalog.go).
+		must(runPullCommand(args, os.Stdout, inspectShardModel))
 	case "show":
 		must(requireExactArgs("lightllama show <model>", args, 1))
 		m, err := resolve(args[0])
 		must(err)
-		data, _ := json.MarshalIndent(m, "", "  ")
+		data, _ := json.MarshalIndent(showModel(m), "", "  ")
 		fmt.Println(string(data))
 	case "rm":
 		must(requireExactArgs("lightllama rm <model>", args, 1))
@@ -745,6 +759,14 @@ func main() {
 		must(requireArgs("lightllama write-file <dir> <path> <content...>", args, 2))
 		must(safeWriteProjectFile(args[0], args[1], strings.Join(args[2:], " ")))
 		fmt.Println("wrote", args[1])
+	case "capabilities":
+		must(requireExactArgs("lightllama capabilities <model>", args, 1))
+		m, err := resolve(args[0])
+		must(err)
+		set, err := inspectShardModel(m)
+		must(err)
+		b, _ := json.MarshalIndent(detectModelCapabilities(set.Merged), "", "  ")
+		fmt.Println(string(b))
 	case "doctor":
 		must(requireExactArgs("lightllama doctor", args, 0))
 		fmt.Print(doctor())
@@ -805,18 +827,9 @@ func main() {
 		fmt.Println("Expert chunks are fetched on demand by HormigaAI chunk planner/store; set COLI_BIN/COLI_MODEL for Colibri MoE generation.")
 	case "search":
 		must(requireArgs("lightllama search <query...>", args, 1))
-		query := strings.Join(args, " ")
-		resp, err := http.Get("https://huggingface.co/api/models?search=" + url.QueryEscape(query+" GGUF") + "&limit=10")
+		models, err := searchHF(strings.Join(args, " "), nil)
 		must(err)
-		defer resp.Body.Close()
-		var models []struct {
-			ID        string `json:"id"`
-			Downloads int    `json:"downloads"`
-		}
-		must(json.NewDecoder(resp.Body).Decode(&models))
-		for _, m := range models {
-			fmt.Printf("%-60s downloads=%d\n", m.ID, m.Downloads)
-		}
+		fmt.Print(formatHFSearch(models, 5))
 	case "ps":
 		must(requireExactArgs("lightllama ps", args, 0))
 		fmt.Printf("%-28s %10s %s\n%-28s %10s %s\n", "NAME", "SIZE", "PROCESSOR", "none", "-", "-")
@@ -826,46 +839,9 @@ func main() {
 		must(err)
 		fmt.Printf("stopped '%s'\n", args[0])
 	case "run":
-		must(requireArgs("lightllama run <model> [prompt...]", args, 1))
-		m, err := resolve(args[0])
-		must(err)
-		if len(args) > 1 {
-			answer, err := runModel(m, strings.Join(args[1:], " "))
-			must(err)
-			fmt.Println(answer)
-			return
-		}
-		fmt.Printf("LightLlama running %s (HormigaAI CDN-first). Type /bye to exit.\n", args[0])
-		scanner := bufio.NewScanner(os.Stdin)
-		// Default scanner cap is 64KiB/line: a longer pasted prompt
-		// used to end the session silently, as if EOF.
-		scanner.Buffer(make([]byte, 0, 64*1024), 10*1024*1024)
-		history := []string{}
-		for {
-			fmt.Print(">>> ")
-			if !scanner.Scan() {
-				must(scanner.Err())
-				fmt.Println()
-				return
-			}
-			prompt := strings.TrimSpace(scanner.Text())
-			if prompt == "" {
-				continue
-			}
-			if prompt == "/bye" || prompt == "/exit" || prompt == "exit" || prompt == "quit" {
-				return
-			}
-			if prompt == "/clear" {
-				history = nil
-				fmt.Println("Cleared session context.")
-				continue
-			}
-			history = append(history, "User: "+prompt)
-			answer, err := runModel(m, strings.Join(history, "\n")+"\nAssistant:")
-			must(err)
-			history = append(history, "Assistant: "+answer)
-			fmt.Println(answer)
-		}
+		// Ollama-style chat on the native engine (dense + MoE,
+		// streaming, history, /bye); see chat.go for fallback rules.
+		must(runRunCommand(args))
 	case "serve":
 		must(serve(args))
 	default:
@@ -987,7 +963,7 @@ func serve(args []string) error {
 	addr := ln.Addr().String()
 	fmt.Printf("LightLlama serving on http://%s\nOpenAI-compatible base URL: http://%s/v1\nOllama-compatible API: http://%s/api\n", addr, addr, addr)
 	srv := &http.Server{
-		Handler:           newServeMux(runModel),
+		Handler:           newServeMuxBackend(newNativeServeBackend()),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
 		// No WriteTimeout: generation can legitimately take minutes.
@@ -1176,214 +1152,6 @@ func splitStreamChunks(answer string) []string {
 		chunks = append(chunks, answer[start:])
 	}
 	return chunks
-}
-
-func newServeMux(run serveRunner) *http.ServeMux {
-	mux := http.NewServeMux()
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		// "/" is the catch-all pattern: unknown paths are 404, not a
-		// cheerful 200 that hides client typos.
-		if r.URL.Path != "/" {
-			writeAPIError(w, r, http.StatusNotFound, "not_found", "unknown endpoint "+r.URL.Path)
-			return
-		}
-		if !requireMethod(w, r, http.MethodGet, http.MethodHead) {
-			return
-		}
-		writeJSON(w, map[string]any{"status": "LightLlama is running"})
-	})
-	mux.HandleFunc("/api/tags", func(w http.ResponseWriter, r *http.Request) {
-		if !requireMethod(w, r, http.MethodGet, http.MethodHead) {
-			return
-		}
-		models := []map[string]any{}
-		for _, m := range serveModels() {
-			models = append(models, map[string]any{"name": m.Name, "model": m.Name, "size": int64(m.SizeGB * 1e9)})
-		}
-		writeJSON(w, map[string]any{"models": models})
-	})
-	mux.HandleFunc("/v1/models", func(w http.ResponseWriter, r *http.Request) {
-		if !requireMethod(w, r, http.MethodGet, http.MethodHead) {
-			return
-		}
-		data := []map[string]any{}
-		for _, m := range serveModels() {
-			data = append(data, map[string]any{"id": m.Name, "object": "model", "owned_by": "lightllama"})
-		}
-		writeJSON(w, map[string]any{"object": "list", "data": data})
-	})
-	// Serialize generation: concurrent requests would race the shared
-	// model download (.part file), the llama-cli invocation and the
-	// memory store. Ollama queues too; a queue beats corruption.
-	var runMu sync.Mutex
-	handler := func(w http.ResponseWriter, r *http.Request) {
-		if !requireMethod(w, r, http.MethodPost) {
-			return
-		}
-		var payload struct {
-			Model    string       `json:"model"`
-			Prompt   flexibleText `json:"prompt"`
-			Stream   bool         `json:"stream"`
-			Messages []struct {
-				Role    string      `json:"role"`
-				Content chatContent `json:"content"`
-			} `json:"messages"`
-		}
-		if !decodeJSONBody(w, r, &payload) {
-			return
-		}
-		if payload.Model == "" {
-			payload.Model = "qwen2.5:0.5b"
-		}
-		m, err := resolve(payload.Model)
-		if err != nil {
-			writeAPIError(w, r, http.StatusNotFound, "model_not_found", err.Error())
-			return
-		}
-		prompt := string(payload.Prompt)
-		if len(payload.Messages) > 0 {
-			parts := []string{}
-			anyContent := false
-			for _, msg := range payload.Messages {
-				if msg.Role == "" {
-					writeAPIError(w, r, http.StatusBadRequest, "invalid_request", "each message needs a role")
-					return
-				}
-				if string(msg.Content) != "" {
-					anyContent = true
-				}
-				parts = append(parts, msg.Role+": "+string(msg.Content))
-			}
-			if !anyContent && prompt == "" {
-				writeAPIError(w, r, http.StatusBadRequest, "invalid_request", "messages have no content")
-				return
-			}
-			if prompt == "" {
-				prompt = strings.Join(parts, "\n")
-			}
-		}
-		if prompt == "" {
-			writeAPIError(w, r, http.StatusBadRequest, "invalid_request", "prompt or messages required")
-			return
-		}
-		runMu.Lock()
-		answer, err := run(m, prompt)
-		runMu.Unlock()
-		if err != nil {
-			writeAPIError(w, r, http.StatusInternalServerError, "generation_failed", err.Error())
-			return
-		}
-		created := time.Now().Unix()
-		flusher, _ := w.(http.Flusher)
-		flush := func() {
-			if flusher != nil {
-				flusher.Flush()
-			}
-		}
-		if payload.Stream {
-			if strings.HasPrefix(r.URL.Path, "/v1/") {
-				w.Header().Set("Content-Type", "text/event-stream")
-				chat := r.URL.Path == "/v1/chat/completions"
-				obj := "chat.completion.chunk"
-				if !chat {
-					obj = "text_completion"
-				}
-				for _, chunk := range splitStreamChunks(answer) {
-					choice := map[string]any{"index": 0, "finish_reason": nil}
-					if chat {
-						choice["delta"] = map[string]any{"content": chunk}
-					} else {
-						choice["text"] = chunk
-					}
-					data, _ := json.Marshal(map[string]any{"id": "chatcmpl-lightllama", "object": obj, "created": created, "model": m.Name, "choices": []map[string]any{choice}})
-					fmt.Fprintf(w, "data: %s\n\n", data)
-					flush()
-				}
-				// Final chunk carries finish_reason, per OpenAI SSE.
-				choice := map[string]any{"index": 0, "finish_reason": "stop"}
-				if chat {
-					choice["delta"] = map[string]any{}
-				} else {
-					choice["text"] = ""
-				}
-				data, _ := json.Marshal(map[string]any{"id": "chatcmpl-lightllama", "object": obj, "created": created, "model": m.Name, "choices": []map[string]any{choice}})
-				fmt.Fprintf(w, "data: %s\n\n", data)
-				fmt.Fprint(w, "data: [DONE]\n\n")
-				flush()
-			} else {
-				w.Header().Set("Content-Type", "application/x-ndjson")
-				for _, chunk := range splitStreamChunks(answer) {
-					data, _ := json.Marshal(map[string]any{"model": m.Name, "message": map[string]any{"role": "assistant", "content": chunk}, "response": chunk, "done": false})
-					fmt.Fprintln(w, string(data))
-					flush()
-				}
-				data, _ := json.Marshal(map[string]any{"model": m.Name, "done": true, "done_reason": "stop"})
-				fmt.Fprintln(w, string(data))
-				flush()
-			}
-			return
-		}
-		switch r.URL.Path {
-		case "/v1/chat/completions":
-			writeJSON(w, map[string]any{"id": "chatcmpl-lightllama", "object": "chat.completion", "created": created, "model": m.Name, "choices": []map[string]any{{"index": 0, "message": map[string]any{"role": "assistant", "content": answer}, "finish_reason": "stop"}}})
-		case "/v1/completions":
-			writeJSON(w, map[string]any{"id": "cmpl-lightllama", "object": "text_completion", "created": created, "model": m.Name, "choices": []map[string]any{{"index": 0, "text": answer, "finish_reason": "stop"}}})
-		case "/api/chat":
-			writeJSON(w, map[string]any{"model": m.Name, "message": map[string]any{"role": "assistant", "content": answer}, "done": true, "done_reason": "stop"})
-		default: // /api/generate
-			writeJSON(w, map[string]any{"model": m.Name, "response": answer, "done": true, "done_reason": "stop"})
-		}
-	}
-	embedHandler := func(w http.ResponseWriter, r *http.Request) {
-		if !requireMethod(w, r, http.MethodPost) {
-			return
-		}
-		var payload struct {
-			Model  string           `json:"model"`
-			Input  flexibleTextList `json:"input"`
-			Prompt string           `json:"prompt"`
-		}
-		if !decodeJSONBody(w, r, &payload) {
-			return
-		}
-		if payload.Model == "" {
-			payload.Model = "qwen2.5:0.5b"
-		}
-		m, err := resolve(payload.Model)
-		if err != nil {
-			writeAPIError(w, r, http.StatusNotFound, "model_not_found", err.Error())
-			return
-		}
-		inputs := []string(payload.Input)
-		if len(inputs) == 0 && payload.Prompt != "" {
-			inputs = []string{payload.Prompt}
-		}
-		if len(inputs) == 0 {
-			writeAPIError(w, r, http.StatusBadRequest, "invalid_request", "input or prompt required")
-			return
-		}
-		for _, in := range inputs {
-			if in == "" {
-				writeAPIError(w, r, http.StatusBadRequest, "invalid_request", "input must not be empty")
-				return
-			}
-		}
-		embeddings := make([][]float64, len(inputs))
-		data := make([]map[string]any, len(inputs))
-		for i, in := range inputs {
-			embeddings[i] = embedding(in)
-			data[i] = map[string]any{"object": "embedding", "index": i, "embedding": embeddings[i]}
-		}
-		writeJSON(w, map[string]any{"model": m.Name, "embeddings": embeddings, "embedding": embeddings[0], "data": data})
-	}
-	mux.HandleFunc("/api/embed", embedHandler)
-	mux.HandleFunc("/api/embeddings", embedHandler)
-	mux.HandleFunc("/v1/embeddings", embedHandler)
-	mux.HandleFunc("/api/generate", handler)
-	mux.HandleFunc("/api/chat", handler)
-	mux.HandleFunc("/v1/chat/completions", handler)
-	mux.HandleFunc("/v1/completions", handler)
-	return mux
 }
 
 func writeJSON(w http.ResponseWriter, v any) { writeJSONStatus(w, http.StatusOK, v) }

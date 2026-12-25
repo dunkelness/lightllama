@@ -1772,13 +1772,20 @@ func (m *qwen4Model) prefillBatch(prompt []int, st *qwen4State, progress bool, g
 // Forward when LIGHTLLAMA_PREFILL_BATCH=0 or a single-token prompt), then
 // samples up to maxNew
 // tokens, stopping before an EOS token (not returned).
-func (m *qwen4Model) Generate(prompt []int, maxNew int, cfg SamplerConfig, eos []int, rng *rand.Rand) ([]int, fetchStats, error) {
+// GenerateStream is Generate plus a per-token callback: onToken runs
+// for every sampled non-EOS token before the next forward, so serve can
+// stream real tokens and abort (client disconnect, stop sequence) by
+// returning an error. hitEOS distinguishes a natural stop from hitting
+// maxNew (finish_reason stop vs length). Prefill is not interruptible:
+// the first callback fires only after the whole prompt is processed.
+func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig, eos []int, rng *rand.Rand, onToken func(int) error) ([]int, fetchStats, bool, error) {
 	var stats fetchStats
+	hitEOS := false
 	if len(prompt) == 0 {
-		return nil, stats, fmt.Errorf("architecture qwen4exp: empty prompt")
+		return nil, stats, hitEOS, fmt.Errorf("architecture qwen4exp: empty prompt")
 	}
 	if maxNew < 0 {
-		return nil, stats, fmt.Errorf("architecture qwen4exp: maxNew=%d", maxNew)
+		return nil, stats, hitEOS, fmt.Errorf("architecture qwen4exp: maxNew=%d", maxNew)
 	}
 	if rng == nil {
 		seed := cfg.Seed
@@ -1803,14 +1810,14 @@ func (m *qwen4Model) Generate(prompt []int, maxNew int, cfg SamplerConfig, eos [
 		step, err = m.prefillBatch(prompt, st, progress, genStart)
 		stats.add(step.Stats)
 		if err != nil {
-			return nil, stats, err
+			return nil, stats, hitEOS, err
 		}
 	} else {
 		for pos, token := range prompt {
 			step, err = m.Forward(token, st)
 			stats.add(step.Stats)
 			if err != nil {
-				return nil, stats, fmt.Errorf("prefill pos %d: %w", pos, err)
+				return nil, stats, hitEOS, fmt.Errorf("prefill pos %d: %w", pos, err)
 			}
 			if progress {
 				fmt.Fprintf(os.Stderr, "qwen4exp prefill pos=%d/%d token=%d elapsed=%.1fs fetch_bytes=%d hits=%d misses=%d\n",
@@ -1822,12 +1829,18 @@ func (m *qwen4Model) Generate(prompt []int, maxNew int, cfg SamplerConfig, eos [
 	for len(generated) < maxNew {
 		next := sampleLogits(step.Logits, cfg, history, rng)
 		if next < 0 {
-			return generated, stats, fmt.Errorf("architecture qwen4exp: sampler returned %d", next)
+			return generated, stats, hitEOS, fmt.Errorf("architecture qwen4exp: sampler returned %d", next)
 		}
 		if isEOS[next] {
+			hitEOS = true
 			break
 		}
 		generated = append(generated, next)
+		if onToken != nil {
+			if err := onToken(next); err != nil {
+				return generated, stats, hitEOS, err
+			}
+		}
 		history = append(history, next)
 		if len(generated) >= maxNew {
 			break
@@ -1835,14 +1848,20 @@ func (m *qwen4Model) Generate(prompt []int, maxNew int, cfg SamplerConfig, eos [
 		step, err = m.Forward(next, st)
 		stats.add(step.Stats)
 		if err != nil {
-			return generated, stats, fmt.Errorf("decode pos %d: %w", st.Pos, err)
+			return generated, stats, hitEOS, fmt.Errorf("decode pos %d: %w", st.Pos, err)
 		}
 		if progress {
 			fmt.Fprintf(os.Stderr, "qwen4exp decode generated=%d token=%d elapsed=%.1fs fetch_bytes=%d hits=%d misses=%d\n",
 				len(generated), next, time.Since(genStart).Seconds(), stats.Bytes, stats.CacheHits, stats.CacheMisses)
 		}
 	}
-	return generated, stats, nil
+	return generated, stats, hitEOS, nil
+}
+
+// Generate is GenerateStream without streaming (CLI/tests).
+func (m *qwen4Model) Generate(prompt []int, maxNew int, cfg SamplerConfig, eos []int, rng *rand.Rand) ([]int, fetchStats, error) {
+	out, stats, _, err := m.GenerateStream(prompt, maxNew, cfg, eos, rng, nil)
+	return out, stats, err
 }
 
 // --- assembly ---------------------------------------------------------------

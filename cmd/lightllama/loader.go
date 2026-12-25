@@ -91,7 +91,7 @@ func fetchTensorRawRemote(m Model, info *GGUFInfo, t TensorInfo) ([]byte, bool, 
 		return nil, false, fmt.Errorf("%s: unknown GGUF tensor type %d, cannot size fetch", t.Name, t.Type)
 	}
 	start := info.DataStart + int64(t.Offset)
-	key := fmt.Sprintf("%s/%s:%s:%d:%d", m.Repo, m.File, t.Name, start, length)
+	key := fmt.Sprintf("%s/%s:%s:%d:%d", m.cacheID(), m.File, t.Name, start, length)
 	return cacheChunkSized(key, length, func() ([]byte, error) {
 		return fetchRange(hfURL(m), start, length)
 	})
@@ -107,7 +107,7 @@ func loadTensorRemote(m Model, info *GGUFInfo, t TensorInfo) ([]float32, bool, e
 }
 
 func expertCacheKey(m Model, t TensorInfo, expert int, start, slice int64) string {
-	return fmt.Sprintf("%s/%s:%s:expert%d:%d:%d", m.Repo, m.File, t.Name, expert, start, slice)
+	return fmt.Sprintf("%s/%s:%s:expert%d:%d:%d", m.cacheID(), m.File, t.Name, expert, start, slice)
 }
 
 // fetchExpertSlice pulls one expert's contiguous slice of an expert tensor

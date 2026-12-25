@@ -7,12 +7,14 @@ LightLlama keeps the familiar Ollama command surface, but changes the storage mo
 - **No wholesale downloads of huge models.** MoE weights are mapped remotely
   from Hugging Face/CDN by HTTP Range; only needed chunks are cached on SSD.
 - RAM is reserved for context, KV cache, operations and tools.
-- **LightLlama itself is the engine for huge MoE models** (`native-run`):
-  GGUF tokenizer, per-architecture forward, router-driven expert fetch from
-  CDN/SSD cache, quantized KV, sampler. See `docs/native-engine.md`.
-- llama.cpp is still the backend for small runnable dense models in
-  `run`/`serve` (those *are* downloaded whole, plus a llama.cpp binary, on
-  first use). HormigaAI provides the memory policy, chunk planning, dynamic
+- **LightLlama itself is the engine** (`run` chat, `native-run`): GGUF
+  tokenizer, per-architecture forward, router-driven expert fetch from
+  CDN/SSD cache, quantized KV, sampler — dense and huge MoE alike, with
+  token streaming. See `docs/native-engine.md`.
+- llama.cpp remains only as an explicit fallback for small runnable dense
+  aliases if the native engine fails (`LIGHTLLAMA_ENGINE=llama` forces it;
+  those models *are* downloaded whole, plus a llama.cpp binary, on first
+  use). HormigaAI provides the memory policy, chunk planning, dynamic
   cache and Settings AUTO.
 
 > A substitute for Ollama for people whose disk/RAM cannot hold monster models.
@@ -24,10 +26,14 @@ Version 1.8.0. Linux amd64 binary is 7,573,764 bytes stripped
 
 ```bash
 lightllama list --remote
-lightllama pull qwen4:35b-a3b                 # maps CDN header only, no model download
-lightllama show qwen4:35b-a3b
+lightllama pull qwen4:35b-a3b                 # maps CDN headers only, no model download
+lightllama search qwen3 gguf                  # HF catalog, prints pullable repo:file specs
+lightllama pull bartowski/Qwen2.5-0.5B-Instruct-GGUF:Qwen2.5-0.5B-Instruct-Q4_K_M.gguf
+lightllama pull https://huggingface.co/owner/repo/resolve/main/dir/model-Q4_K_M.gguf
+lightllama show qwen4:35b-a3b                 # spec, URL, architecture, capabilities
 lightllama inspect deepseek-v4.1:flash        # shard-merged GGUF directory as JSON
-lightllama run qwen2.5:0.5b "Hola, preséntate en una frase"   # dense, llama.cpp backend
+lightllama run qwen2.5:0.5b "Hola, preséntate en una frase"   # native engine, streamed
+lightllama run qwen4:35b-a3b                                  # interactive native MoE chat
 lightllama hello                              # native hello smoke test (qwen2.5:0.5b)
 lightllama native-run qwen4:35b-a3b "hello"   # native MoE generation, experts from CDN/SSD
 lightllama native-run deepseek-v4.1:flash "Hola"
@@ -43,10 +49,18 @@ lightllama doctor
 lightllama version
 ```
 
-`run` on a non-runnable (huge MoE) alias does **not** generate: it maps the
-CDN header and says so (or delegates to Colibri if `COLI_BIN`/`COLI_MODEL`
-are set). Use `native-run` for native generation. `native-run` requires a
-prompt; output length and sampling are controlled by env
+`run` is Ollama-style chat on the **native engine for every model** (dense
+and MoE): one-shot with a prompt argument, interactive REPL on a TTY
+(history, `/bye`, `/clear`, `/set system …`, `/show info`, `"""` multi-line,
+Ctrl-C stops generation), piped stdin read as a single prompt. Replies
+stream token by token; the model session stays loaded across turns and the
+full history is re-encoded with the model's chat template each turn.
+Fallback is explicit, never a fake answer: if the native engine fails
+before emitting text on a small runnable dense alias, `run` says so on
+stderr and falls back to llama.cpp (`LIGHTLLAMA_FALLBACK=none` disables;
+`LIGHTLLAMA_ENGINE=llama` forces llama.cpp and errors clearly on MoE).
+`native-run` is the single-prompt native smoke path. Output length and
+sampling are controlled by env
 (`LIGHTLLAMA_MAX_NEW`, `LIGHTLLAMA_TEMP/TOP_K/TOP_P/MIN_P/REPEAT_PENALTY/SEED`,
 `LIGHTLLAMA_RAW_PROMPT`, `LIGHTLLAMA_PROGRESS`, `LIGHTLLAMA_FETCH_PARALLEL`,
 `LIGHTLLAMA_CACHE_BUDGET_MB`, `LIGHTLLAMA_PREFETCH=0`,
@@ -63,18 +77,39 @@ documents prewarm flags.
 
 | Alias | Size | Kind | Path |
 |---|---:|---|---|
-| `qwen2.5:0.5b` | 0.398 GB | dense-tiny | `run`/`serve` (llama.cpp), `hello`/`native-run` |
-| `qwen3.5:0.8b` / `1.5b` / `2b` / `4b` | 0.533–2.741 GB | dense | `run`/`serve` (llama.cpp) |
+| `qwen2.5:0.5b` | 0.398 GB | dense-tiny | `run`/`serve`/`hello`/`native-run` (native) |
+| `qwen3.5:0.8b` / `1.5b` / `2b` / `4b` | 0.533–2.741 GB | dense | `run`/`serve` (native, llama.cpp fallback) |
 | `qwen3:30b-a3b` | 9.04 GB | MoE | `native-run` |
 | `muse-glimmer:30b` | 10.741 GB | MoE | `native-run` |
 | `qwen4:35b-a3b` | 21.27 GB | MoE | `native-run` |
 | `deepseek-v4.1:flash` | 232.98 GB | MoE huge | `native-run` + `prewarm` |
 
-`pull` maps the remote GGUF header only (up to 16 MiB of Range reads; the
-DeepSeek first shard is a 5.78 MB header-only file). It does not download
-the model. `cp`/`create`/`rm` only edit the local registry
-(`~/.lightllama/registry.json`, override with `LIGHTLLAMA_HOME`); they do not
-copy or delete weight files.
+Any GGUF is a model, not only the aliases. Every command that takes a
+model also accepts `owner/repo:file.gguf` (file may be a subpath and/or one
+shard of a split set), `owner/repo@revision:file.gguf` (pinned branch/tag/
+sha), `hf:owner/repo:file.gguf`, `owner/repo/path/file.gguf`, a Hugging Face
+`resolve`/`blob` URL, or a direct `https://…/file.gguf` URL on any
+Range-capable CDN. `search <query>` lists HF repos with their pullable
+`repo:file` specs (split sets collapse to shard 1, mmproj sidecars last).
+
+`pull` maps the remote GGUF headers of **every shard** by HTTP Range (the
+DeepSeek first shard is a 5.78 MB header-only file; vocabularies make some
+headers ~13 MB). It does not download the weights. From the merged tensor
+directory it derives kind (dense/MoE), approximate size, architecture and
+capabilities, and registers the model under both the spec you typed and its
+canonical `repo:file` name, so `list`/`show`/`inspect`/`native-run`/
+`prewarm`/`serve` resolve it afterwards. Capabilities are honest: an
+unpulled generic GGUF is `cdn-map,inspect,prewarm`; after `pull`,
+`completion`/`chat` come from the tokenizer/chat template and `native-run`
+only when the architecture assembly accepts the layout (MLA/SSM-style
+layouts stay mapped+prewarmable, not generatable). `show` and Ollama
+`POST /api/show` report spec, CDN URL, revision, architecture, quantization
+and capabilities without network access; `/api/tags` carries capabilities
+too. Cache keys embed the pinned revision / direct-URL identity, so two
+revisions of one file never share SSD chunks (the default `main` keeps the
+historical keys). `cp`/`create`/`rm` only edit the local registry
+(`~/.lightllama/registry.json`, mode 0600, override with `LIGHTLLAMA_HOME`);
+they do not copy or delete weight files.
 
 ## Prewarm (offline cache warming)
 
@@ -87,8 +122,12 @@ already-cached chunks are free), byte-capped per run with `--max-bytes`
 `--only deterministic|lm-head` / `--layers A-B`, and checkable without
 fetching via `--dry-run` / `--offline` (`--refresh` re-inspects shard
 headers, `--force` overrides the cache-budget gate, `--json` for machines).
-Routed experts and per-token embedding/engram rows stay on CDN until
-actually needed. For DeepSeek-V4.1-Flash the plan is ~6.15 GiB of the
+Routed experts (llama.cpp `ffn_*_exps`, fused `ffn_gate_up_exps` and
+per-expert layouts; shared experts do warm) and per-token embedding/engram
+rows stay on CDN until actually needed. The plan is built from the tensor
+directory of any GGUF — dense, MoE, split, tied-head, `lm_head.weight`, or
+headless files such as mmproj — and tensors whose GGML type cannot be sized
+are skipped and reported (`unknown-type=N`), never guessed. For DeepSeek-V4.1-Flash the plan is ~6.15 GiB of the
 233 GB model; after it completes, a cold token only pays routed experts on
 first use.
 
@@ -138,25 +177,42 @@ confirmation; there is no daemon tracking yet.
 API in `serve` on port 11434 by default (`LIGHTLLAMA_HOST`/`OLLAMA_HOST`,
 `--host`/`--port`), for OpenCode, DSH and other agents:
 
-- Ollama: `/api/tags`, `/api/generate`, `/api/chat` with streaming NDJSON,
-  `/api/embed` and `/api/embeddings`.
-- OpenAI-compatible: `/v1/models`, `/v1/chat/completions`, `/v1/completions`
-  with SSE streaming, `/v1/embeddings`.
+- Ollama: `/api/tags`, `/api/generate`, `/api/chat` with streaming NDJSON
+  (streaming is the default, as in Ollama), `/api/embed`, `/api/embeddings`,
+  `/api/ps`, `/api/show`, `/api/version`.
+- OpenAI-compatible: `/v1/models` (+`/v1/models/<id>`),
+  `/v1/chat/completions`, `/v1/completions` with SSE streaming,
+  `/v1/embeddings`.
 
 Agent base URL: `http://127.0.0.1:11434/v1`
 
-Caveats: `serve` generation goes through the same `run` path, so huge MoE
-aliases return the CDN-mapping message there, not generated text — native
-generation is CLI-only (`native-run`) for now. Embeddings are local
+Generation in `serve` is the native engine (same as `native-run`), for
+dense and huge MoE aliases alike, streamed token by token as tokens are
+sampled. Agent features: `tools`/`tool_choice` with tool-result history
+and `finish_reason=tool_calls`, structured output (Ollama `format` as
+`"json"` or a JSON schema; OpenAI `response_format` `json_object` /
+`json_schema`) validated before replying with one repair round-trip,
+sampling options (`temperature`, `top_p`, `top_k`, `min_p`, penalties,
+`seed`, `stop`, `max_tokens`/`num_predict`, `num_ctx`), `think` /
+`reasoning_effort` with thinking split into `thinking` /
+`reasoning_content`, usage counts and Ollama durations, and
+`keep_alive` (seconds, `"5m"`, `0` unload, `-1` forever; load/unload
+via empty-prompt requests, `/api/ps` lists loaded models). Long cold
+prefills emit stream heartbeats (`LIGHTLLAMA_STREAM_KEEPALIVE_MS`,
+default 15s) so agent clients do not time out. Tool/structured replies
+are buffered whole and validated, not streamed piecemeal.
+`LIGHTLLAMA_SERVE_ENGINE=auto|native|llama` selects the backend: auto
+(default) is native with a llama.cpp/Colibri fallback only when native
+fails before the first token on a runnable model. Embeddings are local
 feature-hashing vectors (for the built-in RAG), not model embeddings.
-Streaming replays the finished answer word by word; it is not token-streaming
-from the engine.
+Unsupported requests (images/audio, `n>1`, logprobs) are explicit 400s.
 
 Interactive run:
 
 ```bash
-lightllama run qwen2.5:0.5b
->>> Hola
+lightllama run qwen4:35b-a3b
+>>> Hola, ¿qué eres?
+>>> ¿Y en una frase?
 >>> /bye
 ```
 
