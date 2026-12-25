@@ -26,7 +26,7 @@ import (
 	"time"
 )
 
-const version = "0.6.0"
+const version = "0.7.0"
 
 type Model struct {
 	Name     string  `json:"name"`
@@ -248,7 +248,7 @@ func runModel(m Model, prompt string) (string, error) {
 
 func usage() {
 	fmt.Println("Usage: lightllama [command]")
-	fmt.Println("Commands: run list pull show rm cp create serve ps stop search fetch-experts engine inspect cache plan bench version")
+	fmt.Println("Commands: run list pull show rm cp create serve ps stop search fetch-experts engine inspect cache plan bench selftest version")
 }
 
 func main() {
@@ -360,6 +360,8 @@ func main() {
 			}
 			fmt.Printf("%s tensors=%d metadata=%d expert_tensors=%d header=%d time=%.3fs\n", name, info.TensorCount, info.MetadataCount, info.ExpertTensors, info.HeaderBytes, time.Since(start).Seconds())
 		}
+	case "selftest":
+		fmt.Println(nativeSelfTest())
 	case "engine":
 		fmt.Println("llama.cpp: local runnable/cacheable models")
 		fmt.Println("colibri: optional MoE backend via COLI_BIN and COLI_MODEL")
