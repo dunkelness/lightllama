@@ -26,7 +26,7 @@ import (
 	"time"
 )
 
-const version = "1.5.0"
+const version = "1.6.0"
 
 type Model struct {
 	Name     string  `json:"name"`
@@ -256,7 +256,7 @@ func runModel(m Model, prompt string) (string, error) {
 
 func usage() {
 	fmt.Println("Usage: lightllama [command]")
-	fmt.Println("Commands: run list pull show rm cp create serve ps stop search fetch-experts engine inspect cache plan bench selftest context load-test fetch-decode memory compact search-memory native index-project project-search context-auto version")
+	fmt.Println("Commands: run list pull show rm cp create serve ps stop search fetch-experts engine inspect cache plan bench selftest context load-test fetch-decode memory compact search-memory native index-project project-search context-auto agent write-file version")
 }
 
 func main() {
@@ -410,6 +410,13 @@ func main() {
 		m, _ := resolve(args[0])
 		plan := autoContextPlan(m, strings.Join(args[1:], " "), 0)
 		fmt.Printf("estimated=%d context=%d kv=%s strategy=%s\n", plan.EstimatedTokens, plan.ContextTokens, plan.KVType, plan.Strategy)
+	case "agent":
+		out, err := runAgent(args[0], strings.Join(args[1:], " "))
+		must(err)
+		fmt.Println(out)
+	case "write-file":
+		must(safeWriteProjectFile(args[0], args[1], strings.Join(args[2:], " ")))
+		fmt.Println("wrote", args[1])
 	case "context":
 		fmt.Println("LightLlama context/memory policy")
 		fmt.Println("default context: 131072 tokens (LIGHTLLAMA_CONTEXT=1048576 for 1M when model/RAM allow)")
