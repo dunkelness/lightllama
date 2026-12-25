@@ -79,6 +79,18 @@ lightllama run qwen2.5:0.5b
 >>> /bye
 ```
 
+## Colibri backend
+
+Colibri analysis: `docs/colibri-analysis.md`.
+
+If Colibri is installed by the user, LightLlama can delegate huge MoE generation to it:
+
+```bash
+COLI_BIN=/path/to/coli COLI_MODEL=/path/to/model lightllama run qwen4:35b-a3b "Hola"
+lightllama engine
+lightllama fetch-experts qwen4:35b-a3b
+```
+
 ## HormigaAI bases
 
 - Remote GGUF map by HTTP Range.

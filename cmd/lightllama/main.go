@@ -26,7 +26,7 @@ import (
 	"time"
 )
 
-const version = "0.4.0"
+const version = "0.5.0"
 
 type Model struct {
 	Name     string  `json:"name"`
@@ -196,6 +196,18 @@ func ensureLlamaCLI() (string, error) {
 
 func runModel(m Model, prompt string) (string, error) {
 	if !m.Runnable {
+		if coli := os.Getenv("COLI_BIN"); coli != "" {
+			if modelDir := os.Getenv("COLI_MODEL"); modelDir != "" {
+				cmd := exec.Command(coli, "chat", "--model", modelDir)
+				cmd.Stdin = strings.NewReader(prompt + "\n/bye\n")
+				var out bytes.Buffer
+				cmd.Stdout = &out
+				cmd.Stderr = &out
+				if err := cmd.Run(); err == nil && strings.TrimSpace(out.String()) != "" {
+					return strings.TrimSpace(out.String()), nil
+				}
+			}
+		}
 		n, magic, err := remoteHeader(m)
 		if err != nil {
 			return "", err
@@ -236,7 +248,7 @@ func runModel(m Model, prompt string) (string, error) {
 
 func usage() {
 	fmt.Println("Usage: lightllama [command]")
-	fmt.Println("Commands: run list pull show rm cp create serve ps stop search version")
+	fmt.Println("Commands: run list pull show rm cp create serve ps stop search fetch-experts engine version")
 }
 
 func main() {
@@ -324,6 +336,17 @@ func main() {
 		reg[args[0]] = m
 		saveRegistry(reg)
 		fmt.Println("success")
+	case "engine":
+		fmt.Println("llama.cpp: local runnable/cacheable models")
+		fmt.Println("colibri: optional MoE backend via COLI_BIN and COLI_MODEL")
+		fmt.Println("hormigaai: CDN map, chunk planner, SSD cache, memory policy")
+	case "fetch-experts":
+		m, err := resolve(args[0])
+		must(err)
+		n, magic, err := remoteHeader(m)
+		must(err)
+		fmt.Printf("mapped %s: %d header bytes, magic %s\n", m.Name, n, magic)
+		fmt.Println("Expert chunks are fetched on demand by HormigaAI chunk planner/store; set COLI_BIN/COLI_MODEL for Colibri MoE generation.")
 	case "search":
 		query := strings.Join(args, " ")
 		resp, err := http.Get("https://huggingface.co/api/models?search=" + url.QueryEscape(query+" GGUF") + "&limit=10")
