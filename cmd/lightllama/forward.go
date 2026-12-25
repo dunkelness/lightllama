@@ -48,28 +48,55 @@ func dequantQ4_K(block []byte) []float32 {
 	return out
 }
 
+// transformerWeights is one dense block. NOTE: attention here is still the
+// square single-vector form (Dim == q/k/v width, interleaved RoPE): real
+// GQA archs must assemble q/k/v with attentionGQA + ropeHalf and their own
+// head counts, QK-norms and biases instead of reusing forwardBlock blindly.
 type transformerWeights struct {
 	AttnNorm          []float32
 	Wq, Wk, Wv, Wo    []float32
 	FFNNorm           []float32
 	Wgate, Wup, Wdown []float32
 	Dim, Hidden       int
+	Eps               float32 // RMSNorm eps; 0 = 1e-5
+	RopeBase          float64 // RoPE theta; 0 = 10000
 }
 
-func forwardBlock(x []float32, w transformerWeights, kv *KVCache, pos int) []float32 {
-	h := rmsNorm(x, w.AttnNorm, 1e-5)
+func (w transformerWeights) eps() float32 {
+	if w.Eps == 0 {
+		return 1e-5
+	}
+	return w.Eps
+}
+
+func (w transformerWeights) ropeBase() float64 {
+	if w.RopeBase == 0 {
+		return 10000
+	}
+	return w.RopeBase
+}
+
+// attentionResidual runs the attention sub-block and adds its output to x
+// in place. Shared by dense forwardBlock and MoE forwardBlockMoE.
+func attentionResidual(x []float32, w transformerWeights, kv *KVCache, pos int) []float32 {
+	h := rmsNorm(x, w.AttnNorm, w.eps())
 	q := matvecParallel(w.Wq, h, w.Dim, w.Dim)
 	k := matvecParallel(w.Wk, h, w.Dim, w.Dim)
 	v := matvecParallel(w.Wv, h, w.Dim, w.Dim)
-	q = rope(q, pos, 10000)
-	k = rope(k, pos, 10000)
+	q = rope(q, pos, w.ropeBase())
+	k = rope(k, pos, w.ropeBase())
 	kv.Append(k, v)
 	attn := attention(q, kv)
 	attnOut := matvecParallel(w.Wo, attn, w.Dim, w.Dim)
 	for i := range x {
 		x[i] += attnOut[i]
 	}
-	h = rmsNorm(x, w.FFNNorm, 1e-5)
+	return x
+}
+
+func forwardBlock(x []float32, w transformerWeights, kv *KVCache, pos int) []float32 {
+	x = attentionResidual(x, w, kv, pos)
+	h := rmsNorm(x, w.FFNNorm, w.eps())
 	ffn := ffn(h, w.Wgate, w.Wup, w.Wdown, w.Dim, w.Hidden)
 	for i := range x {
 		x[i] += ffn[i]

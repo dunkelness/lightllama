@@ -105,5 +105,5 @@ func architectureMap(info *GGUFInfo) map[string]int {
 }
 
 func doctor() string {
-	return fmt.Sprintf("LightLlama doctor\nversion=%s\ngpu=%s\nmemory_records=%d\ncache=%s\nnative=GGUF parser, loader, CDN/SSD fetch, dequant F32/F16/Q4_0/Q4_1/Q8_0/Q4_K/Q5_K/Q6_K, kernels, forward, sampler, RAG, project index, agent\nbackend=llama.cpp optional for runnable generation, Colibri optional for huge MoE\n", version, gpuInfo(), len(loadMemory()), cacheStats())
+	return fmt.Sprintf("LightLlama doctor\nversion=%s\ngpu=%s\nmemory_records=%d\ncache=%s\nnative=GGUF parser, loader, CDN/SSD fetch, dequant exact F32/F16/BF16/I8/I16/I32/I64/F64/Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/Q8_1/Q2_K/Q4_K/Q5_K/Q6_K/Q8_K (Q3_K/IQ* unsupported, no approx), kernels, forward, sampler, RAG, project index, agent\nbackend=llama.cpp optional for runnable generation, Colibri optional for huge MoE\n", version, gpuInfo(), len(loadMemory()), cacheStats())
 }

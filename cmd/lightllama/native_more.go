@@ -11,7 +11,6 @@ import (
 	"math"
 	"math/rand"
 	"runtime"
-	"sort"
 	"strings"
 	"sync"
 )
@@ -27,6 +26,9 @@ func f16ToF32(h uint16) float32 {
 		return float32(math.Ldexp(float64(frac)/1024, -14)) * float32(1-2*int(sign))
 	}
 	if exp == 16 {
+		if frac != 0 {
+			return float32(math.NaN())
+		}
 		return float32(math.Inf(1 - 2*int(sign)))
 	}
 	return float32(math.Ldexp(1+float64(frac)/1024, exp)) * float32(1-2*int(sign))
@@ -79,44 +81,9 @@ func detokenizeBytes(ids []int) string {
 }
 
 func sampleTopKTopP(logits []float32, temp float64, topK int, topP float64, rng *rand.Rand) int {
-	if temp <= 0 {
-		return sampleGreedy(logits)
-	}
-	scaled := make([]float32, len(logits))
-	for i, v := range logits {
-		scaled[i] = float32(float64(v) / temp)
-	}
-	probs := softmax(scaled)
-	idx := make([]int, len(probs))
-	for i := range idx {
-		idx[i] = i
-	}
-	sort.Slice(idx, func(a, b int) bool { return probs[idx[a]] > probs[idx[b]] })
-	if topK > 0 && topK < len(idx) {
-		idx = idx[:topK]
-	}
-	cum := 0.0
-	cut := len(idx)
-	for i, id := range idx {
-		cum += float64(probs[id])
-		if cum >= topP {
-			cut = i + 1
-			break
-		}
-	}
-	idx = idx[:cut]
-	sum := 0.0
-	for _, id := range idx {
-		sum += float64(probs[id])
-	}
-	r := rng.Float64() * sum
-	for _, id := range idx {
-		r -= float64(probs[id])
-		if r <= 0 {
-			return id
-		}
-	}
-	return idx[len(idx)-1]
+	cfg := defaultSampler()
+	cfg.Temperature, cfg.TopK, cfg.TopP, cfg.MinP, cfg.RepeatPenalty = temp, topK, topP, 0, 1
+	return sampleLogits(logits, cfg, nil, rng)
 }
 
 func matvecParallel(w []float32, x []float32, rows, cols int) []float32 {

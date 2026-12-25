@@ -92,19 +92,49 @@ func hfURL(m Model) string {
 	return "https://huggingface.co/" + m.Repo + "/resolve/main/" + url.PathEscape(m.File) + "?download=true"
 }
 
+// fetchRange pulls one HTTP Range slice from the CDN. Expert/router fetch
+// during decode depends on this, so transient EOF/5xx/429 are retried with
+// backoff and short reads are errors, never silently truncated weights.
 func fetchRange(rawURL string, start, length int64) ([]byte, error) {
-	req, _ := http.NewRequest("GET", rawURL, nil)
-	req.Header.Set("User-Agent", "LightLlama/"+version)
-	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, start+length-1))
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return nil, err
+	client := &http.Client{Timeout: 120 * time.Second}
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			time.Sleep(time.Duration(attempt) * 500 * time.Millisecond)
+		}
+		req, err := http.NewRequest("GET", rawURL, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("User-Agent", "LightLlama/"+version)
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, start+length-1))
+		resp, err := client.Do(req)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+			lastErr = fmt.Errorf("CDN range fetch status=%s", resp.Status)
+			resp.Body.Close()
+			continue
+		}
+		if resp.StatusCode != http.StatusPartialContent {
+			resp.Body.Close()
+			return nil, fmt.Errorf("CDN did not honor HTTP Range; status=%s", resp.Status)
+		}
+		data, err := io.ReadAll(io.LimitReader(resp.Body, length))
+		resp.Body.Close()
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if int64(len(data)) != length {
+			lastErr = fmt.Errorf("CDN range fetch short read: %d of %d bytes at %d", len(data), length, start)
+			continue
+		}
+		return data, nil
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusPartialContent {
-		return nil, fmt.Errorf("CDN did not honor HTTP Range; status=%s", resp.Status)
-	}
-	return io.ReadAll(io.LimitReader(resp.Body, length))
+	return nil, fmt.Errorf("CDN range fetch bytes=%d-%d failed after retries: %w", start, start+length-1, lastErr)
 }
 
 func remoteHeader(m Model) (int, string, error) {
@@ -231,7 +261,8 @@ func runModel(m Model, prompt string) (string, error) {
 	}
 	plan := autoContextPlan(m, prompt, 0)
 	ctx := fmt.Sprint(plan.ContextTokens)
-	args := []string{"-m", modelPath, "-p", qualityPrompt(ragContext(prompt)), "-n", "128", "-c", ctx, "--temp", "0.2", "-ngl", ngl, "--no-display-prompt", "--single-turn", "--flash-attn", "on", "--cache-type-k", plan.KVType, "--cache-type-v", plan.KVType}
+	args := []string{"-m", modelPath, "-p", qualityPrompt(ragContext(prompt)), "-n", "128", "-c", ctx, "-ngl", ngl, "--no-display-prompt", "--single-turn", "--flash-attn", "on", "--cache-type-k", plan.KVType, "--cache-type-v", plan.KVType}
+	args = append(args, llamaSamplerArgs(samplerFromEnv())...)
 	cmd := exec.Command(cli, args...)
 	var out bytes.Buffer
 	cmd.Stdout = &out
@@ -257,7 +288,7 @@ func runModel(m Model, prompt string) (string, error) {
 
 func usage() {
 	fmt.Println("Usage: lightllama [command]")
-	fmt.Println("Commands: run list pull show rm cp create serve ps stop search fetch-experts engine inspect cache plan bench selftest context load-test fetch-decode memory compact search-memory native index-project project-search context-auto agent write-file doctor arch-map native-run hello-compare version")
+	fmt.Println("Commands: run list pull show rm cp create serve ps stop search fetch-experts engine inspect cache plan bench selftest context load-test fetch-decode memory compact search-memory native index-project project-search context-auto agent write-file doctor arch-map native-run hello-compare tokenize version")
 }
 
 func main() {
@@ -381,12 +412,39 @@ func main() {
 			}
 		}
 	case "fetch-decode":
-		m, _ := resolve(args[0])
+		// Router -> expert fetch -> MoE FFN, against the real remote GGUF.
+		// Router weights and expert slices are real (CDN Range / SSD cache);
+		// the hidden state is a labelled probe vector, not a token state,
+		// so choices prove the path, not model behaviour.
+		m, err := resolve(args[0])
+		must(err)
+		layer, topK := 0, 0
+		if len(args) > 1 {
+			fmt.Sscan(args[1], &layer)
+		}
+		if len(args) > 2 {
+			fmt.Sscan(args[2], &topK)
+		}
 		info, err := inspectModel(m)
 		must(err)
-		choices := moeTopK([]float32{0.1, 2, 0.5, 1, 0.2, 0.3, 0.4, 0.6}, 2)
-		n, hits, err := decodeFetchExperts(m, info, 0, choices)
-		fmt.Printf("decode expert fetch model=%s layer=0 choices=%v bytes=%d cache_hits=%d err=%v\n", m.Name, choices, n, hits, err)
+		if topK <= 0 {
+			topK = metadataInt(info, ".expert_used_count", 2)
+		}
+		routerW, hidden, nExpert, routerHit, err := loadRouterWeight(m, info, layer)
+		must(err)
+		x := probeHidden(hidden)
+		choices := moeRoute(matvecParallel(routerW, x, nExpert, hidden), routerConfig{Renorm: true}, topK)
+		fmt.Printf("fetch-decode model=%s layer=%d hidden=%d experts=%d topk=%d router_cache_hit=%v probe_hidden=deterministic-not-a-token\n", m.Name, layer, hidden, nExpert, topK, routerHit)
+		fmt.Printf("router choices=%v\n", choices)
+		raw, err := decodeFetchExperts(m, info, layer, choices)
+		fmt.Printf("expert fetch bytes=%d slices=%d cache_hits=%d cache_misses=%d err=%v\n", raw.Bytes, raw.Slices, raw.CacheHits, raw.CacheMisses, err)
+		must(err)
+		out, _, stats, err := moeForward(x, routerW, nExpert, topK, layer, routerConfig{Renorm: true}, cdnExpertSource(m, info))
+		if err != nil {
+			fmt.Printf("moe forward blocked after fetch: bytes=%d cache_hits=%d err=%v\n", stats.Bytes, stats.CacheHits, err)
+			break
+		}
+		fmt.Printf("moe forward ok out_norm=%.4f out[:4]=%v bytes=%d cache_hits=%d\n", vecNorm(out), out[:min(4, len(out))], stats.Bytes, stats.CacheHits)
 	case "memory":
 		fmt.Printf("records=%d path=%s\n", len(loadMemory()), memoryPath())
 	case "compact":
@@ -410,7 +468,7 @@ func main() {
 	case "context-auto":
 		m, _ := resolve(args[0])
 		plan := autoContextPlan(m, strings.Join(args[1:], " "), 0)
-		fmt.Printf("estimated=%d context=%d kv=%s strategy=%s\n", plan.EstimatedTokens, plan.ContextTokens, plan.KVType, plan.Strategy)
+		fmt.Printf("estimated=%d virtual=%d retrieved=%d context=%d output_reserve=%d kv=%s kv_est_mb=%d kv_budget_mb=%d strategy=%s\n", plan.EstimatedTokens, plan.VirtualTokens, plan.RetrievedTokens, plan.ContextTokens, plan.OutputReserve, plan.KVType, plan.KVBytesEst>>20, plan.KVBudgetBytes>>20, plan.Strategy)
 	case "agent":
 		out, err := runAgent(args[0], strings.Join(args[1:], " "))
 		must(err)
@@ -431,24 +489,33 @@ func main() {
 		plan := autoContextPlan(m, prompt, 0)
 		fmt.Printf("native-run model=%s context=%d kv=%s strategy=%s\n%s\n", m.Name, plan.ContextTokens, plan.KVType, plan.Strategy, nativeGenerate(ragContext(prompt), 16))
 		remember("user", prompt)
+	case "tokenize":
+		must(runTokenize(args))
 	case "hello-compare":
 		for _, name := range []string{"qwen4:35b-a3b", "deepseek-v4.1:flash", "muse-glimmer:30b"} {
 			m, _ := resolve(name)
 			start := time.Now()
 			info, err := inspectModel(m)
 			plan := autoContextPlan(m, "hello world", 0)
-			fmt.Printf("%s size=%.3fGB kind=%s tensors=%d experts=%d context=%d kv=%s time=%.3fs err=%v\n", name, m.SizeGB, m.Kind, info.TensorCount, info.ExpertTensors, plan.ContextTokens, plan.KVType, time.Since(start).Seconds(), err)
+			tensors, experts := uint64(0), 0
+			if info != nil {
+				tensors, experts = info.TensorCount, info.ExpertTensors
+			}
+			fmt.Printf("%s size=%.3fGB kind=%s tensors=%d experts=%d context=%d kv=%s time=%.3fs err=%v\n", name, m.SizeGB, m.Kind, tensors, experts, plan.ContextTokens, plan.KVType, time.Since(start).Seconds(), err)
 		}
 	case "context":
 		fmt.Println("LightLlama context/memory policy")
-		fmt.Println("default context: 131072 tokens (LIGHTLLAMA_CONTEXT=1048576 for 1M when model/RAM allow)")
-		fmt.Println("KV cache: q8_0 K/V, flash attention on, mmap weights, RAM reserved for context/operations")
+		fmt.Println("context: automatic smallest tier fitting prompt + retrieved RAG + output reserve (LIGHTLLAMA_CONTEXT overrides, max 1048576); whole project/memory is virtual context served by RAG, not KV")
+		fmt.Println("KV cache: q8_0 K/V by default, q4_0 when the KV RAM budget (25% RAM or LIGHTLLAMA_KV_BUDGET_MB) requires it; native cache is really quantized with sliding-window cap; flash attention on, mmap weights")
 		fmt.Println("1M context estimate: depends on layers/KV heads/head dim; q8_0 halves KV vs f16, q4_0 quarters it with quality risk")
 		fmt.Println("HormigaAI rule: weights SSD/CDN, hot experts SSD/RAM, context/KV in RAM, cold experts never resident")
 	case "selftest":
 		fmt.Println(nativeSelfTest())
 		fmt.Println(nativeSelfTest2())
 		fmt.Println(forwardSelfTest())
+		fmt.Println(moeSelfTest())
+		fmt.Println(dequantSelfTest())
+		fmt.Println(tokenizerSelfTest())
 	case "engine":
 		fmt.Println("llama.cpp: local runnable/cacheable models")
 		fmt.Println("colibri: optional MoE backend via COLI_BIN and COLI_MODEL")

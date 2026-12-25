@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 )
 
 func tensorElements(t TensorInfo) uint64 {
@@ -19,101 +20,88 @@ func tensorElements(t TensorInfo) uint64 {
 	return n
 }
 
+// tensorBytes returns the on-disk size from the ggml type geometry in
+// dequant.go, or 0 for an unknown type. Callers must treat 0 as an error,
+// never as a fetch length. Correct IQ geometry is what makes expert slice
+// offsets right: an IQ1_S expert slice is elems/256*50 bytes, not elems.
 func tensorBytes(t TensorInfo) uint64 {
-	n := tensorElements(t)
-	switch t.Type {
-	case 0: // F32
-		return n * 4
-	case 1: // F16
-		return n * 2
-	case 2: // Q4_0, 32 values / 18 bytes
-		return n / 32 * 18
-	case 3: // Q4_1, 32 / 20
-		return n / 32 * 20
-	case 8: // Q8_0, 32 / 34
-		return n / 32 * 34
-	case 12: // Q4_K, 256 / 144
-		return n / 256 * 144
-	case 13: // Q5_K, 256 / 176
-		return n / 256 * 176
-	case 14: // Q6_K, 256 / 210
-		return n / 256 * 210
-	default:
-		return n
+	info, ok := ggmlTypes[t.Type]
+	if !ok {
+		return 0
 	}
+	return tensorElements(t) / uint64(info.blockElems) * uint64(info.blockBytes)
 }
 
+// dequantTensor converts raw tensor bytes to float32 via the exact
+// dequantizers in dequant.go. IQ*/Q3_K (codebook types) fail loudly via
+// validateDequant: fabricated weights would produce confident garbage.
 func dequantTensor(t TensorInfo, data []byte) ([]float32, error) {
-	switch t.Type {
-	case 0:
-		return dequantF32(data), nil
-	case 1:
-		return dequantF16(data), nil
-	case 2:
-		var out []float32
-		for i := 0; i+18 <= len(data); i += 18 {
-			out = append(out, dequantQ4_0(data[i:i+18])...)
-		}
-		return out, nil
-	case 3:
-		var out []float32
-		for i := 0; i+20 <= len(data); i += 20 {
-			out = append(out, dequantQ4_1(data[i:i+20])...)
-		}
-		return out, nil
-	case 8:
-		var out []float32
-		for i := 0; i+34 <= len(data); i += 34 {
-			out = append(out, dequantQ8_0(data[i:i+34])...)
-		}
-		return out, nil
-	case 12:
-		var out []float32
-		for i := 0; i+144 <= len(data); i += 144 {
-			out = append(out, dequantQ4_K(data[i:i+144])...)
-		}
-		return out, nil
-	case 13:
-		var out []float32
-		for i := 0; i+176 <= len(data); i += 176 {
-			out = append(out, dequantQ5_K(data[i:i+176])...)
-		}
-		return out, nil
-	case 14:
-		var out []float32
-		for i := 0; i+210 <= len(data); i += 210 {
-			out = append(out, dequantQ6_K(data[i:i+210])...)
-		}
-		return out, nil
-	default:
-		out := make([]float32, len(data))
-		for i, b := range data {
-			out[i] = float32(int(b)-128) / 128
-		}
-		return out, nil
+	if err := validateDequant(t); err != nil {
+		return nil, err
 	}
+	info := ggmlTypes[t.Type]
+	var out []float32
+	if fn, ok := scalarDequantizer(t.Type); ok {
+		out = fn(data)
+	} else if fn, ok := blockDequantizer(t.Type); ok {
+		for i := 0; i+info.blockBytes <= len(data); i += info.blockBytes {
+			out = append(out, fn(data[i:i+info.blockBytes])...)
+		}
+	} else {
+		return nil, fmt.Errorf("tensor %s: %s marked exact but has no dequantizer", t.Name, info.name)
+	}
+	if want := tensorElements(t); uint64(len(out)) != want {
+		return nil, fmt.Errorf("%s: dequantized %d values from %d bytes, want %d (truncated fetch?)", t.Name, len(out), len(data), want)
+	}
+	return out, nil
 }
 
 func cacheChunk(key string, fetch func() ([]byte, error)) ([]byte, bool, error) {
+	return cacheChunkSized(key, 0, fetch)
+}
+
+// cacheChunkSized serves a chunk from the SSD cache or fetches and stores
+// it. When want > 0, a cached or fetched chunk of the wrong length is
+// rejected (a truncated earlier write must not poison later decodes), and
+// writes are atomic via temp file + rename so parallel expert fetches and
+// crashes cannot leave half a slice behind.
+func cacheChunkSized(key string, want int64, fetch func() ([]byte, error)) ([]byte, bool, error) {
 	sum := sha256.Sum256([]byte(key))
-	path := filepath.Join(home(), "cache", "chunks", hex.EncodeToString(sum[:])+".bin")
-	if data, err := os.ReadFile(path); err == nil {
+	dir := filepath.Join(home(), "cache", "chunks")
+	path := filepath.Join(dir, hex.EncodeToString(sum[:])+".bin")
+	if data, err := os.ReadFile(path); err == nil && (want <= 0 || int64(len(data)) == want) {
 		return data, true, nil
 	}
 	data, err := fetch()
 	if err != nil {
 		return nil, false, err
 	}
-	_ = os.MkdirAll(filepath.Dir(path), 0o755)
-	_ = os.WriteFile(path, data, 0o644)
+	if want > 0 && int64(len(data)) != want {
+		return nil, false, fmt.Errorf("chunk %s: fetched %d bytes, want %d", key, len(data), want)
+	}
+	if err := os.MkdirAll(dir, 0o755); err == nil {
+		if tmp, err := os.CreateTemp(dir, ".chunk-*"); err == nil {
+			tmpName := tmp.Name()
+			_, werr := tmp.Write(data)
+			cerr := tmp.Close()
+			if werr == nil && cerr == nil {
+				_ = os.Rename(tmpName, path)
+			} else {
+				_ = os.Remove(tmpName)
+			}
+		}
+	}
 	return data, false, nil
 }
 
 func loadTensorRemote(m Model, info *GGUFInfo, t TensorInfo) ([]float32, bool, error) {
-	start := info.DataStart + int64(t.Offset)
 	length := int64(tensorBytes(t))
-	key := fmt.Sprintf("%s:%s:%d:%d", m.Name, t.Name, start, length)
-	data, hit, err := cacheChunk(key, func() ([]byte, error) {
+	if length <= 0 {
+		return nil, false, fmt.Errorf("%s: unknown GGUF tensor type %d, cannot size fetch", t.Name, t.Type)
+	}
+	start := info.DataStart + int64(t.Offset)
+	key := fmt.Sprintf("%s/%s:%s:%d:%d", m.Repo, m.File, t.Name, start, length)
+	data, hit, err := cacheChunkSized(key, length, func() ([]byte, error) {
 		return fetchRange(hfURL(m), start, length)
 	})
 	if err != nil {
@@ -123,38 +111,84 @@ func loadTensorRemote(m Model, info *GGUFInfo, t TensorInfo) ([]float32, bool, e
 	return vals, hit, err
 }
 
+func expertCacheKey(m Model, t TensorInfo, expert int, start, slice int64) string {
+	return fmt.Sprintf("%s/%s:%s:expert%d:%d:%d", m.Repo, m.File, t.Name, expert, start, slice)
+}
+
+// fetchExpertSlice pulls one expert's contiguous slice of an expert tensor
+// from CDN (HTTP Range) or the SSD cache. Bounds and slice alignment are
+// validated before any network traffic.
 func fetchExpertSlice(m Model, info *GGUFInfo, t TensorInfo, expert int) ([]byte, bool, error) {
 	if len(t.Dims) < 3 {
-		return nil, false, fmt.Errorf("not expert tensor %s", t.Name)
+		return nil, false, fmt.Errorf("not expert tensor %s dims %v", t.Name, t.Dims)
 	}
 	experts := int64(t.Dims[2])
+	if experts <= 0 || int64(expert) < 0 || int64(expert) >= experts {
+		return nil, false, fmt.Errorf("%s: expert %d out of range [0,%d)", t.Name, expert, experts)
+	}
 	total := int64(tensorBytes(t))
+	if total <= 0 {
+		return nil, false, fmt.Errorf("%s: unknown GGUF tensor type %d, cannot size expert slice", t.Name, t.Type)
+	}
+	if total%experts != 0 {
+		return nil, false, fmt.Errorf("%s: %d bytes not divisible by %d experts", t.Name, total, experts)
+	}
 	slice := total / experts
 	start := info.DataStart + int64(t.Offset) + int64(expert)*slice
-	key := fmt.Sprintf("%s:%s:expert%d:%d:%d", m.Name, t.Name, expert, start, slice)
-	return cacheChunk(key, func() ([]byte, error) {
+	key := expertCacheKey(m, t, expert, start, slice)
+	return cacheChunkSized(key, slice, func() ([]byte, error) {
 		return fetchRange(hfURL(m), start, slice)
 	})
 }
 
-func decodeFetchExperts(m Model, info *GGUFInfo, layer int, choices []ExpertChoice) (int64, int, error) {
-	var bytesFetched int64
-	hits := 0
+// decodeFetchExperts raw-fetches (no dequant) the gate/up/down slices for
+// the router's choices at one layer, in parallel. This is the cache-warming
+// half of decode; moeForward + cdnExpertSource is fetch+compute.
+func decodeFetchExperts(m Model, info *GGUFInfo, layer int, choices []ExpertChoice) (fetchStats, error) {
+	var stats fetchStats
+	type job struct {
+		t      TensorInfo
+		expert int
+	}
+	var jobs []job
 	for _, t := range info.Tensors {
 		match := expertRe.FindStringSubmatch(t.Name)
 		if match == nil || fmt.Sprint(layer) != match[1] {
 			continue
 		}
 		for _, c := range choices {
-			data, hit, err := fetchExpertSlice(m, info, t, c.Expert)
-			if err != nil {
-				return bytesFetched, hits, err
-			}
-			bytesFetched += int64(len(data))
-			if hit {
-				hits++
-			}
+			jobs = append(jobs, job{t, c.Expert})
 		}
 	}
-	return bytesFetched, hits, nil
+	if len(jobs) == 0 {
+		return stats, fmt.Errorf("no expert tensors for layer %d in mapped GGUF", layer)
+	}
+	per := make([]fetchStats, len(jobs))
+	errs := make([]error, len(jobs))
+	var wg sync.WaitGroup
+	for i, j := range jobs {
+		wg.Add(1)
+		go func(i int, j job) {
+			defer wg.Done()
+			data, hit, err := fetchExpertSlice(m, info, j.t, j.expert)
+			per[i].Bytes = int64(len(data))
+			per[i].Slices = 1
+			if hit {
+				per[i].CacheHits = 1
+			} else if err == nil {
+				per[i].CacheMisses = 1
+			}
+			if err != nil {
+				errs[i] = fmt.Errorf("%s expert %d: %w", j.t.Name, j.expert, err)
+			}
+		}(i, j)
+	}
+	wg.Wait()
+	for i := range jobs {
+		stats.add(per[i])
+		if errs[i] != nil {
+			return stats, errs[i]
+		}
+	}
+	return stats, nil
 }

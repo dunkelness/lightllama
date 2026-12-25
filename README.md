@@ -102,6 +102,30 @@ lightllama fetch-experts qwen4:35b-a3b
 
 See HormigaAI: https://github.com/dunkelness/hormigaai
 
+## Context, KV, sampler and RAG (automatic)
+
+No flags needed: the context window is the smallest tier fitting prompt +
+retrieved RAG chunks + output reserve; the whole project/conversation is
+*virtual context* served by RAG, never loaded into KV. KV is `q8_0` by
+default and drops to `q4_0` (then a smaller window) only when the KV RAM
+budget (25% of RAM) requires it. The native KV cache is really quantized
+(per-token scales, q4 packed) with a sliding-window cap.
+
+```bash
+lightllama context-auto qwen2.5:0.5b "arregla el sampler"
+lightllama index-project .          # incremental; skips .env/secrets, node_modules, .gitignore
+lightllama project-search . sampler top-p
+lightllama memory                   # conversation RAG store (0600, atomic)
+lightllama compact                  # dedup + extractive compaction
+lightllama agent . "mejora el sampler"
+```
+
+Overrides: `LIGHTLLAMA_CONTEXT`, `LIGHTLLAMA_KV_BUDGET_MB`,
+`LIGHTLLAMA_RAG_CHARS`, `LIGHTLLAMA_RAG_TOKENS`, `LIGHTLLAMA_PROJECT_CHARS`,
+and sampler `LIGHTLLAMA_TEMP/TOP_K/TOP_P/MIN_P/REPEAT_PENALTY/SEED`
+(defaults: temp 0.2, top-k 40, top-p 0.95, min-p 0.05, repeat 1.05),
+applied identically to the native sampler and llama.cpp.
+
 ## License / attribution
 
 LightLlama is a clean-room compatible CLI inspired by Ollama's user experience. Ollama is open source under the MIT License; this project does not copy Ollama's Go codebase. Model and llama.cpp licenses apply to their respective components.
