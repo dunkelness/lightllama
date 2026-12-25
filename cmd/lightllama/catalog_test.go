@@ -191,7 +191,7 @@ func TestPullGenericMapsAndRegisters(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, want := range []string{"shards=1", "architecture=llama", "kind=dense",
-		"capabilities=completion,chat,native-run,cdn-map,inspect,prewarm", "success"} {
+		"capabilities=completion,chat,tools,thinking,native-run,run,serve,cdn-map,inspect,prewarm", "success"} {
 		if !strings.Contains(out.String(), want) {
 			t.Fatalf("pull output missing %q:\n%s", want, out.String())
 		}
@@ -233,10 +233,10 @@ func TestCapabilitiesUnsupportedArchHonest(t *testing.T) {
 	})
 	caps := deriveCapabilities(m, set)
 	joined := strings.Join(caps, ",")
-	if strings.Contains(joined, "native-run") {
-		t.Fatalf("MLA layout claimed native-run: %s", joined)
+	if strings.Contains(joined, "native-run") || strings.Contains(joined, "completion") {
+		t.Fatalf("MLA layout claimed generation: %s", joined)
 	}
-	for _, want := range []string{"completion", "chat", "cdn-map", "inspect", "prewarm"} {
+	for _, want := range []string{"cdn-map", "inspect", "prewarm"} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("capabilities %s missing %s", joined, want)
 		}
@@ -332,18 +332,16 @@ func TestPrewarmManifestPreservesRevisionAndURL(t *testing.T) {
 }
 
 func TestFormatHFSearchPullableSpecs(t *testing.T) {
-	models := []hfSearchModel{{
-		ID: "acme/tiny-GGUF", Downloads: 42,
-		Siblings: []struct {
+	models := []hfSearchModel{{ID: "acme/tiny-GGUF", Downloads: 42}}
+	for _, f := range []string{"README.md", "tiny-Q8_0.gguf", "tiny-Q4_K_M-00002-of-00002.gguf", "tiny-Q4_K_M-00001-of-00002.gguf", "mmproj-tiny-f16.gguf"} {
+		models[0].Siblings = append(models[0].Siblings, struct {
 			Filename string `json:"rfilename"`
-		}{
-			{Filename: "README.md"},
-			{Filename: "tiny-Q8_0.gguf"},
-			{Filename: "tiny-Q4_K_M-00002-of-00002.gguf"},
-			{Filename: "tiny-Q4_K_M-00001-of-00002.gguf"},
-			{Filename: "mmproj-tiny-f16.gguf"},
-		},
-	}}
+			Size     int64  `json:"size"`
+			LFS      struct {
+				Size int64 `json:"size"`
+			} `json:"lfs"`
+		}{Filename: f})
+	}
 	out := formatHFSearch(models, 5)
 	for _, want := range []string{
 		"acme/tiny-GGUF downloads=42 gguf_files=3",

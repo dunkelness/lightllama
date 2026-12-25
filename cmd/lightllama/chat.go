@@ -107,8 +107,17 @@ func productionChatDeps(m Model) (chatDeps, error) {
 		return chatDeps{}, err
 	}
 	deps := chatDeps{mode: mode}
-	if mode == "llama" && !m.Runnable {
-		return deps, fmt.Errorf("run: model %s is not runnable by the llama.cpp backend (kind=%s); use the native engine: LIGHTLLAMA_ENGINE=native lightllama run %s", m.Name, m.Kind, m.Name)
+	// Operative auto: small dense GGUF within fallback budget uses
+	// llama.cpp immediately (native dense cold can take minutes);
+	// MoE/huge uses native CDN/SSD. ENGINE=native forces native.
+	if mode == "native" && os.Getenv("LIGHTLLAMA_ENGINE") == "" || mode == "native" && strings.EqualFold(os.Getenv("LIGHTLLAMA_ENGINE"), "auto") {
+		if fallbackEligible(m) && !strings.Contains(m.Kind, "moe") {
+			deps.mode = "llama"
+			fmt.Fprintf(os.Stderr, "run: auto engine: llama.cpp for small dense %s (LIGHTLLAMA_ENGINE=native forces LightLlama native)\n", m.Name)
+		}
+	}
+	if mode == "llama" && !fallbackEligible(m) {
+		return deps, fallbackUnavailableError(m)
 	}
 	var session *nativeSession
 	var openErr error
@@ -123,7 +132,7 @@ func productionChatDeps(m Model) (chatDeps, error) {
 		}
 		return session.generateText(messages, maxNew, plan, onText)
 	}
-	if m.Runnable && !strings.EqualFold(os.Getenv("LIGHTLLAMA_FALLBACK"), "none") {
+	if fallbackEligible(m) && !strings.EqualFold(os.Getenv("LIGHTLLAMA_FALLBACK"), "none") {
 		deps.fallback = func(messages []ChatMessage, maxNew int, plan ContextPlan, onText func(string) bool) (string, error) {
 			// llama.cpp backend is not token-streamed here: the whole
 			// reply arrives at once and runChat prints it.

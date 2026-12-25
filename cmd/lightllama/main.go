@@ -27,7 +27,7 @@ import (
 	"time"
 )
 
-const version = "1.8.0"
+var version = "1.9.0"
 
 // Model is one catalog entry: a built-in alias, a pulled generic GGUF
 // (owner/repo:file, pinned revision, or direct URL; see catalog.go) or a
@@ -53,10 +53,10 @@ var aliases = map[string]Model{
 	"qwen3.5:0.8b":        {Name: "qwen3.5:0.8b", Repo: "unsloth/Qwen3.5-0.8B-GGUF", File: "Qwen3.5-0.8B-Q4_K_M.gguf", SizeGB: 0.533, Kind: "dense", Runnable: true, Source: "alias"},
 	"qwen3.5:2b":          {Name: "qwen3.5:2b", Repo: "unsloth/Qwen3.5-2B-GGUF", File: "Qwen3.5-2B-Q4_K_M.gguf", SizeGB: 1.281, Kind: "dense", Runnable: true, Source: "alias"},
 	"qwen3.5:1.5b":        {Name: "qwen3.5:1.5b", Repo: "unsloth/Qwen3.5-2B-GGUF", File: "Qwen3.5-2B-Q4_K_M.gguf", SizeGB: 1.281, Kind: "dense-closest-2b", Runnable: true, Source: "alias"},
-	"qwen4:35b-a3b":       {Name: "qwen4:35b-a3b", Repo: "unsloth/Qwen4-35B-A3B-GGUF", File: "UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf", SizeGB: 21.27, Kind: "moe", Runnable: false, Source: "alias"},
-	"qwen3:30b-a3b":       {Name: "qwen3:30b-a3b", Repo: "unsloth/Qwen3-30B-A3B-GGUF", File: "Qwen3-30B-A3B-UD-IQ1_S.gguf", SizeGB: 9.04, Kind: "moe", Runnable: false, Source: "alias"},
-	"muse-glimmer:30b":    {Name: "muse-glimmer:30b", Repo: "unsloth/Muse-Glimmer-1.5-30B-GGUF", File: "Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf", SizeGB: 10.741, Kind: "moe", Runnable: false, Source: "alias"},
-	"deepseek-v4.1:flash": {Name: "deepseek-v4.1:flash", Repo: "unsloth/DeepSeek-V4.1-Flash-1214-GGUF", File: "UD-IQ1_S/DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00001-of-00005.gguf", SizeGB: 232.98, Kind: "moe-huge", Runnable: false, Source: "alias"},
+	"qwen4:35b-a3b":       {Name: "qwen4:35b-a3b", Repo: "unsloth/Qwen4-35B-A3B-GGUF", File: "UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf", SizeGB: 21.27, Kind: "moe", Runnable: false, Source: "alias", Architecture: "qwen4exp"},
+	"qwen3:30b-a3b":       {Name: "qwen3:30b-a3b", Repo: "unsloth/Qwen3-30B-A3B-GGUF", File: "Qwen3-30B-A3B-UD-IQ1_S.gguf", SizeGB: 9.04, Kind: "moe", Runnable: false, Source: "alias", Architecture: "qwen3moe"},
+	"muse-glimmer:30b":    {Name: "muse-glimmer:30b", Repo: "unsloth/Muse-Glimmer-1.5-30B-GGUF", File: "Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf", SizeGB: 10.741, Kind: "moe", Runnable: false, Source: "alias", Architecture: "glimmer"},
+	"deepseek-v4.1:flash": {Name: "deepseek-v4.1:flash", Repo: "unsloth/DeepSeek-V4.1-Flash-1214-GGUF", File: "UD-IQ1_S/DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00001-of-00005.gguf", SizeGB: 232.98, Kind: "moe-huge", Runnable: false, Source: "alias", Architecture: "deepseek41"},
 }
 
 func home() string {
@@ -324,14 +324,31 @@ func remoteHeader(m Model) (int, string, error) {
 }
 
 func download(rawURL, dest string) error {
-	if st, err := os.Stat(dest); err == nil && st.Size() > 0 {
-		return nil
+	if st, err := os.Stat(dest); err == nil && st.Size() > 4 {
+		f, e := os.Open(dest)
+		if e == nil {
+			magic := make([]byte, 4)
+			_, e = f.Read(magic)
+			f.Close()
+			if e == nil && string(magic) == "GGUF" {
+				return nil
+			}
+		}
+		_ = os.Remove(dest)
 	}
-	_ = os.MkdirAll(filepath.Dir(dest), 0o755)
+	_ = os.MkdirAll(filepath.Dir(dest), 0o700)
 	tmp := dest + ".part"
+	var offset int64
+	if st, err := os.Stat(tmp); err == nil {
+		offset = st.Size()
+	}
 	req, _ := http.NewRequest("GET", rawURL, nil)
 	req.Header.Set("User-Agent", "LightLlama/"+version)
-	resp, err := http.DefaultClient.Do(req)
+	if offset > 0 {
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
+	}
+	client := &http.Client{Timeout: 0}
+	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}
@@ -339,7 +356,13 @@ func download(rawURL, dest string) error {
 	if resp.StatusCode >= 300 {
 		return fmt.Errorf("download failed: %s", resp.Status)
 	}
-	out, err := os.Create(tmp)
+	flags := os.O_CREATE | os.O_WRONLY
+	if offset > 0 && resp.StatusCode == http.StatusPartialContent {
+		flags |= os.O_APPEND
+	} else {
+		flags |= os.O_TRUNC
+	}
+	out, err := os.OpenFile(tmp, flags, 0o600)
 	if err != nil {
 		return err
 	}
@@ -366,17 +389,6 @@ func ensureLlamaCLI() (string, error) {
 	if found != "" {
 		return found, nil
 	}
-	// Reuse Python prototype cache if present during migration.
-	legacy := filepath.Join(os.TempDir(), "lightllama-test", "vendor")
-	_ = filepath.Walk(legacy, func(path string, info os.FileInfo, err error) error {
-		if err == nil && !info.IsDir() && strings.HasPrefix(info.Name(), "llama-cli") {
-			found = path
-		}
-		return nil
-	})
-	if found != "" {
-		return found, nil
-	}
 	if err := downloadLlama(vendor); err != nil {
 		return "", err
 	}
@@ -395,29 +407,48 @@ func ensureLlamaCLI() (string, error) {
 }
 
 func runModel(m Model, prompt string) (string, error) {
-	if !m.Runnable {
-		if coli := os.Getenv("COLI_BIN"); coli != "" {
-			if modelDir := os.Getenv("COLI_MODEL"); modelDir != "" {
-				cmd := exec.Command(coli, "chat", "--model", modelDir)
-				cmd.Stdin = strings.NewReader(prompt + "\n/bye\n")
-				var out bytes.Buffer
-				cmd.Stdout = &out
-				cmd.Stderr = &out
-				if err := cmd.Run(); err == nil && strings.TrimSpace(out.String()) != "" {
-					return strings.TrimSpace(out.String()), nil
-				}
+	if !fallbackEligible(m) {
+		if coli := os.Getenv("COLI_BIN"); coli != "" && os.Getenv("COLI_MODEL") != "" {
+			if want := os.Getenv("COLI_MODEL_NAME"); want != "" && want != m.Name {
+				return "", fmt.Errorf("fallback: Colibri is configured for %s, not %s; refusing to answer with another model", want, m.Name)
 			}
+			cmd := exec.Command(coli, "chat", "--model", os.Getenv("COLI_MODEL"))
+			cmd.Stdin = strings.NewReader(prompt + "\n/bye\n")
+			var out bytes.Buffer
+			cmd.Stdout = &out
+			if err := cmd.Run(); err != nil {
+				return "", fmt.Errorf("fallback: Colibri failed: %w", err)
+			}
+			if strings.TrimSpace(out.String()) == "" {
+				return "", fmt.Errorf("fallback: Colibri produced no output")
+			}
+			return strings.TrimSpace(out.String()), nil
 		}
-		n, magic, err := remoteHeader(m)
-		if err != nil {
-			return "", err
-		}
-		return fmt.Sprintf("LightLlama mapped %s from CDN without downloading it (%d header bytes, magic %s). Full MoE generation needs the HormigaAI router-trace expert-fetch patch; chunk cache path is prepared.", m.Name, n, magic), nil
+		return "", fallbackUnavailableError(m)
 	}
-	modelPath := filepath.Join(home(), "models", filepath.Base(m.File))
-	if err := download(hfURL(m), modelPath); err != nil {
+	files, err := expandShardFiles(m.File)
+	if err != nil {
 		return "", err
 	}
+	if len(files) == 0 {
+		files = []string{m.File}
+	}
+	dir := filepath.Join(home(), "models", fallbackModelDir(m))
+	if len(files) == 1 {
+		legacy := filepath.Join(home(), "models", filepath.Base(files[0]))
+		if st, err := os.Stat(legacy); err == nil && st.Size() > 4 {
+			dir = filepath.Join(home(), "models")
+		}
+	}
+	for _, file := range files {
+		shard := m
+		shard.File = file
+		fmt.Fprintf(os.Stderr, "fallback: downloading %s (%.3f GB total model, budget %.1f GB) to %s\n", file, m.SizeGB, fallbackMaxGB(), dir)
+		if err := download(hfURL(shard), filepath.Join(dir, filepath.Base(file))); err != nil {
+			return "", err
+		}
+	}
+	modelPath := filepath.Join(dir, filepath.Base(files[0]))
 	cli, err := ensureLlamaCLI()
 	if err != nil {
 		return "", err
@@ -428,7 +459,7 @@ func runModel(m Model, prompt string) (string, error) {
 	}
 	plan := autoContextPlan(m, prompt, 0)
 	ctx := fmt.Sprint(plan.ContextTokens)
-	args := []string{"-m", modelPath, "-p", qualityPrompt(ragContext(prompt)), "-n", "128", "-c", ctx, "-ngl", ngl, "--no-display-prompt", "--single-turn", "--flash-attn", "on", "--cache-type-k", plan.KVType, "--cache-type-v", plan.KVType}
+	args := []string{"-m", modelPath, "-p", prompt, "-n", "128", "-c", ctx, "-ngl", ngl, "--no-display-prompt", "--single-turn", "--flash-attn", "on", "--cache-type-k", plan.KVType, "--cache-type-v", plan.KVType}
 	args = append(args, llamaSamplerArgs(samplerFromEnv())...)
 	cmd := exec.Command(cli, args...)
 	var out bytes.Buffer
@@ -523,12 +554,19 @@ func usage() { usageTo(os.Stdout) }
 
 func usageTo(w io.Writer) {
 	fmt.Fprintln(w, "Usage: lightllama [command]")
-	fmt.Fprintln(w, "Commands: run list pull show rm cp create serve ps stop search fetch-experts engine inspect cache prewarm plan bench selftest context load-test fetch-decode memory compact search-memory native index-project project-search context-auto agent write-file doctor arch-map native-run hello hello-compare tokenize version")
+	fmt.Fprintln(w, "Commands: run list pull show rm cp create serve ps stop search analyze fit capabilities fetch-experts engine inspect cache prewarm plan bench selftest context load-test fetch-decode memory compact search-memory native index-project project-search context-auto agent write-file doctor arch-map native-run hello hello-compare tokenize version")
 }
 
 func main() {
 	if len(os.Args) < 2 {
-		usage()
+		fmt.Println("LightLlama — Ollama-compatible, CDN-first, native dense/MoE engine")
+		fmt.Println("Quickstart:")
+		fmt.Println("  lightllama doctor")
+		fmt.Println("  lightllama search qwen3")
+		fmt.Println("  lightllama analyze qwen4:35b-a3b")
+		fmt.Println("  lightllama run qwen2.5:0.5b \"Hola en una frase\"")
+		fmt.Println("  lightllama serve   # Ollama/OpenAI APIs on http://127.0.0.1:11434")
+		fmt.Println("All commands: lightllama help")
 		return
 	}
 	cmd := os.Args[1]
@@ -826,10 +864,9 @@ func main() {
 		fmt.Printf("mapped %s: %d header bytes, magic %s\n", m.Name, n, magic)
 		fmt.Println("Expert chunks are fetched on demand by HormigaAI chunk planner/store; set COLI_BIN/COLI_MODEL for Colibri MoE generation.")
 	case "search":
-		must(requireArgs("lightllama search <query...>", args, 1))
-		models, err := searchHF(strings.Join(args, " "), nil)
-		must(err)
-		fmt.Print(formatHFSearch(models, 5))
+		must(runSearchCommand(args, os.Stdout))
+	case "analyze", "fit":
+		must(runAnalyzeCommand(args, os.Stdout))
 	case "ps":
 		must(requireExactArgs("lightllama ps", args, 0))
 		fmt.Printf("%-28s %10s %s\n%-28s %10s %s\n", "NAME", "SIZE", "PROCESSOR", "none", "-", "-")

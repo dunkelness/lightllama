@@ -30,6 +30,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"path"
 	"regexp"
 	"sort"
@@ -332,7 +333,7 @@ func parseModelURL(raw string) (Model, error) {
 
 // capabilityOrder fixes a stable, Ollama-flavoured ordering for display.
 var capabilityOrder = []string{
-	"completion", "chat", "native-run", "run", "serve",
+	"completion", "chat", "tools", "thinking", "native-run", "run", "serve",
 	"cdn-map", "inspect", "prewarm", "moe", "split-gguf",
 }
 
@@ -359,8 +360,9 @@ func orderCapabilities(set map[string]bool) []string {
 func modelCapabilities(m Model) []string {
 	if len(m.Capabilities) > 0 {
 		set := map[string]bool{}
-		for _, c := range m.Capabilities {
-			set[c] = true
+		for _, c := range m.Capabilities { set[c] = true }
+		if _, isAlias := aliases[m.Name]; isAlias {
+			for _, c := range []string{"completion","chat","tools","thinking","run","serve"} { set[c]=true }
 		}
 		return orderCapabilities(set)
 	}
@@ -371,8 +373,8 @@ func modelCapabilities(m Model) []string {
 	if isSplitGGUF(m.File) {
 		set["split-gguf"] = true
 	}
-	if m.Runnable {
-		set["completion"], set["run"], set["serve"] = true, true, true
+	if m.Runnable || m.Source == "alias" {
+		set["completion"], set["chat"], set["tools"], set["thinking"], set["run"], set["serve"] = true, true, true, true, true, true
 	}
 	return orderCapabilities(set)
 }
@@ -394,12 +396,6 @@ func deriveCapabilities(m Model, set *shardSet) []string {
 	}
 	hasTokenizer := len(info.TokenizerTokens) > 0 ||
 		info.Metadata["tokenizer.ggml.model"] != ""
-	if hasTokenizer {
-		caps["completion"] = true
-	}
-	if info.Metadata["tokenizer.chat_template"] != "" {
-		caps["chat"] = true
-	}
 	arch := strings.ToLower(info.Metadata["general.architecture"])
 	native := arch == "deepseek41" || arch == "qwen4exp"
 	if !native {
@@ -408,16 +404,19 @@ func deriveCapabilities(m Model, set *shardSet) []string {
 	}
 	if native && hasTokenizer {
 		caps["native-run"] = true
-		caps["completion"] = true
+	}
+	if (native && hasTokenizer) || fallbackEligible(m) {
+		caps["completion"], caps["run"], caps["serve"] = true, true, true
+		if info.Metadata["tokenizer.chat_template"] != "" || fallbackEligible(m) {
+			caps["chat"] = true
+		}
+		caps["tools"], caps["thinking"] = true, true
 	}
 	if info.ExpertTensors > 0 {
 		caps["moe"] = true
 	}
 	if set.shardCount() > 1 {
 		caps["split-gguf"] = true
-	}
-	if m.Runnable {
-		caps["run"], caps["serve"], caps["completion"] = true, true, true
 	}
 	return orderCapabilities(caps)
 }
@@ -547,10 +546,22 @@ func quantizationOf(file string) string {
 // --- HF catalog search --------------------------------------------------------
 
 type hfSearchModel struct {
-	ID        string `json:"id"`
-	Downloads int    `json:"downloads"`
-	Siblings  []struct {
+	ID          string `json:"id"`
+	Downloads   int    `json:"downloads"`
+	Likes       int    `json:"likes"`
+	Gated       any    `json:"gated"`
+	PipelineTag string `json:"pipeline_tag"`
+	GGUF        struct {
+		Architecture string `json:"architecture"`
+		Total        int64  `json:"total"`
+		Context      int64  `json:"context_length"`
+	} `json:"gguf"`
+	Siblings []struct {
 		Filename string `json:"rfilename"`
+		Size     int64  `json:"size"`
+		LFS      struct {
+			Size int64 `json:"size"`
+		} `json:"lfs"`
 	} `json:"siblings"`
 }
 
@@ -617,19 +628,67 @@ func searchHF(query string, client *http.Client) ([]hfSearchModel, error) {
 	if client == nil {
 		client = &http.Client{Timeout: 30 * time.Second}
 	}
-	u := "https://huggingface.co/api/models?search=" +
-		url.QueryEscape(query+" GGUF") + "&limit=10&full=true"
-	resp, err := client.Get(u)
+	u := "https://huggingface.co/api/models?search=" + url.QueryEscape(query) + "&filter=gguf&sort=downloads&direction=-1&limit=20&full=true"
+	req, err := http.NewRequest("GET", u, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "LightLlama/"+version)
+	if tok := os.Getenv("HF_TOKEN"); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("huggingface search: %s", resp.Status)
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return nil, fmt.Errorf("huggingface search: %s %s", resp.Status, strings.TrimSpace(string(body)))
 	}
 	var models []hfSearchModel
-	if err := json.NewDecoder(resp.Body).Decode(&models); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 32<<20)).Decode(&models); err != nil {
 		return nil, fmt.Errorf("huggingface search: %w", err)
+	}
+	// Stage 2: exact file sizes from repo trees for top hits (listing
+	// siblings carry names only). Best-effort: unknown size stays honest.
+	for i := range models {
+		if i >= 8 {
+			break
+		}
+		treeURL := "https://huggingface.co/api/models/" + escapePathSegments(models[i].ID) + "/tree/main?recursive=true"
+		req2, err := http.NewRequest("GET", treeURL, nil)
+		if err != nil {
+			continue
+		}
+		req2.Header.Set("User-Agent", "LightLlama/"+version)
+		if tok := os.Getenv("HF_TOKEN"); tok != "" {
+			req2.Header.Set("Authorization", "Bearer "+tok)
+		}
+		resp2, err := client.Do(req2)
+		if err != nil {
+			continue
+		}
+		var tree []struct {
+			Path string `json:"path"`
+			Size int64  `json:"size"`
+			LFS  struct {
+				Size int64 `json:"size"`
+			} `json:"lfs"`
+		}
+		_ = json.NewDecoder(io.LimitReader(resp2.Body, 16<<20)).Decode(&tree)
+		resp2.Body.Close()
+		sizes := map[string]int64{}
+		for _, e := range tree {
+			n := e.Size
+			if n == 0 {
+				n = e.LFS.Size
+			}
+			sizes[e.Path] = n
+		}
+		for j := range models[i].Siblings {
+			models[i].Siblings[j].Size = sizes[models[i].Siblings[j].Filename]
+		}
 	}
 	return models, nil
 }

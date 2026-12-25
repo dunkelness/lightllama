@@ -1,5 +1,34 @@
 # 🪶 LightLlama
 
+## Quickstart (anyone)
+
+```bash
+# macOS / Linux
+curl -fsSL https://raw.githubusercontent.com/dunkelness/lightllama/main/install.sh | sh
+# Windows PowerShell: download install.ps1 from the repo and run it; or install.bat
+
+lightllama doctor
+lightllama search qwen3                 # HF GGUF search + fit for your machine
+lightllama analyze qwen4:35b-a3b        # headers only, no weights; fit verdict
+lightllama pull qwen4:35b-a3b           # map CDN headers, register model
+lightllama run qwen2.5:0.5b "Hola en una frase"
+lightllama run qwen4:35b-a3b            # native MoE chat, experts SSD/CDN
+lightllama serve                        # Ollama + OpenAI APIs :11434 for DSH/OpenCode/agents
+```
+
+Engine rule: **native first** for dense/MoE GGUF it can assemble exactly;
+**llama.cpp fallback for any GGUF within download budget**
+(`LIGHTLLAMA_FALLBACK_MAX_GB`, default 8 GB); otherwise a clear error with
+the exact command to authorize/prewarm — never fake model text. Huge MoE
+models are not downloaded whole: RAM holds context/KV/operations, SSD/CDN
+holds weights/experts. Cold first token can be slow; `prewarm` warms SSD.
+
+Agent config: OpenAI base URL `http://127.0.0.1:11434/v1`, any dummy API
+key, model e.g. `qwen4:35b-a3b`; or Ollama provider at
+`http://127.0.0.1:11434`. Use streaming and long timeouts for cold MoE.
+
+---
+
 ### Ollama-compatible CLI. CDN-first. HormigaAI bases. Native MoE engine.
 
 LightLlama keeps the familiar Ollama command surface, but changes the storage model:
@@ -19,7 +48,7 @@ LightLlama keeps the familiar Ollama command surface, but changes the storage mo
 
 > A substitute for Ollama for people whose disk/RAM cannot hold monster models.
 
-Version 1.8.0. Linux amd64 binary is 7,573,764 bytes stripped
+Version 1.9.0. Linux amd64 binary is 7,573,764 bytes stripped
 (measured 2026-12-25).
 
 ## Commands

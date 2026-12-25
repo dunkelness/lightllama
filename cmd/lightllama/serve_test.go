@@ -301,7 +301,7 @@ func TestServeStreamingHeartbeat(t *testing.T) {
 		defaultKeep: 300, heartbeat: 20 * time.Millisecond, now: time.Now}
 	rec := serveReq(s.handler(), http.MethodPost, "/v1/chat/completions",
 		`{"model":"qwen2.5:0.5b","stream":true,"messages":[{"role":"user","content":"hola"}]}`)
-	if !strings.Contains(rec.Body.String(), ": keep-alive") {
+	if strings.Count(rec.Body.String(), "\"content\":\"\"") < 2 {
 		t.Fatalf("no heartbeat during slow generation:\n%s", rec.Body)
 	}
 }

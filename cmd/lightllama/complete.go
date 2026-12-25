@@ -6,6 +6,8 @@ package main
 import (
 	"encoding/binary"
 	"fmt"
+	"os"
+	"os/exec"
 	"strings"
 )
 
@@ -113,5 +115,15 @@ func architectureMap(info *GGUFInfo) map[string]int {
 }
 
 func doctor() string {
-	return fmt.Sprintf("LightLlama doctor\nversion=%s\ngpu=%s\nmemory_records=%d\ncache=%s\nnative=GGUF parser, loader, CDN/SSD fetch, dequant exact F32/F16/BF16/I8/I16/I32/I64/F64/Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/Q8_1/Q2_K/Q4_K/Q5_K/Q6_K/Q8_K,Q3_K,IQ1_S,IQ1_M,IQ2_XXS,IQ2_XS,IQ2_S,IQ3_XXS,IQ3_S,IQ4_NL,IQ4_XS, kernels, forward, sampler, RAG, project index, agent\nbackend=native-run/hello native MoE; llama.cpp optional for dense run/serve\n", version, gpuInfo(), len(loadMemory()), cacheStats())
+	hw := hardware()
+	exe, _ := os.Executable()
+	pathOK := "unknown"
+	if p, err := exec.LookPath("lightllama"); err == nil {
+		pathOK = p
+	}
+	llama := "not found (downloaded only if fallback is used)"
+	if p, err := exec.LookPath("llama-cli"); err == nil {
+		llama = p
+	}
+	return fmt.Sprintf("LightLlama doctor\nversion=%s\nos=%s arch=%s cpus=%d ram_bytes=%d disk_free_bytes=%d\nexecutable=%s\npath_lightllama=%s\nhome=%s\ngpu=%s\nmemory_records=%d\ncache=%s cache_budget_gb=%.0f\nllama_cli=%s\nfallback_budget_gb=%.1f (LIGHTLLAMA_FALLBACK_MAX_GB)\nnative=dense+MoE GGUF, CDN/SSD experts, RAM context/KV\nbackend=native first; llama.cpp fallback any GGUF within budget; clear error otherwise, never fake text\nnext: lightllama search qwen3 | lightllama analyze qwen4:35b-a3b | lightllama run qwen2.5:0.5b\n", version, hw.OS, hw.Arch, hw.CPUs, hw.RAMBytes, hw.DiskFree, exe, pathOK, hw.Home, gpuInfo(), len(loadMemory()), hw.Cache, hw.CacheGB, llama, fallbackMaxGB())
 }

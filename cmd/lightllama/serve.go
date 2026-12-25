@@ -138,6 +138,7 @@ type loadedModel struct {
 	busy      int
 	expired   bool // timer fired while busy; unload when idle
 	timer     *time.Timer
+	keepSecs  int64
 }
 
 type serveMux struct {
@@ -210,7 +211,7 @@ func streamHeartbeat() time.Duration {
 			return time.Duration(n) * time.Millisecond
 		}
 	}
-	return 15 * time.Second
+	return 5 * time.Second
 }
 
 func corsMiddleware(next http.Handler) http.Handler {
@@ -221,7 +222,11 @@ func corsMiddleware(next http.Handler) http.Handler {
 		}
 		w.Header().Set("Access-Control-Allow-Origin", origin)
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
+		headers := r.Header.Get("Access-Control-Request-Headers")
+		if headers == "" {
+			headers = "Authorization, Content-Type"
+		}
+		w.Header().Set("Access-Control-Allow-Headers", headers)
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -267,6 +272,7 @@ func (s *serveMux) applyKeepAliveLocked(entry *loadedModel, keepAlive *int64) {
 	if keepAlive != nil {
 		secs = *keepAlive
 	}
+	entry.keepSecs = secs
 	if entry.timer != nil {
 		entry.timer.Stop()
 		entry.timer = nil
@@ -314,6 +320,10 @@ func (s *serveMux) release(m Model) {
 		return
 	}
 	entry.busy--
+	if entry.busy <= 0 && !entry.expired && !entry.forever && entry.keepSecs > 0 {
+		// keep_alive counts from last use, not request start.
+		s.applyKeepAliveLocked(entry, &entry.keepSecs)
+	}
 	unload := entry.busy <= 0 && entry.expired
 	if unload {
 		if entry.timer != nil {
@@ -1635,7 +1645,7 @@ func (s *serveMux) streamGeneration(w http.ResponseWriter, r *http.Request, pg *
 		sendRole()
 		commit()
 		if isOpenAI {
-			fmt.Fprint(w, ": keep-alive\n\n")
+			writeOpenAI(map[string]any{"content": ""}, nil)
 			flush()
 		} else {
 			writeOllama("", "", nil)

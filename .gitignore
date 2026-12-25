@@ -6,3 +6,7 @@ vendor/
 cache/
 lightllama-bin
 dist/
+
+/lightllama
+/lightllama.exe
+/dist/

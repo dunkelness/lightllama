@@ -89,11 +89,14 @@ func (b *nativeServeBackend) Unload(m Model) {
 }
 
 func (b *nativeServeBackend) canFallback(m Model) bool {
-	return m.Runnable || (os.Getenv("COLI_BIN") != "" && os.Getenv("COLI_MODEL") != "")
+	if strings.EqualFold(os.Getenv("LIGHTLLAMA_FALLBACK"), "none") {
+		return false
+	}
+	return fallbackEligible(m) || (os.Getenv("COLI_BIN") != "" && os.Getenv("COLI_MODEL") != "" && (os.Getenv("COLI_MODEL_NAME") == "" || os.Getenv("COLI_MODEL_NAME") == m.Name))
 }
 
 func (b *nativeServeBackend) Generate(ctx context.Context, req serveGenRequest, emit func(string) error) (serveGenResult, error) {
-	if b.engine == "llama" || (b.engine == "auto" && os.Getenv("COLI_BIN") != "" && os.Getenv("COLI_MODEL") != "" && !req.Model.Runnable) {
+	if b.engine == "llama" || (b.engine == "auto" && fallbackEligible(req.Model) && !strings.Contains(req.Model.Kind, "moe")) || (b.engine == "auto" && os.Getenv("COLI_BIN") != "" && os.Getenv("COLI_MODEL") != "" && !fallbackEligible(req.Model)) {
 		return b.legacy.Generate(ctx, req, emit)
 	}
 	emitted := false
