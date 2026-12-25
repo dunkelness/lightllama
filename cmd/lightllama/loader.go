@@ -34,6 +34,10 @@ func tensorBytes(t TensorInfo) uint64 {
 		return n / 32 * 34
 	case 12: // Q4_K, 256 / 144
 		return n / 256 * 144
+	case 13: // Q5_K, 256 / 176
+		return n / 256 * 176
+	case 14: // Q6_K, 256 / 210
+		return n / 256 * 210
 	default:
 		return n
 	}
@@ -69,8 +73,20 @@ func dequantTensor(t TensorInfo, data []byte) ([]float32, error) {
 			out = append(out, dequantQ4_K(data[i:i+144])...)
 		}
 		return out, nil
+	case 13:
+		var out []float32
+		for i := 0; i+176 <= len(data); i += 176 {
+			out = append(out, dequantQ5_K(data[i:i+176])...)
+		}
+		return out, nil
+	case 14:
+		var out []float32
+		for i := 0; i+210 <= len(data); i += 210 {
+			out = append(out, dequantQ6_K(data[i:i+210])...)
+		}
+		return out, nil
 	default:
-		return nil, fmt.Errorf("dequant type %d pending (Q5_K/Q6_K/IQ*)", t.Type)
+		return nil, fmt.Errorf("dequant type %d pending (IQ*)", t.Type)
 	}
 }
 

@@ -26,7 +26,7 @@ import (
 	"time"
 )
 
-const version = "1.6.0"
+const version = "1.7.0"
 
 type Model struct {
 	Name     string  `json:"name"`
@@ -256,7 +256,7 @@ func runModel(m Model, prompt string) (string, error) {
 
 func usage() {
 	fmt.Println("Usage: lightllama [command]")
-	fmt.Println("Commands: run list pull show rm cp create serve ps stop search fetch-experts engine inspect cache plan bench selftest context load-test fetch-decode memory compact search-memory native index-project project-search context-auto agent write-file version")
+	fmt.Println("Commands: run list pull show rm cp create serve ps stop search fetch-experts engine inspect cache plan bench selftest context load-test fetch-decode memory compact search-memory native index-project project-search context-auto agent write-file doctor arch-map native-run version")
 }
 
 func main() {
@@ -417,6 +417,19 @@ func main() {
 	case "write-file":
 		must(safeWriteProjectFile(args[0], args[1], strings.Join(args[2:], " ")))
 		fmt.Println("wrote", args[1])
+	case "doctor":
+		fmt.Print(doctor())
+	case "arch-map":
+		m, _ := resolve(args[0])
+		info, err := inspectModel(m)
+		must(err)
+		fmt.Printf("model=%s tensors=%d experts=%d map=%v\n", m.Name, info.TensorCount, info.ExpertTensors, architectureMap(info))
+	case "native-run":
+		m, _ := resolve(args[0])
+		prompt := strings.Join(args[1:], " ")
+		plan := autoContextPlan(m, prompt, 0)
+		fmt.Printf("native-run model=%s context=%d kv=%s strategy=%s\n%s\n", m.Name, plan.ContextTokens, plan.KVType, plan.Strategy, nativeGenerate(ragContext(prompt), 16))
+		remember("user", prompt)
 	case "context":
 		fmt.Println("LightLlama context/memory policy")
 		fmt.Println("default context: 131072 tokens (LIGHTLLAMA_CONTEXT=1048576 for 1M when model/RAM allow)")
