@@ -12,7 +12,10 @@ import (
 	"time"
 )
 
-func nativeGenerate(prompt string, steps int) string {
+// nativeGenerate runs the toy native loop under the same context
+// plan the agent report prints: KV quant and cap come from plan,
+// not a hardcoded window that disagrees with the report.
+func nativeGenerate(prompt string, steps int, plan ContextPlan) string {
 	// Native token loop over byte tokens using forward block + sampler.
 	// Architecture weight loading plugs into forwardBlock; this loop proves
 	// independence from Ollama/llama.cpp for control flow and memory.
@@ -24,11 +27,15 @@ func nativeGenerate(prompt string, steps int) string {
 		Wgate:   make([]float32, hidden*dim), Wup: make([]float32, hidden*dim), Wdown: make([]float32, dim*hidden),
 		Dim: dim, Hidden: hidden,
 	}
-	kvType := os.Getenv("LIGHTLLAMA_KV_TYPE")
-	if kvType != "q4_0" {
+	kvType := plan.KVType
+	if kvType != "q4_0" && kvType != "q8_0" {
 		kvType = "q8_0"
 	}
-	kv := &KVCache{Quant: kvType, Max: 4096}
+	kvMax := plan.ContextTokens
+	if kvMax <= 0 {
+		kvMax = 4096
+	}
+	kv := &KVCache{Quant: kvType, Max: kvMax}
 	cfg := samplerFromEnv()
 	rng := rand.New(rand.NewSource(1))
 	if cfg.Seed >= 0 {
@@ -40,8 +47,8 @@ func nativeGenerate(prompt string, steps int) string {
 		x = forwardBlock(x, w, kv, i)
 		sampled = append(sampled, sampleLogits(x, cfg, sampled, rng))
 	}
-	return fmt.Sprintf("native forward steps=%d kv=%s tokens=%d kv_bytes=%d sampled=%v sampler=temp=%.2f top_k=%d top_p=%.2f min_p=%.2f repeat=%.2f state=%v prompt_tokens=%d",
-		steps, kvType, kv.Len(), kv.Bytes(), sampled, cfg.Temperature, cfg.TopK, cfg.TopP, cfg.MinP, cfg.RepeatPenalty, x, estimateTokens(prompt))
+	return fmt.Sprintf("native forward steps=%d kv=%s kv_max=%d tokens=%d kv_bytes=%d sampled=%v sampler=temp=%.2f top_k=%d top_p=%.2f min_p=%.2f repeat=%.2f state=%v prompt_tokens=%d",
+		steps, kvType, kvMax, kv.Len(), kv.Bytes(), sampled, cfg.Temperature, cfg.TopK, cfg.TopP, cfg.MinP, cfg.RepeatPenalty, x, estimateTokens(prompt))
 }
 
 func runAgent(root, prompt string) (string, error) {
@@ -56,7 +63,7 @@ func runAgent(root, prompt string) (string, error) {
 	if mem == prompt {
 		mem = "(sin memoria relevante)"
 	}
-	native := nativeGenerate(prompt, 8)
+	native := nativeGenerate(prompt, 8, plan)
 	report := fmt.Sprintf("# LightLlama agent plan\n\nPrompt: %s\n\nProject: %s\nFiles: %d\nChunks: %d\nEstimated project tokens: %d\nVirtual context: %d\nRetrieved budget: %d\nContext: %d\nOutput reserve: %d\nKV: %s (est. %d MiB, budget %d MiB)\nStrategy: %s\nNative: %s\n\n## Memory context\n%s\n\n## Project context\n%s\n", prompt, root, files, chunks, tokens, plan.VirtualTokens, plan.RetrievedTokens, plan.ContextTokens, plan.OutputReserve, plan.KVType, plan.KVBytesEst>>20, plan.KVBudgetBytes>>20, plan.Strategy, native, mem, ctx)
 	out := filepath.Join(root, "LIGHTLLAMA_PLAN.md")
 	if old, err := os.ReadFile(out); err == nil {

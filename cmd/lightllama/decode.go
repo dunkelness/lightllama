@@ -34,9 +34,53 @@ func applyNativeMemoryLimit() int64 {
 	return limit
 }
 
+// normalizeContextPlan fills a zero/partial plan from autoContextPlan
+// and rejects a KV type the native cache cannot store, so the context
+// printed by the CLI is always a context the decoder can apply.
+func normalizeContextPlan(m Model, prompt string, plan ContextPlan) (ContextPlan, error) {
+	if plan.ContextTokens <= 0 || plan.KVType == "" {
+		plan = autoContextPlan(m, prompt, 0)
+	}
+	if plan.KVType != "q8_0" && plan.KVType != "q4_0" {
+		return plan, fmt.Errorf("native decode: unsupported KV type %q (want q8_0 or q4_0)", plan.KVType)
+	}
+	return plan, nil
+}
+
+// fitContextBudget applies the plan's context as a hard position
+// budget: a prompt that alone exceeds it is a clear error, and
+// generation is capped so prompt+generated never exceeds it. This is
+// the bound every native architecture honours (generic KV eviction,
+// qwen4exp QSA state and deepseek41 compressed state are
+// architecture-defined and must not be evicted by the CLI plan).
+func fitContextBudget(promptTokens, maxNew int, plan ContextPlan) (int, error) {
+	if promptTokens > plan.ContextTokens {
+		return 0, fmt.Errorf("native decode: prompt is %d tokens, exceeds context %d (shorten the prompt or raise LIGHTLLAMA_CONTEXT)", promptTokens, plan.ContextTokens)
+	}
+	if room := plan.ContextTokens - promptTokens; maxNew > room {
+		maxNew = room
+	}
+	return maxNew, nil
+}
+
+// applyContextPlan wires the printed plan into the generic native KV:
+// quantized K/V at plan.KVType and a per-layer cap of
+// plan.ContextTokens (NewKV keeps a smaller sliding window where the
+// architecture defines one).
+func applyContextPlan(arch *archModel, plan ContextPlan) {
+	arch.KVQuant = plan.KVType
+	arch.KVMax = plan.ContextTokens
+}
+
 // Native decode wiring: tokenizer EncodeChat -> architecture Generate -> Decode.
 // Fails explicitly on IQ/shard/MLA blockers; never fabricates text.
-func nativeDecode(m Model, prompt string, maxNew int) (string, error) {
+// plan is the context plan the CLI printed; it is applied to the
+// native KV cache / position budget here, not merely reported.
+func nativeDecode(m Model, prompt string, maxNew int, plan ContextPlan) (string, error) {
+	plan, err := normalizeContextPlan(m, prompt, plan)
+	if err != nil {
+		return "", err
+	}
 	start := time.Now()
 	if limit := applyNativeMemoryLimit(); limit > 0 {
 		fmt.Fprintf(os.Stderr, "native-decode: memory limit %d MiB (LIGHTLLAMA_MEM_LIMIT_MB)\n", limit>>20)
@@ -60,8 +104,22 @@ func nativeDecode(m Model, prompt string, maxNew int) (string, error) {
 	} else {
 		ids, err = tok.EncodeChat([]ChatMessage{{Role: "user", Content: prompt}}, ChatOptions{AddGenerationPrompt: true})
 		if err != nil {
-			ids, _ = tok.Encode(prompt, EncodeOptions{})
+			// Fallback to raw encoding; only its error is fatal.
+			ids, err = tok.Encode(prompt, EncodeOptions{})
 		}
+	}
+	if err != nil {
+		return "", fmt.Errorf("native decode: encode prompt: %w", err)
+	}
+	// The printed context is a real budget: cap generation to it
+	// before any weight fetch, for every architecture.
+	capped, err := fitContextBudget(len(ids), maxNew, plan)
+	if err != nil {
+		return "", err
+	}
+	if capped != maxNew {
+		fmt.Fprintf(os.Stderr, "native-decode: max_new capped %d -> %d by context=%d (prompt_tokens=%d)\n", maxNew, capped, plan.ContextTokens, len(ids))
+		maxNew = capped
 	}
 	sampler := samplerFromEnv()
 	rng := rand.New(rand.NewSource(42))
@@ -85,15 +143,15 @@ func nativeDecode(m Model, prompt string, maxNew int) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("native deepseek41 assembly: %w", err)
 		}
-		fmt.Fprintf(os.Stderr, "native-decode: deepseek41 hidden=%d layers=%d heads=%d experts=%d topk=%d prompt_tokens=%d max_new=%d\n",
-			model.cfg.Hidden, model.cfg.Layers, model.cfg.NHead, model.cfg.Experts, model.cfg.TopK, len(ids), maxNew)
+		fmt.Fprintf(os.Stderr, "native-decode: deepseek41 hidden=%d layers=%d heads=%d experts=%d topk=%d prompt_tokens=%d max_new=%d context=%d kv=%s (position budget; compressed state is architecture-defined)\n",
+			model.cfg.Hidden, model.cfg.Layers, model.cfg.NHead, model.cfg.Experts, model.cfg.TopK, len(ids), maxNew, plan.ContextTokens, plan.KVType)
 		out, stats, err = model.Generate(ids, maxNew, sampler, stop, rng)
 	} else if isQwen4Exp(info) {
 		model, err := loadQwen4ModelShards(set)
 		if err != nil {
 			return "", fmt.Errorf("native qwen4exp assembly: %w", err)
 		}
-		fmt.Fprintf(os.Stderr, "native-decode: %s prompt_tokens=%d max_new=%d\n", model.Cfg, len(ids), maxNew)
+		fmt.Fprintf(os.Stderr, "native-decode: %s prompt_tokens=%d max_new=%d context=%d kv=%s (position budget; QSA/SSM state is architecture-defined)\n", model.Cfg, len(ids), maxNew, plan.ContextTokens, plan.KVType)
 		if model.Cfg.PLE != nil && model.Cfg.PLE.EOS != tok.EOS {
 			stop = append(stop, model.Cfg.PLE.EOS)
 		}
@@ -110,7 +168,10 @@ func nativeDecode(m Model, prompt string, maxNew int) (string, error) {
 			}
 			arch.recordChoices = defaultExpertFetchCache().RecordChoices
 		}
-		fmt.Fprintf(os.Stderr, "native-decode: %s prompt_tokens=%d max_new=%d\n", arch.Cfg, len(ids), maxNew)
+		// Printed context/KV, applied: quantized KV capped at the
+		// plan window (sliding layers keep their smaller window).
+		applyContextPlan(arch, plan)
+		fmt.Fprintf(os.Stderr, "native-decode: %s prompt_tokens=%d max_new=%d context=%d kv=%s kv_max=%d\n", arch.Cfg, len(ids), maxNew, plan.ContextTokens, arch.KVQuant, arch.KVMax)
 		out, stats, err = arch.Generate(ids, maxNew, sampler, stop, rng)
 	}
 	var ms runtime.MemStats

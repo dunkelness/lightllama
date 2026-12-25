@@ -606,7 +606,9 @@ type archModel struct {
 	Experts expertSource // nil for dense-only models
 
 	// KVQuant/KVMax configure NewKV: Quant "" (f32) | "q8_0" | "q4_0";
-	// KVMax 0 = sliding window from metadata, else unbounded.
+	// KVMax 0 = sliding window from metadata, else unbounded. KVMax is
+	// an upper bound (the CLI context plan): a smaller sliding window
+	// still wins on sliding layers, KVMax caps the global layers.
 	KVQuant string
 	KVMax   int
 
@@ -1083,11 +1085,13 @@ func (m *archModel) NewKV() []*KVCache {
 	kv := make([]*KVCache, len(m.Layers))
 	for i := range kv {
 		// Per-layer cap: sliding layers keep the window, global
-		// (NoPE) layers keep everything. An explicit KVMax overrides
-		// both (caller-imposed memory bound).
-		max := m.KVMax
-		if max <= 0 {
-			max = m.Cfg.kvMaxForLayer(i)
+		// (NoPE) layers keep everything — both bounded above by an
+		// explicit KVMax (the applied context plan). KVMax must not
+		// widen a sliding layer past its window: that would change
+		// the model's attention semantics, not just its memory.
+		max := m.Cfg.kvMaxForLayer(i)
+		if m.KVMax > 0 && (max <= 0 || m.KVMax < max) {
+			max = m.KVMax
 		}
 		kv[i] = &KVCache{Quant: m.KVQuant, Max: max}
 	}

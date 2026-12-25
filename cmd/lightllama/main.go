@@ -81,13 +81,45 @@ func saveRegistry(models map[string]Model) {
 }
 
 func resolve(name string) (Model, error) {
-	if m, ok := loadRegistry()[name]; ok {
+	reg := loadRegistry()
+	if m, ok := reg[name]; ok {
 		return m, nil
 	}
 	if m, ok := aliases[name]; ok {
 		return m, nil
 	}
-	return Model{}, fmt.Errorf("model '%s' not found. Try: lightllama list --remote", name)
+	// Clear error: name what was asked for, what exists, and the next
+	// command. Callers must not ignore this error — a zero Model used
+	// to surface later as the cryptic "empty GGUF file name".
+	known := make([]string, 0, len(aliases)+len(reg))
+	for n := range aliases {
+		known = append(known, n)
+	}
+	for n := range reg {
+		if _, ok := aliases[n]; !ok {
+			known = append(known, n)
+		}
+	}
+	sort.Strings(known)
+	return Model{}, fmt.Errorf("model '%s' not found (known models: %s). Try: lightllama list --remote", name, strings.Join(known, ", "))
+}
+
+// requireArgs is the no-panic guard for commands that index args[0..]:
+// missing arguments are a usage error, never an index panic.
+func requireArgs(usage string, args []string, n int) error {
+	if len(args) < n {
+		return fmt.Errorf("usage: %s", usage)
+	}
+	return nil
+}
+
+// requireModelArg validates args[0] exists and resolves to a known
+// model, returning the clear resolve error for unknown names.
+func requireModelArg(usage string, args []string) (Model, error) {
+	if err := requireArgs(usage, args, 1); err != nil {
+		return Model{}, err
+	}
+	return resolve(args[0])
 }
 
 func hfURL(m Model) string {
@@ -342,9 +374,75 @@ func runModel(m Model, prompt string) (string, error) {
 	return answer, nil
 }
 
+// nativeDecodeFunc is nativeDecode's signature; handlers take it as a
+// parameter so CLI validation/context wiring is testable without a model.
+type nativeDecodeFunc func(m Model, prompt string, maxNew int, plan ContextPlan) (string, error)
+
+func maxNewFromEnv(def int) int {
+	if v := os.Getenv("LIGHTLLAMA_MAX_NEW"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			return n
+		}
+	}
+	return def
+}
+
+// nativeRunModel prints the context plan and passes that exact plan to
+// the native decoder, which applies it to the KV cache (decode.go):
+// the printed context/kv are the applied ones, not just a report.
+func nativeRunModel(label string, m Model, prompt string, maxNew int, out io.Writer, decode nativeDecodeFunc) error {
+	plan := autoContextPlan(m, prompt, 0)
+	fmt.Fprintf(out, "%s model=%s context=%d kv=%s strategy=%s\n", label, m.Name, plan.ContextTokens, plan.KVType, plan.Strategy)
+	text, err := decode(m, prompt, maxNew, plan)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintln(out, text)
+	remember("user", prompt)
+	remember("assistant", text)
+	return nil
+}
+
+const nativeRunUsage = "lightllama native-run <model> <prompt...>"
+
+// runNativeRun implements `lightllama native-run <model> <prompt...>`.
+// No args / unknown model are clear errors, never panics or a zero
+// Model reaching the GGUF mapper.
+func runNativeRun(args []string, out io.Writer, decode nativeDecodeFunc) error {
+	if err := requireArgs(nativeRunUsage, args, 2); err != nil {
+		return err
+	}
+	m, err := resolve(args[0])
+	if err != nil {
+		return err
+	}
+	return nativeRunModel("native-run", m, strings.Join(args[1:], " "), maxNewFromEnv(128), out, decode)
+}
+
+const helloUsage = "lightllama hello [model] [prompt...]"
+
+// runHello implements `lightllama hello [model] [prompt...]`: the
+// hello-world smoke test. Defaults to the smallest model and the
+// prompt "hello"; an explicit model must resolve, so
+// `hello no-existe` fails clearly instead of generating nothing.
+func runHello(args []string, out io.Writer, decode nativeDecodeFunc) error {
+	name, prompt := "qwen2.5:0.5b", "hello"
+	if len(args) > 0 {
+		name = args[0]
+	}
+	if len(args) > 1 {
+		prompt = strings.Join(args[1:], " ")
+	}
+	m, err := resolve(name)
+	if err != nil {
+		return fmt.Errorf("%w\nusage: %s", err, helloUsage)
+	}
+	return nativeRunModel("hello", m, prompt, maxNewFromEnv(32), out, decode)
+}
+
 func usage() {
 	fmt.Println("Usage: lightllama [command]")
-	fmt.Println("Commands: run list pull show rm cp create serve ps stop search fetch-experts engine inspect cache prewarm plan bench selftest context load-test fetch-decode memory compact search-memory native index-project project-search context-auto agent write-file doctor arch-map native-run hello-compare tokenize version")
+	fmt.Println("Commands: run list pull show rm cp create serve ps stop search fetch-experts engine inspect cache prewarm plan bench selftest context load-test fetch-decode memory compact search-memory native index-project project-search context-auto agent write-file doctor arch-map native-run hello hello-compare tokenize version")
 }
 
 func main() {
@@ -354,6 +452,14 @@ func main() {
 	}
 	cmd := os.Args[1]
 	args := os.Args[2:]
+	if cmd == "--help" || cmd == "-h" || cmd == "help" {
+		usage()
+		return
+	}
+	if len(args) > 0 && (args[0] == "--help" || args[0] == "-h") {
+		usage()
+		return
+	}
 	switch cmd {
 	case "--version", "-v", "version":
 		fmt.Println("lightllama version is", version)
@@ -385,6 +491,7 @@ func main() {
 			fmt.Printf("%-28s %7.3f GB %-14s %s\n", n, m.SizeGB, m.Kind, mod)
 		}
 	case "pull":
+		must(requireArgs("lightllama pull <model>", args, 1))
 		m, err := resolve(args[0])
 		must(err)
 		fmt.Println("pulling manifest for", args[0])
@@ -396,16 +503,19 @@ func main() {
 		saveRegistry(reg)
 		fmt.Printf("mapped %d header bytes, magic %s\nsuccess\n", n, magic)
 	case "show":
+		must(requireArgs("lightllama show <model>", args, 1))
 		m, err := resolve(args[0])
 		must(err)
 		data, _ := json.MarshalIndent(m, "", "  ")
 		fmt.Println(string(data))
 	case "rm":
+		must(requireArgs("lightllama rm <model>", args, 1))
 		reg := loadRegistry()
 		delete(reg, args[0])
 		saveRegistry(reg)
 		fmt.Printf("deleted '%s'\n", args[0])
 	case "cp":
+		must(requireArgs("lightllama cp <model> <new-name>", args, 2))
 		m, err := resolve(args[0])
 		must(err)
 		m.Name = args[1]
@@ -414,10 +524,12 @@ func main() {
 		saveRegistry(reg)
 		fmt.Printf("copied '%s' to '%s'\n", args[0], args[1])
 	case "create":
+		must(requireArgs("lightllama create <name> [-f Modelfile]", args, 1))
 		source := "qwen2.5:0.5b"
 		for i, a := range args {
 			if (a == "-f" || a == "--file") && i+1 < len(args) {
-				data, _ := os.ReadFile(args[i+1])
+				data, err := os.ReadFile(args[i+1])
+				must(err)
 				for _, line := range strings.Split(string(data), "\n") {
 					if strings.HasPrefix(line, "FROM ") {
 						source = strings.TrimSpace(strings.TrimPrefix(line, "FROM "))
@@ -433,6 +545,7 @@ func main() {
 		saveRegistry(reg)
 		fmt.Println("success")
 	case "inspect":
+		must(requireArgs("lightllama inspect <model>", args, 1))
 		m, err := resolve(args[0])
 		must(err)
 		// Merged view over every shard: shard 1 alone misses the
@@ -457,6 +570,7 @@ func main() {
 		// and byte-capped; see prewarm.go / `prewarm --help`.
 		must(runPrewarmCommand(args, os.Stdout, os.Stderr))
 	case "plan":
+		must(requireArgs("lightllama plan <model>", args, 1))
 		m, err := resolve(args[0])
 		must(err)
 		fmt.Println(enginePlan(m))
@@ -473,7 +587,8 @@ func main() {
 			fmt.Printf("%s shards=%d tensors=%d metadata=%d expert_tensors=%d header=%d time=%.3fs\n", name, set.shardCount(), info.TensorCount, info.MetadataCount, info.ExpertTensors, info.HeaderBytes, time.Since(start).Seconds())
 		}
 	case "load-test":
-		m, _ := resolve(args[0])
+		m, err := requireModelArg("lightllama load-test <model>", args)
+		must(err)
 		set, err := inspectShardModel(m)
 		must(err)
 		for _, st := range set.Tensors {
@@ -484,6 +599,7 @@ func main() {
 			}
 		}
 	case "fetch-decode":
+		must(requireArgs("lightllama fetch-decode <model> [layer] [topk]", args, 1))
 		// Router -> expert fetch -> MoE FFN, against the real remote GGUF.
 		// Router weights and expert slices are real (CDN Range / SSD cache);
 		// the hidden state is a labelled probe vector, not a token state,
@@ -531,50 +647,42 @@ func main() {
 		fmt.Println("LightLlama native engine: GGUF parser, weight loader, CDN/SSD expert fetch, kernels, forward block, sampler, RAG memory")
 		fmt.Println(forwardSelfTest())
 	case "index-project":
+		must(requireArgs("lightllama index-project <dir>", args, 1))
 		files, chunks, tokens, err := indexProject(args[0])
 		must(err)
 		fmt.Printf("indexed project=%s files=%d chunks=%d estimated_tokens=%d index=%s\n", args[0], files, chunks, tokens, projectIndexPath(args[0]))
 	case "project-search":
+		must(requireArgs("lightllama project-search <dir> <query...>", args, 1))
 		for _, c := range searchProject(args[0], strings.Join(args[1:], " "), 5) {
 			fmt.Printf("%s @%d\n%s\n", c.Path, c.Offset, c.Text[:min(500, len(c.Text))])
 		}
 	case "context-auto":
-		m, _ := resolve(args[0])
+		m, err := requireModelArg("lightllama context-auto <model> [prompt...]", args)
+		must(err)
 		plan := autoContextPlan(m, strings.Join(args[1:], " "), 0)
 		fmt.Printf("estimated=%d virtual=%d retrieved=%d context=%d output_reserve=%d kv=%s kv_est_mb=%d kv_budget_mb=%d strategy=%s\n", plan.EstimatedTokens, plan.VirtualTokens, plan.RetrievedTokens, plan.ContextTokens, plan.OutputReserve, plan.KVType, plan.KVBytesEst>>20, plan.KVBudgetBytes>>20, plan.Strategy)
 	case "agent":
+		must(requireArgs("lightllama agent <dir> <prompt...>", args, 1))
 		out, err := runAgent(args[0], strings.Join(args[1:], " "))
 		must(err)
 		fmt.Println(out)
 	case "write-file":
+		must(requireArgs("lightllama write-file <dir> <path> <content...>", args, 2))
 		must(safeWriteProjectFile(args[0], args[1], strings.Join(args[2:], " ")))
 		fmt.Println("wrote", args[1])
 	case "doctor":
 		fmt.Print(doctor())
 	case "arch-map":
-		m, _ := resolve(args[0])
+		m, err := requireModelArg("lightllama arch-map <model>", args)
+		must(err)
 		set, err := inspectShardModel(m)
 		must(err)
 		info := set.Merged
 		fmt.Printf("model=%s shards=%d tensors=%d experts=%d map=%v\n", m.Name, set.shardCount(), info.TensorCount, info.ExpertTensors, architectureMap(info))
 	case "native-run":
-		m, _ := resolve(args[0])
-		prompt := strings.Join(args[1:], " ")
-		plan := autoContextPlan(m, prompt, 0)
-		fmt.Printf("native-run model=%s context=%d kv=%s strategy=%s\n", m.Name, plan.ContextTokens, plan.KVType, plan.Strategy)
-		maxNew := 128
-		if v := os.Getenv("LIGHTLLAMA_MAX_NEW"); v != "" {
-			if n, err := strconv.Atoi(v); err == nil && n >= 0 {
-				maxNew = n
-			}
-		}
-		text, err := nativeDecode(m, prompt, maxNew)
-		if err != nil {
-			must(err)
-		} else {
-			fmt.Println(text)
-		}
-		remember("user", prompt)
+		must(runNativeRun(args, os.Stdout, nativeDecode))
+	case "hello":
+		must(runHello(args, os.Stdout, nativeDecode))
 	case "tokenize":
 		must(runTokenize(args))
 	case "hello-compare":
@@ -607,6 +715,7 @@ func main() {
 		fmt.Println("colibri: optional MoE backend via COLI_BIN and COLI_MODEL")
 		fmt.Println("hormigaai: CDN map, chunk planner, SSD cache, memory policy")
 	case "fetch-experts":
+		must(requireArgs("lightllama fetch-experts <model>", args, 1))
 		m, err := resolve(args[0])
 		must(err)
 		n, magic, err := remoteHeader(m)
@@ -629,8 +738,10 @@ func main() {
 	case "ps":
 		fmt.Printf("%-28s %10s %s\n%-28s %10s %s\n", "NAME", "SIZE", "PROCESSOR", "none", "-", "-")
 	case "stop":
+		must(requireArgs("lightllama stop <model>", args, 1))
 		fmt.Printf("stopped '%s'\n", args[0])
 	case "run":
+		must(requireArgs("lightllama run <model> [prompt...]", args, 1))
 		m, err := resolve(args[0])
 		must(err)
 		if len(args) > 1 {
