@@ -26,7 +26,7 @@ import (
 	"time"
 )
 
-const version = "1.0.0"
+const version = "1.1.0"
 
 type Model struct {
 	Name     string  `json:"name"`
@@ -374,6 +374,7 @@ func main() {
 	case "selftest":
 		fmt.Println(nativeSelfTest())
 		fmt.Println(nativeSelfTest2())
+		fmt.Println(forwardSelfTest())
 	case "engine":
 		fmt.Println("llama.cpp: local runnable/cacheable models")
 		fmt.Println("colibri: optional MoE backend via COLI_BIN and COLI_MODEL")
