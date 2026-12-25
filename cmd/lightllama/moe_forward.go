@@ -300,22 +300,45 @@ func moeForwardLogitsBatch(xs, logitsAll [][]float32, topK, layer int, cfg route
 // dequantizes, so unsupported tensor types surface here too.
 func prefetchExperts(layer int, choices []ExpertChoice, src expertSource) (fetchStats, error) {
 	var stats fetchStats
-	errs := make([]error, len(choices))
-	per := make([]fetchStats, len(choices))
-	var wg sync.WaitGroup
-	for i, c := range choices {
-		wg.Add(1)
-		go func(i int, c ExpertChoice) {
-			defer wg.Done()
-			_, per[i], errs[i] = src(layer, c.Expert)
-		}(i, c)
+	// Dedupe (a repeated prediction must not double-fetch or
+	// double-count) and bound concurrency like every other fetch
+	// path: unbounded goroutines over a large predicted set would
+	// open that many CDN streams and hold that many experts in RAM.
+	seen := map[int]bool{}
+	var experts []int
+	for _, c := range choices {
+		if !seen[c.Expert] {
+			seen[c.Expert] = true
+			experts = append(experts, c.Expert)
+		}
 	}
+	errs := make([]error, len(experts))
+	per := make([]fetchStats, len(experts))
+	workers := fetchParallelWorkers()
+	if workers > len(experts) {
+		workers = len(experts)
+	}
+	jobs := make(chan int)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range jobs {
+				_, per[i], errs[i] = src(layer, experts[i])
+			}
+		}()
+	}
+	for i := range experts {
+		jobs <- i
+	}
+	close(jobs)
 	wg.Wait()
 	var firstErr error
-	for i := range choices {
+	for i := range experts {
 		stats.add(per[i])
 		if errs[i] != nil && firstErr == nil {
-			firstErr = fmt.Errorf("prefetch layer %d expert %d: %w", layer, choices[i].Expert, errs[i])
+			firstErr = fmt.Errorf("prefetch layer %d expert %d: %w", layer, experts[i], errs[i])
 		}
 	}
 	return stats, firstErr
@@ -418,20 +441,35 @@ func cdnExpertSource(m Model, info *GGUFInfo) expertSource {
 			return expertFFNWeights{}, stats, fmt.Errorf("layer %d expert shapes gate=%v up=%v down=%v inconsistent for hidden=%d inter=%d",
 				layer, tensors[0].Dims, tensors[1].Dims, tensors[2].Dims, hidden, inter)
 		}
+		// Gate/up/down are independent ranges: fetch them in
+		// parallel instead of serialising three CDN round trips per
+		// expert. Stats accumulate in tensor order, so accounting is
+		// unchanged. (The shard-aware source in shard.go still
+		// fetches sequentially; moeForward's per-expert parallelism
+		// is what overlaps slices there.)
 		parts := make([][]byte, 3)
+		hits := make([]bool, 3)
+		errs := make([]error, 3)
+		var wg sync.WaitGroup
 		for i, t := range tensors {
-			data, hit, err := fetchExpertSlice(m, info, t, expert)
-			stats.Bytes += int64(len(data))
+			wg.Add(1)
+			go func(i int, t TensorInfo) {
+				defer wg.Done()
+				parts[i], hits[i], errs[i] = fetchExpertSlice(m, info, t, expert)
+			}(i, t)
+		}
+		wg.Wait()
+		for i, t := range tensors {
+			stats.Bytes += int64(len(parts[i]))
 			stats.Slices++
-			if hit {
+			if hits[i] {
 				stats.CacheHits++
-			} else if err == nil {
+			} else if errs[i] == nil {
 				stats.CacheMisses++
 			}
-			if err != nil {
-				return expertFFNWeights{}, stats, fmt.Errorf("%s: %w", t.Name, err)
+			if errs[i] != nil {
+				return expertFFNWeights{}, stats, fmt.Errorf("%s: %w", t.Name, errs[i])
 			}
-			parts[i] = data
 		}
 		w, err := expertWeightsFromSlices(tensors, parts, hidden, inter)
 		if err != nil {

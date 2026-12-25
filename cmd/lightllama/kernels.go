@@ -7,7 +7,7 @@ package main
 // sampler. Architecture-specific weight loading/dequant and GPU kernels are
 // layered on these primitives.
 //
-// TODO: IQ* dequant, tokenizer BPE, Metal/CUDA. MoE routing lives in
+// IQ* dequant and tokenizer BPE live in iq.go/tokenizer.go; GPU kernels pending. MoE routing lives in
 // moeRoute; router->fetch->FFN execution in moe_forward.go.
 
 import (

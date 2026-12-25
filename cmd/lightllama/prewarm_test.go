@@ -159,8 +159,12 @@ func TestPrewarmPlanTiedHeadAndFilters(t *testing.T) {
 	if layers.DetItems != 6 { // layer 1 (5) + output_norm global
 		t.Fatalf("layers det=%d", layers.DetItems)
 	}
-	if _, err := buildPrewarmPlan(set, prewarmOptions{Only: "experts", LayerLo: -1}); err == nil {
-		t.Fatal("--only experts must error")
+	if _, err := buildPrewarmPlan(set, prewarmOptions{Only: "bogus", LayerLo: -1}); err == nil {
+		t.Fatal("--only bogus must error")
+	}
+	// --only experts without a trace warms nothing and errors (empty plan).
+	if _, err := buildPrewarmPlan(set, prewarmOptions{Only: "experts", LayerLo: -1, LayerHi: -1}); err == nil {
+		t.Fatal("--only experts without trace must error")
 	}
 }
 

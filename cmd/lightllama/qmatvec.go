@@ -247,7 +247,31 @@ func transposeBatch(xs [][]float32, cols int) []float32 {
 // TestQuantMatmatBitIdenticalAllTypes). Parallel over rows; extra RAM
 // is the transposed batch (cols*n) plus per-worker sums (n float64)
 // and one block scratch.
+// matmatChunk bounds positions per matmat pass. The inner loop walks
+// sums[p]/xt column p for every weight element, so an unbounded batch
+// (a 152-token chat prompt) spills both out of cache and goes
+// superlinear: measured on Glimmer's 19968x6656 IQ2_XXS ffn_gate,
+// n=152 took 41.1s vs 4.9s at n=32 (5 chunks ~= 24.7s) on the 1.5-CPU
+// VM. Chunking changes no arithmetic: each position still accumulates
+// columns ascending in float64, so results stay bit-identical.
+const matmatChunk = 32
+
 func (q *quantMatrix) matmat(xs [][]float32) ([][]float32, error) {
+	if len(xs) > matmatChunk {
+		out := make([][]float32, 0, len(xs))
+		for start := 0; start < len(xs); start += matmatChunk {
+			end := start + matmatChunk
+			if end > len(xs) {
+				end = len(xs)
+			}
+			part, err := q.matmat(xs[start:end])
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, part...)
+		}
+		return out, nil
+	}
 	n := len(xs)
 	out := make([][]float32, n)
 	for p, x := range xs {
@@ -415,6 +439,21 @@ func (w weightMatrix) matmat(xs [][]float32, rows, cols int) ([][]float32, error
 	}
 	if len(w.f32) < rows*cols {
 		return nil, fmt.Errorf("weightMatrix: %d float32 values, want %dx%d", len(w.f32), rows, cols)
+	}
+	if len(xs) > matmatChunk {
+		out := make([][]float32, 0, len(xs))
+		for start := 0; start < len(xs); start += matmatChunk {
+			end := start + matmatChunk
+			if end > len(xs) {
+				end = len(xs)
+			}
+			part, err := w.matmat(xs[start:end], rows, cols)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, part...)
+		}
+		return out, nil
 	}
 	n := len(xs)
 	out := make([][]float32, n)

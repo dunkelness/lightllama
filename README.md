@@ -3,9 +3,10 @@
 ## Quickstart (anyone)
 
 ```bash
-# macOS / Linux
+# macOS / Linux (release asset if published; else zip/source routes, see Install)
 curl -fsSL https://raw.githubusercontent.com/dunkelness/lightllama/main/install.sh | sh
-# Windows PowerShell: download install.ps1 from the repo and run it; or install.bat
+# Windows: install.bat, or install.ps1 in PowerShell
+# No release yet / offline: LIGHTLLAMA_ZIP=/path/lightllama-binaries.zip sh install.sh
 
 lightllama doctor
 lightllama search qwen3                 # HF GGUF search + fit for your machine
@@ -17,9 +18,15 @@ lightllama serve                        # Ollama + OpenAI APIs :11434 for DSH/Op
 ```
 
 Engine rule: **native first** for dense/MoE GGUF it can assemble exactly;
-**llama.cpp fallback for any GGUF within download budget**
-(`LIGHTLLAMA_FALLBACK_MAX_GB`, default 8 GB); otherwise a clear error with
-the exact command to authorize/prewarm — never fake model text. Huge MoE
+**llama.cpp fallback for a GGUF of any size** — automatic within the
+whole-download budget (`LIGHTLLAMA_FALLBACK_MAX_GB`, default 8 GB), and
+above it only with explicit authorization
+(`LIGHTLLAMA_FALLBACK_MAX_GB=<size>` or `=unlimited`; `=0` never
+auto-downloads, `LIGHTLLAMA_FALLBACK=none` disables the backend). The
+error states the disk/RAM cost: all shards download resumably (`.part`,
+rerun to resume) and llama.cpp mmaps them from SSD, so a model larger
+than RAM runs but pages slowly. Otherwise a clear error with the exact
+command to authorize/prewarm — never fake model text. Huge MoE
 models are not downloaded whole: RAM holds context/KV/operations, SSD/CDN
 holds weights/experts. Cold first token can be slow; `prewarm` warms SSD.
 
@@ -183,17 +190,57 @@ builds them as artifacts; they are not signed yet).
 
 ## Install
 
+Routes, in the order the installers try them (`install.sh` macOS/Linux,
+`install.ps1`/`install.bat` Windows amd64; all verify sha256 against
+`checksums.txt` when available and refuse on mismatch):
+
+1. **Local zip/binary** (works today, no Go/git, no release needed):
+   get `lightllama-binaries.zip` (5 platform binaries + `checksums.txt`), then
+   `LIGHTLLAMA_ZIP=/path/to/lightllama-binaries.zip sh install.sh`
+   (Windows: `$env:LIGHTLLAMA_ZIP='C:\path\lightllama-binaries.zip'; .\install.ps1`),
+   or just unzip it and run `./lightllama-<os>-<arch> doctor`.
+2. **GitHub Release** (once published, no Go/git):
+   `curl -fsSL https://raw.githubusercontent.com/dunkelness/lightllama/main/install.sh | sh`
+   downloads `lightllama_v1.9.0_<os>_<arch>.tar.gz` (Windows:
+   `lightllama_v1.9.0_windows_amd64.zip`), falling back to the raw
+   `lightllama-<os>-<arch>` asset. Until the release exists this route
+   404s and the installer moves on to route 3 — it does not fake success.
+3. **Source build** (Go 1.23+; the installer does this automatically if
+   Go is present, `LIGHTLLAMA_NO_SOURCE=1` skips it):
+   ```bash
+   git clone https://github.com/dunkelness/lightllama.git
+   cd lightllama
+   make build && ./lightllama doctor
+   ```
+Install dir: `~/.local/bin` (Windows `%LOCALAPPDATA%\Programs\LightLlama`),
+override `LIGHTLLAMA_INSTALL_DIR`; version override `LIGHTLLAMA_VERSION`.
+Binaries are not code-signed yet (macOS Gatekeeper: right-click → Open,
+or `xattr -d com.apple.quarantine ./lightllama`).
+
+### Publishing a release (maintainer)
+
+`make release` cross-compiles darwin-arm64/amd64, linux-amd64/arm64 and
+windows-amd64 into `dist/` (raw binaries, installer archives,
+`lightllama-binaries.zip`, `checksums.txt`); `make verify-release`
+re-checks the hashes. Rebuild right before publishing so the assets
+match the tagged commit. Then, with `gh` authenticated as the repo owner:
+
 ```bash
-curl -fsSL https://raw.githubusercontent.com/dunkelness/lightllama/main/install.sh | sh
+git tag v1.9.0 && git push origin main v1.9.0
+make release && make verify-release
+gh release create v1.9.0 dist/lightllama_v1.9.0_*.tar.gz \
+  dist/lightllama_v1.9.0_windows_amd64.zip dist/lightllama-darwin-arm64 \
+  dist/lightllama-darwin-amd64 dist/lightllama-linux-amd64 \
+  dist/lightllama-linux-arm64 dist/lightllama-windows-amd64.exe \
+  dist/lightllama-binaries.zip dist/checksums.txt \
+  --repo dunkelness/lightllama --title "LightLlama v1.9.0" \
+  --notes "Ollama-compatible CLI, native GGUF/MoE engine, llama.cpp fallback any size. Install: see README."
 ```
 
-Or:
-
-```bash
-git clone https://github.com/dunkelness/lightllama.git
-cd lightllama
-make build && ./lightllama list --remote
-```
+No `gh`: github.com/dunkelness/lightllama → Releases → Draft a new
+release → tag `v1.9.0` → drag the same `dist/` files → Publish. The
+installers start working as soon as the release is published; nothing
+else to change (asset names above are exactly what they request).
 
 ## Compatibility
 

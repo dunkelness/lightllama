@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,30 +20,83 @@ import (
 	"strings"
 )
 
+// fallbackMaxGB is the automatic whole-model download budget for the
+// llama.cpp fallback. Default 8 GB. LIGHTLLAMA_FALLBACK_MAX_GB accepts a
+// number of GB, 0 (never auto-download), or unlimited/inf/* (any size).
+// There is no size the fallback cannot run: above the budget it only
+// needs the user's explicit authorization, because the whole GGUF (all
+// shards) lands on disk and llama.cpp mmaps it from there.
 func fallbackMaxGB() float64 {
-	if v := os.Getenv("LIGHTLLAMA_FALLBACK_MAX_GB"); v != "" {
-		if n, err := strconv.ParseFloat(v, 64); err == nil && n >= 0 {
-			return n
-		}
+	v := strings.TrimSpace(os.Getenv("LIGHTLLAMA_FALLBACK_MAX_GB"))
+	switch strings.ToLower(v) {
+	case "":
+		return 8
+	case "unlimited", "inf", "+inf", "infinity", "*":
+		return math.Inf(1)
+	}
+	if n, err := strconv.ParseFloat(v, 64); err == nil && n >= 0 {
+		return n
 	}
 	return 8
+}
+
+func fallbackBudgetLabel() string {
+	if math.IsInf(fallbackMaxGB(), 1) {
+		return "unlimited"
+	}
+	return fmt.Sprintf("%.1f GB", fallbackMaxGB())
 }
 
 func fallbackEligible(m Model) bool {
 	if strings.EqualFold(os.Getenv("LIGHTLLAMA_FALLBACK"), "none") {
 		return false
 	}
-	if m.Runnable {
-		return true
+	if m.SizeGB <= 0 {
+		// Known runnable aliases have a known small size in practice;
+		// an unknown-size generic model must be pulled/analyzed first
+		// so the budget decision uses a real number.
+		return m.Runnable && fallbackMaxGB() > 0
 	}
-	return m.SizeGB > 0 && m.SizeGB <= fallbackMaxGB()
+	return m.SizeGB <= fallbackMaxGB()
+}
+
+// fallbackRoute is the honest one-line route for a model of any size:
+// automatic within budget, explicit authorization above it (with the
+// disk/RAM cost stated), never a silent whole-model download.
+func fallbackRoute(m Model, hw hardwareProfile) string {
+	if strings.EqualFold(os.Getenv("LIGHTLLAMA_FALLBACK"), "none") {
+		return "disabled (LIGHTLLAMA_FALLBACK=none); native engine only"
+	}
+	if m.SizeGB <= 0 {
+		return "unknown size; lightllama pull/analyze maps headers first, then the budget rule applies"
+	}
+	disk := ""
+	if hw.DiskFree > 0 {
+		freeGB := float64(hw.DiskFree) / 1e9
+		if m.SizeGB > freeGB {
+			disk = fmt.Sprintf("; WARNING only %.1f GB disk free: free space or use native/prewarm", freeGB)
+		} else {
+			disk = fmt.Sprintf("; disk free %.1f GB", freeGB)
+		}
+	}
+	ram := ""
+	if hw.RAMBytes > 0 && m.SizeGB > float64(hw.RAMBytes)/1e9 {
+		ram = fmt.Sprintf("; larger than RAM %.1f GB: llama.cpp mmaps weights from SSD, expect slow paging (short context helps)", float64(hw.RAMBytes)/1e9)
+	}
+	if fallbackEligible(m) {
+		return fmt.Sprintf("llama.cpp fallback automatic: downloads %.3f GB whole (all shards, resumable .part) to ~/.lightllama/models, mmap at run%s%s", m.SizeGB, disk, ram)
+	}
+	return fmt.Sprintf("llama.cpp fallback needs authorization: %.3f GB whole download (all shards, resumable .part, rerun same command to resume), mmap from SSD%s%s; authorize: LIGHTLLAMA_FALLBACK_MAX_GB=%d lightllama run %s (or =unlimited for any size)", m.SizeGB, disk, ram, int(math.Ceil(m.SizeGB)), m.Name)
 }
 
 func fallbackUnavailableError(m Model) error {
-	if m.SizeGB <= 0 {
-		return fmt.Errorf("fallback: size of %s is unknown; run: lightllama pull %s (maps headers only), then retry; native engine: LIGHTLLAMA_ENGINE=native lightllama run %s", m.Name, m.Name, m.Name)
+	if strings.EqualFold(os.Getenv("LIGHTLLAMA_FALLBACK"), "none") {
+		return fmt.Errorf("fallback: disabled by LIGHTLLAMA_FALLBACK=none; unset it to allow the llama.cpp backend, or use the native engine if this architecture is native-supported: LIGHTLLAMA_ENGINE=native lightllama run %s (lightllama analyze %s shows capabilities)", m.Name, m.Name)
 	}
-	return fmt.Errorf("fallback: %s is %.3f GB, above automatic llama.cpp download budget %.1f GB; native engine needs no download: LIGHTLLAMA_ENGINE=native lightllama run %s ; or authorize: LIGHTLLAMA_FALLBACK_MAX_GB=%.0f lightllama run %s ; or prewarm: lightllama prewarm %s", m.Name, m.SizeGB, fallbackMaxGB(), m.Name, m.SizeGB+1, m.Name, m.Name)
+	if m.SizeGB <= 0 {
+		return fmt.Errorf("fallback: size of %s is unknown, so no download budget decision is possible; run: lightllama pull %s (maps headers only, no weights), then retry; if its architecture is native-supported the native engine needs no download: LIGHTLLAMA_ENGINE=native lightllama run %s", m.Name, m.Name, m.Name)
+	}
+	return fmt.Errorf("fallback: %s is %.3f GB, above automatic llama.cpp download budget %s; %s; alternatives: native engine if architecture is native-supported (no whole download): LIGHTLLAMA_ENGINE=native lightllama run %s ; warm SSD cache for native: lightllama prewarm %s ; or pick a smaller quant of the same model", m.Name, m.SizeGB, fallbackBudgetLabel(), fallbackRoute(m, hardware()), m.Name, m.Name)
 }
 
 func fallbackModelDir(m Model) string {
@@ -137,7 +191,8 @@ func runAnalyzeCommand(args []string, out io.Writer) error {
 		"header_bytes_mapped": set.Merged.HeaderBytes, "weights_downloaded": false,
 		"capabilities": modelCapabilities(m), "native_capabilities": caps,
 		"hardware": hw, "fit": fitVerdict(m, hw),
-		"fallback_eligible": fallbackEligible(m), "fallback_budget_gb": fallbackMaxGB(),
+		"fallback_eligible": fallbackEligible(m), "fallback_budget_gb": fallbackMaxGB(), "fallback_budget": fallbackBudgetLabel(), "fallback_route": fallbackRoute(m, hw),
+		"plan": buildAnalyzePlan(m, set, hw),
 		"next": []string{"lightllama run " + rest[0], "lightllama prewarm " + rest[0] + " --dry-run", "lightllama serve"},
 	}
 	if jsonOut {
@@ -148,7 +203,8 @@ func runAnalyzeCommand(args []string, out io.Writer) error {
 	fmt.Fprintf(out, "model=%s architecture=%s kind=%s size≈%.3fGB shards=%d tensors=%d expert_tensors=%d\n", m.Name, m.Architecture, m.Kind, m.SizeGB, set.shardCount(), len(set.Tensors), set.Merged.ExpertTensors)
 	fmt.Fprintf(out, "mapped header_bytes=%d weights_downloaded=false capabilities=%s\n", set.Merged.HeaderBytes, strings.Join(modelCapabilities(m), ","))
 	fmt.Fprintf(out, "machine os=%s arch=%s cpus=%d ram≈%.1fGB disk_free≈%.1fGB cache_budget=%.0fGB\n", hw.OS, hw.Arch, hw.CPUs, float64(hw.RAMBytes)/1e9, float64(hw.DiskFree)/1e9, hw.CacheGB)
-	fmt.Fprintf(out, "fit=%s\nfallback_eligible=%v budget=%.1fGB\n", fitVerdict(m, hw), fallbackEligible(m), fallbackMaxGB())
+	fmt.Fprintf(out, "fit=%s\nfallback_eligible=%v budget=%s\nfallback_route=%s\n", fitVerdict(m, hw), fallbackEligible(m), fallbackBudgetLabel(), fallbackRoute(m, hw))
+	fmt.Fprint(out, formatAnalyzePlan(buildAnalyzePlan(m, set, hw)))
 	fmt.Fprintf(out, "next: lightllama run %s\nnext: lightllama prewarm %s --dry-run\n", rest[0], rest[0])
 	return nil
 }

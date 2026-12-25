@@ -123,11 +123,26 @@ type qwen4Sources struct {
 	embedRow func(token int) ([]float32, error)
 	lmHead   func(h []float32) ([]float32, error)
 	pleRow   func(row uint64) ([]float32, error)
+	// prefetchExperts, when set, records this layer's routing and
+	// warms the predicted experts of layer+1 (shard-aware SSD
+	// prefetch). Used only when no expert RAM cache is wired.
+	prefetchExperts func(layer int, choices []ExpertChoice)
+	// warmHead, when set, starts streaming LM-head row chunks into
+	// the SSD cache in the background (once), so the head fetch
+	// overlaps trunk compute instead of serialising after it.
+	warmHead func()
 }
 
 type qwen4Model struct {
 	Cfg qwen4Config
 	src qwen4Sources
+	// rawCache is the bounded RAM cache over getRaw (trunk tensors);
+	// nil when LIGHTLLAMA_QWEN4_CACHE_MB=0 or no raw source.
+	rawCache *qwen4RawCache
+	// expCache is the routed-expert RAM cache with next-layer
+	// prediction (same machinery as deepseek41); nil in tests and
+	// when LIGHTLLAMA_QWEN4_EXPERT_CACHE_MB=0.
+	expCache *ds41ExpertCache
 }
 
 // --- config parsing ---------------------------------------------------------
@@ -595,6 +610,18 @@ func (m *qwen4Model) loadHC(prefix string, hasInject bool) (hcWeights, error) {
 }
 
 func (m *qwen4Model) getChecked(name string, want int) ([]float32, error) {
+	// Vectors (norms, gates) are small but numerous and were re-read
+	// from SSD + dequantized every token through src.get, bypassing
+	// the trunk RAM cache. Serve them from the cached raw bytes when
+	// available; any raw/dequant failure falls back to src.get, so a
+	// partial raw source keeps its old semantics.
+	if m.src.getRaw != nil {
+		if t, data, err := m.src.getRaw(name); err == nil {
+			if vals, derr := dequantTensor(t, data); derr == nil && len(vals) == want {
+				return vals, nil
+			}
+		}
+	}
 	vals, err := m.src.get(name)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", name, err)
@@ -1302,11 +1329,177 @@ func (m *qwen4Model) layerTensorNames(layer int) []string {
 		p+"ffn_up_shexp.weight", p+"ffn_down_shexp.weight", p+"ffn_gate_inp_shexp.weight")
 }
 
+// --- trunk RAM cache --------------------------------------------------------
+//
+// qwen4RawCache is the qwen4exp counterpart of deepseek41's
+// shardDS41Source cache: a bounded, singleflight, LRU RAM cache over
+// the raw trunk tensors, filled ahead of compute by prefetchLayer.
+// Before this, prefetchLayer synchronously re-read the whole layer
+// trunk from the SSD chunk cache and discarded it, then the real
+// loads read it again — every token paid the trunk SSD read twice,
+// serialised before the layer could start, warm or cold. Now layer
+// L+1 streams into RAM while layer L computes (CDN-cold or SSD-warm),
+// demand joins an in-flight fetch instead of duplicating it, and a
+// budget covering the trunk makes repeat tokens fetch-free. Eviction
+// never drops the layer being prefetched (keepLayer), so a sequential
+// layer scan cannot evict the next layer before it is used; evicting
+// an in-use entry is harmless (callers hold the byte slice).
+// LIGHTLLAMA_QWEN4_CACHE_MB bounds it (default 128 MiB, 0 = off:
+// the trunk is ~1.5 GB/token on the real model, so the cache is a
+// next-layer pipeline buffer, not whole-trunk residency).
+
+type qwen4RawEntry struct {
+	ready   chan struct{}
+	t       TensorInfo
+	data    []byte
+	err     error
+	layer   int
+	lastUse uint64
+}
+
+type qwen4RawCache struct {
+	inner  rawTensorGetter
+	budget int64
+	sem    chan struct{} // bounds concurrent prefetch fetches
+
+	mu        sync.Mutex
+	entries   map[string]*qwen4RawEntry
+	bytes     int64
+	keepLayer int
+	clock     uint64
+	hits      int64
+	fetches   int64
+}
+
+func newQwen4RawCache(inner rawTensorGetter, budget int64) *qwen4RawCache {
+	return &qwen4RawCache{inner: inner, budget: budget,
+		sem:     make(chan struct{}, fetchParallelWorkers()),
+		entries: map[string]*qwen4RawEntry{}, keepLayer: -1}
+}
+
+// entryFor returns the entry for name, creating it if absent.
+// created=true means the caller owns the fetch.
+func (c *qwen4RawCache) entryFor(name string, layer int) (*qwen4RawEntry, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.clock++
+	if e, ok := c.entries[name]; ok {
+		e.lastUse = c.clock
+		if layer >= 0 {
+			e.layer = layer // adopt into the prefetched layer's protection
+		}
+		return e, false
+	}
+	e := &qwen4RawEntry{ready: make(chan struct{}), layer: layer, lastUse: c.clock}
+	c.entries[name] = e
+	return e, true
+}
+
+func (c *qwen4RawCache) fill(name string, e *qwen4RawEntry) {
+	t, data, err := c.inner(name)
+	c.mu.Lock()
+	if err != nil {
+		if c.entries[name] == e {
+			delete(c.entries, name)
+		}
+		e.err = err
+	} else {
+		e.t, e.data = t, data
+		c.bytes += int64(len(data))
+		c.fetches++
+		c.evictLocked(e)
+	}
+	c.mu.Unlock()
+	close(e.ready)
+}
+
+func (c *qwen4RawCache) evictLocked(except *qwen4RawEntry) {
+	for c.bytes > c.budget {
+		var victimName string
+		var victim *qwen4RawEntry
+		for name, e := range c.entries {
+			if e == except || e.layer == c.keepLayer || e.data == nil {
+				continue // prefetched next layer / still in flight
+			}
+			select {
+			case <-e.ready:
+			default:
+				continue
+			}
+			if victim == nil || e.lastUse < victim.lastUse {
+				victimName, victim = name, e
+			}
+		}
+		if victim == nil {
+			return // only keepLayer/in-flight entries: allow over-budget
+		}
+		delete(c.entries, victimName)
+		c.bytes -= int64(len(victim.data))
+	}
+}
+
+// get is the demand path (rawTensorGetter shape): RAM hit, join an
+// in-flight prefetch, or fetch now. Returned bytes are shared and
+// read-only, like the SSD chunk cache's.
+func (c *qwen4RawCache) get(name string) (TensorInfo, []byte, error) {
+	e, created := c.entryFor(name, -1)
+	if created {
+		c.fill(name, e)
+	}
+	<-e.ready
+	if e.err != nil {
+		return TensorInfo{}, nil, e.err
+	}
+	if !created {
+		c.mu.Lock()
+		c.hits++
+		c.mu.Unlock()
+	}
+	return e.t, e.data, nil
+}
+
+// prefetch starts async fetches for names not already cached. Errors
+// surface when get waits on the entry, exactly as an on-demand fetch
+// error would.
+func (c *qwen4RawCache) prefetch(layer int, names []string) {
+	c.mu.Lock()
+	c.keepLayer = layer
+	c.mu.Unlock()
+	for _, name := range names {
+		e, created := c.entryFor(name, layer)
+		if !created {
+			continue
+		}
+		go func(name string, e *qwen4RawEntry) {
+			c.sem <- struct{}{}
+			c.fill(name, e)
+			<-c.sem
+		}(name, e)
+	}
+}
+
+func (c *qwen4RawCache) statsLine() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return fmt.Sprintf("trunk_ram_hits=%d trunk_fetched=%d trunk_cache_mb=%.1f",
+		c.hits, c.fetches, float64(c.bytes)/(1<<20))
+}
+
+// prefetchLayer starts streaming a layer's deterministic trunk into
+// the RAM cache (or, with the cache disabled, into the SSD chunk
+// cache) without blocking: called for layer L+1 while layer L
+// computes, for layer 0 at token start, and for layer 0 again while
+// the LM head runs. Demand loads join in-flight fetches through the
+// cache singleflight, so nothing is fetched twice.
 func (m *qwen4Model) prefetchLayer(layer int) {
-	if m.src.getRaw == nil {
+	if layer < 0 || layer >= m.Cfg.Layers || m.src.getRaw == nil {
 		return
 	}
 	names := m.layerTensorNames(layer)
+	if m.rawCache != nil {
+		m.rawCache.prefetch(layer, names)
+		return
+	}
 	workers := fetchParallelWorkers()
 	if workers > len(names) {
 		workers = len(names)
@@ -1315,17 +1508,36 @@ func (m *qwen4Model) prefetchLayer(layer int) {
 		return
 	}
 	sem := make(chan struct{}, workers)
-	var wg sync.WaitGroup
 	for _, name := range names {
-		wg.Add(1)
 		go func(name string) {
-			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
 			_, _, _ = m.src.getRaw(name) // warm SSD cache; load surfaces errors
 		}(name)
 	}
-	wg.Wait()
+}
+
+// afterMoE records a layer's routing and warms the predicted experts
+// of the next layer (previous token's choices for that layer) while
+// the rest of this layer / the next attention block computes. With
+// the expert RAM cache the prediction lands in RAM; otherwise the
+// shard-aware SSD prefetch hook does it. Also appends to the router
+// trace when LIGHTLLAMA_EXPERT_TRACE is set.
+func (m *qwen4Model) afterMoE(layer int, choices []ExpertChoice) {
+	if len(choices) == 0 {
+		return
+	}
+	recordExpertTrace(layer, choices)
+	if m.expCache != nil {
+		m.expCache.record(layer, choices)
+		if prefetchEnabled() && layer+1 < m.Cfg.Layers {
+			m.expCache.prefetchPredicted(layer + 1)
+		}
+		return
+	}
+	if m.src.prefetchExperts != nil && layer+1 < m.Cfg.Layers {
+		m.src.prefetchExperts(layer, choices)
+	}
 }
 
 // --- trunk forward ----------------------------------------------------------
@@ -1421,14 +1633,29 @@ func (m *qwen4Model) moeBatch(layer int, xs [][]float32, w qwen4MoEWeights) ([][
 	if err != nil {
 		return nil, nil, stats, err
 	}
+	// The shared expert is deterministic: run it concurrently with
+	// the routed experts' fetch+compute instead of after them. Cold,
+	// routed fetch dominates and the shared compute hides under it;
+	// warm, total work is unchanged. Addition order is unchanged, so
+	// results are bit-identical.
+	type sharedResult struct {
+		outs [][]float32
+		err  error
+	}
+	sharedCh := make(chan sharedResult, 1)
+	go func() {
+		outs, err := ffnWeightMatricesBatch(xs, w.gate, w.up, w.down, cfg.Hidden, cfg.SharedInter)
+		sharedCh <- sharedResult{outs, err}
+	}()
 	outs, choicesAll, stats, err := moeForwardLogitsBatch(xs, logitsAll, cfg.ExpertTopK, layer, cfg.Router, m.src.experts)
+	shared := <-sharedCh
 	if err != nil {
 		return nil, choicesAll, stats, err
 	}
-	sharedAll, err := ffnWeightMatricesBatch(xs, w.gate, w.up, w.down, cfg.Hidden, cfg.SharedInter)
-	if err != nil {
-		return nil, choicesAll, stats, err
+	if shared.err != nil {
+		return nil, choicesAll, stats, shared.err
 	}
+	sharedAll := shared.outs
 	for p, x := range xs {
 		var dot float64
 		for i := range x {
@@ -1453,6 +1680,10 @@ func (m *qwen4Model) Forward(token int, st *qwen4State) (qwen4Step, error) {
 	if st == nil || len(st.SSM) != cfg.Layers || len(st.QSA) != cfg.Layers {
 		return step, fmt.Errorf("architecture qwen4exp: state does not match %d trunk layers (use NewState)", cfg.Layers)
 	}
+	if m.src.warmHead != nil {
+		m.src.warmHead() // LM-head chunks stream under trunk compute
+	}
+	m.prefetchLayer(0)
 	row, err := m.src.embedRow(token)
 	if err != nil {
 		return step, fmt.Errorf("embedding token %d: %w", token, err)
@@ -1466,7 +1697,7 @@ func (m *qwen4Model) Forward(token int, st *qwen4State) (qwen4Step, error) {
 	}
 	step.Choices = make([][]ExpertChoice, cfg.Layers)
 	for layer := 0; layer < cfg.Layers; layer++ {
-		m.prefetchLayer(layer)
+		m.prefetchLayer(layer + 1) // stream next trunk under this layer
 		p := fmt.Sprintf("blk.%d.", layer)
 		if cfg.PLE != nil && cfg.PLE.Layer == layer {
 			if err := m.pleStep(residual, token, st.Prev, st.PLE); err != nil {
@@ -1518,11 +1749,13 @@ func (m *qwen4Model) Forward(token int, st *qwen4State) (qwen4Step, error) {
 		if err != nil {
 			return step, fmt.Errorf("layer %d moe: %w", layer, err)
 		}
+		m.afterMoE(layer, choices)
 		if err := m.hcCombine(residual, branch, inject); err != nil {
 			return step, fmt.Errorf("layer %d: %w", layer, err)
 		}
 	}
 	step.Residual = residual
+	m.prefetchLayer(0) // next token's trunk streams under the LM head
 	headHC, err := m.loadHC("output_hc", false)
 	if err != nil {
 		return step, err
@@ -1595,6 +1828,10 @@ func (m *qwen4Model) prefillBatch(prompt []int, st *qwen4State, progress bool, g
 	if chunkSize <= 0 {
 		chunkSize = 32
 	}
+	if m.src.warmHead != nil {
+		m.src.warmHead() // LM-head chunks stream under the whole prefill
+	}
+	m.prefetchLayer(0)
 	step.Choices = make([][]ExpertChoice, cfg.Layers)
 	for chunkStart := 0; chunkStart < len(prompt); chunkStart += chunkSize {
 		chunkEnd := chunkStart + chunkSize
@@ -1645,7 +1882,7 @@ func (m *qwen4Model) prefillBatch(prompt []int, st *qwen4State, progress bool, g
 		}
 
 		for layer := 0; layer < cfg.Layers; layer++ {
-			m.prefetchLayer(layer)
+			m.prefetchLayer(layer + 1) // stream next trunk under this layer
 			p := fmt.Sprintf("blk.%d.", layer)
 			// Load the layer's whole trunk once for the chunk.
 			var pleW pleWeights
@@ -1720,6 +1957,9 @@ func (m *qwen4Model) prefillBatch(prompt []int, st *qwen4State, progress bool, g
 			if err != nil {
 				return step, fmt.Errorf("prefill layer %d moe: %w", layer, err)
 			}
+			// Predict next layer from the last position's routing
+			// (bounded top-k fallback; history carries the rest).
+			m.afterMoE(layer, choicesAll[len(choicesAll)-1])
 			if lastChunk {
 				step.Choices[layer] = choicesAll[len(choicesAll)-1]
 			}
@@ -1729,9 +1969,16 @@ func (m *qwen4Model) prefillBatch(prompt []int, st *qwen4State, progress bool, g
 				}
 			}
 			if progress {
-				fmt.Fprintf(os.Stderr, "qwen4exp prefill layer=%d/%d chunk_pos=%d-%d/%d elapsed=%.1fs fetch_bytes=%d hits=%d misses=%d\n",
+				extra := ""
+				if m.rawCache != nil {
+					extra += " " + m.rawCache.statsLine()
+				}
+				if m.expCache != nil {
+					extra += " " + m.expCache.statsLine()
+				}
+				fmt.Fprintf(os.Stderr, "qwen4exp prefill layer=%d/%d chunk_pos=%d-%d/%d elapsed=%.1fs fetch_bytes=%d hits=%d misses=%d%s\n",
 					layer+1, cfg.Layers, chunkStart+1, chunkEnd, len(prompt),
-					time.Since(genStart).Seconds(), step.Stats.Bytes, step.Stats.CacheHits, step.Stats.CacheMisses)
+					time.Since(genStart).Seconds(), step.Stats.Bytes, step.Stats.CacheHits, step.Stats.CacheMisses, extra)
 			}
 		}
 
@@ -1744,6 +1991,7 @@ func (m *qwen4Model) prefillBatch(prompt []int, st *qwen4State, progress bool, g
 		}
 		st.Pos += len(chunk)
 
+		m.prefetchLayer(0) // next chunk/token trunk under head+embedding
 		if lastChunk {
 			step.Residual = residuals[len(residuals)-1]
 			headHC, err := m.loadHC("output_hc", false)
@@ -1877,7 +2125,14 @@ func assembleQwen4(info *GGUFInfo, src qwen4Sources) (*qwen4Model, error) {
 	if cfg.PLE != nil && src.pleRow == nil {
 		return nil, fmt.Errorf("architecture qwen4exp: PLE layer %d but no per-layer table row source", cfg.PLE.Layer)
 	}
-	return &qwen4Model{Cfg: cfg, src: src}, nil
+	m := &qwen4Model{Cfg: cfg, src: src}
+	if src.getRaw != nil {
+		if budget := speedEnvMB("LIGHTLLAMA_QWEN4_CACHE_MB", 128); budget > 0 {
+			m.rawCache = newQwen4RawCache(src.getRaw, budget)
+			m.src.getRaw = m.rawCache.get
+		}
+	}
+	return m, nil
 }
 
 // loadQwen4ModelShards maps a split qwen4exp GGUF into a trunk model:
@@ -1921,35 +2176,58 @@ func loadQwen4ModelShards(set *shardSet) (*qwen4Model, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Routed experts get the same bounded RAM cache + next-layer
+	// prediction as deepseek41 (LIGHTLLAMA_QWEN4_EXPERT_CACHE_MB,
+	// default 128 MiB, 0 = off): repeat picks across tokens stop
+	// re-reading SSD, and predicted experts stream in under the
+	// previous layer. With the cache off, afterMoE falls back to
+	// shard-aware SSD prefetch of the predicted slices.
+	experts := set.expertSource()
+	var expCache *ds41ExpertCache
+	if budget := speedEnvMB("LIGHTLLAMA_QWEN4_EXPERT_CACHE_MB", 128); budget > 0 {
+		expCache = newDS41ExpertCache(experts, budget)
+		experts = expCache.source()
+	}
 	src := qwen4Sources{
 		get:      get,
 		getRaw:   getRaw,
-		experts:  set.expertSource(),
+		experts:  experts,
 		embedRow: func(token int) ([]float32, error) { return embedRows(token, 1) },
+		prefetchExperts: func(layer int, choices []ExpertChoice) {
+			set.prefetchNextLayer(layer, choices)
+		},
 	}
 	if headRaw, headType, aligned := set.tensorRawRowFetcher("output.weight", cfg.Hidden); aligned {
 		var headOnce sync.Once
-		src.lmHead = func(h []float32) ([]float32, error) {
+		// Warm the SSD cache for all head chunks concurrently, in the
+		// background from the first forward: sequential chunk fetches
+		// dominated first-token latency, and waiting for the warm to
+		// finish before dotting serialised fetch after trunk compute.
+		// Demand chunk reads join in-flight warm fetches through the
+		// chunk-cache singleflight, so nothing is pulled twice.
+		src.warmHead = func() {
 			headOnce.Do(func() {
-				// Warm the SSD cache for all head chunks concurrently;
-				// sequential chunk fetches dominated first-token latency.
-				sem := make(chan struct{}, fetchParallelWorkers())
-				var wg sync.WaitGroup
-				for start := 0; start < cfg.Vocab; start += 1024 {
-					count := 1024
-					if start+count > cfg.Vocab {
-						count = cfg.Vocab - start
+				go func() {
+					sem := make(chan struct{}, fetchParallelWorkers())
+					var wg sync.WaitGroup
+					for start := 0; start < cfg.Vocab; start += 1024 {
+						count := 1024
+						if start+count > cfg.Vocab {
+							count = cfg.Vocab - start
+						}
+						wg.Add(1)
+						go func(start, count int) {
+							defer wg.Done()
+							sem <- struct{}{}
+							defer func() { <-sem }()
+							_, _ = headRaw(start, count)
+						}(start, count)
 					}
-					wg.Add(1)
-					go func(start, count int) {
-						defer wg.Done()
-						sem <- struct{}{}
-						defer func() { <-sem }()
-						_, _ = headRaw(start, count)
-					}(start, count)
-				}
-				wg.Wait()
+					wg.Wait()
+				}()
 			})
+		}
+		src.lmHead = func(h []float32) ([]float32, error) {
 			return chunkedLMHeadQuantized(h, cfg.Vocab, cfg.Hidden, 1024, headType, headRaw)
 		}
 	} else {
@@ -1973,7 +2251,12 @@ func loadQwen4ModelShards(set *shardSet) (*qwen4Model, error) {
 			return pleRows(int(row), 1)
 		}
 	}
-	return assembleQwen4(info, src)
+	m, err := assembleQwen4(info, src)
+	if err != nil {
+		return nil, err
+	}
+	m.expCache = expCache
+	return m, nil
 }
 
 // isQwen4Exp reports whether the merged header is a qwen4exp model, for

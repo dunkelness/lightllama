@@ -281,3 +281,20 @@ func TestTranscriptPrompt(t *testing.T) {
 		t.Fatalf("transcript=%q want %q", got, want)
 	}
 }
+
+func TestRunChatBannerHonestEngineAndSetSystemSpacing(t *testing.T) {
+	cliTestEnv(t)
+	fallback := &fakeChatEngine{chunks: []string{"ok"}}
+	var out, errOut bytes.Buffer
+	in := strings.NewReader("/set  system   Sé breve\n/show system\n/bye\n")
+	err := runChat([]string{"qwen2.5:0.5b"}, in, &out, &errOut, true, chatDepsFor(nil, fallback, "llama"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "llama.cpp engine") || strings.Contains(out.String(), "native engine, streaming") {
+		t.Fatalf("banner must not claim native streaming on llama path: %q", out.String())
+	}
+	if !strings.Contains(out.String(), "Sé breve") || strings.Contains(out.String(), "/set") {
+		t.Fatalf("/set system with extra spaces leaked command into prompt: %q", out.String())
+	}
+}

@@ -8,14 +8,19 @@ package main
 // stream from CDN/SSD cache per forward), Unload drops it.
 //
 // LIGHTLLAMA_SERVE_ENGINE:
-//   auto   (default) native first; if native assembly/generation
-//          fails before the first token and the model is runnable
-//          via llama.cpp (or COLI_BIN/COLI_MODEL delegation is
-//          configured), fall back to that path. A failure after
-//          tokens were emitted is returned, never papered over.
+//   auto   (default) small dense fallback-eligible models run on
+//          llama.cpp for plain chat (fast), but requests needing
+//          semantics that path cannot honour (tools/structured
+//          output, stop, think, explicit max_tokens>128) run native
+//          first. MoE/huge models always run native (CDN/SSD expert
+//          streaming). If native assembly/generation fails before
+//          the first token and llama.cpp/Colibri can run the model,
+//          fall back to it; a failure after tokens were emitted is
+//          returned, never papered over.
 //   native never fall back.
 //   llama  always the llama.cpp/Colibri runModel path (no token
-//          streaming, sampling options ignored by that path).
+//          streaming, fixed output cap, sampling options ignored by
+//          that path — explicit operator choice).
 
 import (
 	"context"
@@ -32,8 +37,20 @@ var errStopSequence = fmt.Errorf("stop sequence reached")
 type nativeServeBackend struct {
 	mu       sync.Mutex
 	sessions map[string]*nativeSession
+	loading  map[string]*sessionLoad
 	engine   string
 	legacy   legacyBackend
+}
+
+// sessionLoad is one in-flight native assembly: concurrent callers
+// share it instead of serialising behind the backend mutex for the
+// minutes a cold MoE header map can take, and an Unload during the
+// load marks it discarded so the finished session is not cached.
+type sessionLoad struct {
+	done      chan struct{}
+	session   *nativeSession
+	err       error
+	discarded bool
 }
 
 func newNativeServeBackend() *nativeServeBackend {
@@ -50,6 +67,7 @@ func newNativeServeBackend() *nativeServeBackend {
 	}
 	return &nativeServeBackend{
 		sessions: map[string]*nativeSession{},
+		loading:  map[string]*sessionLoad{},
 		engine:   engine,
 		legacy:   legacyBackend{run: runModel},
 	}
@@ -57,22 +75,87 @@ func newNativeServeBackend() *nativeServeBackend {
 
 func (b *nativeServeBackend) session(m Model) (*nativeSession, time.Duration, error) {
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	if s, ok := b.sessions[m.Name]; ok {
+		b.mu.Unlock()
 		return s, 0, nil
 	}
+	if load, ok := b.loading[m.Name]; ok {
+		b.mu.Unlock()
+		start := time.Now()
+		<-load.done
+		if load.err != nil {
+			return nil, 0, load.err
+		}
+		return load.session, time.Since(start), nil
+	}
+	load := &sessionLoad{done: make(chan struct{})}
+	b.loading[m.Name] = load
+	b.mu.Unlock()
+
 	start := time.Now()
 	s, err := openNativeSession(m)
+
+	b.mu.Lock()
+	load.session, load.err = s, err
+	if err == nil && !load.discarded {
+		b.sessions[m.Name] = s
+	}
+	delete(b.loading, m.Name)
+	close(load.done)
+	b.mu.Unlock()
 	if err != nil {
 		return nil, 0, err
 	}
-	b.sessions[m.Name] = s
 	return s, time.Since(start), nil
 }
 
+// coliConfiguredFor reports whether Colibri delegation is configured
+// for exactly this model (COLI_MODEL_NAME, when set, must match —
+// answering with a different model than requested is never ok).
+func coliConfiguredFor(m Model) bool {
+	if os.Getenv("COLI_BIN") == "" || os.Getenv("COLI_MODEL") == "" {
+		return false
+	}
+	name := os.Getenv("COLI_MODEL_NAME")
+	return name == "" || name == m.Name
+}
+
+func (b *nativeServeBackend) canFallback(m Model) bool {
+	if strings.EqualFold(os.Getenv("LIGHTLLAMA_FALLBACK"), "none") {
+		return false
+	}
+	return fallbackEligible(m) || coliConfiguredFor(m)
+}
+
+// usesLegacy is the auto-routing decision, shared by Load and
+// Generate so a load-only request never assembles a native session
+// for a model whose turns will run on llama.cpp anyway:
+//   - engine=llama: always legacy.
+//   - auto + small dense fallback-eligible: legacy (fast), UNLESS
+//     the request needs semantics legacy cannot honour
+//     (PreferNative: tools/structured/stop/think/max_tokens>128),
+//     in which case native runs first and legacy is only the
+//     pre-first-token fallback.
+//   - auto + Colibri configured for this model and not
+//     fallback-eligible (huge MoE delegation): legacy/Colibri.
+//   - everything else (MoE, huge dense): native.
+func (b *nativeServeBackend) usesLegacy(req serveGenRequest) bool {
+	switch b.engine {
+	case "llama":
+		return true
+	case "native":
+		return false
+	}
+	m := req.Model
+	if fallbackEligible(m) && !strings.Contains(m.Kind, "moe") {
+		return !req.PreferNative
+	}
+	return coliConfiguredFor(m) && !fallbackEligible(m)
+}
+
 func (b *nativeServeBackend) Load(_ context.Context, m Model) error {
-	if b.engine == "llama" {
-		return nil
+	if b.usesLegacy(serveGenRequest{Model: m}) {
+		return nil // turns run on llama.cpp/Colibri; nothing to assemble
 	}
 	_, _, err := b.session(m)
 	if err != nil && b.engine == "auto" && b.canFallback(m) {
@@ -85,19 +168,18 @@ func (b *nativeServeBackend) Load(_ context.Context, m Model) error {
 func (b *nativeServeBackend) Unload(m Model) {
 	b.mu.Lock()
 	delete(b.sessions, m.Name)
+	if load, ok := b.loading[m.Name]; ok {
+		load.discarded = true // do not cache when assembly finishes
+	}
 	b.mu.Unlock()
 }
 
-func (b *nativeServeBackend) canFallback(m Model) bool {
-	if strings.EqualFold(os.Getenv("LIGHTLLAMA_FALLBACK"), "none") {
-		return false
-	}
-	return fallbackEligible(m) || (os.Getenv("COLI_BIN") != "" && os.Getenv("COLI_MODEL") != "" && (os.Getenv("COLI_MODEL_NAME") == "" || os.Getenv("COLI_MODEL_NAME") == m.Name))
-}
-
 func (b *nativeServeBackend) Generate(ctx context.Context, req serveGenRequest, emit func(string) error) (serveGenResult, error) {
-	if b.engine == "llama" || (b.engine == "auto" && fallbackEligible(req.Model) && !strings.Contains(req.Model.Kind, "moe")) || (b.engine == "auto" && os.Getenv("COLI_BIN") != "" && os.Getenv("COLI_MODEL") != "" && !fallbackEligible(req.Model)) {
+	if b.usesLegacy(req) {
 		return b.legacy.Generate(ctx, req, emit)
+	}
+	if b.engine == "auto" && req.PreferNative && fallbackEligible(req.Model) && !strings.Contains(req.Model.Kind, "moe") {
+		fmt.Fprintf(os.Stderr, "serve: native engine for %s (request needs tools/structured/stop/think/max_tokens semantics llama.cpp legacy cannot honour)\n", req.Model.Name)
 	}
 	emitted := false
 	trackingEmit := func(chunk string) error {

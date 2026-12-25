@@ -6,8 +6,9 @@ package main
 // cache, memory policy and scheduling. llama.cpp/Colibri are execution
 // backends until native kernels cover each architecture.
 //
-// TODO: native tokenizer, dequant kernels, attention/FFN/MoE execution,
-// router trace replay and Metal/CUDA/Vulkan kernels.
+// Native tokenizer, dequant, attention/FFN/MoE execution and router-trace
+// expert fetch live in tokenizer.go/dequant.go/architecture.go/moe_forward.go.
+// Remaining: Metal/CUDA/Vulkan kernels.
 
 import (
 	"bytes"
@@ -639,7 +640,7 @@ func readGGUFValue(r *bytes.Reader, typ uint32) (string, error) {
 // maps ONE shard; inspectShardModel (shard.go) merges all of them.
 func inspectModel(m Model) (*GGUFInfo, error) {
 	return inspectHeader(func(start, length int64) ([]byte, error) {
-		return fetchRange(hfURL(m), start, length)
+		return fetchModelRange(m, start, length)
 	}, 4*1024*1024)
 }
 

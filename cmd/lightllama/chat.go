@@ -222,6 +222,10 @@ func (s *chatSession) turn() error {
 	var text string
 	var err error
 	if s.deps.mode == "llama" || !s.nativeOK {
+		if s.deps.fallback == nil {
+			s.history = s.history[:len(s.history)-1]
+			return fmt.Errorf("run: model %s has no llama.cpp backend (kind=%s); use the native engine: LIGHTLLAMA_ENGINE=native lightllama run %s", s.opts.model.Name, s.opts.model.Kind, s.opts.model.Name)
+		}
 		text, err = s.deps.fallback(s.history, maxNew, plan, onText)
 	} else {
 		text, err = s.deps.native(s.history, maxNew, plan, onText)
@@ -307,7 +311,13 @@ func runChat(args []string, in io.Reader, out, errOut io.Writer, interactive boo
 		s.history = []ChatMessage{{Role: "user", Content: prompt}}
 		return s.turn()
 	}
-	fmt.Fprintf(out, "LightLlama running %s (native engine, streaming). Type /bye to exit, /? for help.\n", opts.model.Name)
+	engineNote := "native engine, streaming"
+	if deps.mode == "llama" {
+		// Auto mode routes small dense models to llama.cpp; say so
+		// instead of claiming native token streaming.
+		engineNote = "llama.cpp engine"
+	}
+	fmt.Fprintf(out, "LightLlama running %s (%s). Type /bye to exit, /? for help.\n", opts.model.Name, engineNote)
 	scanner := bufio.NewScanner(in)
 	// Default scanner cap is 64KiB/line: a longer pasted prompt used
 	// to end the session silently, as if EOF.
@@ -388,7 +398,11 @@ func (s *chatSession) command(line string) (bool, error) {
 		fmt.Fprintln(s.out, "Cleared session context.")
 	case "/set":
 		if len(fields) >= 3 && fields[1] == "system" {
-			text := strings.TrimSpace(strings.TrimPrefix(line, "/set system"))
+			// Strip "/set", "system" by fields so extra spaces/tabs
+			// do not leak the command itself into the system prompt.
+			text := strings.TrimSpace(line)
+			text = strings.TrimSpace(strings.TrimPrefix(text, fields[0]))
+			text = strings.TrimSpace(strings.TrimPrefix(text, fields[1]))
 			s.history = append([]ChatMessage{{Role: "system", Content: text}},
 				nonSystem(s.history)...)
 			fmt.Fprintln(s.out, "Set system message.")

@@ -51,7 +51,7 @@ func serveID(prefix string) string {
 // toolInstruction is appended to the system prompt when tools are
 // active. It teaches both shapes the parser accepts and, for
 // tool_choice=required/<name>, that a call is mandatory.
-func toolInstruction(tools []serveTool, choice string) string {
+func toolInstruction(tools []serveTool, choice string, parallel bool) string {
 	var b strings.Builder
 	b.WriteString("\n\nYou can call tools. Available tools (JSON schema for arguments):\n")
 	for _, t := range tools {
@@ -69,7 +69,10 @@ func toolInstruction(tools []serveTool, choice string) string {
 	case choice == "required":
 		b.WriteString(" You MUST call at least one tool in this reply.")
 	case choice != "" && choice != "auto" && choice != "none":
-		fmt.Fprintf(&b, " You MUST call the tool %q in this reply.", choice)
+		fmt.Fprintf(&b, " You MUST call the tool %q in this reply, and no other tool.", choice)
+	}
+	if !parallel {
+		b.WriteString(" Call at most ONE tool in this reply (parallel_tool_calls=false).")
 	}
 	return b.String()
 }
@@ -80,6 +83,9 @@ func formatInstruction(f *serveFormat) string {
 	}
 	if f.Kind == "schema" && len(f.Schema) > 0 {
 		return "\n\nRespond with ONLY a JSON value matching this JSON schema, no markdown fences, no commentary:\n" + string(f.Schema)
+	}
+	if f.Kind == "json_object" {
+		return "\n\nRespond with ONLY a valid JSON object, no markdown fences, no commentary."
 	}
 	return "\n\nRespond with ONLY a valid JSON value, no markdown fences, no commentary."
 }
@@ -239,6 +245,12 @@ func parseToolCalls(content string, tools []serveTool) (calls []serveToolCall, r
 		rest = strings.TrimSpace(functionBlockRe.ReplaceAllString(content, ""))
 		return calls, rest, true, nil
 	}
+	// Unterminated blocks (max_tokens hit mid-call, or the model
+	// forgot the closer): an attempted call, never prose for the
+	// agent to execute as text. The repair round / 502 names it.
+	if strings.Contains(content, "<tool_call>") || strings.Contains(content, "<function=") {
+		return nil, "", true, fmt.Errorf("unterminated tool call block (truncated reply? increase max_tokens, or close the </tool_call> block)")
+	}
 	// Bare JSON: {"tool_calls":[...]}, {"name":..,"arguments":..} or
 	// {"function":{"name":..,"arguments":..}} (fenced or not). Only
 	// treated as an attempt when the whole reply is that JSON, so a
@@ -367,6 +379,11 @@ func parseStructured(content string, f *serveFormat) (string, error) {
 	if err := json.Unmarshal(raw, &v); err != nil {
 		return "", fmt.Errorf("response is not valid JSON: %w", err)
 	}
+	if f != nil && f.Kind == "json_object" {
+		if _, isObj := v.(map[string]any); !isObj {
+			return "", fmt.Errorf("response_format json_object requires a JSON object, got %s", jsonTypeName(v))
+		}
+	}
 	if f != nil && f.Kind == "schema" && len(f.Schema) > 0 {
 		if err := validateJSONSchema(raw, f.Schema); err != nil {
 			return "", err
@@ -378,11 +395,13 @@ func parseStructured(content string, f *serveFormat) (string, error) {
 
 // validateJSONSchema checks the JSON-Schema subset agents actually
 // send: type (incl. arrays of types), enum, const, properties,
-// required, additionalProperties:false, items, min/maxItems,
-// minimum/maximum/exclusive*, min/maxLength, pattern, allOf/anyOf/
-// oneOf, $ref to #/$defs|definitions. Unknown keywords are ignored
-// (documented limit), never silently treated as satisfied constraints
-// we claim to enforce.
+// required, additionalProperties, min/maxProperties, items,
+// prefixItems, contains, min/maxItems, minimum/maximum/exclusive*,
+// min/maxLength, pattern, allOf/anyOf/oneOf/not, $ref to
+// #/$defs|definitions. Unknown keywords (if/then, propertyNames,
+// unevaluatedProperties, format, ...) are ignored — a documented
+// limit, never silently treated as satisfied constraints we claim
+// to enforce.
 func validateJSONSchema(value, schema json.RawMessage) error {
 	var v any
 	if err := json.Unmarshal(value, &v); err != nil {
@@ -442,6 +461,11 @@ func validateAgainst(v, schema, root any, path string) error {
 			return fmt.Errorf("%s: matches %d of oneOf, want exactly 1", path, n)
 		}
 	}
+	if not, ok := s["not"]; ok {
+		if validateAgainst(v, not, root, path) == nil {
+			return fmt.Errorf("%s: matches forbidden 'not' schema", path)
+		}
+	}
 	if enum, ok := s["enum"].([]any); ok {
 		for _, e := range enum {
 			if jsonEqual(v, e) {
@@ -461,6 +485,12 @@ func validateAgainst(v, schema, root any, path string) error {
 	}
 	switch val := v.(type) {
 	case map[string]any:
+		if n, ok := s["minProperties"].(float64); ok && float64(len(val)) < n {
+			return fmt.Errorf("%s: %d properties, want at least %v", path, len(val), n)
+		}
+		if n, ok := s["maxProperties"].(float64); ok && float64(len(val)) > n {
+			return fmt.Errorf("%s: %d properties, want at most %v", path, len(val), n)
+		}
 		props, _ := s["properties"].(map[string]any)
 		if req, ok := s["required"].([]any); ok {
 			for _, r := range req {
@@ -498,11 +528,32 @@ func validateAgainst(v, schema, root any, path string) error {
 		if n, ok := s["maxItems"].(float64); ok && float64(len(val)) > n {
 			return fmt.Errorf("%s: %d items, want at most %v", path, len(val), n)
 		}
-		if items, ok := s["items"]; ok {
-			for i, item := range val {
-				if err := validateAgainst(item, items, root, fmt.Sprintf("%s[%d]", path, i)); err != nil {
+		prefix, _ := s["prefixItems"].([]any)
+		for i, sub := range prefix {
+			if i < len(val) {
+				if err := validateAgainst(val[i], sub, root, fmt.Sprintf("%s[%d]", path, i)); err != nil {
 					return err
 				}
+			}
+		}
+		if items, ok := s["items"]; ok {
+			// With prefixItems, items constrains only the tail.
+			for i := len(prefix); i < len(val); i++ {
+				if err := validateAgainst(val[i], items, root, fmt.Sprintf("%s[%d]", path, i)); err != nil {
+					return err
+				}
+			}
+		}
+		if contains, ok := s["contains"]; ok {
+			found := false
+			for _, item := range val {
+				if validateAgainst(item, contains, root, path) == nil {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return fmt.Errorf("%s: no item matches 'contains' schema", path)
 			}
 		}
 	case string:

@@ -1,14 +1,100 @@
-$ErrorActionPreference='Stop'
-$Version=if($env:LIGHTLLAMA_VERSION){$env:LIGHTLLAMA_VERSION}else{'v1.9.0'}
-$Base=if($env:LIGHTLLAMA_DOWNLOAD_BASE){$env:LIGHTLLAMA_DOWNLOAD_BASE}else{"https://github.com/dunkelness/lightllama/releases/download/$Version"}
-$Dir=if($env:LIGHTLLAMA_INSTALL_DIR){$env:LIGHTLLAMA_INSTALL_DIR}else{"$env:LOCALAPPDATA\Programs\LightLlama"}
-$Asset="lightllama_${Version}_windows_amd64.zip"
+# LightLlama installer (Windows amd64). Routes, in order:
+#   1. $env:LIGHTLLAMA_ZIP=C:\path\lightllama-binaries.zip (local zip)
+#      $env:LIGHTLLAMA_BINARY=C:\path\lightllama-windows-amd64.exe
+#   2. Release archive lightllama_<version>_windows_amd64.zip
+#   3. Release raw binary lightllama-windows-amd64.exe
+#   4. Source build: this checkout, else git clone + go build
+#      (needs git+Go; $env:LIGHTLLAMA_NO_SOURCE=1 skips)
+$ErrorActionPreference = 'Stop'
+$Version = if ($env:LIGHTLLAMA_VERSION) { $env:LIGHTLLAMA_VERSION } else { 'v1.9.0' }
+$Base = if ($env:LIGHTLLAMA_DOWNLOAD_BASE) { $env:LIGHTLLAMA_DOWNLOAD_BASE } else { "https://github.com/dunkelness/lightllama/releases/download/$Version" }
+$Dir = if ($env:LIGHTLLAMA_INSTALL_DIR) { $env:LIGHTLLAMA_INSTALL_DIR } else { "$env:LOCALAPPDATA\Programs\LightLlama" }
+$Asset = "lightllama_${Version}_windows_amd64.zip"
+$Raw = 'lightllama-windows-amd64.exe'
 New-Item -ItemType Directory -Force $Dir | Out-Null
-$Tmp=Join-Path $env:TEMP ("lightllama-"+[guid]::NewGuid()); New-Item -ItemType Directory $Tmp | Out-Null
-Invoke-WebRequest "$Base/$Asset" -OutFile "$Tmp\$Asset"
-try { Invoke-WebRequest "$Base/checksums.txt" -OutFile "$Tmp\checksums.txt"; $line=Get-Content "$Tmp\checksums.txt" | Where-Object { $_ -match $Asset }; if($line){ $want=($line -split '\s+')[0]; $got=(Get-FileHash "$Tmp\$Asset" -Algorithm SHA256).Hash.ToLower(); if($want.ToLower() -ne $got){ throw 'Checksum verification failed' } } } catch { if($_.Exception.Message -eq 'Checksum verification failed'){ throw } }
-Expand-Archive "$Tmp\$Asset" -DestinationPath $Tmp -Force
-Copy-Item "$Tmp\lightllama.exe" "$Dir\lightllama.exe" -Force
-$path=[Environment]::GetEnvironmentVariable('Path','User'); if($path -notlike "*$Dir*"){ [Environment]::SetEnvironmentVariable('Path',($path.TrimEnd(';')+';'+$Dir),'User') }
-& "$Dir\lightllama.exe" doctor
-Write-Host 'Open a new terminal. Next: lightllama search qwen3'
+$Tmp = Join-Path $env:TEMP ("lightllama-" + [guid]::NewGuid())
+New-Item -ItemType Directory $Tmp | Out-Null
+
+function Finish($Exe) {
+  Copy-Item $Exe "$Dir\lightllama.exe" -Force
+  $path = [Environment]::GetEnvironmentVariable('Path', 'User')
+  if ($path -notlike "*$Dir*") { [Environment]::SetEnvironmentVariable('Path', ($path.TrimEnd(';') + ';' + $Dir), 'User') }
+  & "$Dir\lightllama.exe" doctor
+  Write-Host 'Open a new terminal. Next: lightllama search qwen3'
+  Write-Host '      lightllama run qwen2.5:0.5b "Hola en una frase"'
+  exit 0
+}
+function Verify($File, $Sums, $Name) {
+  if (-not (Test-Path $Sums)) { Write-Warning "No checksums.txt available; installing $Name unverified"; return }
+  $line = Get-Content $Sums | Where-Object { $_ -match ('\s\*?' + [regex]::Escape($Name) + '$') } | Select-Object -First 1
+  if (-not $line) { Write-Warning "$Name not listed in checksums.txt; installing unverified"; return }
+  $want = ($line -split '\s+')[0].ToLower()
+  $got = (Get-FileHash $File -Algorithm SHA256).Hash.ToLower()
+  if ($want -ne $got) { throw "Checksum verification FAILED for $Name (want $want, got $got); refusing to install" }
+  Write-Host "Checksum OK: $Name"
+}
+function TryDownload($Url, $Dest) {
+  try { Invoke-WebRequest $Url -OutFile $Dest -UseBasicParsing; return $true }
+  catch { return $false }
+}
+
+try {
+  # 1. Local zip / binary
+  if ($env:LIGHTLLAMA_BINARY) {
+    if (-not (Test-Path $env:LIGHTLLAMA_BINARY)) { throw "LIGHTLLAMA_BINARY not found: $($env:LIGHTLLAMA_BINARY)" }
+    Finish $env:LIGHTLLAMA_BINARY
+  }
+  if ($env:LIGHTLLAMA_ZIP) {
+    if (-not (Test-Path $env:LIGHTLLAMA_ZIP)) { throw "LIGHTLLAMA_ZIP not found: $($env:LIGHTLLAMA_ZIP)" }
+    Expand-Archive $env:LIGHTLLAMA_ZIP -DestinationPath "$Tmp\zip" -Force
+    if (-not (Test-Path "$Tmp\zip\$Raw")) { throw "$($env:LIGHTLLAMA_ZIP) does not contain $Raw" }
+    Verify "$Tmp\zip\$Raw" "$Tmp\zip\checksums.txt" $Raw
+    Finish "$Tmp\zip\$Raw"
+  }
+  # 2. Release archive
+  Write-Host "Downloading $Base/$Asset"
+  if (TryDownload "$Base/$Asset" "$Tmp\$Asset") {
+    [void](TryDownload "$Base/checksums.txt" "$Tmp\checksums.txt")
+    Verify "$Tmp\$Asset" "$Tmp\checksums.txt" $Asset
+    Expand-Archive "$Tmp\$Asset" -DestinationPath $Tmp -Force
+    if (-not (Test-Path "$Tmp\lightllama.exe")) { throw "Archive $Asset did not contain lightllama.exe" }
+    Finish "$Tmp\lightllama.exe"
+  }
+  Write-Host "Release archive not available ($Version may not be published yet); trying raw binary asset..."
+  # 3. Release raw binary
+  if (TryDownload "$Base/$Raw" "$Tmp\$Raw") {
+    [void](TryDownload "$Base/checksums.txt" "$Tmp\checksums.txt")
+    Verify "$Tmp\$Raw" "$Tmp\checksums.txt" $Raw
+    Finish "$Tmp\$Raw"
+  }
+  Write-Host "No release asset found at $Base"
+  # 4. Source build
+  if ($env:LIGHTLLAMA_NO_SOURCE -ne '1' -and (Get-Command go -ErrorAction SilentlyContinue)) {
+    $here = if ($PSScriptRoot) { $PSScriptRoot } else { '.' }
+    if ((Test-Path "$here\go.mod") -and (Test-Path "$here\cmd\lightllama")) {
+      Write-Host "Building from this checkout ($here) with Go..."
+      Push-Location $here; $env:CGO_ENABLED = '0'
+      go build -trimpath -ldflags '-s -w' -o "$Tmp\lightllama.exe" ./cmd/lightllama
+      Pop-Location; Finish "$Tmp\lightllama.exe"
+    } elseif (Get-Command git -ErrorAction SilentlyContinue) {
+      Write-Host 'Building from source: git clone https://github.com/dunkelness/lightllama.git ...'
+      git clone --depth 1 https://github.com/dunkelness/lightllama.git "$Tmp\src"
+      Push-Location "$Tmp\src"; $env:CGO_ENABLED = '0'
+      go build -trimpath -ldflags '-s -w' -o "$Tmp\lightllama.exe" ./cmd/lightllama
+      Pop-Location; Finish "$Tmp\lightllama.exe"
+    }
+  }
+  Write-Host @"
+Could not install LightLlama automatically. Pick one route:
+  A) Zip (no Go/git): get lightllama-binaries.zip, then
+       `$env:LIGHTLLAMA_ZIP='C:\path\to\lightllama-binaries.zip'; .\install.ps1
+     or unzip it and run .\lightllama-windows-amd64.exe doctor
+  B) Source (needs Go 1.23+ and git):
+       git clone https://github.com/dunkelness/lightllama.git
+       cd lightllama; go build -o lightllama.exe ./cmd/lightllama; .\lightllama.exe doctor
+  C) Retry later once release $Version is published.
+"@
+  exit 1
+} finally {
+  Remove-Item $Tmp -Recurse -Force -ErrorAction SilentlyContinue
+}

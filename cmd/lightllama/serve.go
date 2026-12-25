@@ -19,16 +19,27 @@ package main
 //   - streaming heartbeat during long prefills so agent clients do
 //     not time out while a cold MoE model is still fetching weights
 //   - usage counts, durations, created_at, stream_options usage
+//   - bounded generation queue (LIGHTLLAMA_SERVE_QUEUE, default 8
+//     waiting): one engine generates at a time, excess agent requests
+//     get an actionable 429 instead of queueing for a whole MoE turn,
+//     and a queued request whose client disconnects leaves the queue
+//   - embeddings are local feature-hashing vectors (lexical, L2
+//     normalised, dimensions honoured), NOT model embeddings; the
+//     X-LightLlama-Embedding header says so on every response
 //
 // Errors are explicit: unsupported content (images/audio), n>1,
-// logprobs, legacy context arrays and invalid option values are 400s
-// naming the problem, never silently ignored generations.
+// logprobs, legacy context arrays/functions and invalid option
+// values are 400s naming the problem, never silently ignored
+// generations. Unsupported-model and cold-fetch failures are
+// classified (422/502) with the next command to run, never fake text.
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
+	"math"
 	"net/http"
 	"os"
 	"sort"
@@ -36,6 +47,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 )
 
 // --- backend contract ---------------------------------------------------
@@ -61,6 +73,13 @@ type serveGenRequest struct {
 	Stop      []string
 	NumCtx    int    // 0 = auto context plan
 	Think     string // "" | "off" | "low" | "medium" | "high" | "xhigh"
+	// PreferNative marks requests the llama.cpp legacy path cannot
+	// honour (tools/structured output, stop sequences, think level,
+	// explicit max_tokens beyond its fixed cap): in auto mode those
+	// go native first even for small dense models, with legacy only
+	// as a pre-first-token fallback. Plain chat stays on the fast
+	// legacy path for small dense aliases.
+	PreferNative bool
 }
 
 type serveGenResult struct {
@@ -142,13 +161,34 @@ type loadedModel struct {
 }
 
 type serveMux struct {
-	backend     serveBackend
-	runMu       sync.Mutex // serialize generation (one engine)
+	backend serveBackend
+	// genSem (cap 1) serializes generation: one engine, one turn at
+	// a time, MoE or dense. queueMu/queued bound how many requests
+	// may wait for it; beyond maxQueue the answer is 429, not an
+	// unbounded pile-up behind a minutes-long cold MoE turn.
+	genSem      chan struct{}
+	queueMu     sync.Mutex
+	queued      int
+	maxQueue    int
+	queueInit   bool
+	loadMu      sync.Mutex // serializes backend Load vs Unload (no stale unload of a fresh session)
 	mu          sync.Mutex
 	loaded      map[string]*loadedModel
 	defaultKeep int64 // seconds; -1 forever, 0 unload immediately
 	heartbeat   time.Duration
 	now         func() time.Time
+}
+
+// serveQueueLimit: LIGHTLLAMA_SERVE_QUEUE waiting requests (0 = no
+// waiting, reject while busy). Default 8: agent tool loops are
+// sequential, parallel sub-agents get a bounded, honest queue.
+func serveQueueLimit() int {
+	if v := os.Getenv("LIGHTLLAMA_SERVE_QUEUE"); v != "" {
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n >= 0 {
+			return n
+		}
+	}
+	return 8
 }
 
 func newServeMuxBackend(backend serveBackend) http.Handler {
@@ -163,6 +203,23 @@ func newServeMuxBackend(backend serveBackend) http.Handler {
 }
 
 func (s *serveMux) handler() http.Handler {
+	s.queueMu.Lock()
+	if s.genSem == nil {
+		s.genSem = make(chan struct{}, 1)
+	}
+	if !s.queueInit {
+		s.queueInit = true
+		if s.maxQueue == 0 {
+			s.maxQueue = serveQueueLimit()
+		}
+	}
+	s.queueMu.Unlock()
+	if s.loaded == nil {
+		s.loaded = map[string]*loadedModel{}
+	}
+	if s.now == nil {
+		s.now = time.Now
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", s.root)
 	mux.HandleFunc("/api/tags", s.tags)
@@ -227,6 +284,12 @@ func corsMiddleware(next http.Handler) http.Handler {
 			headers = "Authorization, Content-Type"
 		}
 		w.Header().Set("Access-Control-Allow-Headers", headers)
+		// Chrome Private Network Access: a web UI on a public origin
+		// calling localhost:11434 preflights with this header and is
+		// blocked without the explicit allow.
+		if r.Header.Get("Access-Control-Request-Private-Network") == "true" {
+			w.Header().Set("Access-Control-Allow-Private-Network", "true")
+		}
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -237,10 +300,25 @@ func corsMiddleware(next http.Handler) http.Handler {
 
 // acquire marks the model busy, loading it first if needed, and
 // applies the keep_alive policy. Caller must call release.
+// Concurrent acquires of an unloaded model share one backend Load
+// (loadMu), and a Load never races a stale Unload of the previous
+// session: both hold loadMu, so unload-then-reload cannot delete
+// the fresh session from the backend.
 func (s *serveMux) acquire(ctx context.Context, m Model, keepAlive *int64) (loadDuration time.Duration, err error) {
 	s.mu.Lock()
-	entry, ok := s.loaded[m.Name]
-	if ok {
+	if entry, ok := s.loaded[m.Name]; ok {
+		entry.busy++
+		entry.expired = false
+		s.applyKeepAliveLocked(entry, keepAlive)
+		s.mu.Unlock()
+		return 0, nil
+	}
+	s.mu.Unlock()
+
+	s.loadMu.Lock()
+	defer s.loadMu.Unlock()
+	s.mu.Lock()
+	if entry, ok := s.loaded[m.Name]; ok { // loaded while we waited
 		entry.busy++
 		entry.expired = false
 		s.applyKeepAliveLocked(entry, keepAlive)
@@ -255,13 +333,7 @@ func (s *serveMux) acquire(ctx context.Context, m Model, keepAlive *int64) (load
 	loadDuration = time.Since(start)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if entry, ok = s.loaded[m.Name]; ok { // loaded concurrently
-		entry.busy++
-		entry.expired = false
-		s.applyKeepAliveLocked(entry, keepAlive)
-		return loadDuration, nil
-	}
-	entry = &loadedModel{model: m, busy: 1}
+	entry := &loadedModel{model: m, busy: 1}
 	s.loaded[m.Name] = entry
 	s.applyKeepAliveLocked(entry, keepAlive)
 	return loadDuration, nil
@@ -289,15 +361,23 @@ func (s *serveMux) applyKeepAliveLocked(entry *loadedModel, keepAlive *int64) {
 	default:
 		entry.forever = false
 		entry.expiresAt = s.now().Add(time.Duration(secs) * time.Second)
-		name := entry.model.Name
-		entry.timer = time.AfterFunc(time.Duration(secs)*time.Second, func() { s.expire(name) })
+		name, deadline := entry.model.Name, entry.expiresAt
+		entry.timer = time.AfterFunc(time.Duration(secs)*time.Second, func() { s.expire(name, deadline) })
 	}
 }
 
-func (s *serveMux) expire(name string) {
+// expire unloads a model whose keep_alive deadline passed. The
+// deadline is the one the timer was armed for: if a newer request
+// extended keep_alive while this callback waited for the lock, the
+// entry's expiry is later than deadline and it must NOT be unloaded
+// (the old code unloaded it anyway, then /api/ps lied by omission
+// and the next turn paid a cold reload).
+func (s *serveMux) expire(name string, deadline time.Time) {
+	s.loadMu.Lock()
+	defer s.loadMu.Unlock()
 	s.mu.Lock()
 	entry, ok := s.loaded[name]
-	if !ok {
+	if !ok || entry.forever || entry.expiresAt.After(deadline) {
 		s.mu.Unlock()
 		return
 	}
@@ -333,13 +413,23 @@ func (s *serveMux) release(m Model) {
 	}
 	s.mu.Unlock()
 	if unload {
+		// loadMu: a concurrent acquire must not Load a fresh session
+		// that this stale Unload would then delete from the backend.
+		s.loadMu.Lock()
 		s.backend.Unload(m)
+		s.loadMu.Unlock()
 	}
 }
 
 // unloadNow drops a model immediately (keep_alive=0 load-only
 // request, Ollama's unload idiom). Reports whether it was loaded.
 func (s *serveMux) unloadNow(m Model) bool {
+	// loadMu first: if a cold Load of this model is still in flight
+	// (entry not inserted yet), wait for it, then mark that entry
+	// expired — otherwise the load would finish after the unload
+	// request and the model would stay loaded despite keep_alive=0.
+	s.loadMu.Lock()
+	defer s.loadMu.Unlock()
 	s.mu.Lock()
 	entry, ok := s.loaded[m.Name]
 	if ok && entry.busy <= 0 {
@@ -355,6 +445,13 @@ func (s *serveMux) unloadNow(m Model) bool {
 	if ok {
 		s.backend.Unload(m)
 	}
+	return ok
+}
+
+func (s *serveMux) isLoaded(name string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.loaded[name]
 	return ok
 }
 
@@ -456,10 +553,15 @@ func (s *serveMux) show(w http.ResponseWriter, r *http.Request) {
 	// unpulled generic GGUF claims no generation. The serve layer adds
 	// tools/thinking only for models that can actually complete.
 	caps := modelCapabilities(m)
+	has := map[string]bool{}
 	for _, c := range caps {
-		if c == "completion" {
-			caps = append(caps, "tools", "thinking")
-			break
+		has[c] = true
+	}
+	if has["completion"] {
+		for _, c := range []string{"tools", "thinking"} {
+			if !has[c] { // catalog already lists them for aliases; no duplicates
+				caps = append(caps, c)
+			}
 		}
 	}
 	out := showModel(m)
@@ -496,6 +598,63 @@ func (s *serveMux) modelByID(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]any{"id": m.Name, "object": "model", "created": 0, "owned_by": "lightllama"})
 }
 
+// embed serves /api/embed, /api/embeddings and /v1/embeddings.
+// Honest limit: vectors are local feature hashing (word + character
+// n-grams, signed hashing, L2-normalised so cosine similarity is
+// meaningful lexically), NOT embeddings from the named model — no
+// architecture here exposes a pooled embedding head yet, and a
+// hash of the whole string (the old behaviour) made every pair of
+// texts equally dissimilar. The model name is still validated, the
+// requested dimensions are honoured, and the response carries
+// X-LightLlama-Embedding: feature-hashing so no client mistakes
+// these for semantic model vectors. keep_alive/options are accepted
+// and ignored: nothing is loaded to compute them, so /api/ps does
+// not claim the model is resident.
+const defaultEmbeddingDims = 384
+
+func featureEmbedding(text string, dims int) []float64 {
+	out := make([]float64, dims)
+	add := func(feature string, weight float64) {
+		h := fnv.New64a()
+		_, _ = h.Write([]byte(feature))
+		sum := h.Sum64()
+		sign := 1.0
+		if sum>>63 == 1 {
+			sign = -1
+		}
+		out[sum%uint64(dims)] += sign * weight
+	}
+	words := strings.FieldsFunc(strings.ToLower(text), func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	})
+	for i, word := range words {
+		add("w:"+word, 1)
+		if i+1 < len(words) {
+			add("b:"+word+" "+words[i+1], 0.5)
+		}
+		runes := []rune("^" + word + "$")
+		for n := 3; n <= 5; n++ {
+			for j := 0; j+n <= len(runes); j++ {
+				add("c:"+string(runes[j:j+n]), 0.25)
+			}
+		}
+	}
+	if len(words) == 0 { // punctuation-only input still gets a vector
+		add("raw:"+text, 1)
+	}
+	norm := 0.0
+	for _, v := range out {
+		norm += v * v
+	}
+	if norm > 0 {
+		norm = math.Sqrt(norm)
+		for i := range out {
+			out[i] /= norm
+		}
+	}
+	return out
+}
+
 func (s *serveMux) embed(w http.ResponseWriter, r *http.Request) {
 	if !requireMethod(w, r, http.MethodPost) {
 		return
@@ -515,6 +674,15 @@ func (s *serveMux) embed(w http.ResponseWriter, r *http.Request) {
 			"encoding_format "+strconv.Quote(payload.EncodingFormat)+" not supported, want \"float\"")
 		return
 	}
+	dims := defaultEmbeddingDims
+	if payload.Dimensions != nil {
+		if *payload.Dimensions < 1 || *payload.Dimensions > 4096 {
+			writeAPIError(w, r, http.StatusBadRequest, "invalid_request",
+				fmt.Sprintf("dimensions %d out of range 1-4096", *payload.Dimensions))
+			return
+		}
+		dims = *payload.Dimensions
+	}
 	if payload.Model == "" {
 		payload.Model = "qwen2.5:0.5b"
 	}
@@ -528,21 +696,27 @@ func (s *serveMux) embed(w http.ResponseWriter, r *http.Request) {
 		inputs = []string{payload.Prompt}
 	}
 	if len(inputs) == 0 {
-		writeAPIError(w, r, http.StatusBadRequest, "invalid_request", "input or prompt required")
+		writeAPIError(w, r, http.StatusBadRequest, "invalid_request", "input or prompt required (token-id array inputs are not supported; send text)")
+		return
+	}
+	if len(inputs) > 1024 {
+		writeAPIError(w, r, http.StatusBadRequest, "invalid_request",
+			fmt.Sprintf("input has %d items, want at most 1024 per request", len(inputs)))
 		return
 	}
 	embeddings := make([][]float64, len(inputs))
 	data := make([]map[string]any, len(inputs))
 	promptTokens := 0
 	for i, in := range inputs {
-		if in == "" {
+		if strings.TrimSpace(in) == "" {
 			writeAPIError(w, r, http.StatusBadRequest, "invalid_request", "input must not be empty")
 			return
 		}
 		promptTokens += estimateTokens(in)
-		embeddings[i] = embedding(in)
+		embeddings[i] = featureEmbedding(in, dims)
 		data[i] = map[string]any{"object": "embedding", "index": i, "embedding": embeddings[i]}
 	}
+	w.Header().Set("X-LightLlama-Embedding", "feature-hashing")
 	writeJSON(w, map[string]any{
 		"model": m.Name, "object": "list", "embeddings": embeddings,
 		"embedding": embeddings[0], "data": data,
@@ -597,6 +771,7 @@ type ollamaOptions struct {
 	NumPredict       *int            `json:"num_predict"`
 	NumCtx           *int            `json:"num_ctx"`
 	Stop             json.RawMessage `json:"stop"`
+	Mirostat         *int            `json:"mirostat"`
 }
 
 type genPayload struct {
@@ -642,7 +817,14 @@ type genPayload struct {
 	TopLogprobs         *int            `json:"top_logprobs"`
 	ReasoningEffort     string          `json:"reasoning_effort"`
 	ParallelToolCalls   *bool           `json:"parallel_tool_calls"`
-	StreamOptions       *struct {
+	// Legacy/unsupported OpenAI fields: rejected explicitly below
+	// instead of silently generating prose the agent cannot use.
+	Functions     json.RawMessage `json:"functions"`
+	FunctionCall  json.RawMessage `json:"function_call"`
+	LogitBias     json.RawMessage `json:"logit_bias"`
+	Modalities    []string        `json:"modalities"`
+	Audio         json.RawMessage `json:"audio"`
+	StreamOptions *struct {
 		IncludeUsage bool `json:"include_usage"`
 	} `json:"stream_options"`
 }
@@ -654,6 +836,7 @@ type parsedGen struct {
 	includeUsage bool
 	tools        []serveTool
 	toolChoice   string // "auto" | "none" | "required" | tool name
+	parallel     bool   // parallel_tool_calls (default true)
 	format       *serveFormat
 	keepAlive    *int64
 	loadOnly     bool
@@ -748,6 +931,22 @@ func parseThink(raw json.RawMessage, reasoningEffort string) (string, error) {
 	return "", fmt.Errorf("think must be a boolean or \"low\"/\"medium\"/\"high\"")
 }
 
+// validToolName allows the names agent frameworks actually send,
+// including dotted MCP-style names (server.tool), and rejects names
+// that would break the <tool_call>/<function=name> wire formats.
+func validToolName(name string) bool {
+	if name == "" || len(name) > 128 {
+		return false
+	}
+	for _, c := range name {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
+			c == '_' || c == '-' || c == '.') {
+			return false
+		}
+	}
+	return true
+}
+
 func parseToolChoice(raw json.RawMessage, tools []serveTool) (string, error) {
 	if len(raw) == 0 || string(raw) == "null" {
 		return "auto", nil
@@ -791,10 +990,16 @@ func parseFormat(p *genPayload) (*serveFormat, error) {
 		case "", "text":
 			return nil, nil
 		case "json_object":
-			return &serveFormat{Kind: "json"}, nil
+			// OpenAI json_object means a JSON *object*; an array or
+			// scalar reply is invalid and gets the repair round.
+			return &serveFormat{Kind: "json_object"}, nil
 		case "json_schema":
 			if p.ResponseFormat.JSONSchema == nil || len(p.ResponseFormat.JSONSchema.Schema) == 0 {
 				return nil, fmt.Errorf("response_format.json_schema.schema required")
+			}
+			var schemaObj map[string]any
+			if json.Unmarshal(p.ResponseFormat.JSONSchema.Schema, &schemaObj) != nil {
+				return nil, fmt.Errorf("response_format.json_schema.schema must be a JSON schema object")
 			}
 			return &serveFormat{Kind: "schema", Name: p.ResponseFormat.JSONSchema.Name,
 				Schema: p.ResponseFormat.JSONSchema.Schema, Strict: p.ResponseFormat.JSONSchema.Strict}, nil
@@ -865,6 +1070,32 @@ func (s *serveMux) parseGenPayload(w http.ResponseWriter, r *http.Request) (*par
 		badRequest(w, r, "suffix (fill-in-the-middle) not supported")
 		return nil, false
 	}
+	if len(p.Functions) > 0 && string(p.Functions) != "null" {
+		badRequest(w, r, "legacy functions not supported; send tools + tool_choice instead")
+		return nil, false
+	}
+	if len(p.FunctionCall) > 0 && string(p.FunctionCall) != "null" {
+		badRequest(w, r, "legacy function_call not supported; send tool_choice instead")
+		return nil, false
+	}
+	if len(p.LogitBias) > 0 && string(p.LogitBias) != "null" && string(p.LogitBias) != "{}" {
+		badRequest(w, r, "logit_bias not supported by the native sampler yet")
+		return nil, false
+	}
+	for _, modality := range p.Modalities {
+		if modality != "text" {
+			badRequest(w, r, "modality %q not supported (text only)", modality)
+			return nil, false
+		}
+	}
+	if len(p.Audio) > 0 && string(p.Audio) != "null" {
+		badRequest(w, r, "audio output not supported (text only)")
+		return nil, false
+	}
+	if p.Options != nil && p.Options.Mirostat != nil && *p.Options.Mirostat != 0 {
+		badRequest(w, r, "options.mirostat=%d not supported; use temperature/top_p/top_k", *p.Options.Mirostat)
+		return nil, false
+	}
 	modelName := p.Model
 	explicitModel := modelName != ""
 	if modelName == "" {
@@ -906,14 +1137,23 @@ func (s *serveMux) parseGenPayload(w http.ResponseWriter, r *http.Request) (*par
 			badRequest(w, r, "each tool needs function.name")
 			return nil, false
 		}
+		if !validToolName(tool.Name) {
+			badRequest(w, r, "tool name %q invalid, want [A-Za-z0-9_.-]{1,128}", tool.Name)
+			return nil, false
+		}
 		if seenTools[tool.Name] {
 			badRequest(w, r, "duplicate tool %q", tool.Name)
 			return nil, false
 		}
 		seenTools[tool.Name] = true
-		if len(tool.Parameters) > 0 && !json.Valid(tool.Parameters) {
-			badRequest(w, r, "tool %s parameters is not valid JSON", tool.Name)
-			return nil, false
+		if len(tool.Parameters) > 0 {
+			// A non-object parameters schema would silently disable
+			// argument validation; reject it as the client bug it is.
+			var schemaObj map[string]any
+			if json.Unmarshal(tool.Parameters, &schemaObj) != nil {
+				badRequest(w, r, "tool %s parameters must be a JSON schema object", tool.Name)
+				return nil, false
+			}
 		}
 		tools = append(tools, tool)
 	}
@@ -1110,15 +1350,26 @@ func (s *serveMux) parseGenPayload(w http.ResponseWriter, r *http.Request) (*par
 	if p.Stream != nil {
 		stream = *p.Stream
 	}
+	parallel := p.ParallelToolCalls == nil || *p.ParallelToolCalls
+	explicitMax := p.MaxTokens != nil || p.MaxCompletionTokens != nil ||
+		(p.Options != nil && p.Options.NumPredict != nil)
+	// The llama.cpp legacy path caps output at a fixed 128 tokens,
+	// ignores stop/think and cannot do tools/structured reliably:
+	// any request needing those semantics prefers the native engine
+	// (serve_native.go routing), even for small dense models.
+	preferNative := format != nil || len(stop) > 0 || think != "" ||
+		(len(tools) > 0 && toolChoice != "none") ||
+		(explicitMax && maxTokens > 128)
 	return &parsedGen{
 		req: serveGenRequest{
 			Model: m, Mode: mode, Messages: messages, Prompt: prompt,
 			System: p.System, Raw: p.Raw, Sampler: sampler,
 			MaxTokens: maxTokens, Stop: stop, NumCtx: numCtx, Think: think,
+			PreferNative: preferNative,
 		},
 		stream:       stream,
 		includeUsage: p.StreamOptions != nil && p.StreamOptions.IncludeUsage,
-		tools:        tools, toolChoice: toolChoice, format: format,
+		tools:        tools, toolChoice: toolChoice, parallel: parallel, format: format,
 		keepAlive: keepAlive, loadOnly: loadOnly,
 	}, true
 }
@@ -1130,7 +1381,7 @@ func (pg *parsedGen) effectiveRequest() serveGenRequest {
 	req := pg.req
 	var instruction string
 	if len(pg.tools) > 0 && pg.toolChoice != "none" {
-		instruction += toolInstruction(pg.tools, pg.toolChoice)
+		instruction += toolInstruction(pg.tools, pg.toolChoice, pg.parallel)
 	}
 	instruction += formatInstruction(pg.format)
 	if req.Mode != "chat" {
@@ -1205,16 +1456,52 @@ type genOutcome struct {
 	totalDuration    time.Duration
 }
 
+// classifyGenError maps engine failures onto actionable API errors:
+// a giant/unsupported model is 422 with the command that explains
+// why, a cold CDN fetch failure is 502 (retry/prewarm), context
+// overflow is 400. Never a fake answer, never a bare 500 when the
+// cause is known.
+func classifyGenError(m Model, err error, load bool) error {
+	msg := err.Error()
+	lower := strings.ToLower(msg)
+	switch {
+	case strings.Contains(lower, "exceeds context") || strings.Contains(lower, "context budget"):
+		return &serveError{http.StatusBadRequest, "context_length_exceeded",
+			msg + " (shorten the history/prompt, raise options.num_ctx, or lower max_tokens)"}
+	case strings.Contains(lower, "unsupported") || strings.Contains(lower, "not supported") ||
+		strings.Contains(lower, "no native") || strings.Contains(lower, "assembly") ||
+		strings.Contains(lower, "above automatic llama.cpp download budget") ||
+		strings.Contains(lower, "size of") && strings.Contains(lower, "unknown"):
+		return &serveError{http.StatusUnprocessableEntity, "model_not_supported",
+			fmt.Sprintf("%s (inspect: lightllama analyze %s ; capabilities: lightllama capabilities %s ; prewarm: lightllama prewarm %s)", msg, m.Name, m.Name, m.Name)}
+	case strings.Contains(lower, "dial") || strings.Contains(lower, "connection") ||
+		strings.Contains(lower, "timeout") || strings.Contains(lower, "deadline") ||
+		strings.Contains(lower, "http 4") || strings.Contains(lower, "http 5") ||
+		strings.Contains(lower, "status 4") || strings.Contains(lower, "status 5") ||
+		strings.Contains(lower, "no such host") || strings.Contains(lower, "eof"):
+		return &serveError{http.StatusBadGateway, "model_fetch_failed",
+			fmt.Sprintf("%s (cold weight fetch failed; retry, or prewarm first: lightllama prewarm %s)", msg, m.Name)}
+	}
+	if load {
+		return &serveError{http.StatusInternalServerError, "model_load_failed", msg}
+	}
+	return &serveError{http.StatusInternalServerError, "generation_failed", msg}
+}
+
 // runGeneration executes one parsed request (plus one repair round
 // for invalid tool/structured output). emitDelta, when non-nil,
 // receives thinking/content deltas live; in buffered mode
-// (tools/format) nothing is emitted until the outcome is final, so
-// the caller emits the validated result as one delta.
+// (tools/format) content is held until validated (a half-streamed
+// tool call is worse than none) but thinking still streams live, so
+// an agent watching a cold MoE turn sees progress beyond heartbeats.
 func (s *serveMux) runGeneration(ctx context.Context, pg *parsedGen, emitDelta func(thinkDelta) error) (*genOutcome, error) {
 	start := time.Now()
 	loadDuration, err := s.acquire(ctx, pg.req.Model, pg.keepAlive)
 	if err != nil {
-		return nil, &serveError{http.StatusInternalServerError, "model_load_failed", err.Error()}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, classifyGenError(pg.req.Model, err, true)
 	}
 	defer s.release(pg.req.Model)
 
@@ -1222,10 +1509,16 @@ func (s *serveMux) runGeneration(ctx context.Context, pg *parsedGen, emitDelta f
 	attempt := func(req serveGenRequest) (serveGenResult, error) {
 		parser := &thinkStreamParser{}
 		emit := func(chunk string) error {
-			if pg.buffered() || emitDelta == nil {
+			if emitDelta == nil {
 				return nil
 			}
 			for _, d := range parser.push(chunk) {
+				if pg.buffered() {
+					d.Content = "" // validated content ships whole, later
+				}
+				if d.Thinking == "" && d.Content == "" {
+					continue
+				}
 				if err := emitDelta(d); err != nil {
 					return err
 				}
@@ -1233,8 +1526,14 @@ func (s *serveMux) runGeneration(ctx context.Context, pg *parsedGen, emitDelta f
 			return nil
 		}
 		res, err := s.backend.Generate(ctx, req, emit)
-		if err == nil && !pg.buffered() && emitDelta != nil {
+		if err == nil && emitDelta != nil {
 			for _, d := range parser.flush() {
+				if pg.buffered() {
+					d.Content = ""
+				}
+				if d.Thinking == "" && d.Content == "" {
+					continue
+				}
 				if err := emitDelta(d); err != nil {
 					return res, err
 				}
@@ -1253,10 +1552,7 @@ func (s *serveMux) runGeneration(ctx context.Context, pg *parsedGen, emitDelta f
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		if strings.Contains(err.Error(), "exceeds context") {
-			return nil, &serveError{http.StatusBadRequest, "context_length_exceeded", err.Error()}
-		}
-		return nil, &serveError{http.StatusInternalServerError, "generation_failed", err.Error()}
+		return nil, classifyGenError(pg.req.Model, err, false)
 	}
 	out.finishReason = res.FinishReason
 	if out.finishReason == "" {
@@ -1272,30 +1568,27 @@ func (s *serveMux) runGeneration(ctx context.Context, pg *parsedGen, emitDelta f
 		out.toolCalls = nil
 		var invalid error
 		var invalidCode string
-		if pg.format != nil {
-			canonical, perr := parseStructured(content, pg.format)
-			if perr != nil {
-				invalid, invalidCode = perr, "invalid_structured_output"
-			} else {
-				out.content = canonical
-			}
-		}
-		if invalid == nil && len(pg.tools) > 0 && pg.toolChoice != "none" {
+		// Tools first: when a client sends both tools and a format,
+		// a tool call is a valid turn and the format constrains only
+		// text answers (validating the <tool_call> block as JSON
+		// first made the combination unusable).
+		if len(pg.tools) > 0 && pg.toolChoice != "none" {
 			calls, rest, attempted, perr := parseToolCalls(content, pg.tools)
 			switch {
 			case perr != nil && attempted:
 				invalid, invalidCode = perr, "invalid_tool_call"
 			case len(calls) > 0:
-				if pg.toolChoice != "auto" && pg.toolChoice != "required" && pg.toolChoice != "none" {
-					found := false
+				if !pg.parallel && len(calls) > 1 {
+					invalid = fmt.Errorf("parallel_tool_calls=false but the model called %d tools; call exactly one", len(calls))
+					invalidCode = "invalid_tool_call"
+				}
+				if invalid == nil && pg.toolChoice != "auto" && pg.toolChoice != "required" && pg.toolChoice != "none" {
 					for _, c := range calls {
-						if c.Name == pg.toolChoice {
-							found = true
+						if c.Name != pg.toolChoice {
+							invalid = fmt.Errorf("tool_choice requires calling only %q, model also called %q", pg.toolChoice, c.Name)
+							invalidCode = "invalid_tool_call"
+							break
 						}
-					}
-					if !found {
-						invalid = fmt.Errorf("tool_choice requires calling %q", pg.toolChoice)
-						invalidCode = "invalid_tool_call"
 					}
 				}
 				if invalid == nil {
@@ -1308,8 +1601,19 @@ func (s *serveMux) runGeneration(ctx context.Context, pg *parsedGen, emitDelta f
 				invalidCode = "invalid_tool_call"
 			}
 		}
+		if invalid == nil && len(out.toolCalls) == 0 && pg.format != nil {
+			canonical, perr := parseStructured(content, pg.format)
+			if perr != nil {
+				invalid, invalidCode = perr, "invalid_structured_output"
+			} else {
+				out.content = canonical
+			}
+		}
 		if invalid == nil {
 			break
+		}
+		if res.FinishReason == "length" {
+			invalid = fmt.Errorf("%w (reply hit max_tokens=%d; increase max_tokens)", invalid, pg.req.MaxTokens)
 		}
 		if round >= 1 {
 			return nil, &serveError{http.StatusBadGateway, invalidCode,
@@ -1329,7 +1633,7 @@ func (s *serveMux) runGeneration(ctx context.Context, pg *parsedGen, emitDelta f
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			return nil, &serveError{http.StatusInternalServerError, "generation_failed", err.Error()}
+			return nil, classifyGenError(pg.req.Model, err, false)
 		}
 		out.finishReason = res.FinishReason
 		if out.finishReason == "" {
@@ -1377,13 +1681,39 @@ func (s *serveMux) generate(w http.ResponseWriter, r *http.Request) {
 		s.loadOnly(w, r, pg)
 		return
 	}
+	// Bounded queue: one generation at a time (single engine), at
+	// most maxQueue waiting. Beyond that, 429 now beats heartbeats
+	// for the length of someone else's cold MoE turn.
+	s.queueMu.Lock()
+	if s.queued >= s.maxQueue && len(s.genSem) > 0 {
+		s.queueMu.Unlock()
+		w.Header().Set("Retry-After", "30")
+		writeAPIError(w, r, http.StatusTooManyRequests, "rate_limit_exceeded",
+			fmt.Sprintf("generation queue full (%d waiting, one engine); retry later or raise LIGHTLLAMA_SERVE_QUEUE", s.maxQueue))
+		return
+	}
+	s.queued++
+	s.queueMu.Unlock()
 	ctx := r.Context()
 	deltas := make(chan thinkDelta, 64)
 	done := make(chan genRunResult, 1)
 	go func() {
-		s.runMu.Lock()
-		defer s.runMu.Unlock()
+		// Wait for the engine, but leave the queue immediately if
+		// the client disconnects while waiting.
+		select {
+		case s.genSem <- struct{}{}:
+		case <-ctx.Done():
+			s.queueMu.Lock()
+			s.queued--
+			s.queueMu.Unlock()
+			done <- genRunResult{nil, ctx.Err()}
+			return
+		}
+		s.queueMu.Lock()
+		s.queued--
+		s.queueMu.Unlock()
 		if ctx.Err() != nil {
+			<-s.genSem
 			done <- genRunResult{nil, ctx.Err()}
 			return
 		}
@@ -1399,6 +1729,10 @@ func (s *serveMux) generate(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		out, err := s.runGeneration(ctx, pg, emit)
+		// Free the engine before signalling: the next queued turn
+		// (or a fresh request) starts without waiting for this
+		// handler to finish writing its response.
+		<-s.genSem
 		done <- genRunResult{out, err}
 	}()
 
@@ -1429,21 +1763,28 @@ func writeGenError(w http.ResponseWriter, r *http.Request, err error) {
 
 // loadOnly implements Ollama's load/unload idiom: a request with a
 // model and no prompt/messages loads it (honouring keep_alive);
-// keep_alive=0 unloads it.
+// keep_alive=0 unloads it. It does not queue behind a running
+// generation: preloading the next model while a turn runs is the
+// point, and acquire/loadMu make it safe. Unloading a busy model
+// reports done_reason=unload_pending (it unloads when the turn
+// ends) instead of claiming an unload that has not happened.
 func (s *serveMux) loadOnly(w http.ResponseWriter, r *http.Request, pg *parsedGen) {
 	reason := "load"
 	if pg.keepAlive != nil && *pg.keepAlive == 0 {
-		s.unloadNow(pg.req.Model)
-		reason = "unload"
+		if s.unloadNow(pg.req.Model) {
+			reason = "unload"
+		} else if s.isLoaded(pg.req.Model.Name) {
+			reason = "unload_pending"
+		} else {
+			reason = "unload" // was not loaded; nothing to do
+		}
 	} else {
-		s.runMu.Lock()
 		_, err := s.acquire(r.Context(), pg.req.Model, pg.keepAlive)
 		if err == nil {
 			s.release(pg.req.Model)
 		}
-		s.runMu.Unlock()
 		if err != nil {
-			writeAPIError(w, r, http.StatusInternalServerError, "model_load_failed", err.Error())
+			writeGenError(w, r, classifyGenError(pg.req.Model, err, true))
 			return
 		}
 	}
@@ -1708,12 +2049,11 @@ func (s *serveMux) streamGeneration(w http.ResponseWriter, r *http.Request, pg *
 			sendRole()
 			commit()
 			if pg.buffered() {
-				// Validated result arrives as one delta.
+				// Validated content/tool calls arrive as one delta.
+				// Thinking already streamed live during generation;
+				// resending it here would duplicate it.
 				if isOpenAI {
 					delta := map[string]any{}
-					if out.thinking != "" {
-						delta["reasoning_content"] = out.thinking
-					}
 					if out.content != "" {
 						delta["content"] = out.content
 					}
@@ -1724,7 +2064,7 @@ func (s *serveMux) streamGeneration(w http.ResponseWriter, r *http.Request, pg *
 						writeOpenAI(delta, nil)
 					}
 				} else {
-					writeOllama(out.content, out.thinking, out.toolCalls)
+					writeOllama(out.content, "", out.toolCalls)
 				}
 			}
 			if isOpenAI {

@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -479,5 +481,352 @@ func TestStopFilterAndThinkParser(t *testing.T) {
 	}
 	if _, err := parseKeepAlive(json.RawMessage(`"banana"`)); err == nil {
 		t.Fatal("bad keep_alive accepted")
+	}
+}
+
+// blockingBackend holds generation open until released, for queue
+// and concurrency tests.
+type blockingBackend struct {
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+	mu      sync.Mutex
+	loads   int
+	unloads int
+}
+
+func (b *blockingBackend) Load(context.Context, Model) error {
+	b.mu.Lock()
+	b.loads++
+	b.mu.Unlock()
+	return nil
+}
+func (b *blockingBackend) Unload(Model) {
+	b.mu.Lock()
+	b.unloads++
+	b.mu.Unlock()
+}
+func (b *blockingBackend) Generate(ctx context.Context, _ serveGenRequest, _ func(string) error) (serveGenResult, error) {
+	b.once.Do(func() { close(b.started) })
+	select {
+	case <-b.release:
+		return serveGenResult{Text: "ok", FinishReason: "stop"}, nil
+	case <-ctx.Done():
+		return serveGenResult{}, ctx.Err()
+	}
+}
+
+func TestServeQueueFull429AndQueuedCancel(t *testing.T) {
+	cliTestEnv(t)
+	fake := &blockingBackend{started: make(chan struct{}), release: make(chan struct{})}
+	s := &serveMux{backend: fake, loaded: map[string]*loadedModel{},
+		defaultKeep: 300, heartbeat: 0, now: time.Now, maxQueue: 1}
+	mux := s.handler()
+	body := `{"model":"qwen2.5:0.5b","messages":[{"role":"user","content":"hola"}]}`
+	first := make(chan int, 1)
+	go func() { first <- serveReq(mux, http.MethodPost, "/v1/chat/completions", body).Code }()
+	<-fake.started // engine busy
+
+	// Second request queues; cancelling it must free the queue slot
+	// without waiting for the running turn.
+	ctx, cancel := context.WithCancel(context.Background())
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body)).WithContext(ctx)
+	second := make(chan struct{})
+	go func() { mux.ServeHTTP(httptest.NewRecorder(), req); close(second) }()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		s.queueMu.Lock()
+		q := s.queued
+		s.queueMu.Unlock()
+		if q >= 1 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	// Third request: queue full -> actionable 429, not a hang.
+	rec := serveReq(mux, http.MethodPost, "/v1/chat/completions", body)
+	if rec.Code != http.StatusTooManyRequests || !strings.Contains(rec.Body.String(), "rate_limit_exceeded") ||
+		rec.Header().Get("Retry-After") == "" {
+		t.Fatalf("queue full: %d %s", rec.Code, rec.Body)
+	}
+	cancel()
+	select {
+	case <-second:
+	case <-time.After(2 * time.Second):
+		t.Fatal("queued request did not leave on client cancel")
+	}
+	close(fake.release)
+	if code := <-first; code != 200 {
+		t.Fatalf("first request code=%d", code)
+	}
+}
+
+func TestServeConcurrentLoadDedupedAndStaleExpireIgnored(t *testing.T) {
+	cliTestEnv(t)
+	fake := &scriptedBackend{replies: []string{"hola"}}
+	mux := newServeMuxBackend(fake)
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			serveReq(mux, http.MethodPost, "/api/generate", `{"model":"qwen2.5:0.5b","keep_alive":"5m"}`)
+		}()
+	}
+	wg.Wait()
+	fake.mu.Lock()
+	loads := fake.loads
+	fake.mu.Unlock()
+	if loads != 1 {
+		t.Fatalf("concurrent load-only loads=%d, want 1 shared Load", loads)
+	}
+	// A stale timer callback (deadline before the current expiry,
+	// e.g. keep_alive was extended while it waited) must not unload.
+	s := &serveMux{backend: fake, loaded: map[string]*loadedModel{},
+		defaultKeep: 300, heartbeat: 0, now: time.Now}
+	_ = s.handler()
+	m, err := resolve("qwen2.5:0.5b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.acquire(context.Background(), m, nil); err != nil {
+		t.Fatal(err)
+	}
+	s.release(m)
+	s.expire(m.Name, time.Now().Add(-time.Hour))
+	if !s.isLoaded(m.Name) || fake.unloadCount() != 0 {
+		t.Fatal("stale expire unloaded a model with extended keep_alive")
+	}
+	s.expire(m.Name, time.Now().Add(time.Hour))
+	if s.isLoaded(m.Name) || fake.unloadCount() != 1 {
+		t.Fatal("real expire did not unload")
+	}
+}
+
+func TestServeEmbeddingsFeatureHashing(t *testing.T) {
+	cliTestEnv(t)
+	mux := newServeMuxBackend(&scriptedBackend{})
+	rec := serveReq(mux, http.MethodPost, "/v1/embeddings",
+		`{"model":"qwen2.5:0.5b","dimensions":64,"input":["el gato duerme en casa","el gato duerme en el tejado","bolsa valores mercado financiero"]}`)
+	if rec.Code != 200 {
+		t.Fatalf("embed: %d %s", rec.Code, rec.Body)
+	}
+	if rec.Header().Get("X-LightLlama-Embedding") != "feature-hashing" {
+		t.Fatalf("embedding honesty header missing: %v", rec.Header())
+	}
+	var resp struct {
+		Data []struct {
+			Embedding []float64 `json:"embedding"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Data) != 3 || len(resp.Data[0].Embedding) != 64 {
+		t.Fatalf("dimensions not honoured: %s", rec.Body)
+	}
+	cosine := func(a, b []float64) float64 {
+		dot, na, nb := 0.0, 0.0, 0.0
+		for i := range a {
+			dot += a[i] * b[i]
+			na += a[i] * a[i]
+			nb += b[i] * b[i]
+		}
+		if math.Abs(math.Sqrt(na)-1) > 1e-9 {
+			t.Fatalf("vector not L2-normalised: norm=%v", math.Sqrt(na))
+		}
+		return dot / (math.Sqrt(na) * math.Sqrt(nb))
+	}
+	similar := cosine(resp.Data[0].Embedding, resp.Data[1].Embedding)
+	dissimilar := cosine(resp.Data[0].Embedding, resp.Data[2].Embedding)
+	if similar <= dissimilar {
+		t.Fatalf("lexically similar texts not closer: similar=%v dissimilar=%v", similar, dissimilar)
+	}
+	for _, body := range []string{
+		`{"model":"qwen2.5:0.5b","dimensions":0,"input":"hola"}`,
+		`{"model":"qwen2.5:0.5b","dimensions":99999,"input":"hola"}`,
+		`{"model":"qwen2.5:0.5b","input":"   "}`,
+	} {
+		if rec := serveReq(mux, http.MethodPost, "/v1/embeddings", body); rec.Code != 400 {
+			t.Fatalf("embed %s -> %d, want 400", body, rec.Code)
+		}
+	}
+	// Default dimensionality is stable and documented in code.
+	rec = serveReq(mux, http.MethodPost, "/api/embed", `{"model":"qwen2.5:0.5b","input":"hola"}`)
+	if !strings.Contains(rec.Body.String(), `"embeddings"`) {
+		t.Fatalf("ollama embed shape: %s", rec.Body)
+	}
+	var def struct {
+		Embeddings [][]float64 `json:"embeddings"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &def); err != nil || len(def.Embeddings[0]) != defaultEmbeddingDims {
+		t.Fatalf("default dims: err=%v body=%.200s", err, rec.Body)
+	}
+}
+
+func TestServeLegacyAndInvalidAgentFieldsRejected(t *testing.T) {
+	cliTestEnv(t)
+	fake := &scriptedBackend{replies: []string{"ok"}}
+	mux := newServeMuxBackend(fake)
+	for _, body := range []string{
+		`{"model":"qwen2.5:0.5b","functions":[{"name":"f"}],"messages":[{"role":"user","content":"hola"}]}`,
+		`{"model":"qwen2.5:0.5b","function_call":{"name":"f"},"messages":[{"role":"user","content":"hola"}]}`,
+		`{"model":"qwen2.5:0.5b","logit_bias":{"1":5},"messages":[{"role":"user","content":"hola"}]}`,
+		`{"model":"qwen2.5:0.5b","modalities":["text","audio"],"messages":[{"role":"user","content":"hola"}]}`,
+		`{"model":"qwen2.5:0.5b","options":{"mirostat":2},"messages":[{"role":"user","content":"hola"}]}`,
+		`{"model":"qwen2.5:0.5b","tools":[{"type":"function","function":{"name":"bad name!","parameters":{"type":"object"}}}],"messages":[{"role":"user","content":"hola"}]}`,
+		`{"model":"qwen2.5:0.5b","tools":[{"type":"function","function":{"name":"f","parameters":["not","object"]}}],"messages":[{"role":"user","content":"hola"}]}`,
+		`{"model":"qwen2.5:0.5b","response_format":{"type":"json_schema","json_schema":{"name":"x","schema":"nope"}},"messages":[{"role":"user","content":"hola"}]}`,
+	} {
+		if rec := serveReq(mux, http.MethodPost, "/v1/chat/completions", body); rec.Code != 400 {
+			t.Fatalf("%s -> %d %s, want 400", body, rec.Code, rec.Body)
+		}
+	}
+	if fake.calls() != 0 {
+		t.Fatal("generation ran for rejected agent fields")
+	}
+	// Dotted MCP-style tool names are accepted.
+	rec := serveReq(mux, http.MethodPost, "/v1/chat/completions",
+		`{"model":"qwen2.5:0.5b","tool_choice":"none","tools":[{"type":"function","function":{"name":"mcp.server.tool","parameters":{"type":"object"}}}],"messages":[{"role":"user","content":"hola"}]}`)
+	if rec.Code != 200 {
+		t.Fatalf("dotted tool name: %d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestServeParallelFalseNamedChoiceAndToolsPlusFormat(t *testing.T) {
+	cliTestEnv(t)
+	twoCalls := `<tool_call>{"name":"get_weather","arguments":{"city":"Valencia"}}</tool_call><tool_call>{"name":"get_weather","arguments":{"city":"Serra"}}</tool_call>`
+	oneCall := `<tool_call>{"name":"get_weather","arguments":{"city":"Valencia"}}</tool_call>`
+	// parallel_tool_calls=false: two calls -> repair -> one call.
+	fake := &scriptedBackend{replies: []string{twoCalls, oneCall}}
+	rec := serveReq(newServeMuxBackend(fake), http.MethodPost, "/v1/chat/completions",
+		`{"model":"qwen2.5:0.5b","parallel_tool_calls":false,"tools":[`+weatherTool+`],"messages":[{"role":"user","content":"weather?"}]}`)
+	if rec.Code != 200 || fake.calls() != 2 || strings.Count(rec.Body.String(), "get_weather") != 1 {
+		t.Fatalf("parallel=false repair: %d calls=%d %s", rec.Code, fake.calls(), rec.Body)
+	}
+	if !strings.Contains(fake.reqs[0].Messages[0].Content, "at most ONE tool") {
+		t.Fatalf("parallel=false not instructed: %s", fake.reqs[0].Messages[0].Content)
+	}
+	// Tools + response_format: a tool call is a valid turn.
+	fake = &scriptedBackend{replies: []string{oneCall}}
+	rec = serveReq(newServeMuxBackend(fake), http.MethodPost, "/v1/chat/completions",
+		`{"model":"qwen2.5:0.5b","response_format":{"type":"json_object"},"tools":[`+weatherTool+`],"messages":[{"role":"user","content":"weather?"}]}`)
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"finish_reason":"tool_calls"`) {
+		t.Fatalf("tools+format: %d %s", rec.Code, rec.Body)
+	}
+	// json_object with an array reply -> repair -> object.
+	fake = &scriptedBackend{replies: []string{`[1,2]`, `{"ok":true}`}}
+	rec = serveReq(newServeMuxBackend(fake), http.MethodPost, "/v1/chat/completions",
+		`{"model":"qwen2.5:0.5b","response_format":{"type":"json_object"},"messages":[{"role":"user","content":"json"}]}`)
+	if rec.Code != 200 || fake.calls() != 2 {
+		t.Fatalf("json_object repair: %d calls=%d %s", rec.Code, fake.calls(), rec.Body)
+	}
+}
+
+func TestServeUnterminatedToolCallIsNotProse(t *testing.T) {
+	cliTestEnv(t)
+	fake := &scriptedBackend{replies: []string{
+		`<tool_call>{"name":"get_weather","arguments":{"city":"Valencia"}}`,
+		`<tool_call>{"name":"get_weather","arguments":{"city":"Valencia"}}`,
+	}}
+	rec := serveReq(newServeMuxBackend(fake), http.MethodPost, "/v1/chat/completions",
+		`{"model":"qwen2.5:0.5b","tools":[`+weatherTool+`],"messages":[{"role":"user","content":"weather?"}]}`)
+	if rec.Code != http.StatusBadGateway || !strings.Contains(rec.Body.String(), "unterminated tool call") {
+		t.Fatalf("unterminated tool call: %d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestServeBufferedThinkingStreamedOnce(t *testing.T) {
+	cliTestEnv(t)
+	fake := &scriptedBackend{replies: []string{`<think>pensando</think><tool_call>{"name":"get_weather","arguments":{"city":"Valencia"}}</tool_call>`}}
+	rec := serveReq(newServeMuxBackend(fake), http.MethodPost, "/v1/chat/completions",
+		`{"model":"qwen2.5:0.5b","stream":true,"tools":[`+weatherTool+`],"messages":[{"role":"user","content":"weather?"}]}`)
+	body := rec.Body.String()
+	if rec.Code != 200 || strings.Count(body, "pensando") != 1 ||
+		!strings.Contains(body, `"tool_calls"`) || !strings.Contains(body, `"finish_reason":"tool_calls"`) {
+		t.Fatalf("buffered stream thinking duplicated or missing:\n%s", body)
+	}
+}
+
+func TestServeUnsupportedModelErrorActionable(t *testing.T) {
+	cliTestEnv(t)
+	fake := &scriptedBackend{err: fmt.Errorf("native architecture assembly: unsupported MLA layout")}
+	rec := serveReq(newServeMuxBackend(fake), http.MethodPost, "/v1/chat/completions",
+		`{"model":"qwen2.5:0.5b","messages":[{"role":"user","content":"hola"}]}`)
+	if rec.Code != http.StatusUnprocessableEntity ||
+		!strings.Contains(rec.Body.String(), "model_not_supported") ||
+		!strings.Contains(rec.Body.String(), "lightllama analyze qwen2.5:0.5b") {
+		t.Fatalf("unsupported model: %d %s", rec.Code, rec.Body)
+	}
+	// Show must not duplicate capabilities.
+	rec = serveReq(newServeMuxBackend(&scriptedBackend{}), http.MethodPost, "/api/show", `{"model":"qwen2.5:0.5b"}`)
+	var show struct {
+		Capabilities []string `json:"capabilities"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &show); err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]int{}
+	for _, c := range show.Capabilities {
+		seen[c]++
+		if seen[c] > 1 {
+			t.Fatalf("duplicate capability %q in %v", c, show.Capabilities)
+		}
+	}
+}
+
+func TestValidateJSONSchemaNotContainsPrefix(t *testing.T) {
+	cases := []struct {
+		schema, ok, bad string
+	}{
+		{`{"not":{"type":"string"}}`, `42`, `"x"`},
+		{`{"type":"array","contains":{"type":"string"}}`, `[1,"a"]`, `[1,2]`},
+		{`{"type":"array","prefixItems":[{"type":"string"}],"items":{"type":"integer"}}`, `["a",1,2]`, `["a","b"]`},
+		{`{"type":"object","minProperties":2}`, `{"a":1,"b":2}`, `{"a":1}`},
+	}
+	for _, c := range cases {
+		if err := validateJSONSchema(json.RawMessage(c.ok), json.RawMessage(c.schema)); err != nil {
+			t.Fatalf("%s vs %s rejected: %v", c.ok, c.schema, err)
+		}
+		if err := validateJSONSchema(json.RawMessage(c.bad), json.RawMessage(c.schema)); err == nil {
+			t.Fatalf("%s vs %s accepted", c.bad, c.schema)
+		}
+	}
+}
+
+func TestNativeRoutingUsesLegacy(t *testing.T) {
+	cliTestEnv(t)
+	t.Setenv("LIGHTLLAMA_FALLBACK", "")
+	t.Setenv("COLI_BIN", "")
+	t.Setenv("COLI_MODEL", "")
+	t.Setenv("COLI_MODEL_NAME", "")
+	auto := &nativeServeBackend{engine: "auto"}
+	small := Model{Name: "small", Kind: "dense", SizeGB: 0.5, Runnable: true}
+	moe := Model{Name: "huge-moe", Kind: "moe", SizeGB: 400}
+	if !auto.usesLegacy(serveGenRequest{Model: small}) {
+		t.Fatal("plain chat on small dense should use fast legacy path")
+	}
+	if auto.usesLegacy(serveGenRequest{Model: small, PreferNative: true}) {
+		t.Fatal("tools/structured request on small dense must prefer native")
+	}
+	if auto.usesLegacy(serveGenRequest{Model: moe}) {
+		t.Fatal("huge MoE must run native, never legacy")
+	}
+	// Colibri configured for a different model must not hijack this one.
+	t.Setenv("COLI_BIN", "/bin/coli")
+	t.Setenv("COLI_MODEL", "other.gguf")
+	t.Setenv("COLI_MODEL_NAME", "someone-else")
+	if auto.usesLegacy(serveGenRequest{Model: moe}) {
+		t.Fatal("Colibri for another model hijacked huge MoE routing")
+	}
+	t.Setenv("COLI_MODEL_NAME", "huge-moe")
+	if !auto.usesLegacy(serveGenRequest{Model: moe}) {
+		t.Fatal("Colibri configured for this model should delegate")
+	}
+	if (&nativeServeBackend{engine: "native"}).usesLegacy(serveGenRequest{Model: small}) {
+		t.Fatal("engine=native must never use legacy")
+	}
+	if !(&nativeServeBackend{engine: "llama"}).usesLegacy(serveGenRequest{Model: moe, PreferNative: true}) {
+		t.Fatal("engine=llama is the explicit operator choice")
 	}
 }

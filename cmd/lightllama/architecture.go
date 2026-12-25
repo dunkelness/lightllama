@@ -600,6 +600,65 @@ func (l *archLayer) unload() {
 	l.loadErr = nil
 }
 
+// residentBytes is the RAM the loaded layer's weights occupy (quantized
+// bytes on the remote path, float32 on the in-memory path).
+func (l *archLayer) residentBytes() int64 {
+	var n int64
+	for _, p := range l.pending {
+		if p.mdst != nil {
+			n += int64(p.mdst.residentBytes())
+		} else {
+			n += int64(len(*p.dst)) * 4
+		}
+	}
+	return n
+}
+
+// layerPrefetchMaxBytes bounds next-layer trunk prefetch: prefetching
+// holds two layers resident, so it only runs when the current layer
+// (same shape as the next in every real GGUF) is at most this big.
+// Glimmer's dense layer is ~200 MB quantized; 384 MiB keeps the pair
+// under ~768 MiB while still covering giant dense models. Override
+// with LIGHTLLAMA_LAYER_PREFETCH_MAX_MB; LIGHTLLAMA_LAYER_PREFETCH=0
+// disables prefetch entirely.
+func layerPrefetchMaxBytes() int64 {
+	if v := os.Getenv("LIGHTLLAMA_LAYER_PREFETCH_MAX_MB"); v != "" {
+		if mb, err := strconv.Atoi(v); err == nil && mb >= 0 {
+			return int64(mb) << 20
+		}
+	}
+	return 384 << 20
+}
+
+// startLayerPrefetch begins loading layer next in the background so its
+// CDN/SSD fetch overlaps the current layer's compute, instead of
+// serializing fetch-then-compute per layer (on a cold cache the fetch
+// of a 10.7 GB dense model is most of first-token latency, and even
+// SSD-hot the read+alloc of ~200 MB/layer is pure stall). Returns a
+// channel receiving the load error, or nil when prefetch is off:
+// in-memory/float32 sources (prefetch would dequantize a whole extra
+// layer to float32), small models that stay resident anyway, layers
+// over the byte bound, or the kill switch. The caller must drain the
+// channel before using or unloading that layer, and before returning,
+// so no goroutine outlives the forward that started it.
+func (m *archModel) startLayerPrefetch(next int, cur *archLayer) chan error {
+	if m.getRaw == nil || len(m.Layers) <= 8 || next < 0 || next >= len(m.Layers) {
+		return nil
+	}
+	if !speedEnvEnabled("LIGHTLLAMA_LAYER_PREFETCH") {
+		return nil
+	}
+	if cur == nil || !cur.loaded || cur.residentBytes() > layerPrefetchMaxBytes() {
+		return nil
+	}
+	if m.Layers[next].loaded {
+		return nil
+	}
+	ch := make(chan error, 1)
+	go func() { ch <- m.Layers[next].ensureLoaded(m.get, m.getRaw) }()
+	return ch
+}
+
 type archModel struct {
 	Cfg     archConfig
 	Layers  []*archLayer
@@ -893,7 +952,7 @@ func tensorRowFetcher(m Model, info *GGUFInfo, t TensorInfo, hidden int) func(st
 		byteStart := info.DataStart + int64(t.Offset) + int64(start)*rowBytes
 		key := fmt.Sprintf("%s/%s:%s:rows:%d:%d:%d:%d", m.cacheID(), m.File, t.Name, start, count, byteStart, length)
 		data, _, err := cacheChunkSized(key, length, func() ([]byte, error) {
-			return fetchRange(hfURL(m), byteStart, length)
+			return fetchModelRange(m, byteStart, length)
 		})
 		if err != nil {
 			return nil, err
@@ -946,7 +1005,7 @@ func tensorRawRowFetcher(m Model, info *GGUFInfo, t TensorInfo, hidden int) (raw
 		// loads share SSD chunks.
 		key := fmt.Sprintf("%s/%s:%s:rows:%d:%d:%d:%d", m.cacheID(), m.File, t.Name, start, count, byteStart, length)
 		data, _, err := cacheChunkSized(key, length, func() ([]byte, error) {
-			return fetchRange(hfURL(m), byteStart, length)
+			return fetchModelRange(m, byteStart, length)
 		})
 		return data, err
 	}, true
@@ -1196,16 +1255,29 @@ func (m *archModel) forward(token, pos int, kv []*KVCache, wantLogits bool) (arc
 		return step, err
 	}
 	step.Choices = make([][]ExpertChoice, len(m.Layers))
+	var prefetch chan error // next layer loading in background, if any
 	for i, l := range m.Layers {
-		if err := l.ensureLoaded(m.get, m.getRaw); err != nil {
+		if prefetch != nil {
+			if err := <-prefetch; err != nil {
+				return step, fmt.Errorf("layer %d: %w", i, err)
+			}
+			prefetch = nil
+		} else if err := l.ensureLoaded(m.get, m.getRaw); err != nil {
 			return step, fmt.Errorf("layer %d: %w", i, err)
 		}
+		// Fetch layer i+1 while layer i computes (bounded, see
+		// startLayerPrefetch); drained at the top of the next
+		// iteration or before any error return below.
+		prefetch = m.startLayerPrefetch(i+1, l)
 		choices, stats, err := m.layerForward(x, l, i, kv[i], pos)
 		if len(m.Layers) > 8 {
 			l.unload()
 		}
 		step.Stats.add(stats)
 		if err != nil {
+			if prefetch != nil {
+				<-prefetch
+			}
 			return step, fmt.Errorf("layer %d: %w", i, err)
 		}
 		step.Choices[i] = choices
@@ -1225,16 +1297,27 @@ func (m *archModel) forward(token, pos int, kv []*KVCache, wantLogits bool) (arc
 	return step, nil
 }
 
+// archPrefillChunk bounds positions per layerForwardBatch call: the
+// matmat projections decode each quantized block once per chunk
+// instead of once per position, and 32 keeps the transposed batch and
+// per-worker sums cache-resident (see matmatChunk in qmatvec.go).
+const archPrefillChunk = 32
+
 // prefillBatch prefills the whole prompt layer-major: each layer's trunk
 // loads once for all positions instead of once per position (Forward
 // unloads every layer after every token on >8-layer models, so a
-// 23-token chat template re-read the entire trunk from SSD 23 times),
-// expert slices stay hot across adjacent positions at the same layer,
-// and the lm-head runs only for the last position. Numerically
-// identical to token-by-token Forward: per layer, positions append to
-// that layer's KV in order, so attention at position p sees exactly
-// positions <= p, and every per-position op is unchanged. Extra RAM is
-// len(prompt) residual states. On error the KV is partially filled:
+// 152-token chat template re-read the entire trunk from SSD 152 times),
+// the projections run as matmat over position chunks (each quantized
+// block decoded once per chunk, not once per position — the dense
+// giant's real prefill bottleneck: measured 8.6x on Glimmer's FFN gate
+// at n=32), expert slices are grouped by expert, the next layer's
+// fetch overlaps this layer's compute, and the lm-head runs only for
+// the last position. Numerically identical to token-by-token Forward:
+// per layer, positions append to that layer's KV in order, so attention
+// at position p sees exactly positions <= p, and matmat accumulation
+// per position matches matvec bit for bit. Extra RAM is len(prompt)
+// residual states (152 x 6656 x 4 B = 4 MB for Glimmer) plus one
+// chunk's projection buffers. On error the KV is partially filled:
 // discard it, as with Forward.
 func (m *archModel) prefillBatch(prompt []int, kv []*KVCache, progress bool, genStart time.Time) (archStep, error) {
 	var step archStep
@@ -1253,20 +1336,35 @@ func (m *archModel) prefillBatch(prompt []int, kv []*KVCache, progress bool, gen
 		states[pos] = x
 	}
 	step.Choices = make([][]ExpertChoice, len(m.Layers))
+	var prefetch chan error
 	for i, l := range m.Layers {
-		if err := l.ensureLoaded(m.get, m.getRaw); err != nil {
+		if prefetch != nil {
+			if err := <-prefetch; err != nil {
+				return step, fmt.Errorf("prefill layer %d: %w", i, err)
+			}
+			prefetch = nil
+		} else if err := l.ensureLoaded(m.get, m.getRaw); err != nil {
 			return step, fmt.Errorf("prefill layer %d: %w", i, err)
 		}
-		for pos := range prompt {
-			choices, stats, err := m.layerForward(states[pos], l, i, kv[i], pos)
+		prefetch = m.startLayerPrefetch(i+1, l)
+		for start := 0; start < len(prompt); start += archPrefillChunk {
+			end := start + archPrefillChunk
+			if end > len(prompt) {
+				end = len(prompt)
+			}
+			choicesAll, stats, err := m.layerForwardBatch(states[start:end], l, i, kv[i], start)
 			step.Stats.add(stats)
 			if err != nil {
+				if prefetch != nil {
+					<-prefetch
+				}
 				if len(m.Layers) > 8 {
 					l.unload()
 				}
-				return step, fmt.Errorf("prefill pos %d layer %d: %w", pos, i, err)
+				return step, fmt.Errorf("prefill pos %d layer %d: %w", start, i, err)
 			}
-			if pos == len(prompt)-1 {
+			if end == len(prompt) && len(choicesAll) > 0 {
+				choices := choicesAll[len(choicesAll)-1]
 				step.Choices[i] = choices
 				if m.recordChoices != nil && len(choices) > 0 {
 					// Last position's routing is the predictor
@@ -1287,6 +1385,165 @@ func (m *archModel) prefillBatch(prompt []int, kv []*KVCache, progress bool, gen
 		return step, err
 	}
 	return step, nil
+}
+
+// layerForwardBatch is layerForward for a chunk of positions sharing
+// one loaded layer: q/k/v/gate/output/router/FFN projections run as
+// matmat (quantized blocks decoded once for the chunk), while norms,
+// RoPE, KV appends and attention stay per position in order, so the
+// result is bit-identical to layerForward per position. xs is mutated
+// in place (residual stream); pos0 is the absolute position of xs[0].
+// Returns per-position expert choices (nil entries on dense layers).
+func (m *archModel) layerForwardBatch(xs [][]float32, l *archLayer, layer int, kv *KVCache, pos0 int) ([][]ExpertChoice, fetchStats, error) {
+	var stats fetchStats
+	cfg := m.Cfg
+	n := len(xs)
+	// Attention sub-block: norm every position, project as matmat.
+	hs := make([][]float32, n)
+	for p, x := range xs {
+		hs[p] = x
+		if l.AttnNorm != nil {
+			hs[p] = cfg.blockNorm(x, l.AttnNorm, false)
+		}
+	}
+	qs, err := l.Wq.matmat(hs, cfg.NHead*cfg.HeadDim, cfg.Hidden)
+	if err != nil {
+		return nil, stats, fmt.Errorf("attn_q: %w", err)
+	}
+	ks, err := l.Wk.matmat(hs, cfg.NKVHead*cfg.HeadDim, cfg.Hidden)
+	if err != nil {
+		return nil, stats, fmt.Errorf("attn_k: %w", err)
+	}
+	vs, err := l.Wv.matmat(hs, cfg.NKVHead*cfg.HeadDim, cfg.Hidden)
+	if err != nil {
+		return nil, stats, fmt.Errorf("attn_v: %w", err)
+	}
+	var gates [][]float32
+	if l.AttnGate.present() {
+		gates, err = l.AttnGate.matmat(hs, cfg.NHead*cfg.HeadDim, cfg.Hidden)
+		if err != nil {
+			return nil, stats, fmt.Errorf("attn_gate: %w", err)
+		}
+	}
+	useRoPE := cfg.layerRoPE(layer)
+	attns := make([][]float32, n)
+	for p := 0; p < n; p++ {
+		pos := pos0 + p
+		q, k, v := qs[p], ks[p], vs[p]
+		addBias(q, l.Bq)
+		addBias(k, l.Bk)
+		addBias(v, l.Bv)
+		for head := 0; head < cfg.NHead; head++ {
+			headQ := q[head*cfg.HeadDim : (head+1)*cfg.HeadDim]
+			if l.QNorm != nil {
+				copy(headQ, rmsNorm(headQ, l.QNorm, cfg.Eps))
+			}
+			if cfg.QKScale != 1 {
+				for i := range headQ {
+					headQ[i] *= cfg.QKScale
+				}
+			}
+			if useRoPE {
+				m.ropeHead(headQ, pos)
+			}
+		}
+		for head := 0; head < cfg.NKVHead; head++ {
+			ksHead := k[head*cfg.HeadDim : (head+1)*cfg.HeadDim]
+			if l.KNorm != nil {
+				copy(ksHead, rmsNorm(ksHead, l.KNorm, cfg.Eps))
+			}
+			if useRoPE {
+				m.ropeHead(ksHead, pos)
+			}
+			if l.VNorm != nil {
+				vsHead := v[head*cfg.HeadDim : (head+1)*cfg.HeadDim]
+				copy(vsHead, rmsNorm(vsHead, l.VNorm, cfg.Eps))
+			}
+		}
+		kv.Append(k, v)
+		attn := attentionGQA(q, kv, cfg.NHead, cfg.NKVHead, cfg.HeadDim)
+		if gates != nil {
+			if err := applyAttnGate(attn, gates[p]); err != nil {
+				return nil, stats, err
+			}
+		}
+		attns[p] = attn
+	}
+	attnOuts, err := l.Wo.matmat(attns, cfg.Hidden, cfg.NHead*cfg.HeadDim)
+	if err != nil {
+		return nil, stats, fmt.Errorf("attn_output: %w", err)
+	}
+	for p, x := range xs {
+		attnOut := attnOuts[p]
+		addBias(attnOut, l.Bo)
+		if l.PostAttnNorm != nil {
+			attnOut = cfg.blockNorm(attnOut, l.PostAttnNorm, true)
+		}
+		for i := range x {
+			x[i] += attnOut[i]
+		}
+	}
+	// FFN / MoE sub-block.
+	hs = make([][]float32, n)
+	for p, x := range xs {
+		hs[p] = x
+		if l.FFNNorm != nil {
+			hs[p] = cfg.blockNorm(x, l.FFNNorm, false)
+		}
+	}
+	var ffnOuts [][]float32
+	choicesAll := make([][]ExpertChoice, n)
+	if l.MoE {
+		routerCfg := l.RouterCfg
+		routerCfg.Bias = l.RouterBias
+		logitsAll, err := l.Router.matmat(hs, cfg.ExpertCount, cfg.Hidden)
+		if err != nil {
+			return nil, stats, fmt.Errorf("ffn_gate_inp: %w", err)
+		}
+		outs, ch, st, err := moeForwardLogitsBatch(hs, logitsAll, cfg.ExpertTopK, layer, routerCfg, m.Experts)
+		stats.add(st)
+		if err != nil {
+			return ch, stats, err
+		}
+		choicesAll, ffnOuts = ch, outs
+		if l.Shared != nil {
+			sharedAll, err := l.Shared.runBatch(hs)
+			if err != nil {
+				return choicesAll, stats, fmt.Errorf("shared expert: %w", err)
+			}
+			for p := range xs {
+				weight := float32(1)
+				if l.SharedGate != nil { // Qwen2-MoE gated shared expert
+					var dot float64
+					for i := range hs[p] {
+						if i < len(l.SharedGate) {
+							dot += float64(l.SharedGate[i] * hs[p][i])
+						}
+					}
+					weight = float32(1 / (1 + math.Exp(-dot)))
+				}
+				for i := range ffnOuts[p] {
+					ffnOuts[p][i] += weight * sharedAll[p][i]
+				}
+			}
+		}
+	} else {
+		outs, err := ffnWeightMatricesBatch(hs, l.Gate, l.Up, l.Down, cfg.Hidden, l.Inter)
+		if err != nil {
+			return nil, stats, err
+		}
+		ffnOuts = outs
+	}
+	for p, x := range xs {
+		ffnOut := ffnOuts[p]
+		if l.PostFFNNorm != nil {
+			ffnOut = cfg.blockNorm(ffnOut, l.PostFFNNorm, true)
+		}
+		for i := range x {
+			x[i] += ffnOut[i]
+		}
+	}
+	return choicesAll, stats, nil
 }
 
 func addBias(dst, bias []float32) {

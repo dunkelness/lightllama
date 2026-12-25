@@ -1,8 +1,8 @@
 // LightLlama executable: Ollama-compatible CLI, CDN-first, HormigaAI bases.
 // Objective: a real binary like Ollama, not a Python script. Models are mapped
 // from CDN by HTTP Range; only runnable/cacheable chunks are stored on SSD and
-// RAM is reserved for context/operations. llama.cpp performs local inference.
-// TODO: router-trace expert fetch during MoE generation; full Ollama API parity.
+// RAM is reserved for context/operations. Native engine first; llama.cpp is
+// the any-size fallback within budget. Router-trace expert fetch: speed.go/prewarm.go.
 package main
 
 import (

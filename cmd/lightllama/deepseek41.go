@@ -48,7 +48,6 @@ import (
 	"math/rand"
 	"os"
 	"sort"
-	"strconv"
 	"sync"
 	"time"
 )
@@ -1052,7 +1051,7 @@ func (s *shardDS41Source) prefetch(layer int, specs []ds41MatSpec) {
 		s.cache = map[string]*ds41CacheEntry{}
 	}
 	if s.sem == nil {
-		s.sem = make(chan struct{}, 4)
+		s.sem = make(chan struct{}, fetchParallelWorkers())
 	}
 	s.keepLayer = layer
 	type job struct {
@@ -1090,7 +1089,7 @@ func (s *shardDS41Source) warmRows(name string, vocab, hidden, chunkRows int) {
 	if !ok {
 		return
 	}
-	sem := make(chan struct{}, 4)
+	sem := make(chan struct{}, fetchParallelWorkers())
 	var wg sync.WaitGroup
 	for start := 0; start < vocab; start += chunkRows {
 		count := chunkRows
@@ -1224,8 +1223,9 @@ type ds41Model struct {
 	experts  expertSource
 	expCache *ds41ExpertCache // nil when experts are not RAM-cached (tests)
 	// Small vectors are resident; matrices stream per layer per token.
-	vecs      []ds41LayerWeights
-	finalNorm []float32
+	vecs         []ds41LayerWeights
+	finalNorm    []float32
+	headWarmOnce sync.Once // LM-head SSD warm launched at first token
 	// freqs per regime, computed once.
 	freqWindow []float64
 	freqComp   []float64
@@ -1290,12 +1290,7 @@ func newDS41Model(cfg *ds41Config, src ds41Source, experts expertSource) (*ds41M
 // ds41CacheBudgetMB reads a MiB budget env var; unset/invalid keeps
 // the default, 0 disables that RAM cache.
 func ds41CacheBudgetMB(env string, defMB int64) int64 {
-	if v := os.Getenv(env); v != "" {
-		if mb, err := strconv.ParseInt(v, 10, 64); err == nil && mb >= 0 {
-			return mb << 20
-		}
-	}
-	return defMB << 20
+	return speedEnvMB(env, defMB)
 }
 
 // loadDS41ModelShards assembles from a merged shard set. No weight I/O
@@ -1642,6 +1637,7 @@ func (m *ds41Model) moe(layer int, x []float32) ([]float32, []ExpertChoice, fetc
 		Mode: "sqrtsoftplus", Renorm: true, Scale: cfg.RouterScale,
 		Bias: m.vecs[layer].routerBias, RenormEps: 1e-20, Clamp: cfg.ClampExp[layer],
 	}, cfg.TopK)
+	recordExpertTrace(layer, choices)
 	if m.expCache != nil {
 		m.expCache.record(layer, choices)
 	}
@@ -1650,6 +1646,35 @@ func (m *ds41Model) moe(layer int, x []float32) ([]float32, []ExpertChoice, fetc
 		stats fetchStats
 		err   error
 	}
+	// The shared expert is deterministic: fetch+compute it
+	// concurrently with the routed experts instead of after them.
+	// Cold, routed fetch dominates and the shared expert hides under
+	// it; warm, total work is unchanged. Addition order below is
+	// unchanged, so results are bit-identical.
+	type sharedResult struct {
+		out []float32
+		err error
+	}
+	sharedCh := make(chan sharedResult, 1)
+	go func() {
+		sg, err := m.mat(p+"ffn_gate_shexp.weight", cfg.ExpertInter, cfg.Hidden)
+		if err != nil {
+			sharedCh <- sharedResult{nil, err}
+			return
+		}
+		su, err := m.mat(p+"ffn_up_shexp.weight", cfg.ExpertInter, cfg.Hidden)
+		if err != nil {
+			sharedCh <- sharedResult{nil, err}
+			return
+		}
+		sd, err := m.mat(p+"ffn_down_shexp.weight", cfg.Hidden, cfg.ExpertInter)
+		if err != nil {
+			sharedCh <- sharedResult{nil, err}
+			return
+		}
+		out, err := clampedFFN(x, sg, su, sd, cfg.Hidden, cfg.ExpertInter, cfg.ClampShexp[layer])
+		sharedCh <- sharedResult{out, err}
+	}()
 	results := make([]result, len(choices))
 	var wg sync.WaitGroup
 	for i, c := range choices {
@@ -1672,6 +1697,7 @@ func (m *ds41Model) moe(layer int, x []float32) ([]float32, []ExpertChoice, fetc
 		}(i, c)
 	}
 	wg.Wait()
+	shared := <-sharedCh
 	out := make([]float32, cfg.Hidden)
 	for i, c := range choices {
 		stats.add(results[i].stats)
@@ -1682,24 +1708,11 @@ func (m *ds41Model) moe(layer int, x []float32) ([]float32, []ExpertChoice, fetc
 			out[j] += c.Weight * results[i].out[j]
 		}
 	}
-	sg, err := m.mat(p+"ffn_gate_shexp.weight", cfg.ExpertInter, cfg.Hidden)
-	if err != nil {
-		return nil, choices, stats, err
-	}
-	su, err := m.mat(p+"ffn_up_shexp.weight", cfg.ExpertInter, cfg.Hidden)
-	if err != nil {
-		return nil, choices, stats, err
-	}
-	sd, err := m.mat(p+"ffn_down_shexp.weight", cfg.Hidden, cfg.ExpertInter)
-	if err != nil {
-		return nil, choices, stats, err
-	}
-	shared, err := clampedFFN(x, sg, su, sd, cfg.Hidden, cfg.ExpertInter, cfg.ClampShexp[layer])
-	if err != nil {
-		return nil, choices, stats, err
+	if shared.err != nil {
+		return nil, choices, stats, shared.err
 	}
 	for j := range out {
-		out[j] += shared[j]
+		out[j] += shared.out[j]
 	}
 	return out, choices, stats, nil
 }
@@ -1937,11 +1950,29 @@ func (m *ds41Model) layerForward(layer int, streams, preMix []float32, pos int, 
 // forwardToken runs one token at absolute position pos. st.history
 // must already end with this token (engram hashes include it).
 func (m *ds41Model) forwardToken(token, pos int, st *ds41State) ([]float32, fetchStats, error) {
+	return m.forwardTokenLogits(token, pos, st, true)
+}
+
+// forwardTokenLogits is forwardToken with optional LM head. Prefill
+// positions before the last prompt token never sample their logits,
+// and the head is ~518 MB of row chunks read + dotted per position:
+// skipping it there is the single largest prefill saving available
+// without batching the trunk. State evolution is identical.
+func (m *ds41Model) forwardTokenLogits(token, pos int, st *ds41State, needLogits bool) ([]float32, fetchStats, error) {
 	cfg := m.cfg
 	var stats fetchStats
 	if token < 0 || token >= cfg.Vocab {
 		return nil, stats, fmt.Errorf("deepseek41: token %d out of vocab %d", token, cfg.Vocab)
 	}
+	// Stream LM-head row chunks into the SSD cache under the whole
+	// token (once per model), not just under the last layer: demand
+	// reads join in-flight warm fetches through the chunk-cache
+	// singleflight. Later tokens find the head SSD-warm.
+	m.headWarmOnce.Do(func() {
+		if s, ok := m.src.(*shardDS41Source); ok {
+			go s.warmRows("output.weight", cfg.Vocab, cfg.Hidden, 1024)
+		}
+	})
 	emb, err := m.src.rows("token_embd.weight", token, 1, cfg.Hidden)
 	if err != nil {
 		return nil, stats, fmt.Errorf("embedding token %d: %w", token, err)
@@ -1957,13 +1988,6 @@ func (m *ds41Model) forwardToken(token, pos int, st *ds41State) ([]float32, fetc
 		// Stream layer+1 (deterministic matrices + predicted experts)
 		// while this layer computes.
 		m.prefetchLayer(layer + 1)
-		if layer == cfg.Layers-1 {
-			// Stream LM-head row chunks into the SSD cache under the
-			// last layer's compute.
-			if s, ok := m.src.(*shardDS41Source); ok {
-				go s.warmRows("output.weight", cfg.Vocab, cfg.Hidden, 1024)
-			}
-		}
 		var mstats fetchStats
 		var err error
 		streams, preMix, mstats, err = m.layerForward(layer, streams, preMix, pos, st)
@@ -1974,6 +1998,9 @@ func (m *ds41Model) forwardToken(token, pos int, st *ds41State) ([]float32, fetc
 	}
 	// Next token's layer 0 streams while the LM head runs.
 	m.prefetchLayer(0)
+	if !needLogits {
+		return nil, stats, nil
+	}
 	h := rmsNorm(hcPre(streams, preMix, cfg.HC, cfg.Hidden), m.finalNorm, cfg.Eps)
 	logits, err := ds41LMHead(h, cfg.Vocab, cfg.Hidden, 1024,
 		func(start, count int) ([]float32, error) {
@@ -2090,7 +2117,7 @@ func (m *ds41Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig, 
 		st.history = append(st.history, token)
 		var err error
 		var fstats fetchStats
-		logits, fstats, err = m.forwardToken(token, pos, st)
+		logits, fstats, err = m.forwardTokenLogits(token, pos, st, pos == len(prompt)-1)
 		stats.add(fstats)
 		if err != nil {
 			return nil, stats, hitEOS, fmt.Errorf("prefill pos %d: %w", pos, err)

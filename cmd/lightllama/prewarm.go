@@ -23,7 +23,13 @@ package main
 //     chunkedLMHeadQuantized actually request. Warming output.weight
 //     whole would be 518 MB decode never reads.
 //   - routed experts (blk.N.ffn_{gate,up,down}_exps.weight) are
-//     excluded: router-dependent and ~200 GB of the model.
+//     excluded by default: router-dependent and ~200 GB of the
+//     model. With --expert-trace (router choices recorded via
+//     LIGHTLLAMA_EXPERT_TRACE, speed.go) the most-routed experts per
+//     layer join the plan as exact expert-slice items (key as in
+//     expertCacheKey), capped by --experts-per-layer; warming
+//     arbitrary expert ids without routing data would spend CDN
+//     bytes for a ~topK/nExpert hit chance per slice.
 //   - token_embd / per_layer_token_embd are row-addressed per token /
 //     per engram hash; whole-tensor warming would use a key decode
 //     never requests (and PLE is 768M rows), so they are reported as
@@ -76,6 +82,7 @@ const decodeLMHeadChunkRows = 1024
 const (
 	prewarmKindDeterministic = "deterministic"
 	prewarmKindLMHead        = "lm-head"
+	prewarmKindExpert        = "expert"
 )
 
 // prewarmItem is one cache chunk to warm: a whole deterministic tensor
@@ -90,6 +97,7 @@ type prewarmItem struct {
 	Bytes    int64  `json:"bytes"`
 	RowStart int    `json:"row_start,omitempty"` // lm-head chunks only
 	RowCount int    `json:"row_count,omitempty"`
+	Expert   int    `json:"expert,omitempty"` // expert slices only
 
 	model Model // owning shard's Model (repo+file), for hfURL; not stored
 }
@@ -103,6 +111,8 @@ type prewarmPlan struct {
 	HeadBytes       int64
 	DetItems        int
 	HeadItems       int
+	ExpertItems     int
+	ExpertBytes     int64
 	SkippedExpN     int   // routed expert tensors excluded
 	SkippedExpB     int64 // their bytes (never warmed)
 	SkippedRowN     int   // row-addressed tensors excluded (embd/PLE)
@@ -119,6 +129,12 @@ type prewarmOptions struct {
 	MaxBytes    int64 // CDN bytes this run; 0 = unlimited
 	MaxItems    int   // fetches this run; 0 = unlimited
 	Concurrency int   // 0 = 4
+	// ExpertIDs maps layer -> probable expert ids (from a router
+	// trace, most-routed first). Empty = no expert warming.
+	ExpertIDs map[int][]int
+	// ExpertScope identifies the trace+cap in the manifest scope, so
+	// a changed trace never resumes a stale expert plan.
+	ExpertScope string
 	DryRun      bool
 	Offline     bool // verify only, fetch nothing
 	Force       bool // fetch even if plan exceeds cache budget
@@ -129,10 +145,10 @@ type prewarmOptions struct {
 // reading a manifest or touching the CDN) and buildPrewarmPlan.
 func validatePrewarmOnly(only string) error {
 	switch only {
-	case "", "all", prewarmKindDeterministic, prewarmKindLMHead:
+	case "", "all", prewarmKindDeterministic, prewarmKindLMHead, "experts":
 		return nil
 	}
-	return fmt.Errorf("prewarm: --only %q, want all|deterministic|lm-head", only)
+	return fmt.Errorf("prewarm: --only %q, want all|deterministic|lm-head|experts", only)
 }
 
 func (o prewarmOptions) scope() string {
@@ -148,7 +164,11 @@ func (o prewarmOptions) scope() string {
 	if o.LayerLo >= 0 {
 		layers = fmt.Sprintf("%d-%d", o.LayerLo, o.LayerHi)
 	}
-	return fmt.Sprintf("only=%s layers=%s rows=%d", only, layers, rows)
+	scope := fmt.Sprintf("only=%s layers=%s rows=%d", only, layers, rows)
+	if o.ExpertScope != "" {
+		scope += " experts=" + o.ExpertScope
+	}
+	return scope
 }
 
 var blkLayerRe = regexp.MustCompile(`^blk\.(\d+)\.`)
@@ -222,7 +242,7 @@ func buildPrewarmPlan(set *shardSet, opts prewarmOptions) (*prewarmPlan, error) 
 
 	type ranked struct {
 		item prewarmItem
-		rank int // 0 globals, 1 layers, 2 lm-head
+		rank int // 0 globals, 1 layers, 2 experts, 3 lm-head
 	}
 	var rankedItems []ranked
 	for _, st := range set.Tensors {
@@ -231,11 +251,38 @@ func buildPrewarmPlan(set *shardSet, opts prewarmOptions) (*prewarmPlan, error) 
 		sm := set.shardModel(st.Shard)
 		switch {
 		case isRoutedExpertTensor(name):
-			plan.SkippedExpN++
-			plan.SkippedExpB += size
+			layer := tensorLayer(name)
+			ids := opts.ExpertIDs[layer]
+			if only == prewarmKindDeterministic || only == prewarmKindLMHead ||
+				len(ids) == 0 || (opts.LayerLo >= 0 && (layer < opts.LayerLo || layer > opts.LayerHi)) {
+				plan.SkippedExpN++
+				plan.SkippedExpB += size
+				continue
+			}
+			if size <= 0 {
+				plan.SkippedUnknownN++
+				continue
+			}
+			for _, expert := range ids {
+				start, slice, err := expertSliceGeometry(set.Shards[st.Shard], st.Tensor, expert)
+				if err != nil {
+					return nil, fmt.Errorf("prewarm: %w (expert trace does not match this model?)", err)
+				}
+				rankedItems = append(rankedItems, ranked{prewarmItem{
+					Key:    expertCacheKey(sm, st.Tensor, expert, start, slice),
+					Name:   name,
+					Kind:   prewarmKindExpert,
+					Shard:  st.Shard,
+					File:   st.File,
+					Start:  start,
+					Bytes:  slice,
+					Expert: expert,
+					model:  sm,
+				}, 2})
+			}
 			continue
 		case headName != "" && name == headName:
-			if only == prewarmKindDeterministic {
+			if only == prewarmKindDeterministic || only == "experts" {
 				continue
 			}
 			if size <= 0 {
@@ -249,7 +296,7 @@ func buildPrewarmPlan(set *shardSet, opts prewarmOptions) (*prewarmPlan, error) 
 				return nil, err
 			}
 			for _, it := range items {
-				rankedItems = append(rankedItems, ranked{it, 2})
+				rankedItems = append(rankedItems, ranked{it, 3})
 			}
 			continue
 		case embeddingTensors[name]:
@@ -257,7 +304,7 @@ func buildPrewarmPlan(set *shardSet, opts prewarmOptions) (*prewarmPlan, error) 
 			plan.SkippedRowB += size
 			continue
 		}
-		if only == prewarmKindLMHead {
+		if only == prewarmKindLMHead || only == "experts" {
 			continue
 		}
 		if layer := tensorLayer(name); layer >= 0 && opts.LayerLo >= 0 &&
@@ -294,10 +341,13 @@ func buildPrewarmPlan(set *shardSet, opts prewarmOptions) (*prewarmPlan, error) 
 		if a.rank != b.rank {
 			return a.rank < b.rank
 		}
-		if a.rank == 1 {
+		if a.rank == 1 || a.rank == 2 {
 			if la, lb := tensorLayer(a.item.Name), tensorLayer(b.item.Name); la != lb {
 				return la < lb
 			}
+		}
+		if a.item.Expert != b.item.Expert {
+			return a.item.Expert < b.item.Expert
 		}
 		if a.item.Name != b.item.Name {
 			return a.item.Name < b.item.Name
@@ -311,6 +361,9 @@ func buildPrewarmPlan(set *shardSet, opts prewarmOptions) (*prewarmPlan, error) 
 		if r.item.Kind == prewarmKindLMHead {
 			plan.HeadBytes += r.item.Bytes
 			plan.HeadItems++
+		} else if r.item.Kind == prewarmKindExpert {
+			plan.ExpertBytes += r.item.Bytes
+			plan.ExpertItems++
 		} else {
 			plan.DetBytes += r.item.Bytes
 			plan.DetItems++
@@ -471,6 +524,9 @@ func planFromManifest(man *prewarmManifest) *prewarmPlan {
 		if it.Kind == prewarmKindLMHead {
 			plan.HeadBytes += it.Bytes
 			plan.HeadItems++
+		} else if it.Kind == prewarmKindExpert {
+			plan.ExpertBytes += it.Bytes
+			plan.ExpertItems++
 		} else {
 			plan.DetBytes += it.Bytes
 			plan.DetItems++
@@ -493,6 +549,8 @@ type prewarmSummary struct {
 	DetBytes        int64             `json:"deterministic_bytes"`
 	HeadItems       int               `json:"lm_head_items"`
 	HeadBytes       int64             `json:"lm_head_bytes"`
+	ExpertItems     int               `json:"expert_items"`
+	ExpertBytes     int64             `json:"expert_bytes"`
 	SkippedExpN     int               `json:"skipped_expert_tensors"`
 	SkippedExpB     int64             `json:"skipped_expert_bytes"`
 	SkippedRowN     int               `json:"skipped_row_addressed_tensors"`
@@ -553,6 +611,7 @@ func runPrewarm(plan *prewarmPlan, cache *expertFetchCache, opts prewarmOptions,
 		PlanItems: len(plan.Items), PlanBytes: plan.TotalBytes,
 		DetItems: plan.DetItems, DetBytes: plan.DetBytes,
 		HeadItems: plan.HeadItems, HeadBytes: plan.HeadBytes,
+		ExpertItems: plan.ExpertItems, ExpertBytes: plan.ExpertBytes,
 		SkippedExpN: plan.SkippedExpN, SkippedExpB: plan.SkippedExpB,
 		SkippedRowN: plan.SkippedRowN, SkippedRowB: plan.SkippedRowB,
 		SkippedUnknownN: plan.SkippedUnknownN,
@@ -560,7 +619,7 @@ func runPrewarm(plan *prewarmPlan, cache *expertFetchCache, opts prewarmOptions,
 	}
 	if fetch == nil {
 		fetch = func(it prewarmItem) ([]byte, error) {
-			return fetchRange(hfURL(it.model), it.Start, it.Bytes)
+			return fetchModelRange(it.model, it.Start, it.Bytes)
 		}
 	}
 	readOnly := opts.DryRun || opts.Offline
@@ -802,6 +861,69 @@ func finishSummary(sum *prewarmSummary, done map[string]int64, start time.Time, 
 	sum.Cache = cache.Metrics()
 }
 
+// loadExpertTrace reads router choices recorded with
+// LIGHTLLAMA_EXPERT_TRACE (one JSON object per line:
+// {"layer":L,"experts":[...]}; speed.go) and returns, per layer, the
+// perLayer most-routed expert ids (frequency desc, id asc on ties;
+// perLayer <= 0 keeps all). The returned scope string hashes the
+// trace bytes + cap for the manifest scope, so editing the trace or
+// changing the cap rebuilds the plan instead of resuming a stale one.
+func loadExpertTrace(path string, perLayer int) (map[int][]int, string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, "", fmt.Errorf("prewarm: expert trace: %w", err)
+	}
+	freq := map[int]map[int]int{}
+	for i, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var rec struct {
+			Layer   int   `json:"layer"`
+			Experts []int `json:"experts"`
+		}
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			return nil, "", fmt.Errorf("prewarm: expert trace %s line %d: %w", path, i+1, err)
+		}
+		if rec.Layer < 0 {
+			return nil, "", fmt.Errorf("prewarm: expert trace %s line %d: layer %d", path, i+1, rec.Layer)
+		}
+		if freq[rec.Layer] == nil {
+			freq[rec.Layer] = map[int]int{}
+		}
+		for _, e := range rec.Experts {
+			if e < 0 {
+				return nil, "", fmt.Errorf("prewarm: expert trace %s line %d: expert %d", path, i+1, e)
+			}
+			freq[rec.Layer][e]++
+		}
+	}
+	if len(freq) == 0 {
+		return nil, "", fmt.Errorf("prewarm: expert trace %s has no routing records (run the model with LIGHTLLAMA_EXPERT_TRACE=%s first)", path, path)
+	}
+	ids := map[int][]int{}
+	for layer, counts := range freq {
+		ranked := make([]int, 0, len(counts))
+		for e := range counts {
+			ranked = append(ranked, e)
+		}
+		sort.Slice(ranked, func(i, j int) bool {
+			if counts[ranked[i]] != counts[ranked[j]] {
+				return counts[ranked[i]] > counts[ranked[j]]
+			}
+			return ranked[i] < ranked[j]
+		})
+		if perLayer > 0 && len(ranked) > perLayer {
+			ranked = ranked[:perLayer]
+		}
+		ids[layer] = ranked
+	}
+	sum := sha256.Sum256(data)
+	scope := fmt.Sprintf("%s:%d", hex.EncodeToString(sum[:8]), perLayer)
+	return ids, scope, nil
+}
+
 // --- CLI --------------------------------------------------------------------
 
 func formatBytes(n int64) string {
@@ -870,8 +992,12 @@ func parseLayerRange(s string) (lo, hi int, err error) {
 
 const prewarmUsage = `Usage: lightllama prewarm <model|owner/repo:file.gguf|URL> [flags]
 Warm the deterministic trunk + LM-head row chunks into the SSD cache
-ahead of time (resumable; routed experts stay on CDN until routed).
-  --only all|deterministic|lm-head   plan scope (default all)
+ahead of time (resumable; routed experts stay on CDN until routed,
+unless --expert-trace names the probable ones).
+  --only all|deterministic|lm-head|experts   plan scope (default all)
+  --expert-trace FILE                router trace (LIGHTLLAMA_EXPERT_TRACE
+                                     output); warm its most-routed experts
+  --experts-per-layer N              cap traced experts/layer (default 8)
   --layers A-B                       deterministic layers only (globals kept)
   --max-bytes SIZE                   cap CDN bytes this run (e.g. 500MB, 2GiB)
   --max-items N                      cap fetches this run
@@ -887,6 +1013,8 @@ Rerun the same command to resume; Ctrl-C stops cleanly after in-flight items.`
 func runPrewarmCommand(args []string, stdout, stderr io.Writer) error {
 	opts := prewarmOptions{Only: "all", LayerLo: -1, LayerHi: -1}
 	var modelName string
+	var expertTrace string
+	expertsPerLayer := 0
 	refresh, asJSON := false, false
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -946,7 +1074,7 @@ func runPrewarmCommand(args []string, stdout, stderr io.Writer) error {
 			// any shard header is fetched from the CDN.
 			if opts.Only, err = next(); err == nil {
 				if opts.Only == "" {
-					err = fmt.Errorf("prewarm: --only needs a value, want all|deterministic|lm-head")
+					err = fmt.Errorf("prewarm: --only needs a value, want all|deterministic|lm-head|experts")
 				} else {
 					err = validatePrewarmOnly(opts.Only)
 				}
@@ -963,6 +1091,10 @@ func runPrewarmCommand(args []string, stdout, stderr io.Writer) error {
 					err = fmt.Errorf("prewarm: --max-bytes %q, want a size like 500MB or 2GiB", v)
 				}
 			}
+		case "--expert-trace":
+			expertTrace, err = next()
+		case "--experts-per-layer":
+			err = intFlag(&expertsPerLayer)
 		case "--max-items":
 			err = intFlag(&opts.MaxItems)
 		case "--concurrency":
@@ -992,8 +1124,22 @@ func runPrewarmCommand(args []string, stdout, stderr io.Writer) error {
 			return err
 		}
 	}
+	// Probable experts need routing data: refuse to guess ids.
+	// Validated before model resolution, like every other flag error.
+	if expertTrace == "" && (opts.Only == "experts" || expertsPerLayer > 0) {
+		return fmt.Errorf("prewarm: --only \"experts\" / --experts-per-layer need --expert-trace FILE (record one with LIGHTLLAMA_EXPERT_TRACE=FILE lightllama run ...)")
+	}
 	if modelName == "" {
 		return fmt.Errorf("prewarm: model required\n%s", prewarmUsage)
+	}
+	if expertTrace != "" {
+		if expertsPerLayer <= 0 {
+			expertsPerLayer = 8
+		}
+		var terr error
+		if opts.ExpertIDs, opts.ExpertScope, terr = loadExpertTrace(expertTrace, expertsPerLayer); terr != nil {
+			return terr
+		}
 	}
 	m, err := resolve(modelName)
 	if err != nil {
@@ -1037,9 +1183,10 @@ func runPrewarmCommand(args []string, stdout, stderr io.Writer) error {
 		if fromManifest {
 			src = "manifest (no header fetch; --refresh re-inspects)"
 		}
-		fmt.Fprintf(stderr, "prewarm %s scope=%q plan=%d items %s (deterministic %d/%s + lm-head %d/%s) skipped experts=%d/%s row-addressed=%d/%s unknown-type=%d source=%s\n",
+		fmt.Fprintf(stderr, "prewarm %s scope=%q plan=%d items %s (deterministic %d/%s + experts %d/%s + lm-head %d/%s) skipped experts=%d/%s row-addressed=%d/%s unknown-type=%d source=%s\n",
 			m.Name, plan.Scope, len(plan.Items), formatBytes(plan.TotalBytes),
-			plan.DetItems, formatBytes(plan.DetBytes), plan.HeadItems, formatBytes(plan.HeadBytes),
+			plan.DetItems, formatBytes(plan.DetBytes), plan.ExpertItems, formatBytes(plan.ExpertBytes),
+			plan.HeadItems, formatBytes(plan.HeadBytes),
 			plan.SkippedExpN, formatBytes(plan.SkippedExpB),
 			plan.SkippedRowN, formatBytes(plan.SkippedRowB), plan.SkippedUnknownN, src)
 		if opts.MaxBytes > 0 {
