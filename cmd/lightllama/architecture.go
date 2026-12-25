@@ -531,7 +531,11 @@ func (l *archLayer) ensureLoaded(get tensorGetter, getRaw rawTensorGetter) error
 		// parallel dequant fallbacks would multiply peak RAM.
 		workers := 1
 		if getRaw != nil {
-			workers = 4
+			// 8 (was 4, matching qwen4exp's LIGHTLLAMA_FETCH_PARALLEL
+			// default): trunk tensors are latency-bound Range fetches
+			// on a cold cache and SSD reads when hot; destinations are
+			// distinct and peak RAM is unchanged either way.
+			workers = 8
 			if v := os.Getenv("LIGHTLLAMA_FETCH_PARALLEL"); v != "" {
 				if n, err := strconv.Atoi(v); err == nil && n >= 1 && n <= 16 {
 					workers = n
@@ -613,6 +617,15 @@ type archModel struct {
 	getRaw    rawTensorGetter // nil = float32-only source
 	loadOnce  sync.Once
 	loadErr   error
+
+	// Speed hooks (fase5), nil = off. prefetchNext is called after a
+	// layer routes during single-token Forward: it records the choices
+	// and warms the predicted experts of layer+1 (fetch_cache.go,
+	// admission-controlled, LIGHTLLAMA_PREFETCH=0 disables scheduling).
+	// recordChoices only records (batched prefill: scheduling a union
+	// of every position's routing would waste CDN bytes).
+	prefetchNext  func(layer int, choices []ExpertChoice)
+	recordChoices func(layer int, choices []ExpertChoice)
 }
 
 // assembleArch validates every layer against the tensor table and wires
@@ -949,16 +962,39 @@ func chunkedLMHeadQuantized(h []float32, vocab, hidden, chunkRows int, typ uint3
 		return nil, fmt.Errorf("lm-head: h has %d values, want hidden %d", len(h), hidden)
 	}
 	logits := make([]float32, vocab)
+	// One chunk ahead: fetch (SSD read or CDN Range) of chunk i+1 runs
+	// while chunk i dots, instead of serializing IO and compute per
+	// chunk. Results are identical; at most one extra chunk is held.
+	type chunkResult struct {
+		data []byte
+		err  error
+	}
+	fetchAsync := func(start int) chan chunkResult {
+		count := chunkRows
+		if start+count > vocab {
+			count = vocab - start
+		}
+		ch := make(chan chunkResult, 1)
+		go func() {
+			data, err := fetchRaw(start, count)
+			ch <- chunkResult{data, err}
+		}()
+		return ch
+	}
+	next := fetchAsync(0)
 	for start := 0; start < vocab; start += chunkRows {
 		count := chunkRows
 		if start+count > vocab {
 			count = vocab - start
 		}
-		data, err := fetchRaw(start, count)
-		if err != nil {
-			return nil, err
+		res := <-next
+		if start+chunkRows < vocab {
+			next = fetchAsync(start + chunkRows)
 		}
-		q, err := newQuantMatrix(typ, data, count, hidden)
+		if res.err != nil {
+			return nil, res.err
+		}
+		q, err := newQuantMatrix(typ, res.data, count, hidden)
 		if err != nil {
 			return nil, fmt.Errorf("lm-head rows [%d,%d): %w", start, start+count, err)
 		}
@@ -1026,7 +1062,19 @@ func loadArchModel(m Model, info *GGUFInfo) (*archModel, error) {
 	if cfg.ExpertCount > 0 {
 		experts = cdnExpertSource(m, info)
 	}
-	return assembleArch(info, cfg, get, getRaw, experts, embedRow, lmHead)
+	model, err := assembleArch(info, cfg, get, getRaw, experts, embedRow, lmHead)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.ExpertCount > 0 {
+		// Single-file counterpart of the shard hook decode.go installs
+		// for loadArchModelShards.
+		model.prefetchNext = func(layer int, choices []ExpertChoice) {
+			defaultExpertFetchCache().PrefetchNextLayer(m, info, layer, choices)
+		}
+		model.recordChoices = defaultExpertFetchCache().RecordChoices
+	}
+	return model, nil
 }
 
 // --- forward ----------------------------------------------------------------
@@ -1058,17 +1106,11 @@ type archStep struct {
 // may already hold this token in earlier layers: discard it, do not retry
 // the same position with the same cache.
 func (m *archModel) Forward(token, pos int, kv []*KVCache) (archStep, error) {
-	var step archStep
+	return m.forward(token, pos, kv, true)
+}
+
+func (m *archModel) ensureFinalNorm() error {
 	cfg := m.Cfg
-	if token < 0 || token >= cfg.Vocab {
-		return step, fmt.Errorf("architecture %s: token %d out of vocab %d", cfg.Arch, token, cfg.Vocab)
-	}
-	if pos < 0 {
-		return step, fmt.Errorf("architecture %s: negative position %d", cfg.Arch, pos)
-	}
-	if len(kv) != len(m.Layers) {
-		return step, fmt.Errorf("architecture %s: KV cache has %d layers, want %d (use NewKV)", cfg.Arch, len(kv), len(m.Layers))
-	}
 	m.loadOnce.Do(func() {
 		vals, err := m.get("output_norm.weight")
 		if err != nil {
@@ -1081,15 +1123,21 @@ func (m *archModel) Forward(token, pos int, kv []*KVCache) (archStep, error) {
 		}
 		m.finalNorm = vals
 	})
-	if m.loadErr != nil {
-		return step, m.loadErr
+	return m.loadErr
+}
+
+// embedState returns the residual-stream input for one token.
+func (m *archModel) embedState(token int) ([]float32, error) {
+	cfg := m.Cfg
+	if token < 0 || token >= cfg.Vocab {
+		return nil, fmt.Errorf("architecture %s: token %d out of vocab %d", cfg.Arch, token, cfg.Vocab)
 	}
 	row, err := m.embedRow(token)
 	if err != nil {
-		return step, fmt.Errorf("embedding token %d: %w", token, err)
+		return nil, fmt.Errorf("embedding token %d: %w", token, err)
 	}
 	if len(row) != cfg.Hidden {
-		return step, fmt.Errorf("embedding token %d: %d values, want %d", token, len(row), cfg.Hidden)
+		return nil, fmt.Errorf("embedding token %d: %d values, want %d", token, len(row), cfg.Hidden)
 	}
 	x := append([]float32(nil), row...)
 	if cfg.EmbedNorm {
@@ -1100,6 +1148,48 @@ func (m *archModel) Forward(token, pos int, kv []*KVCache) (archStep, error) {
 		for i := range x {
 			x[i] *= cfg.EmbedScale
 		}
+	}
+	return x, nil
+}
+
+// finishStep applies final norm + lm-head to a completed residual state.
+func (m *archModel) finishStep(step *archStep, x []float32) error {
+	cfg := m.Cfg
+	step.Hidden = x
+	h := rmsNorm(x, m.finalNorm, cfg.Eps)
+	logits, err := m.lmHead(h)
+	if err != nil {
+		return fmt.Errorf("lm-head: %w", err)
+	}
+	if len(logits) != cfg.Vocab {
+		return fmt.Errorf("lm-head: %d logits, want vocab %d", len(logits), cfg.Vocab)
+	}
+	// Logit scale first, then softcap (Glimmer: 20*tanh(v*0.19611613/20)).
+	applyLogitScaleSoftcap(logits, cfg.LogitScale, cfg.FinalSoftcap)
+	step.Logits = logits
+	return nil
+}
+
+// forward is Forward with optional logits. wantLogits=false skips the
+// lm-head entirely: during prefill only the last prompt position's
+// logits are sampled from, and the head is a vocab x hidden streamed
+// matvec (plus its chunk fetches) per token — pure waste at every
+// earlier position. Hidden/Choices/Stats are still filled.
+func (m *archModel) forward(token, pos int, kv []*KVCache, wantLogits bool) (archStep, error) {
+	var step archStep
+	cfg := m.Cfg
+	if pos < 0 {
+		return step, fmt.Errorf("architecture %s: negative position %d", cfg.Arch, pos)
+	}
+	if len(kv) != len(m.Layers) {
+		return step, fmt.Errorf("architecture %s: KV cache has %d layers, want %d (use NewKV)", cfg.Arch, len(kv), len(m.Layers))
+	}
+	if err := m.ensureFinalNorm(); err != nil {
+		return step, err
+	}
+	x, err := m.embedState(token)
+	if err != nil {
+		return step, err
 	}
 	step.Choices = make([][]ExpertChoice, len(m.Layers))
 	for i, l := range m.Layers {
@@ -1115,19 +1205,83 @@ func (m *archModel) Forward(token, pos int, kv []*KVCache) (archStep, error) {
 			return step, fmt.Errorf("layer %d: %w", i, err)
 		}
 		step.Choices[i] = choices
+		if m.prefetchNext != nil && len(choices) > 0 && i+1 < len(m.Layers) {
+			// Warm layer i+1's predicted experts (last token's
+			// routing there) while this layer's output is consumed.
+			m.prefetchNext(i, choices)
+		}
 	}
-	step.Hidden = x
-	h := rmsNorm(x, m.finalNorm, cfg.Eps)
-	logits, err := m.lmHead(h)
-	if err != nil {
-		return step, fmt.Errorf("lm-head: %w", err)
+	if !wantLogits {
+		step.Hidden = x
+		return step, nil
 	}
-	if len(logits) != cfg.Vocab {
-		return step, fmt.Errorf("lm-head: %d logits, want vocab %d", len(logits), cfg.Vocab)
+	if err := m.finishStep(&step, x); err != nil {
+		return step, err
 	}
-	// Logit scale first, then softcap (Glimmer: 20*tanh(v*0.19611613/20)).
-	applyLogitScaleSoftcap(logits, cfg.LogitScale, cfg.FinalSoftcap)
-	step.Logits = logits
+	return step, nil
+}
+
+// prefillBatch prefills the whole prompt layer-major: each layer's trunk
+// loads once for all positions instead of once per position (Forward
+// unloads every layer after every token on >8-layer models, so a
+// 23-token chat template re-read the entire trunk from SSD 23 times),
+// expert slices stay hot across adjacent positions at the same layer,
+// and the lm-head runs only for the last position. Numerically
+// identical to token-by-token Forward: per layer, positions append to
+// that layer's KV in order, so attention at position p sees exactly
+// positions <= p, and every per-position op is unchanged. Extra RAM is
+// len(prompt) residual states. On error the KV is partially filled:
+// discard it, as with Forward.
+func (m *archModel) prefillBatch(prompt []int, kv []*KVCache, progress bool, genStart time.Time) (archStep, error) {
+	var step archStep
+	if len(kv) != len(m.Layers) {
+		return step, fmt.Errorf("architecture %s: KV cache has %d layers, want %d (use NewKV)", m.Cfg.Arch, len(kv), len(m.Layers))
+	}
+	if err := m.ensureFinalNorm(); err != nil {
+		return step, err
+	}
+	states := make([][]float32, len(prompt))
+	for pos, token := range prompt {
+		x, err := m.embedState(token)
+		if err != nil {
+			return step, fmt.Errorf("prefill pos %d: %w", pos, err)
+		}
+		states[pos] = x
+	}
+	step.Choices = make([][]ExpertChoice, len(m.Layers))
+	for i, l := range m.Layers {
+		if err := l.ensureLoaded(m.get, m.getRaw); err != nil {
+			return step, fmt.Errorf("prefill layer %d: %w", i, err)
+		}
+		for pos := range prompt {
+			choices, stats, err := m.layerForward(states[pos], l, i, kv[i], pos)
+			step.Stats.add(stats)
+			if err != nil {
+				if len(m.Layers) > 8 {
+					l.unload()
+				}
+				return step, fmt.Errorf("prefill pos %d layer %d: %w", pos, i, err)
+			}
+			if pos == len(prompt)-1 {
+				step.Choices[i] = choices
+				if m.recordChoices != nil && len(choices) > 0 {
+					// Last position's routing is the predictor
+					// seed for the first decode token.
+					m.recordChoices(i, choices)
+				}
+			}
+		}
+		if len(m.Layers) > 8 {
+			l.unload()
+		}
+		if progress {
+			fmt.Fprintf(os.Stderr, "generate: prefill layer %d/%d (%d tokens) elapsed=%.1fs\n",
+				i+1, len(m.Layers), len(prompt), time.Since(genStart).Seconds())
+		}
+	}
+	if err := m.finishStep(&step, states[len(states)-1]); err != nil {
+		return step, err
+	}
 	return step, nil
 }
 
@@ -1300,10 +1454,11 @@ func (m *archModel) layerForward(x []float32, l *archLayer, layer int, kv *KVCac
 	return choices, stats, nil
 }
 
-// Generate prefills prompt token-by-token (no batched prefill kernel yet),
-// then samples up to maxNew tokens with sampleLogits, stopping before an
-// EOS token (EOS itself is not returned). Returns generated tokens and
-// total expert fetch stats across prefill+decode.
+// Generate prefills the prompt layer-major (prefillBatch; token-by-token
+// with LIGHTLLAMA_PREFILL_BATCH=0 or a 1-token prompt), then samples up
+// to maxNew tokens with sampleLogits, stopping before an EOS token (EOS
+// itself is not returned). Returns generated tokens and total expert
+// fetch stats across prefill+decode.
 func (m *archModel) Generate(prompt []int, maxNew int, cfg SamplerConfig, eos []int, rng *rand.Rand) ([]int, fetchStats, error) {
 	var stats fetchStats
 	if len(prompt) == 0 {
@@ -1334,14 +1489,24 @@ func (m *archModel) Generate(prompt []int, maxNew int, cfg SamplerConfig, eos []
 	// is indistinguishable from a hang/OOM.
 	progress := os.Getenv("LIGHTLLAMA_PROGRESS") != ""
 	genStart := time.Now()
-	for pos, token := range prompt {
-		step, err = m.Forward(token, pos, kv)
+	if len(prompt) > 1 && prefillBatchEnabled() {
+		step, err = m.prefillBatch(prompt, kv, progress, genStart)
 		stats.add(step.Stats)
 		if err != nil {
-			return nil, stats, fmt.Errorf("prefill pos %d: %w", pos, err)
+			return nil, stats, err
 		}
-		if progress {
-			fmt.Fprintf(os.Stderr, "generate: prefill %d/%d elapsed=%.1fs\n", pos+1, len(prompt), time.Since(genStart).Seconds())
+	} else {
+		for pos, token := range prompt {
+			// Logits only at the last prompt position: earlier
+			// positions never sample, so their lm-head is waste.
+			step, err = m.forward(token, pos, kv, pos == len(prompt)-1)
+			stats.add(step.Stats)
+			if err != nil {
+				return nil, stats, fmt.Errorf("prefill pos %d: %w", pos, err)
+			}
+			if progress {
+				fmt.Fprintf(os.Stderr, "generate: prefill %d/%d elapsed=%.1fs\n", pos+1, len(prompt), time.Since(genStart).Seconds())
+			}
 		}
 	}
 	generated := []int{}

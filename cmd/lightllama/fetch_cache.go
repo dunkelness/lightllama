@@ -25,10 +25,14 @@ package main
 // Returned slices may be shared between waiters and the RAM tier: treat
 // them as read-only (dequant does). One cache instance per directory.
 //
-// Wiring (not done here, main/loader untouched): replace cacheChunkSized
-// calls with cachedChunkBudgeted, and after routing layer L call
-// defaultExpertFetchCache().PrefetchNextLayer(m, info, L, choices) so the
-// next layer's predicted experts warm while layer L computes.
+// Wiring (fase5): cacheChunkSized (loader.go) delegates here, so every
+// caller — shard.go, shard_arch.go, architecture.go, qwen4exp.go,
+// deepseek41.go, glimmer.go via the arch path — gets singleflight dedup,
+// the SSD LRU budget, the optional RAM tier and metrics without touching
+// those files. archModel additionally calls PrefetchNextLayer (or the
+// shard-aware shardSet.prefetchNextLayer) after routing each layer, so
+// the next layer's predicted experts warm while this layer computes;
+// qwen4exp/deepseek41 Generate loops have no such hook yet.
 
 import (
 	"container/list"
@@ -45,7 +49,14 @@ import (
 )
 
 const (
-	defaultFetchCacheBudgetBytes = 8 << 30 // 8 GiB SSD
+	// 32 GiB SSD: the per-token working set (trunk + routed experts) of
+	// the 21-35B IQ MoE aliases is several GiB and a chat prefill routes
+	// a different expert set per position, so the old 8 GiB default
+	// would evict still-hot slices between tokens and destroy the
+	// persistent hot cache this exists to keep. LRU order (demand hits
+	// promote) means eviction still takes cold experts before trunk.
+	// Override with LIGHTLLAMA_CACHE_BUDGET_MB (negative = unlimited).
+	defaultFetchCacheBudgetBytes = 32 << 30
 	defaultPrefetchConcurrent    = 4
 	defaultFetchCacheTouch       = time.Hour
 	maxHistoryExpertsPerLayer    = 64
@@ -824,14 +835,59 @@ func (c *expertFetchCache) PrefetchLayer(m Model, info *GGUFInfo, layer int, exp
 func (c *expertFetchCache) PrefetchNextLayer(m Model, info *GGUFInfo, layer int, choices []ExpertChoice) ([]int, int) {
 	c.RecordChoices(layer, choices)
 	predicted := c.PredictExperts(layer+1, choices)
+	if !prefetchEnabled() {
+		return predicted, 0
+	}
 	return predicted, c.PrefetchLayer(m, info, layer+1, predicted)
+}
+
+// --- Shard-aware next-layer prefetch ----------------------------------------
+
+// prefetchNextLayer is PrefetchNextLayer for a split model: gate/up/down
+// of layer+1 may live in different shards, so each slice is keyed and
+// ranged against its owning shard exactly as shardSet.fetchExpertSlice
+// does — a prefetched slice is therefore a demand hit, never a duplicate
+// under a merged-view key. Returns slices scheduled.
+func (s *shardSet) prefetchNextLayer(layer int, choices []ExpertChoice) int {
+	c := defaultExpertFetchCache()
+	c.RecordChoices(layer, choices)
+	if !prefetchEnabled() {
+		return 0
+	}
+	predicted := c.PredictExperts(layer+1, choices)
+	scheduled := 0
+	for _, part := range []string{"gate", "up", "down"} {
+		name := fmt.Sprintf("blk.%d.ffn_%s_exps.weight", layer+1, part)
+		st, ok := s.tensor(name)
+		if !ok {
+			continue // dense layer or past the last layer
+		}
+		sm := s.shardModel(st.Shard)
+		for _, expert := range predicted {
+			start, slice, err := expertSliceGeometry(s.Shards[st.Shard], st.Tensor, expert)
+			if err != nil {
+				continue
+			}
+			key := expertCacheKey(sm, st.Tensor, expert, start, slice)
+			url, at, n := hfURL(sm), start, slice
+			c.PrefetchAsync(key, slice, func() ([]byte, error) {
+				return c.cfg.FetchRange(url, at, n)
+			})
+			scheduled++
+		}
+	}
+	return scheduled
 }
 
 // --- Process-wide default ---------------------------------------------------
 
+// One cache per chunk directory, not one per process: LIGHTLLAMA_HOME can
+// change between calls in tests, and two directories must never share an
+// index (entries are keyed by file path under their own dir). In
+// production home() is fixed, so this is still a single shared cache.
 var (
-	defaultFetchCacheOnce sync.Once
-	defaultFetchCache     *expertFetchCache
+	defaultFetchCachesMu sync.Mutex
+	defaultFetchCaches   = map[string]*expertFetchCache{}
 )
 
 func fetchCacheEnvMB(name string, fallback int64) int64 {
@@ -843,24 +899,32 @@ func fetchCacheEnvMB(name string, fallback int64) int64 {
 	return fallback
 }
 
-// defaultExpertFetchCache builds the shared cache from the environment:
-// LIGHTLLAMA_CACHE_BUDGET_MB (SSD, default 8192; negative = unlimited),
-// LIGHTLLAMA_EXPERT_RAM_CACHE_MB (RAM tier, default 0 = off),
+// defaultExpertFetchCache returns the shared cache for the current
+// home()/cache/chunks, building it from the environment on first use:
+// LIGHTLLAMA_CACHE_BUDGET_MB (SSD, default 32768; negative = unlimited),
+// LIGHTLLAMA_EXPERT_RAM_CACHE_MB (RAM tier, default 0 = off; set it at
+// or above the per-token working set or LRU thrashes uselessly),
 // LIGHTLLAMA_PREFETCH_CONCURRENT (default 4).
 func defaultExpertFetchCache() *expertFetchCache {
-	defaultFetchCacheOnce.Do(func() {
-		cfg := fetchCacheConfig{
-			BudgetBytes:    fetchCacheEnvMB("LIGHTLLAMA_CACHE_BUDGET_MB", defaultFetchCacheBudgetBytes),
-			MemBudgetBytes: fetchCacheEnvMB("LIGHTLLAMA_EXPERT_RAM_CACHE_MB", 0),
+	dir := filepath.Join(home(), "cache", "chunks")
+	defaultFetchCachesMu.Lock()
+	defer defaultFetchCachesMu.Unlock()
+	if c, ok := defaultFetchCaches[dir]; ok {
+		return c
+	}
+	cfg := fetchCacheConfig{
+		Dir:            dir,
+		BudgetBytes:    fetchCacheEnvMB("LIGHTLLAMA_CACHE_BUDGET_MB", defaultFetchCacheBudgetBytes),
+		MemBudgetBytes: fetchCacheEnvMB("LIGHTLLAMA_EXPERT_RAM_CACHE_MB", 0),
+	}
+	if v := strings.TrimSpace(os.Getenv("LIGHTLLAMA_PREFETCH_CONCURRENT")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			cfg.MaxPrefetchConcurrent = n
 		}
-		if v := strings.TrimSpace(os.Getenv("LIGHTLLAMA_PREFETCH_CONCURRENT")); v != "" {
-			if n, err := strconv.Atoi(v); err == nil && n > 0 {
-				cfg.MaxPrefetchConcurrent = n
-			}
-		}
-		defaultFetchCache = newExpertFetchCache(cfg)
-	})
-	return defaultFetchCache
+	}
+	c := newExpertFetchCache(cfg)
+	defaultFetchCaches[dir] = c
+	return c
 }
 
 // cachedChunkBudgeted is the drop-in replacement for cacheChunkSized.

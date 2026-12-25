@@ -4,11 +4,7 @@ package main
 // dequant dispatch, and decode-time expert admission.
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
-	"os"
-	"path/filepath"
 	"sync"
 )
 
@@ -73,33 +69,17 @@ func cacheChunk(key string, fetch func() ([]byte, error)) ([]byte, bool, error) 
 // rejected (a truncated earlier write must not poison later decodes), and
 // writes are atomic via temp file + rename so parallel expert fetches and
 // crashes cannot leave half a slice behind.
+//
+// Fase5: this delegates to the budgeted expert fetch cache
+// (fetch_cache.go) — same directory and sha256(key)+".bin" names, so
+// chunks cached by earlier runs are reused, but now with singleflight
+// dedup (demand joining an in-flight prefetch pays no second CDN pull),
+// an SSD LRU budget, an optional RAM tier and hit/CDN metrics. Every
+// caller in the tree (shard, architecture, qwen4exp, deepseek41,
+// glimmer) goes through here, so this one delegation wires them all.
+// Returned slices may be shared with concurrent waiters: read-only.
 func cacheChunkSized(key string, want int64, fetch func() ([]byte, error)) ([]byte, bool, error) {
-	sum := sha256.Sum256([]byte(key))
-	dir := filepath.Join(home(), "cache", "chunks")
-	path := filepath.Join(dir, hex.EncodeToString(sum[:])+".bin")
-	if data, err := os.ReadFile(path); err == nil && (want <= 0 || int64(len(data)) == want) {
-		return data, true, nil
-	}
-	data, err := fetch()
-	if err != nil {
-		return nil, false, err
-	}
-	if want > 0 && int64(len(data)) != want {
-		return nil, false, fmt.Errorf("chunk %s: fetched %d bytes, want %d", key, len(data), want)
-	}
-	if err := os.MkdirAll(dir, 0o755); err == nil {
-		if tmp, err := os.CreateTemp(dir, ".chunk-*"); err == nil {
-			tmpName := tmp.Name()
-			_, werr := tmp.Write(data)
-			cerr := tmp.Close()
-			if werr == nil && cerr == nil {
-				_ = os.Rename(tmpName, path)
-			} else {
-				_ = os.Remove(tmpName)
-			}
-		}
-	}
-	return data, false, nil
+	return cachedChunkBudgeted(key, want, fetch)
 }
 
 // fetchTensorRawRemote pulls a tensor's raw GGML bytes (CDN Range / SSD
@@ -165,14 +145,24 @@ func decodeFetchExperts(m Model, info *GGUFInfo, layer int, choices []ExpertChoi
 		t      TensorInfo
 		expert int
 	}
+	// Dedupe routed experts: a repeated choice must not double-fetch or
+	// double-count stats (singleflight would dedup the CDN pull anyway).
+	seen := map[int]bool{}
+	var experts []int
+	for _, c := range choices {
+		if !seen[c.Expert] {
+			seen[c.Expert] = true
+			experts = append(experts, c.Expert)
+		}
+	}
 	var jobs []job
 	for _, t := range info.Tensors {
 		match := expertRe.FindStringSubmatch(t.Name)
 		if match == nil || fmt.Sprint(layer) != match[1] {
 			continue
 		}
-		for _, c := range choices {
-			jobs = append(jobs, job{t, c.Expert})
+		for _, expert := range experts {
+			jobs = append(jobs, job{t, expert})
 		}
 	}
 	if len(jobs) == 0 {

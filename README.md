@@ -31,7 +31,7 @@ lightllama version
 
 `pull` maps the remote GGUF header only. It does not download the model.
 
-`run` uses llama.cpp for runnable local/cached models. Huge MoE models are mapped from CDN and prepared for HormigaAI expert-chunk fetching; full generation needs the router-trace expert-fetch patch.
+`run` uses llama.cpp for runnable local/cached models. Huge MoE models generate natively with `lightllama native-run <model> <prompt>`: weights are fetched by HTTP Range from CDN into a persistent SSD chunk cache, experts only as the router chooses them, RAM stays for context/KV/operations. See `docs/native-engine.md` for measured numbers.
 
 ## Executable
 

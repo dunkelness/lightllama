@@ -1,45 +1,54 @@
 # LightLlama native engine
 
-Goal: LightLlama itself is the engine, with HormigaAI philosophy.
+Goal: LightLlama itself is the engine, with HormigaAI philosophy: RAM for
+context/KV/operations, SSD cache for hot weight chunks, CDN (HTTP Range)
+for cold weights. Models are never downloaded whole.
 
-Owned by LightLlama now:
-- Ollama-compatible CLI/API.
-- Remote GGUF mapping by HTTP Range.
-- Native GGUF parser: metadata, tensor table, expert tensor detection.
-- Expert index and chunk-cache policy.
-- Memory policy: RAM for context/KV/operations, SSD cache for hot chunks, CDN for cold weights.
-- Scheduler plan: router trace, frequency, recency, prediction, admission control.
-- Backends: llama.cpp for runnable GGUF, Colibri optional for huge MoE.
-- MoE decode path (`cmd/lightllama/moe_forward.go`): real router weight
-  loaded from CDN/SSD, top-k routing (softmax-renorm and sigmoid+bias),
-  parallel per-expert gate/up/down slice fetch with correct ggml slice
-  sizing (incl. IQ geometry), atomic length-validated SSD chunk cache,
-  dequant, SwiGLU expert FFN, weighted residual sum, optional shared
-  expert, and cache-warming prefetch. `fetch-decode <model> [layer] [topk]`
-  exercises it against the remote GGUF with a labelled probe hidden state.
-- Attention kernels: single-vector attention, GQA (`attentionGQA`), RoPE
-  interleaved and NeoX half-split (`ropeHalf`), RMSNorm, quantized KV cache,
-  sampler. Dense and MoE blocks share the attention residual.
+## What generation is real today (phase 5)
 
-What generation is real today:
-- Runnable dense models: real text via the llama.cpp backend.
-- Native: kernels/forward/MoE math are real and unit-tested with known
-  weights, and router+expert fetch is real against CDN. But `native-run`
-  still runs a toy dim-4 identity block (no embedding, no lm-head, no
-  tokens out): it proves control flow, not generation.
-- MoE aliases are IQ1_S: expert slices fetch/cache at correct offsets, but
-  IQ dequant needs its codebook tables, so expert compute stops with an
-  explicit error instead of fabricated weights.
+- `native-run <model> <prompt>` is real native generation: GGUF tokenizer
+  (BPE/SentencePiece) + chat template → per-architecture forward over real
+  weights fetched by Range → sampler/EOS → detokenizer. Control is by env:
+  `LIGHTLLAMA_MAX_NEW`, `LIGHTLLAMA_RAW_PROMPT`, `LIGHTLLAMA_PROGRESS`,
+  `LIGHTLLAMA_TEMP/TOP_K/TOP_P/...`, `LIGHTLLAMA_FETCH_PARALLEL`,
+  `LIGHTLLAMA_CACHE_BUDGET_MB` (default 32 GiB), `LIGHTLLAMA_PREFETCH=0`,
+  `LIGHTLLAMA_PREFILL_BATCH=0`, `LIGHTLLAMA_MEM_LIMIT_MB`.
+- `run`/`serve` still use the llama.cpp backend for runnable dense models;
+  huge MoE aliases are `runnable:false` there and generate via `native-run`.
+- Architectures: qwen4exp (HC, QSA+indexer, PLE, SSM Gated DeltaNet, MoE),
+  deepseek41 (MLA shared-KV, indexer, HC, Engram/PLE, sqrtsoftplus gating,
+  YaRN, MoE top-6/384), muse-glimmer (SWA/NoPE, centered norms, gated
+  attention, QK/logit scale+softcap), generic dense/MoE (GQA, RoPE
+  interleaved/NeoX, shared experts).
+- Dequant exact incl. IQ1/IQ2/IQ3/IQ4 and Q2_K/Q3_K/Q4_K/Q5_K/Q6_K/Q8_K;
+  quantized matvec keeps matrices in GGML bytes (bit-identical to
+  dequant+matvec, tested on 30 types).
+- Split GGUF shard-aware (Qwen4 2 shards, DeepSeek 5, Glimmer 1).
+- Fetch: budgeted LRU SSD chunk cache wired into every load path
+  (singleflight dedup, optional RAM tier, metrics), next-layer expert
+  prefetch predicted from previous-token routing (never evicts demand),
+  layer-major batched prefill (trunk loaded once per layer for the whole
+  prompt, lm-head only on the last prefill position), layer streaming so
+  RSS stays in the hundreds of MB on multi-GB models.
 
-Still to land for a textual MoE hello world:
-- IQ* (and Q3_K) dequant codebooks, or a Q4_K/Q8_0 MoE alias to prove the
-  path end to end first.
-- Tokenizer (BPE from GGUF vocab) + chat template + detokenizer.
-- Per-architecture forward assembly: token embedding row fetch, per-layer
-  dense weights (attn q/k/v/o with GQA head counts, QK-norms, biases),
-  norms, router config from metadata, shared-expert gating, hybrid
-  attention variants, final norm + lm-head (tied or not), EOS handling.
-- Split-GGUF shard mapping (multi-file aliases currently map shard 1 only).
-- Decode loop over real weights with KV cache per layer, then exactness
-  tests against llama.cpp per model family.
-- Metal/CUDA/Vulkan kernels; CPU matvec is the current ceiling.
+## Measured on the test VM (Linux x86_64, 1.5 CPU, 7.8 GiB, slow CDN ~2.3 MB/s aggregate)
+
+- Qwen4-35B-A3B MoE (21.27 GB, not downloaded): raw prompt `hello` →
+  `, i have a`, 497.7 s, 4 tokens, RSS ~295 MB, 925 MB expert slices.
+  Chat prefill is fetch-bound cold; batched prefill + prefetch + warm
+  persistent cache are the phase-5 answer, chat hello still slow on this VM.
+- DeepSeek V4.1 Flash (232.98 GB): ~7.88 GB active weights/token
+  (5.78 GB deterministic + 1.58 GB experts + 0.52 GB LM head). Warm
+  SSD/RAM decode extrapolates to ~55-65 s/token compute-bound; cold first
+  chat token is 1.5-2.5 h on this CDN without offline cache prewarming.
+- Muse Glimmer 30B (10.74 GB dense IQ2_XXS): forward runs at ~290 MB RSS
+  with mem limit; chat template is 158 prompt tokens, so prefill compute
+  dominates on 1.5 CPU.
+
+## Still to land
+
+- Matmat (batched) prefill kernels and faster CPU matvec; Metal/CUDA/Vulkan.
+- Native dense small-model generation fast enough to retire llama.cpp in
+  `run`/`serve`; fused QKV (qwen3.5) support.
+- Exactness tests token-by-token against llama.cpp per family.
+- Semantic embeddings, tools/structured outputs, signed releases.

@@ -103,14 +103,29 @@ func nativeDecode(m Model, prompt string, maxNew int) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("native architecture assembly: %w", err)
 		}
+		if arch.Cfg.ExpertCount > 0 {
+			// Next-layer expert prefetch, shard-aware (fetch_cache.go).
+			arch.prefetchNext = func(layer int, choices []ExpertChoice) {
+				set.prefetchNextLayer(layer, choices)
+			}
+			arch.recordChoices = defaultExpertFetchCache().RecordChoices
+		}
 		fmt.Fprintf(os.Stderr, "native-decode: %s prompt_tokens=%d max_new=%d\n", arch.Cfg, len(ids), maxNew)
 		out, stats, err = arch.Generate(ids, maxNew, sampler, stop, rng)
 	}
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
+	elapsed := time.Since(start).Seconds()
 	fmt.Fprintf(os.Stderr, "native-decode: generated=%d elapsed=%.3fs heap_alloc=%d heap_sys=%d fetch_slices=%d fetch_bytes=%d cache_hits=%d cache_misses=%d err=%v\n",
-		len(out), time.Since(start).Seconds(), ms.HeapAlloc, ms.HeapSys,
+		len(out), elapsed, ms.HeapAlloc, ms.HeapSys,
 		stats.Slices, stats.Bytes, stats.CacheHits, stats.CacheMisses, err)
+	// Ground truth for fetch economics: CDN bytes actually pulled,
+	// deduped waiters, prefetch used vs wasted (fetch_cache.go).
+	// Prefetches still in flight at exit are not flushed: waiting for
+	// them would delay the answer, and their writes are atomic.
+	fmt.Fprintf(os.Stderr, "native-decode: %s prompt_tokens=%d gen_tok_s=%.3f\n",
+		expertFetchCacheMetrics(), len(ids),
+		float64(len(out))/max(elapsed, 1e-9))
 	if err != nil {
 		return "", err
 	}

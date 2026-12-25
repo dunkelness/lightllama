@@ -48,6 +48,7 @@ import (
 	"math/rand"
 	"os"
 	"sort"
+	"strconv"
 	"sync"
 	"time"
 )
@@ -832,19 +833,116 @@ type ds41Source interface {
 	rows(name string, start, count, cols int) ([]float32, error)
 }
 
-// shardDS41Source routes every load to the owning shard.
+// ds41MatSpec is one deterministic (router-independent) matrix of a
+// layer: everything the forward fetches except routed expert slices.
+type ds41MatSpec struct {
+	name       string
+	rows, cols int
+}
+
+// layerMatrices lists a layer's deterministic matrices in forward use
+// order. This is the prefetch set: while layer L computes, layer L+1's
+// matrices stream from SSD/CDN into RAM, so the sequential per-matvec
+// fetch (the cold-cache bottleneck: ~186MB and 200s+ per layer
+// first-touch) overlaps compute instead of serialising with it.
+func (c *ds41Config) layerMatrices(layer int) []ds41MatSpec {
+	p := fmt.Sprintf("blk.%d.", layer)
+	specs := []ds41MatSpec{}
+	if c.EngramIndex[layer] >= 0 {
+		specs = append(specs, ds41MatSpec{p + "engram_kv.weight",
+			c.Hidden * (c.HC + 1), c.hashCols() * c.PLEDim})
+	}
+	specs = append(specs,
+		ds41MatSpec{p + "hc_attn_fn.weight", c.mixDim(), c.HC * c.Hidden},
+		ds41MatSpec{p + "attn_q_a.weight", c.QLora, c.Hidden},
+		ds41MatSpec{p + "attn_q_b.weight", c.NHead * c.HeadDim, c.QLora},
+		ds41MatSpec{p + "attn_kv.weight", c.HeadDim, c.Hidden},
+	)
+	if c.IsKv[layer] {
+		specs = append(specs, ds41MatSpec{p + "attn_compressor_kv.weight", c.HeadDim, c.Hidden})
+		if c.Ratio[layer] > 1 {
+			specs = append(specs, ds41MatSpec{p + "attn_compressor_gate.weight", c.HeadDim, c.Hidden})
+		}
+		specs = append(specs, ds41MatSpec{p + "indexer.attn_k.weight", c.IdxDim, c.HeadDim})
+	}
+	if c.IsIdx[layer] {
+		specs = append(specs,
+			ds41MatSpec{p + "indexer.attn_q_b.weight", c.IdxHeads * c.IdxDim, c.QLora},
+			ds41MatSpec{p + "indexer.proj.weight", c.IdxHeads, c.Hidden},
+		)
+	}
+	specs = append(specs,
+		ds41MatSpec{p + "attn_output_a.weight", c.OutGroups * c.OutRank,
+			c.NHead / c.OutGroups * c.HeadDim},
+		ds41MatSpec{p + "attn_output_b.weight", c.Hidden, c.OutGroups * c.OutRank},
+		ds41MatSpec{p + "hc_ffn_fn.weight", c.mixDim(), c.HC * c.Hidden},
+		ds41MatSpec{p + "ffn_gate_inp.weight", c.Experts, c.Hidden},
+		ds41MatSpec{p + "ffn_gate_shexp.weight", c.ExpertInter, c.Hidden},
+		ds41MatSpec{p + "ffn_up_shexp.weight", c.ExpertInter, c.Hidden},
+		ds41MatSpec{p + "ffn_down_shexp.weight", c.Hidden, c.ExpertInter},
+	)
+	return specs
+}
+
+// ds41FetchStats accounts deterministic-matrix traffic: Bytes/Hits/
+// Misses are SSD-cache vs CDN fetches, RamHits are served from the
+// in-RAM prefetch cache with no fetch at all, FetchNs is wall time
+// inside fetchTensorRaw (disk read or HTTP Range).
+type ds41FetchStats struct {
+	Bytes   int64
+	Hits    int64
+	Misses  int64
+	RamHits int64
+	FetchNs int64
+}
+
+type ds41CacheEntry struct {
+	ready   chan struct{}
+	w       weightMatrix
+	err     error
+	bytes   int64
+	layer   int
+	lastUse uint64
+}
+
+// shardDS41Source routes every load to the owning shard. Matrices go
+// through a bounded in-RAM cache: prefetchLayer fills it ahead of
+// compute, matrix() waits on an in-flight prefetch instead of
+// refetching, and on-demand fetches insert too (a budget covering all
+// 40 layers makes every later token fetch-free; a smaller budget
+// still pipelines one layer ahead). Eviction is LRU but never drops
+// the layer being prefetched (keepLayer), so a sequential layer scan
+// cannot evict the prefetched next layer before it is used.
 type shardDS41Source struct {
 	set      *shardSet
 	rowFetch map[string]func(start, count int) ([]float32, error)
-	mu       sync.Mutex
+
+	mu        sync.Mutex
+	cache     map[string]*ds41CacheEntry
+	cacheByte int64
+	budget    int64 // <=0: no RAM cache, fetch every time (old behaviour)
+	keepLayer int
+	clock     uint64
+	stats     ds41FetchStats
+	sem       chan struct{} // bounds concurrent prefetch fetches
 }
 
-func (s *shardDS41Source) matrix(name string, rows, cols int) (weightMatrix, error) {
+func (s *shardDS41Source) fetchMatrix(name string, rows, cols int) (weightMatrix, error) {
 	st, ok := s.set.tensor(name)
 	if !ok {
 		return weightMatrix{}, fmt.Errorf("tensor %s not in any shard", name)
 	}
-	data, _, err := s.set.fetchTensorRaw(name)
+	start := time.Now()
+	data, hit, err := s.set.fetchTensorRaw(name)
+	s.mu.Lock()
+	s.stats.Bytes += int64(len(data))
+	s.stats.FetchNs += time.Since(start).Nanoseconds()
+	if hit {
+		s.stats.Hits++
+	} else if err == nil {
+		s.stats.Misses++
+	}
+	s.mu.Unlock()
 	if err != nil {
 		return weightMatrix{}, fmt.Errorf("%s: %w", name, err)
 	}
@@ -859,6 +957,161 @@ func (s *shardDS41Source) matrix(name string, rows, cols int) (weightMatrix, err
 		return weightMatrix{}, fmt.Errorf("%s: %d values, want %dx%d", name, len(vals), rows, cols)
 	}
 	return weightMatrix{f32: vals, rows: rows, cols: cols}, nil
+}
+
+// finish publishes a fetched matrix into its cache entry and enforces
+// the budget. A failed fetch removes the entry so the next caller
+// retries instead of inheriting a poisoned prefetch.
+func (s *shardDS41Source) finish(name string, e *ds41CacheEntry, w weightMatrix, err error) {
+	s.mu.Lock()
+	if err != nil {
+		if s.cache[name] == e {
+			delete(s.cache, name)
+		}
+		e.err = err
+	} else {
+		e.w = w
+		e.bytes = int64(w.residentBytes())
+		s.cacheByte += e.bytes
+		s.evictLocked(e)
+	}
+	s.mu.Unlock()
+	close(e.ready)
+}
+
+func (s *shardDS41Source) evictLocked(except *ds41CacheEntry) {
+	for s.cacheByte > s.budget {
+		var victimName string
+		var victim *ds41CacheEntry
+		for name, e := range s.cache {
+			if e == except || e.layer == s.keepLayer || e.bytes == 0 {
+				continue // prefetched next layer / still in flight
+			}
+			select {
+			case <-e.ready:
+			default:
+				continue
+			}
+			if victim == nil || e.lastUse < victim.lastUse {
+				victimName, victim = name, e
+			}
+		}
+		if victim == nil {
+			return // only keepLayer/in-flight entries: allow over-budget
+		}
+		delete(s.cache, victimName)
+		s.cacheByte -= victim.bytes
+	}
+}
+
+func (s *shardDS41Source) matrix(name string, rows, cols int) (weightMatrix, error) {
+	if s.budget <= 0 {
+		return s.fetchMatrix(name, rows, cols)
+	}
+	s.mu.Lock()
+	if s.cache == nil {
+		s.cache = map[string]*ds41CacheEntry{}
+	}
+	e, ok := s.cache[name]
+	if !ok {
+		e = &ds41CacheEntry{ready: make(chan struct{}), layer: -1}
+		s.clock++
+		e.lastUse = s.clock
+		s.cache[name] = e
+		s.mu.Unlock()
+		w, err := s.fetchMatrix(name, rows, cols)
+		s.finish(name, e, w, err)
+		return w, err
+	}
+	s.clock++
+	e.lastUse = s.clock
+	s.mu.Unlock()
+	<-e.ready
+	if e.err != nil {
+		return weightMatrix{}, e.err
+	}
+	if e.w.rows != rows || e.w.cols != cols {
+		return weightMatrix{}, fmt.Errorf("%s: cached %dx%d, want %dx%d",
+			name, e.w.rows, e.w.cols, rows, cols)
+	}
+	s.mu.Lock()
+	s.stats.RamHits++
+	s.mu.Unlock()
+	return e.w, nil
+}
+
+// prefetch starts async fetches for specs not already cached. Errors
+// surface when matrix() waits on the entry, exactly as an on-demand
+// fetch error would.
+func (s *shardDS41Source) prefetch(layer int, specs []ds41MatSpec) {
+	if s.budget <= 0 {
+		return
+	}
+	s.mu.Lock()
+	if s.cache == nil {
+		s.cache = map[string]*ds41CacheEntry{}
+	}
+	if s.sem == nil {
+		s.sem = make(chan struct{}, 4)
+	}
+	s.keepLayer = layer
+	type job struct {
+		spec ds41MatSpec
+		e    *ds41CacheEntry
+	}
+	var jobs []job
+	for _, spec := range specs {
+		if _, ok := s.cache[spec.name]; ok {
+			continue
+		}
+		e := &ds41CacheEntry{ready: make(chan struct{}), layer: layer}
+		s.clock++
+		e.lastUse = s.clock
+		s.cache[spec.name] = e
+		jobs = append(jobs, job{spec, e})
+	}
+	s.mu.Unlock()
+	for _, j := range jobs {
+		go func(j job) {
+			s.sem <- struct{}{}
+			w, err := s.fetchMatrix(j.spec.name, j.spec.rows, j.spec.cols)
+			<-s.sem
+			s.finish(j.spec.name, j.e, w, err)
+		}(j)
+	}
+}
+
+// warmRows pulls row chunks of a tensor into the SSD cache via the
+// raw row fetcher (same cache keys the dequantizing rows() path
+// uses, no dequant CPU). Used to stream the 518MB LM head while the
+// last layer computes instead of after it.
+func (s *shardDS41Source) warmRows(name string, vocab, hidden, chunkRows int) {
+	fetch, _, ok := s.set.tensorRawRowFetcher(name, hidden)
+	if !ok {
+		return
+	}
+	sem := make(chan struct{}, 4)
+	var wg sync.WaitGroup
+	for start := 0; start < vocab; start += chunkRows {
+		count := chunkRows
+		if start+count > vocab {
+			count = vocab - start
+		}
+		wg.Add(1)
+		go func(start, count int) {
+			defer wg.Done()
+			sem <- struct{}{}
+			_, _ = fetch(start, count) // errors surface on the real read
+			<-sem
+		}(start, count)
+	}
+	wg.Wait()
+}
+
+func (s *shardDS41Source) fetchStats() ds41FetchStats {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.stats
 }
 
 func (s *shardDS41Source) vector(name string, n int) ([]float32, error) {
@@ -966,9 +1219,10 @@ type ds41LayerWeights struct {
 }
 
 type ds41Model struct {
-	cfg     *ds41Config
-	src     ds41Source
-	experts expertSource
+	cfg      *ds41Config
+	src      ds41Source
+	experts  expertSource
+	expCache *ds41ExpertCache // nil when experts are not RAM-cached (tests)
 	// Small vectors are resident; matrices stream per layer per token.
 	vecs      []ds41LayerWeights
 	finalNorm []float32
@@ -1033,8 +1287,23 @@ func newDS41Model(cfg *ds41Config, src ds41Source, experts expertSource) (*ds41M
 	return m, nil
 }
 
+// ds41CacheBudgetMB reads a MiB budget env var; unset/invalid keeps
+// the default, 0 disables that RAM cache.
+func ds41CacheBudgetMB(env string, defMB int64) int64 {
+	if v := os.Getenv(env); v != "" {
+		if mb, err := strconv.ParseInt(v, 10, 64); err == nil && mb >= 0 {
+			return mb << 20
+		}
+	}
+	return defMB << 20
+}
+
 // loadDS41ModelShards assembles from a merged shard set. No weight I/O
-// beyond the small resident vectors.
+// beyond the small resident vectors. Deterministic matrices and
+// routed experts get bounded RAM caches with next-layer prefetch
+// (LIGHTLLAMA_DS41_CACHE_MB / LIGHTLLAMA_DS41_EXPERT_CACHE_MB, 0=off);
+// budgets covering the whole model (~40 layers of deterministic
+// matrices) make repeat tokens fetch-free.
 func loadDS41ModelShards(set *shardSet) (*ds41Model, error) {
 	if set == nil || set.Merged == nil {
 		return nil, fmt.Errorf("deepseek41: nil shard set")
@@ -1043,7 +1312,36 @@ func loadDS41ModelShards(set *shardSet) (*ds41Model, error) {
 	if err != nil {
 		return nil, err
 	}
-	return newDS41Model(cfg, &shardDS41Source{set: set}, set.expertSource())
+	src := &shardDS41Source{set: set, keepLayer: -1,
+		budget: ds41CacheBudgetMB("LIGHTLLAMA_DS41_CACHE_MB", 384)}
+	experts := set.expertSource()
+	var expCache *ds41ExpertCache
+	if budget := ds41CacheBudgetMB("LIGHTLLAMA_DS41_EXPERT_CACHE_MB", 192); budget > 0 {
+		expCache = newDS41ExpertCache(experts, budget)
+		experts = expCache.source()
+	}
+	m, err := newDS41Model(cfg, src, experts)
+	if err != nil {
+		return nil, err
+	}
+	m.expCache = expCache
+	return m, nil
+}
+
+// prefetchLayer starts streaming a layer's deterministic matrices and
+// its predicted routed experts (previous token's choices) into RAM.
+// Called for layer L+1 while layer L computes, and for layer 0 while
+// the LM head runs, so fetch overlaps compute across the whole token.
+func (m *ds41Model) prefetchLayer(layer int) {
+	if layer < 0 || layer >= m.cfg.Layers {
+		return
+	}
+	if s, ok := m.src.(*shardDS41Source); ok {
+		s.prefetch(layer, m.cfg.layerMatrices(layer))
+	}
+	if m.expCache != nil {
+		m.expCache.prefetchPredicted(layer)
+	}
 }
 
 func (m *ds41Model) mat(name string, rows, cols int) (weightMatrix, error) {
@@ -1344,6 +1642,9 @@ func (m *ds41Model) moe(layer int, x []float32) ([]float32, []ExpertChoice, fetc
 		Mode: "sqrtsoftplus", Renorm: true, Scale: cfg.RouterScale,
 		Bias: m.vecs[layer].routerBias, RenormEps: 1e-20, Clamp: cfg.ClampExp[layer],
 	}, cfg.TopK)
+	if m.expCache != nil {
+		m.expCache.record(layer, choices)
+	}
 	type result struct {
 		out   []float32
 		stats fetchStats
@@ -1403,6 +1704,173 @@ func (m *ds41Model) moe(layer int, x []float32) ([]float32, []ExpertChoice, fetc
 	return out, choices, stats, nil
 }
 
+// --- Expert RAM cache + prediction -------------------------------------------
+//
+// Routed experts are the one fetch the router decides at the last
+// moment, but top-6 choices repeat heavily across adjacent tokens.
+// This wrapper caches expert slices in RAM (bounded, LRU) and
+// prefetches, during layer L, the experts layer L+1 chose on the
+// previous token. A misprediction costs a wasted fetch that stays
+// cached for later tokens; a hit removes the fetch from the critical
+// path entirely. Stats report RAM hits vs real fetches.
+
+type ds41ExpertEntry struct {
+	ready   chan struct{}
+	w       expertFFNWeights
+	stats   fetchStats
+	err     error
+	bytes   int64
+	lastUse uint64
+}
+
+type ds41ExpertCache struct {
+	inner  expertSource
+	budget int64
+	sem    chan struct{}
+
+	mu       sync.Mutex
+	entries  map[[2]int]*ds41ExpertEntry
+	bytes    int64
+	clock    uint64
+	last     map[int][]int // layer -> expert ids chosen last token
+	ramHits  int64
+	fetched  int64
+	prefetch int64
+}
+
+func expertWeightsBytes(w expertFFNWeights) int64 {
+	if w.quantized() {
+		return int64(w.QGate.residentBytes() + w.QUp.residentBytes() + w.QDown.residentBytes())
+	}
+	return int64((len(w.Gate) + len(w.Up) + len(w.Down)) * 4)
+}
+
+func newDS41ExpertCache(inner expertSource, budget int64) *ds41ExpertCache {
+	return &ds41ExpertCache{inner: inner, budget: budget,
+		sem: make(chan struct{}, 6), entries: map[[2]int]*ds41ExpertEntry{},
+		last: map[int][]int{}}
+}
+
+// get returns the entry for (layer, expert), creating it if absent.
+// created=true means the caller owns the fetch.
+func (c *ds41ExpertCache) get(layer, expert int) (*ds41ExpertEntry, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	key := [2]int{layer, expert}
+	e, ok := c.entries[key]
+	if ok {
+		c.clock++
+		e.lastUse = c.clock
+		return e, false
+	}
+	e = &ds41ExpertEntry{ready: make(chan struct{})}
+	c.clock++
+	e.lastUse = c.clock
+	c.entries[key] = e
+	return e, true
+}
+
+func (c *ds41ExpertCache) fill(layer, expert int, e *ds41ExpertEntry) {
+	w, stats, err := c.inner(layer, expert)
+	c.mu.Lock()
+	if err != nil {
+		if c.entries[[2]int{layer, expert}] == e {
+			delete(c.entries, [2]int{layer, expert})
+		}
+		e.err = err
+	} else {
+		e.w, e.stats = w, stats
+		e.bytes = expertWeightsBytes(w)
+		c.bytes += e.bytes
+		c.fetched++
+		for c.bytes > c.budget {
+			var victimKey [2]int
+			var victim *ds41ExpertEntry
+			for k, cand := range c.entries {
+				if cand == e || cand.bytes == 0 {
+					continue
+				}
+				select {
+				case <-cand.ready:
+				default:
+					continue
+				}
+				if victim == nil || cand.lastUse < victim.lastUse {
+					victimKey, victim = k, cand
+				}
+			}
+			if victim == nil {
+				break
+			}
+			delete(c.entries, victimKey)
+			c.bytes -= victim.bytes
+		}
+	}
+	c.mu.Unlock()
+	close(e.ready)
+}
+
+func (c *ds41ExpertCache) source() expertSource {
+	return func(layer, expert int) (expertFFNWeights, fetchStats, error) {
+		e, created := c.get(layer, expert)
+		if created {
+			c.fill(layer, expert, e)
+		}
+		<-e.ready
+		if e.err != nil {
+			return expertFFNWeights{}, e.stats, e.err
+		}
+		if !created {
+			c.mu.Lock()
+			c.ramHits++
+			c.mu.Unlock()
+			// Served from RAM: no slices fetched this call.
+			return e.w, fetchStats{}, nil
+		}
+		return e.w, e.stats, nil
+	}
+}
+
+// record stores a layer's choices as next token's prediction.
+func (c *ds41ExpertCache) record(layer int, choices []ExpertChoice) {
+	ids := make([]int, len(choices))
+	for i, ch := range choices {
+		ids[i] = ch.Expert
+	}
+	c.mu.Lock()
+	c.last[layer] = ids
+	c.mu.Unlock()
+}
+
+// prefetchPredicted async-fetches the experts this layer chose on the
+// previous token (no-op before the first token completes the layer).
+func (c *ds41ExpertCache) prefetchPredicted(layer int) {
+	c.mu.Lock()
+	ids := append([]int(nil), c.last[layer]...)
+	c.mu.Unlock()
+	for _, id := range ids {
+		e, created := c.get(layer, id)
+		if !created {
+			continue
+		}
+		c.mu.Lock()
+		c.prefetch++
+		c.mu.Unlock()
+		go func(id int, e *ds41ExpertEntry) {
+			c.sem <- struct{}{}
+			c.fill(layer, id, e)
+			<-c.sem
+		}(id, e)
+	}
+}
+
+func (c *ds41ExpertCache) statsLine() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return fmt.Sprintf("expert_ram_hits=%d expert_fetched=%d expert_prefetched=%d expert_cache_mb=%.1f",
+		c.ramHits, c.fetched, c.prefetch, float64(c.bytes)/(1<<20))
+}
+
 // expertMatrices views expert weights as weightMatrices either form.
 func expertMatrices(w expertFFNWeights) (gate, up, down weightMatrix) {
 	if w.quantized() {
@@ -1411,6 +1879,59 @@ func expertMatrices(w expertFFNWeights) (gate, up, down weightMatrix) {
 	return weightMatrix{f32: w.Gate, rows: w.Inter, cols: w.Hidden},
 		weightMatrix{f32: w.Up, rows: w.Inter, cols: w.Hidden},
 		weightMatrix{f32: w.Down, rows: w.Hidden, cols: w.Inter}
+}
+
+// layerForward runs one layer: [engram] -> HC -> attention -> HC ->
+// MoE -> HC, threading the lagged pre-mix. Split out of forwardToken
+// so a bench can time single layers against the real shards.
+func (m *ds41Model) layerForward(layer int, streams, preMix []float32, pos int, st *ds41State) ([]float32, []float32, fetchStats, error) {
+	cfg := m.cfg
+	var stats fetchStats
+	start := time.Now()
+	if cfg.EngramIndex[layer] >= 0 {
+		if err := m.engram(layer, streams, st); err != nil {
+			return nil, nil, stats, fmt.Errorf("layer %d engram: %w", layer, err)
+		}
+	}
+	attnMix, err := m.hcMixes(streams, layer, true)
+	if err != nil {
+		return nil, nil, stats, fmt.Errorf("layer %d: %w", layer, err)
+	}
+	x := rmsNorm(hcPre(streams, preMix, cfg.HC, cfg.Hidden), m.vecs[layer].attnNorm, cfg.Eps)
+	attnOut, err := m.attention(layer, x, pos, st)
+	if err != nil {
+		return nil, nil, stats, fmt.Errorf("layer %d attention: %w", layer, err)
+	}
+	attnDone := time.Now()
+	streams = hcPost(attnOut, streams, attnMix.post, attnMix.comb, cfg.HC, cfg.Hidden)
+	ffnMix, err := m.hcMixes(streams, layer, false)
+	if err != nil {
+		return nil, nil, stats, fmt.Errorf("layer %d: %w", layer, err)
+	}
+	y := rmsNorm(hcPre(streams, attnMix.pre, cfg.HC, cfg.Hidden), m.vecs[layer].ffnNorm, cfg.Eps)
+	moeOut, _, mstats, err := m.moe(layer, y)
+	stats.add(mstats)
+	if err != nil {
+		return nil, nil, stats, fmt.Errorf("layer %d moe: %w", layer, err)
+	}
+	streams = hcPost(moeOut, streams, ffnMix.post, ffnMix.comb, cfg.HC, cfg.Hidden)
+	if m.progress {
+		srcStats := ""
+		if s, ok := m.src.(*shardDS41Source); ok {
+			fs := s.fetchStats()
+			srcStats = fmt.Sprintf(" mat_bytes=%d mat_hits=%d mat_misses=%d mat_ram_hits=%d mat_fetch_s=%.2f",
+				fs.Bytes, fs.Hits, fs.Misses, fs.RamHits, float64(fs.FetchNs)/1e9)
+		}
+		expStats := ""
+		if m.expCache != nil {
+			expStats = " " + m.expCache.statsLine()
+		}
+		fmt.Fprintf(os.Stderr, "ds41 pos=%d layer=%d/%d %.2fs attn=%.2fs moe=%.2fs expert_bytes=%d hits=%d misses=%d%s%s\n",
+			pos, layer+1, cfg.Layers, time.Since(start).Seconds(),
+			attnDone.Sub(start).Seconds(), time.Since(attnDone).Seconds(),
+			stats.Bytes, stats.CacheHits, stats.CacheMisses, srcStats, expStats)
+	}
+	return streams, ffnMix.pre, stats, nil
 }
 
 // forwardToken runs one token at absolute position pos. st.history
@@ -1433,42 +1954,28 @@ func (m *ds41Model) forwardToken(token, pos int, st *ds41State) ([]float32, fetc
 	preMix[0] = 1 // identity first read
 	st.selection, st.candidates = nil, nil
 	for layer := 0; layer < cfg.Layers; layer++ {
-		start := time.Now()
-		if cfg.EngramIndex[layer] >= 0 {
-			if err := m.engram(layer, streams, st); err != nil {
-				return nil, stats, fmt.Errorf("layer %d engram: %w", layer, err)
+		// Stream layer+1 (deterministic matrices + predicted experts)
+		// while this layer computes.
+		m.prefetchLayer(layer + 1)
+		if layer == cfg.Layers-1 {
+			// Stream LM-head row chunks into the SSD cache under the
+			// last layer's compute.
+			if s, ok := m.src.(*shardDS41Source); ok {
+				go s.warmRows("output.weight", cfg.Vocab, cfg.Hidden, 1024)
 			}
 		}
-		attnMix, err := m.hcMixes(streams, layer, true)
-		if err != nil {
-			return nil, stats, fmt.Errorf("layer %d: %w", layer, err)
-		}
-		x := rmsNorm(hcPre(streams, preMix, cfg.HC, cfg.Hidden), m.vecs[layer].attnNorm, cfg.Eps)
-		attnOut, err := m.attention(layer, x, pos, st)
-		if err != nil {
-			return nil, stats, fmt.Errorf("layer %d attention: %w", layer, err)
-		}
-		streams = hcPost(attnOut, streams, attnMix.post, attnMix.comb, cfg.HC, cfg.Hidden)
-		ffnMix, err := m.hcMixes(streams, layer, false)
-		if err != nil {
-			return nil, stats, fmt.Errorf("layer %d: %w", layer, err)
-		}
-		y := rmsNorm(hcPre(streams, attnMix.pre, cfg.HC, cfg.Hidden), m.vecs[layer].ffnNorm, cfg.Eps)
-		moeOut, _, mstats, err := m.moe(layer, y)
+		var mstats fetchStats
+		var err error
+		streams, preMix, mstats, err = m.layerForward(layer, streams, preMix, pos, st)
 		stats.add(mstats)
 		if err != nil {
-			return nil, stats, fmt.Errorf("layer %d moe: %w", layer, err)
-		}
-		streams = hcPost(moeOut, streams, ffnMix.post, ffnMix.comb, cfg.HC, cfg.Hidden)
-		preMix = ffnMix.pre
-		if m.progress {
-			fmt.Fprintf(os.Stderr, "ds41 pos=%d layer=%d/%d %.2fs expert_bytes=%d hits=%d misses=%d\n",
-				pos, layer+1, cfg.Layers, time.Since(start).Seconds(),
-				stats.Bytes, stats.CacheHits, stats.CacheMisses)
+			return nil, stats, err
 		}
 	}
+	// Next token's layer 0 streams while the LM head runs.
+	m.prefetchLayer(0)
 	h := rmsNorm(hcPre(streams, preMix, cfg.HC, cfg.Hidden), m.finalNorm, cfg.Eps)
-	logits, err := chunkedLMHead(h, cfg.Vocab, cfg.Hidden, 1024,
+	logits, err := ds41LMHead(h, cfg.Vocab, cfg.Hidden, 1024,
 		func(start, count int) ([]float32, error) {
 			return m.src.rows("output.weight", start, count, cfg.Hidden)
 		})
@@ -1476,6 +1983,73 @@ func (m *ds41Model) forwardToken(token, pos int, st *ds41State) ([]float32, fetc
 		return nil, stats, fmt.Errorf("lm-head: %w", err)
 	}
 	return logits, stats, nil
+}
+
+// ds41LMHead is chunkedLMHead with parallel chunk fetch+dot: the
+// Q6_K head is 518MB in 127 row chunks, and fetching them one
+// sequential HTTP Range at a time (~0.7MB/s/stream) would cost
+// ~12min cold vs ~4min at the ~2.2MB/s multi-stream plateau;
+// SSD-warm it is read+dot overlapped across chunks.
+func ds41LMHead(h []float32, vocab, hidden, chunkRows int,
+	fetchRows func(start, count int) ([]float32, error)) ([]float32, error) {
+	if chunkRows <= 0 {
+		chunkRows = 1024
+	}
+	if len(h) != hidden {
+		return nil, fmt.Errorf("lm-head: h has %d values, want hidden %d", len(h), hidden)
+	}
+	logits := make([]float32, vocab)
+	type job struct{ start, count int }
+	jobs := make(chan job)
+	errs := make(chan error, 1)
+	var wg sync.WaitGroup
+	workers := 8
+	if n := (vocab + chunkRows - 1) / chunkRows; n < workers {
+		workers = n
+	}
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := range jobs {
+				w, err := fetchRows(j.start, j.count)
+				if err == nil && len(w) != j.count*hidden {
+					err = fmt.Errorf("lm-head rows [%d,%d): %d values, want %d",
+						j.start, j.start+j.count, len(w), j.count*hidden)
+				}
+				if err != nil {
+					select {
+					case errs <- err:
+					default:
+					}
+					continue
+				}
+				for r := 0; r < j.count; r++ {
+					var sum float64
+					row := w[r*hidden : (r+1)*hidden]
+					for c, v := range row {
+						sum += float64(v * h[c])
+					}
+					logits[j.start+r] = float32(sum)
+				}
+			}
+		}()
+	}
+	for start := 0; start < vocab; start += chunkRows {
+		count := chunkRows
+		if start+count > vocab {
+			count = vocab - start
+		}
+		jobs <- job{start, count}
+	}
+	close(jobs)
+	wg.Wait()
+	select {
+	case err := <-errs:
+		return nil, err
+	default:
+	}
+	return logits, nil
 }
 
 // Generate prefills prompt token-by-token, then samples up to maxNew
@@ -1503,6 +2077,7 @@ func (m *ds41Model) Generate(prompt []int, maxNew int, cfg SamplerConfig, eos []
 	}
 	st := m.newState()
 	history := append([]int(nil), prompt...)
+	m.prefetchLayer(0)
 	var logits []float32
 	for pos, token := range prompt {
 		st.history = append(st.history, token)

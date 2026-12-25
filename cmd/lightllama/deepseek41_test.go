@@ -1,10 +1,18 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
 	"math"
 	"math/rand"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 func approxEq(a, b, tol float64) bool { return math.Abs(a-b) <= tol }
@@ -444,5 +452,344 @@ func TestParseDS41ConfigArrays(t *testing.T) {
 	if _, err := parseDS41Config(info); err == nil ||
 		!strings.Contains(err.Error(), "sqrtsoftplus") {
 		t.Fatalf("err=%v want gating refusal", err)
+	}
+}
+
+// recordingDS41Source wraps a source and records matrix() requests.
+type recordingDS41Source struct {
+	inner ds41Source
+	mu    sync.Mutex
+	seen  map[string][2]int
+}
+
+func (r *recordingDS41Source) matrix(name string, rows, cols int) (weightMatrix, error) {
+	r.mu.Lock()
+	if r.seen == nil {
+		r.seen = map[string][2]int{}
+	}
+	r.seen[name] = [2]int{rows, cols}
+	r.mu.Unlock()
+	return r.inner.matrix(name, rows, cols)
+}
+func (r *recordingDS41Source) vector(name string, n int) ([]float32, error) {
+	return r.inner.vector(name, n)
+}
+func (r *recordingDS41Source) rows(name string, start, count, cols int) ([]float32, error) {
+	return r.inner.rows(name, start, count, cols)
+}
+
+// The prefetch set must cover every deterministic matrix the forward
+// actually requests (else prefetch misses the bottleneck tensor),
+// with identical shapes.
+func TestDS41LayerMatricesCoverForward(t *testing.T) {
+	model, cfg := tinyDS41(t)
+	rec := &recordingDS41Source{inner: model.src}
+	model.src = rec
+	st := model.newState()
+	for pos, tok := range []int{1, 2} { // pos1 completes ratio-2 group
+		st.history = append(st.history, tok)
+		if _, _, err := model.forwardToken(tok, pos, st); err != nil {
+			t.Fatal(err)
+		}
+	}
+	specs := map[string][2]int{}
+	for layer := 0; layer < cfg.Layers; layer++ {
+		for _, s := range cfg.layerMatrices(layer) {
+			specs[s.name] = [2]int{s.rows, s.cols}
+		}
+	}
+	for name, shape := range rec.seen {
+		want, ok := specs[name]
+		if !ok {
+			t.Fatalf("forward requested %s not in prefetch set", name)
+		}
+		if want != shape {
+			t.Fatalf("%s prefetch shape %v, forward %v", name, want, shape)
+		}
+	}
+	// Compressor gate + indexer key only fire on group completion;
+	// both must be prefetched anyway.
+	for _, name := range []string{"blk.1.attn_compressor_gate.weight", "blk.1.indexer.attn_k.weight", "blk.1.engram_kv.weight"} {
+		if _, ok := specs[name]; !ok {
+			t.Fatalf("prefetch set missing %s", name)
+		}
+	}
+}
+
+func TestDS41ExpertCacheAndPrediction(t *testing.T) {
+	var mu sync.Mutex
+	fetches := map[[2]int]int{}
+	inner := func(layer, expert int) (expertFFNWeights, fetchStats, error) {
+		mu.Lock()
+		fetches[[2]int{layer, expert}]++
+		mu.Unlock()
+		mk := func(n int) []float32 { return make([]float32, n) }
+		return expertFFNWeights{Gate: mk(32), Up: mk(32), Down: mk(32),
+			Hidden: 8, Inter: 4}, fetchStats{Bytes: 99, Slices: 3}, nil
+	}
+	// One expert = 96 float32 = 384B; budget holds exactly two.
+	cache := newDS41ExpertCache(inner, 768)
+	src := cache.source()
+	if _, st, err := src(0, 5); err != nil || st.Bytes != 99 {
+		t.Fatalf("first fetch stats=%v err=%v", st, err)
+	}
+	if _, st, err := src(0, 5); err != nil || st.Bytes != 0 || st.Slices != 0 {
+		t.Fatalf("ram hit must report no fetch: stats=%v err=%v", st, err)
+	}
+	if fetches[[2]int{0, 5}] != 1 || cache.ramHits != 1 {
+		t.Fatalf("fetches=%v ramHits=%d", fetches, cache.ramHits)
+	}
+	// Prediction: record layer 1 choices, prefetch, then demand is a hit.
+	cache.record(1, []ExpertChoice{{Expert: 7}, {Expert: 9}})
+	cache.prefetchPredicted(1)
+	if _, _, err := src(1, 7); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := src(1, 9); err != nil {
+		t.Fatal(err)
+	}
+	if fetches[[2]int{1, 7}] != 1 || fetches[[2]int{1, 9}] != 1 {
+		t.Fatalf("prefetch fetches=%v", fetches)
+	}
+	// Budget 768B = 2 experts: layer0 expert5 (LRU) must be evicted.
+	cache.mu.Lock()
+	_, kept5 := cache.entries[[2]int{0, 5}]
+	bytes := cache.bytes
+	cache.mu.Unlock()
+	if kept5 || bytes > 768 {
+		t.Fatalf("eviction failed: kept5=%v bytes=%d", kept5, bytes)
+	}
+}
+
+// Matrix RAM cache: prefetched entries serve matrix() with no fetch,
+// eviction never drops the keepLayer (prefetched next layer).
+func TestDS41MatrixCacheEvictionKeepsPrefetch(t *testing.T) {
+	s := &shardDS41Source{budget: 100, keepLayer: 3, cache: map[string]*ds41CacheEntry{}}
+	put := func(name string, layer int, bytes int) {
+		e := &ds41CacheEntry{ready: make(chan struct{}), layer: layer}
+		s.mu.Lock()
+		s.clock++
+		e.lastUse = s.clock
+		s.cache[name] = e
+		s.mu.Unlock()
+		s.finish(name, e, weightMatrix{f32: make([]float32, bytes/4), rows: 1, cols: bytes / 4}, nil)
+	}
+	put("blk.3.attn_q_b.weight", 3, 80) // prefetched next layer, oldest
+	put("blk.2.attn_q_b.weight", 2, 80) // over budget, but just-inserted is protected
+	put("blk.2.attn_kv.weight", 2, 80)  // now LRU non-keep entry (blk.2 q_b) must go
+	s.mu.Lock()
+	_, keep := s.cache["blk.3.attn_q_b.weight"]
+	_, gone := s.cache["blk.2.attn_q_b.weight"]
+	s.mu.Unlock()
+	if !keep || gone {
+		t.Fatalf("keep=%v gone=%v, want prefetched kept, older-layer evicted", keep, gone)
+	}
+	w, err := s.matrix("blk.3.attn_q_b.weight", 1, 20)
+	if err != nil || len(w.f32) != 20 {
+		t.Fatalf("ram hit w=%v err=%v", w, err)
+	}
+	if got := s.fetchStats(); got.RamHits != 1 || got.Bytes != 0 {
+		t.Fatalf("stats=%+v want 1 ram hit, 0 fetched bytes", got)
+	}
+	if _, err := s.matrix("blk.3.attn_q_b.weight", 2, 20); err == nil {
+		t.Fatal("shape mismatch on cached matrix must error")
+	}
+	// Failed prefetch does not poison the entry.
+	e := &ds41CacheEntry{ready: make(chan struct{}), layer: 4}
+	s.mu.Lock()
+	s.cache["blk.4.attn_kv.weight"] = e
+	s.mu.Unlock()
+	s.finish("blk.4.attn_kv.weight", e, weightMatrix{}, fmt.Errorf("boom"))
+	s.mu.Lock()
+	_, poisoned := s.cache["blk.4.attn_kv.weight"]
+	s.mu.Unlock()
+	if poisoned {
+		t.Fatal("failed entry must be removed for retry")
+	}
+}
+
+// TestDS41BenchLayers is a manual probe against the real shards,
+// gated by LIGHTLLAMA_DS41_BENCH=1 so CI never touches the network.
+// It reports exact per-layer deterministic/expert bytes and SSD-cache
+// presence, then (only if the bench layers are fully cached, or
+// LIGHTLLAMA_DS41_BENCH_ALLOW_FETCH=1) times layerForward passes:
+// pass 1 = SSD-warm/RAM-cold, later passes = RAM-cache warm.
+// LIGHTLLAMA_DS41_BENCH_LAYERS / _PASSES size the run.
+func TestDS41BenchLayers(t *testing.T) {
+	if os.Getenv("LIGHTLLAMA_DS41_BENCH") == "" {
+		t.Skip("set LIGHTLLAMA_DS41_BENCH=1")
+	}
+	envInt := func(name string, def int) int {
+		if v, err := strconv.Atoi(os.Getenv(name)); err == nil && v > 0 {
+			return v
+		}
+		return def
+	}
+	logf := func(format string, args ...any) {
+		fmt.Fprintf(os.Stderr, "ds41bench "+format+"\n", args...)
+	}
+	nLayers := envInt("LIGHTLLAMA_DS41_BENCH_LAYERS", 2)
+	passes := envInt("LIGHTLLAMA_DS41_BENCH_PASSES", 2)
+
+	set, err := inspectShardModel(aliases["deepseek-v4.1:flash"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := parseDS41Config(set.Merged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logf("cfg hidden=%d layers=%d vocab=%d heads=%d headdim=%d qlora=%d experts=%d topk=%d inter=%d hc=%d",
+		cfg.Hidden, cfg.Layers, cfg.Vocab, cfg.NHead, cfg.HeadDim, cfg.QLora,
+		cfg.Experts, cfg.TopK, cfg.ExpertInter, cfg.HC)
+
+	chunkCached := func(key string, want int64) bool {
+		sum := sha256.Sum256([]byte(key))
+		path := filepath.Join(home(), "cache", "chunks", hex.EncodeToString(sum[:])+".bin")
+		fi, err := os.Stat(path)
+		return err == nil && fi.Size() == want
+	}
+	detBytes := func(layer int) (total, cached int64, missing []string) {
+		for _, spec := range cfg.layerMatrices(layer) {
+			st, ok := set.tensor(spec.name)
+			if !ok {
+				t.Fatalf("tensor %s missing", spec.name)
+			}
+			length := int64(tensorBytes(st.Tensor))
+			total += length
+			sm := set.shardModel(st.Shard)
+			key := fmt.Sprintf("%s/%s:%s:%d:%d", sm.Repo, sm.File, spec.name, st.absOffset(), length)
+			if chunkCached(key, length) {
+				cached += length
+			} else {
+				missing = append(missing, fmt.Sprintf("%s(%s,%dB)", spec.name, ggmlTypes[st.Tensor.Type].name, length))
+			}
+		}
+		return total, cached, missing
+	}
+	expertBytes := func(layer int) int64 {
+		var total int64
+		for _, kind := range []string{"gate", "up", "down"} {
+			st, ok := set.tensor(fmt.Sprintf("blk.%d.ffn_%s_exps.weight", layer, kind))
+			if !ok {
+				t.Fatalf("expert tensor layer %d %s missing", layer, kind)
+			}
+			total += int64(tensorBytes(st.Tensor)) / int64(cfg.Experts)
+		}
+		return total
+	}
+	var allDet int64
+	for layer := 0; layer < cfg.Layers; layer++ {
+		total, _, _ := detBytes(layer)
+		allDet += total
+	}
+	head, _ := set.tensor("output.weight")
+	embd, _ := set.tensor("token_embd.weight")
+	logf("deterministic all-layers=%.1fMB avg/layer=%.1fMB expert=%.2fMB topk/layer=%.1fMB output.weight=%s %.1fMB token_embd=%s %.1fMB",
+		float64(allDet)/(1<<20), float64(allDet)/float64(cfg.Layers)/(1<<20),
+		float64(expertBytes(0))/(1<<20), float64(expertBytes(0)*int64(cfg.TopK))/(1<<20),
+		ggmlTypes[head.Tensor.Type].name, float64(tensorBytes(head.Tensor))/(1<<20),
+		ggmlTypes[embd.Tensor.Type].name, float64(tensorBytes(embd.Tensor))/(1<<20))
+	// Type breakdown of one typical layer.
+	types := map[string]int64{}
+	for _, spec := range cfg.layerMatrices(2) {
+		st, _ := set.tensor(spec.name)
+		types[ggmlTypes[st.Tensor.Type].name] += int64(tensorBytes(st.Tensor))
+		logf("  L2 %-42s %-8s %9dB %dx%d", spec.name, ggmlTypes[st.Tensor.Type].name,
+			tensorBytes(st.Tensor), spec.rows, spec.cols)
+	}
+	logf("L2 deterministic by type: %v", types)
+
+	missingAny := false
+	for layer := 0; layer < nLayers; layer++ {
+		total, cached, missing := detBytes(layer)
+		logf("layer %d deterministic=%.1fMB cached=%.1fMB missing=%v expert=%.2fMB",
+			layer, float64(total)/(1<<20), float64(cached)/(1<<20), missing,
+			float64(expertBytes(layer))/(1<<20))
+		if len(missing) > 0 {
+			missingAny = true
+		}
+	}
+	assemblyStart := time.Now()
+	model, err := loadDS41ModelShards(set)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logf("assembly %.2fs (resident vectors)", time.Since(assemblyStart).Seconds())
+	if missingAny && os.Getenv("LIGHTLLAMA_DS41_BENCH_ALLOW_FETCH") == "" {
+		logf("bench layers not fully SSD-cached; skipping forward (set LIGHTLLAMA_DS41_BENCH_ALLOW_FETCH=1 to download)")
+		return
+	}
+	const token = 1000
+	emb, err := model.src.rows("token_embd.weight", token, 1, cfg.Hidden)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for pass := 0; pass < passes; pass++ {
+		streams := make([]float32, cfg.HC*cfg.Hidden)
+		for j := 0; j < cfg.HC; j++ {
+			copy(streams[j*cfg.Hidden:], emb)
+		}
+		preMix := make([]float32, cfg.HC)
+		preMix[0] = 1
+		st := model.newState()
+		st.history = []int{token}
+		model.prefetchLayer(0)
+		passStart := time.Now()
+		for layer := 0; layer < nLayers; layer++ {
+			if layer+1 < nLayers { // don't download beyond the bench
+				model.prefetchLayer(layer + 1)
+			}
+			start := time.Now()
+			var stats fetchStats
+			streams, preMix, stats, err = model.layerForward(layer, streams, preMix, 0, st)
+			if err != nil {
+				t.Fatalf("pass %d layer %d: %v", pass, layer, err)
+			}
+			src := model.src.(*shardDS41Source).fetchStats()
+			expLine := "expert cache off"
+			if model.expCache != nil {
+				expLine = model.expCache.statsLine()
+			}
+			logf("pass %d layer %d %.2fs expert_bytes=%d hits=%d misses=%d | mat_bytes=%d mat_hits=%d mat_misses=%d mat_ram_hits=%d mat_fetch_s=%.2f | %s",
+				pass, layer, time.Since(start).Seconds(), stats.Bytes, stats.CacheHits, stats.CacheMisses,
+				src.Bytes, src.Hits, src.Misses, src.RamHits, float64(src.FetchNs)/1e9,
+				expLine)
+		}
+		logf("pass %d total %.2fs for %d layers (%.2fs/layer)", pass,
+			time.Since(passStart).Seconds(), nLayers, time.Since(passStart).Seconds()/float64(nLayers))
+	}
+}
+
+func TestDS41LMHeadParallelMatchesNaive(t *testing.T) {
+	const vocab, hidden = 5000, 32
+	rng := rand.New(rand.NewSource(3))
+	w := make([]float32, vocab*hidden)
+	for i := range w {
+		w[i] = rng.Float32()*2 - 1
+	}
+	h := make([]float32, hidden)
+	for i := range h {
+		h[i] = rng.Float32()*2 - 1
+	}
+	fetch := func(start, count int) ([]float32, error) {
+		return w[start*hidden : (start+count)*hidden], nil
+	}
+	got, err := ds41LMHead(h, vocab, hidden, 1024, fetch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for r := 0; r < vocab; r++ {
+		var sum float64
+		for c := 0; c < hidden; c++ {
+			sum += float64(w[r*hidden+c] * h[c])
+		}
+		if !approxEq(float64(got[r]), sum, 1e-4) {
+			t.Fatalf("logit %d=%v want %v", r, got[r], sum)
+		}
+	}
+	if _, err := ds41LMHead(h, vocab, hidden, 1024,
+		func(start, count int) ([]float32, error) { return nil, fmt.Errorf("nope") }); err == nil {
+		t.Fatal("fetch error must propagate")
 	}
 }
