@@ -21,32 +21,38 @@ import (
 // on the hot path of every block dequantizer and the quantized matvec,
 // where the previous math.Ldexp version dominated F16/Q* scale decoding.
 func f16ToF32(h uint16) float32 {
-	sign := uint32(h>>15) & 1
 	exp := (h >> 10) & 0x1f
-	frac := uint32(h & 0x3ff)
-	switch {
-	case exp == 0:
-		if frac == 0 {
-			return math.Float32frombits(sign << 31)
-		}
-		// Subnormal: frac * 2^-24, exact in fp32.
-		v := float32(frac) * float32(math.Ldexp(1, -24))
-		if sign != 0 {
-			return -v
-		}
-		return v
-	case exp == 0x1f:
-		return math.Float32frombits(sign<<31 | 0x7f800000 | frac<<13)
-	default:
-		return math.Float32frombits(sign<<31 | uint32(exp+112)<<23 | frac<<13)
+	if exp-1 < 30 {
+		// Normal (the overwhelmingly common case): one unsigned
+		// compare instead of a switch. exp-1 wraps for exp==0.
+		return math.Float32frombits(uint32(h&0x8000)<<16 |
+			uint32(exp+112)<<23 | uint32(h&0x3ff)<<13)
 	}
+	sign := uint32(h>>15) & 1
+	frac := uint32(h & 0x3ff)
+	if exp == 0x1f {
+		return math.Float32frombits(sign<<31 | 0x7f800000 | frac<<13)
+	}
+	if frac == 0 {
+		return math.Float32frombits(sign << 31)
+	}
+	// Subnormal: frac * 2^-24, exact in fp32.
+	v := float32(frac) * float32(math.Ldexp(1, -24))
+	if sign != 0 {
+		return -v
+	}
+	return v
 }
 
 func dequantQ8_0Into(block []byte, out []float32) {
 	// GGML Q8_0 block: fp16 scale + 32 int8 values.
 	scale := f16ToF32(binary.LittleEndian.Uint16(block[:2]))
-	for i := 0; i < 32; i++ {
+	block, out = block[:34], out[:32]
+	for i := 0; i < 32; i += 4 {
 		out[i] = scale * float32(int8(block[2+i]))
+		out[i+1] = scale * float32(int8(block[3+i]))
+		out[i+2] = scale * float32(int8(block[4+i]))
+		out[i+3] = scale * float32(int8(block[5+i]))
 	}
 }
 
@@ -61,16 +67,19 @@ func dequantQ8_0(block []byte) []float32 {
 
 func dequantF16(data []byte) []float32 {
 	out := make([]float32, len(data)/2)
+	data = data[:len(out)*2]
 	for i := range out {
-		out[i] = f16ToF32(binary.LittleEndian.Uint16(data[i*2:]))
+		out[i] = f16ToF32(uint16(data[2*i]) | uint16(data[2*i+1])<<8)
 	}
 	return out
 }
 
 func dequantF32(data []byte) []float32 {
 	out := make([]float32, len(data)/4)
+	data = data[:len(out)*4]
 	for i := range out {
-		out[i] = math.Float32frombits(binary.LittleEndian.Uint32(data[i*4:]))
+		out[i] = math.Float32frombits(uint32(data[4*i]) | uint32(data[4*i+1])<<8 |
+			uint32(data[4*i+2])<<16 | uint32(data[4*i+3])<<24)
 	}
 	return out
 }
@@ -98,14 +107,37 @@ func sampleTopKTopP(logits []float32, temp float64, topK int, topP float64, rng 
 	return sampleLogits(logits, cfg, nil, rng)
 }
 
-func matvecParallel(w []float32, x []float32, rows, cols int) []float32 {
-	out := make([]float32, rows)
-	workers := runtime.NumCPU()
+// parallelWorkers picks a worker count for rows*cols (times batch)
+// elements of matvec/matmat work: GOMAXPROCS (not NumCPU, so a CPU
+// quota or an explicit GOMAXPROCS setting is honoured), capped so each
+// worker gets at least minParallelChunk elements — below that,
+// goroutine spawn and cache-cold x cost more than the work saved.
+// Returns 1 for serial execution.
+const minParallelChunk = 1 << 16
+
+func parallelWorkers(rows, work int) int {
+	workers := runtime.GOMAXPROCS(0)
 	if workers > rows {
 		workers = rows
 	}
+	if maxByWork := work / minParallelChunk; workers > maxByWork {
+		workers = maxByWork
+	}
+	if workers < 1 {
+		workers = 1
+	}
+	return workers
+}
+
+func matvecParallel(w []float32, x []float32, rows, cols int) []float32 {
+	workers := parallelWorkers(rows, rows*cols)
 	if workers <= 1 {
 		return matvec(w, x, rows, cols)
+	}
+	out := make([]float32, rows)
+	n := cols
+	if len(x) < n {
+		n = len(x)
 	}
 	var wg sync.WaitGroup
 	chunk := (rows + workers - 1) / workers
@@ -118,12 +150,14 @@ func matvecParallel(w []float32, x []float32, rows, cols int) []float32 {
 		go func(start, end int) {
 			defer wg.Done()
 			for r := start; r < end; r++ {
-				var sum float64
 				base := r * cols
-				for c := 0; c < cols && c < len(x); c++ {
-					sum += float64(w[base+c] * x[c])
+				m := n
+				if avail := len(w) - base; avail < m {
+					m = avail
 				}
-				out[r] = float32(sum)
+				if m > 0 {
+					out[r] = dotF32(w[base:base+m], x[:m])
+				}
 			}
 		}(start, end)
 	}
@@ -152,6 +186,7 @@ func nativeSelfTest2() string {
 func dequantQ4_0Into(block []byte, out []float32) {
 	// GGML Q4_0: fp16 scale + 16 bytes packed nibbles for 32 values.
 	scale := f16ToF32(binary.LittleEndian.Uint16(block[:2]))
+	block, out = block[:18], out[:32]
 	for i := 0; i < 16; i++ {
 		b := block[2+i]
 		out[i] = scale * float32(int(b&0x0f)-8)
@@ -172,6 +207,7 @@ func dequantQ4_1Into(block []byte, out []float32) {
 	// GGML Q4_1: fp16 scale, fp16 min + packed nibbles.
 	scale := f16ToF32(binary.LittleEndian.Uint16(block[:2]))
 	minv := f16ToF32(binary.LittleEndian.Uint16(block[2:4]))
+	block, out = block[:20], out[:32]
 	for i := 0; i < 16; i++ {
 		b := block[4+i]
 		out[i] = scale*float32(b&0x0f) + minv

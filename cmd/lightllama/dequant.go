@@ -86,8 +86,9 @@ func validateDequant(t TensorInfo) error {
 
 func dequantBF16(data []byte) []float32 {
 	out := make([]float32, len(data)/2)
+	data = data[:len(out)*2]
 	for i := range out {
-		out[i] = math.Float32frombits(uint32(binary.LittleEndian.Uint16(data[i*2:])) << 16)
+		out[i] = math.Float32frombits(uint32(uint16(data[2*i])|uint16(data[2*i+1])<<8) << 16)
 	}
 	return out
 }
@@ -102,16 +103,19 @@ func dequantI8(data []byte) []float32 {
 
 func dequantI16(data []byte) []float32 {
 	out := make([]float32, len(data)/2)
+	data = data[:len(out)*2]
 	for i := range out {
-		out[i] = float32(int16(binary.LittleEndian.Uint16(data[i*2:])))
+		out[i] = float32(int16(uint16(data[2*i]) | uint16(data[2*i+1])<<8))
 	}
 	return out
 }
 
 func dequantI32(data []byte) []float32 {
 	out := make([]float32, len(data)/4)
+	data = data[:len(out)*4]
 	for i := range out {
-		out[i] = float32(int32(binary.LittleEndian.Uint32(data[i*4:])))
+		out[i] = float32(int32(uint32(data[4*i]) | uint32(data[4*i+1])<<8 |
+			uint32(data[4*i+2])<<16 | uint32(data[4*i+3])<<24))
 	}
 	return out
 }
@@ -139,15 +143,10 @@ func dequantF64(data []byte) []float32 {
 func dequantQ5_0Into(block []byte, out []float32) {
 	scale := f16ToF32(binary.LittleEndian.Uint16(block[:2]))
 	qh := binary.LittleEndian.Uint32(block[2:6])
+	block, out = block[:22], out[:32]
 	for i := 0; i < 16; i++ {
-		lo := int(block[6+i] & 0x0f)
-		hi := int(block[6+i] >> 4)
-		if qh&(1<<uint(i)) != 0 {
-			lo += 16
-		}
-		if qh&(1<<uint(i+16)) != 0 {
-			hi += 16
-		}
+		lo := int(block[6+i]&0x0f) + int(qh>>uint(i)&1)<<4
+		hi := int(block[6+i]>>4) + int(qh>>uint(i+16)&1)<<4
 		out[i] = scale * float32(lo-16)
 		out[i+16] = scale * float32(hi-16)
 	}
@@ -168,15 +167,10 @@ func dequantQ5_1Into(block []byte, out []float32) {
 	scale := f16ToF32(binary.LittleEndian.Uint16(block[:2]))
 	minv := f16ToF32(binary.LittleEndian.Uint16(block[2:4]))
 	qh := binary.LittleEndian.Uint32(block[4:8])
+	block, out = block[:24], out[:32]
 	for i := 0; i < 16; i++ {
-		lo := int(block[8+i] & 0x0f)
-		hi := int(block[8+i] >> 4)
-		if qh&(1<<uint(i)) != 0 {
-			lo += 16
-		}
-		if qh&(1<<uint(i+16)) != 0 {
-			hi += 16
-		}
+		lo := int(block[8+i]&0x0f) + int(qh>>uint(i)&1)<<4
+		hi := int(block[8+i]>>4) + int(qh>>uint(i+16)&1)<<4
 		out[i] = scale*float32(lo) + minv
 		out[i+16] = scale*float32(hi) + minv
 	}
@@ -195,8 +189,12 @@ func dequantQ5_1(block []byte) []float32 {
 // dequantize), 32 int8 values. Value = scale * int8.
 func dequantQ8_1Into(block []byte, out []float32) {
 	scale := f16ToF32(binary.LittleEndian.Uint16(block[:2]))
-	for i := 0; i < 32; i++ {
+	block, out = block[:36], out[:32]
+	for i := 0; i < 32; i += 4 {
 		out[i] = scale * float32(int8(block[4+i]))
+		out[i+1] = scale * float32(int8(block[5+i]))
+		out[i+2] = scale * float32(int8(block[6+i]))
+		out[i+3] = scale * float32(int8(block[7+i]))
 	}
 }
 
@@ -218,16 +216,18 @@ func dequantQ2_KInto(block []byte, out []float32) {
 	scales, qs := block[0:16], block[16:80]
 	d := f16ToF32(binary.LittleEndian.Uint16(block[80:82]))
 	dmin := f16ToF32(binary.LittleEndian.Uint16(block[82:84]))
+	out = out[:256]
 	is := 0
 	for n := 0; n < 256; n += 128 {
 		for shift := uint(0); shift < 8; shift += 2 {
+			// Group scale/min hoisted: (d*scale) and (dmin*min) keep
+			// the original association, computed once per 16 values.
+			ds1, dm1 := d*float32(scales[is]&0x0f), dmin*float32(scales[is]>>4)
+			ds2, dm2 := d*float32(scales[is+1]&0x0f), dmin*float32(scales[is+1]>>4)
+			base := n + int(shift)*16
 			for l := 0; l < 16; l++ {
-				q1 := (qs[l] >> shift) & 0x03
-				q2 := (qs[l+16] >> shift) & 0x03
-				out[n+int(shift)*16+l] = d*float32(scales[is]&0x0f)*float32(q1) -
-					dmin*float32(scales[is]>>4)
-				out[n+int(shift)*16+l+16] = d*float32(scales[is+1]&0x0f)*float32(q2) -
-					dmin*float32(scales[is+1]>>4)
+				out[base+l] = ds1*float32((qs[l]>>shift)&0x03) - dm1
+				out[base+l+16] = ds2*float32((qs[l+16]>>shift)&0x03) - dm2
 			}
 			is += 2
 		}
@@ -248,8 +248,12 @@ func dequantQ2_K(block []byte) []float32 {
 // aid, not needed to dequantize). Value = scale * int8.
 func dequantQ8_KInto(block []byte, out []float32) {
 	scale := math.Float32frombits(binary.LittleEndian.Uint32(block[:4]))
-	for i := 0; i < 256; i++ {
+	block, out = block[:260], out[:256]
+	for i := 0; i < 256; i += 4 {
 		out[i] = scale * float32(int8(block[4+i]))
+		out[i+1] = scale * float32(int8(block[5+i]))
+		out[i+2] = scale * float32(int8(block[6+i]))
+		out[i+3] = scale * float32(int8(block[7+i]))
 	}
 }
 

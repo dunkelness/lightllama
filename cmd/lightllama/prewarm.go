@@ -129,6 +129,11 @@ type prewarmOptions struct {
 	MaxBytes    int64 // CDN bytes this run; 0 = unlimited
 	MaxItems    int   // fetches this run; 0 = unlimited
 	Concurrency int   // 0 = 4
+	// InflightBytes caps total item bytes being fetched at once
+	// (RAM: every fetch holds the whole item, and parallel subrange
+	// assembly roughly doubles that). 0 = defaultPrewarmInflightBytes.
+	// A single item larger than the cap still fetches, alone.
+	InflightBytes int64
 	// ExpertIDs maps layer -> probable expert ids (from a router
 	// trace, most-routed first). Empty = no expert warming.
 	ExpertIDs map[int][]int
@@ -535,6 +540,54 @@ func planFromManifest(man *prewarmManifest) *prewarmPlan {
 	return plan
 }
 
+// defaultPrewarmInflightBytes bounds prewarm RAM. Concurrency alone
+// does not: DeepSeek deterministic items reach 129 MB (engram_kv), so
+// --concurrency 16 held ~730 MB RSS on the VM (measured 2026-12-25)
+// while the CDN plateau (~2.3 MB/s) needs nowhere near that much in
+// flight. 128 MiB still overlaps several large items, each of which
+// already splits into parallel subranges.
+const defaultPrewarmInflightBytes = 128 << 20
+
+// byteSem is a weighted semaphore over in-flight fetch bytes.
+type byteSem struct {
+	mu    sync.Mutex
+	cond  *sync.Cond
+	avail int64
+	cap   int64
+}
+
+func newByteSem(capacity int64) *byteSem {
+	s := &byteSem{avail: capacity, cap: capacity}
+	s.cond = sync.NewCond(&s.mu)
+	return s
+}
+
+// acquire blocks until n bytes fit; n is clamped to the capacity so
+// an oversize item proceeds alone instead of deadlocking. Returns the
+// amount to pass to release.
+func (s *byteSem) acquire(n int64) int64 {
+	if n > s.cap {
+		n = s.cap
+	}
+	if n < 1 {
+		n = 1
+	}
+	s.mu.Lock()
+	for s.avail < n {
+		s.cond.Wait()
+	}
+	s.avail -= n
+	s.mu.Unlock()
+	return n
+}
+
+func (s *byteSem) release(n int64) {
+	s.mu.Lock()
+	s.avail += n
+	s.cond.Broadcast()
+	s.mu.Unlock()
+}
+
 // --- Runner -----------------------------------------------------------------
 
 type prewarmSummary struct {
@@ -574,6 +627,7 @@ type prewarmSummary struct {
 	Interrupted     bool              `json:"interrupted"`
 	DryRun          bool              `json:"dry_run"`
 	Offline         bool              `json:"offline"`
+	InflightBytes   int64             `json:"inflight_bytes"` // effective RAM cap
 	BudgetBytes     int64             `json:"cache_budget_bytes"`
 	BudgetOK        bool              `json:"budget_ok"`
 	ElapsedSec      float64           `json:"elapsed_sec"`
@@ -616,6 +670,10 @@ func runPrewarm(plan *prewarmPlan, cache *expertFetchCache, opts prewarmOptions,
 		SkippedRowN: plan.SkippedRowN, SkippedRowB: plan.SkippedRowB,
 		SkippedUnknownN: plan.SkippedUnknownN,
 		DryRun:          opts.DryRun, Offline: opts.Offline,
+		InflightBytes: opts.InflightBytes,
+	}
+	if sum.InflightBytes <= 0 {
+		sum.InflightBytes = defaultPrewarmInflightBytes
 	}
 	if fetch == nil {
 		fetch = func(it prewarmItem) ([]byte, error) {
@@ -717,6 +775,7 @@ func runPrewarm(plan *prewarmPlan, cache *expertFetchCache, opts prewarmOptions,
 	if concurrency > 16 {
 		concurrency = 16
 	}
+	sem := newByteSem(sum.InflightBytes)
 	next := 0
 	var reserved int64 // bytes reserved by scheduled fetches this run
 	scheduled := 0
@@ -796,9 +855,15 @@ func runPrewarm(plan *prewarmPlan, cache *expertFetchCache, opts prewarmOptions,
 					return
 				}
 				item := *it
+				held := sem.acquire(item.Bytes)
+				if stop != nil && stop.Load() {
+					sem.release(held)
+					return // reserved but never attempted: deferred
+				}
 				_, hit, err := cache.Get(item.Key, item.Bytes, func() ([]byte, error) {
 					return fetch(item)
 				})
+				sem.release(held)
 				switch {
 				case err != nil:
 					record(item, "failed", err)
@@ -1002,6 +1067,8 @@ unless --expert-trace names the probable ones).
   --max-bytes SIZE                   cap CDN bytes this run (e.g. 500MB, 2GiB)
   --max-items N                      cap fetches this run
   --concurrency N                    parallel fetches (default 4, max 16)
+  --inflight-bytes SIZE              cap item bytes fetched at once, i.e.
+                                     prewarm RAM (default 128MiB)
   --chunk-rows N                     LM-head rows/chunk (default 1024 = decode)
   --dry-run                          print plan + cached state, fetch nothing
   --offline                          verify cached state, fetch nothing
@@ -1099,6 +1166,13 @@ func runPrewarmCommand(args []string, stdout, stderr io.Writer) error {
 			err = intFlag(&opts.MaxItems)
 		case "--concurrency":
 			err = intFlag(&opts.Concurrency)
+		case "--inflight-bytes":
+			var v string
+			if v, err = next(); err == nil {
+				if opts.InflightBytes, err = parseByteSize(v); err != nil || opts.InflightBytes <= 0 {
+					err = fmt.Errorf("prewarm: --inflight-bytes %q, want a positive size like 64MiB", v)
+				}
+			}
 		case "--chunk-rows":
 			err = intFlag(&opts.ChunkRows)
 		case "--dry-run":

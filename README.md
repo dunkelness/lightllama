@@ -279,8 +279,19 @@ default 15s) so agent clients do not time out. Tool/structured replies
 are buffered whole and validated, not streamed piecemeal.
 `LIGHTLLAMA_SERVE_ENGINE=auto|native|llama` selects the backend: auto
 (default) is native with a llama.cpp/Colibri fallback only when native
-fails before the first token on a runnable model. Embeddings are local
-feature-hashing vectors (for the built-in RAG), not model embeddings.
+fails before the first token on a runnable model. Embeddings
+(`/api/embed`, `/v1/embeddings`) are semantic model vectors when the
+named GGUF assembles on the native engine — pooled final-norm hidden
+state, pooling from `<arch>.pooling_type` (mean/cls/last; mean for
+plain chat models), native hidden size, `dimensions` truncates and
+renormalises, `encoding_format=base64` supported, `keep_alive` real.
+When the model cannot embed here (encoder/bert layouts, rank/none
+pooling, dense projection heads, qwen4exp/deepseek41 trunks) the
+fallback is local feature-hashing, named in the
+`X-LightLlama-Embedding` response header with the reason in
+`X-LightLlama-Embedding-Fallback`; `LIGHTLLAMA_EMBEDDINGS=model`
+makes that an error instead, `=hashing` never loads a model. The
+built-in RAG memory keeps its own stored feature-hashing vectors.
 Unsupported requests (images/audio, `n>1`, logprobs) are explicit 400s.
 
 Interactive run:
@@ -360,7 +371,7 @@ exercise the native path. `go vet`, `go test` (146 tests), `doctor`
 and `selftest` pass; details in `docs/benchmark.md`.
 Measured numbers, extrapolations (labelled as such) and what still has to
 land (GPU kernels, native dense fast enough to retire llama.cpp in
-`run`/`serve`, exactness tests vs llama.cpp, semantic embeddings, signed
+`run`/`serve`, exactness tests vs llama.cpp, encoder (bert) embeddings, signed
 releases) are in `docs/native-engine.md` and `docs/comparative.md`.
 
 ## License / attribution

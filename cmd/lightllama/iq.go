@@ -37,7 +37,10 @@ package main
 // (qmatvec.go); golden-tested in iq_test.go, and the streaming matvec
 // over IQ blocks is bit-identical to dequant+matvec (qmatvec_test.go).
 
-import "encoding/binary"
+import (
+	"encoding/binary"
+	"math"
+)
 
 // iqBlockDequantizer returns the per-block IQ decoder for a GGML type
 // id, for merging into blockDequantizer in dequant.go.
@@ -65,30 +68,39 @@ func iqBlockDequantizer(t uint32) (func([]byte) []float32, bool) {
 	return nil, false
 }
 
+// iqSigned applies a sign bit branchlessly: XOR-ing the float32 sign
+// bit is exactly negation (including -0), without a data-dependent
+// branch per element on random sign bytes.
+func iqSigned(v float32, signs uint8, j uint) float32 {
+	return math.Float32frombits(math.Float32bits(v) ^ uint32(signs>>j&1)<<31)
+}
+
 // iqGrid8 writes one 8-value unsigned grid row (IQ2 family) into
-// out[base:base+8] as scale*value with per-value signs from the sign
-// byte (bit j set means negative). Grid bytes are the little-endian
-// bytes of the packed uint64, matching GGML's int8 view of the table.
-func iqGrid8(out []float32, base int, grid uint64, signs uint8, scale float32) {
-	for j := 0; j < 8; j++ {
-		v := scale * float32(uint8(grid>>(8*uint(j))))
-		if signs&(1<<uint(j)) != 0 {
-			v = -v
-		}
-		out[base+j] = v
-	}
+// out[:8] as scale*value with per-value signs from the sign byte
+// (bit j set means negative). Grid bytes are the little-endian bytes
+// of the packed uint64, matching GGML's int8 view of the table.
+// Fully unrolled: the loop form's variable shifts, sign branch and
+// bounds checks made IQ2_XXS the slowest matvec type on the VM.
+func iqGrid8(out []float32, grid uint64, signs uint8, scale float32) {
+	out = out[:8]
+	out[0] = iqSigned(scale*float32(uint8(grid)), signs, 0)
+	out[1] = iqSigned(scale*float32(uint8(grid>>8)), signs, 1)
+	out[2] = iqSigned(scale*float32(uint8(grid>>16)), signs, 2)
+	out[3] = iqSigned(scale*float32(uint8(grid>>24)), signs, 3)
+	out[4] = iqSigned(scale*float32(uint8(grid>>32)), signs, 4)
+	out[5] = iqSigned(scale*float32(uint8(grid>>40)), signs, 5)
+	out[6] = iqSigned(scale*float32(uint8(grid>>48)), signs, 6)
+	out[7] = iqSigned(scale*float32(uint8(grid>>56)), signs, 7)
 }
 
 // iqGrid4 is iqGrid8 for the 4-value IQ3 grid rows; signs are the low
 // 4 bits of the lane's sign byte, shifted by the caller for row two.
-func iqGrid4(out []float32, base int, grid uint32, signs uint8, scale float32) {
-	for j := 0; j < 4; j++ {
-		v := scale * float32(uint8(grid>>(8*uint(j))))
-		if signs&(1<<uint(j)) != 0 {
-			v = -v
-		}
-		out[base+j] = v
-	}
+func iqGrid4(out []float32, grid uint32, signs uint8, scale float32) {
+	out = out[:4]
+	out[0] = iqSigned(scale*float32(uint8(grid)), signs, 0)
+	out[1] = iqSigned(scale*float32(uint8(grid>>8)), signs, 1)
+	out[2] = iqSigned(scale*float32(uint8(grid>>16)), signs, 2)
+	out[3] = iqSigned(scale*float32(uint8(grid>>24)), signs, 3)
 }
 
 // dequantIQ2_XXS: 256 values, 66 bytes.
@@ -101,7 +113,7 @@ func dequantIQ2_XXSInto(block []byte, out []float32) {
 		for lane := 0; lane < 4; lane++ {
 			i := 4*g + lane
 			signs := ksignsIQ2XS[(aux>>(7*uint(lane)))&0x7f]
-			iqGrid8(out, 8*i, iq2xxsGrid[block[2+8*g+lane]], signs, db)
+			iqGrid8(out[8*i:], iq2xxsGrid[block[2+8*g+lane]], signs, db)
 		}
 	}
 }
@@ -125,7 +137,7 @@ func dequantIQ2_XSInto(block []byte, out []float32) {
 			local := (block[66+g] >> (4 * uint(lane/2))) & 0x0f
 			db := d * (0.5 + float32(local)) * 0.25
 			signs := ksignsIQ2XS[word>>9]
-			iqGrid8(out, 8*i, iq2xsGrid[word&0x1ff], signs, db)
+			iqGrid8(out[8*i:], iq2xsGrid[word&0x1ff], signs, db)
 		}
 	}
 }
@@ -149,7 +161,7 @@ func dequantIQ2_SInto(block []byte, out []float32) {
 				int((block[66+g]>>(2*uint(lane)))&0x03)<<8
 			local := (block[74+g] >> (4 * uint(lane/2))) & 0x0f
 			db := d * (0.5 + float32(local)) * 0.25
-			iqGrid8(out, 8*i, iq2sGrid[index], block[34+i], db)
+			iqGrid8(out[8*i:], iq2sGrid[index], block[34+i], db)
 		}
 	}
 }
@@ -172,8 +184,8 @@ func dequantIQ3_XXSInto(block []byte, out []float32) {
 		for lane := 0; lane < 4; lane++ {
 			i := 4*g + lane
 			signs := ksignsIQ2XS[(aux>>(7*uint(lane)))&0x7f]
-			iqGrid4(out, 8*i, iq3xxsGrid[block[2+2*i]], signs, db)
-			iqGrid4(out, 8*i+4, iq3xxsGrid[block[3+2*i]], signs>>4, db)
+			iqGrid4(out[8*i:], iq3xxsGrid[block[2+2*i]], signs, db)
+			iqGrid4(out[8*i+4:], iq3xxsGrid[block[3+2*i]], signs>>4, db)
 		}
 	}
 }
@@ -199,7 +211,7 @@ func dequantIQ3_SInto(block []byte, out []float32) {
 			for row := 0; row < 2; row++ {
 				index := int(block[2+2*i+row]) |
 					int((block[66+g]>>(2*uint(lane)+uint(row)))&0x01)<<8
-				iqGrid4(out, 8*i+4*row, iq3sGrid[index],
+				iqGrid4(out[8*i+4*row:], iq3sGrid[index],
 					signs>>(4*uint(row)), db)
 			}
 		}
@@ -216,12 +228,19 @@ func dequantIQ3_S(block []byte) []float32 {
 }
 
 // iq1Lane writes one 8-value ternary grid row shifted by delta
-// (+-0.125) and scaled, the shared IQ1_S/IQ1_M lane arithmetic.
-func iq1Lane(out []float32, base, index int, scale, delta float32) {
+// (+-0.125) and scaled into out[:8], the shared IQ1_S/IQ1_M lane
+// arithmetic. Unrolled like iqGrid8.
+func iq1Lane(out []float32, index int, scale, delta float32) {
 	grid := iq1sGrid[index]
-	for j := 0; j < 8; j++ {
-		out[base+j] = scale * (float32(int8(grid>>(8*uint(j)))) + delta)
-	}
+	out = out[:8]
+	out[0] = scale * (float32(int8(grid)) + delta)
+	out[1] = scale * (float32(int8(grid>>8)) + delta)
+	out[2] = scale * (float32(int8(grid>>16)) + delta)
+	out[3] = scale * (float32(int8(grid>>24)) + delta)
+	out[4] = scale * (float32(int8(grid>>32)) + delta)
+	out[5] = scale * (float32(int8(grid>>40)) + delta)
+	out[6] = scale * (float32(int8(grid>>48)) + delta)
+	out[7] = scale * (float32(int8(grid>>56)) + delta)
 }
 
 // dequantIQ1_S: 256 values, 50 bytes.
@@ -238,7 +257,7 @@ func dequantIQ1_SInto(block []byte, out []float32) {
 			i := 4*g + lane
 			index := int(block[2+i]) |
 				int((high>>(3*uint(lane)))&0x07)<<8
-			iq1Lane(out, 8*i, index, scale, delta)
+			iq1Lane(out[8*i:], index, scale, delta)
 		}
 	}
 }
@@ -276,7 +295,7 @@ func dequantIQ1_MInto(block []byte, out []float32) {
 			if high&0x08 != 0 {
 				delta = -0.125
 			}
-			iq1Lane(out, 8*i, index, scale, delta)
+			iq1Lane(out[8*i:], index, scale, delta)
 		}
 	}
 }
@@ -293,6 +312,7 @@ func dequantIQ1_M(block []byte) []float32 {
 // dequantIQ4_NL: 32 values, 18 bytes.
 func dequantIQ4_NLInto(block []byte, out []float32) {
 	d := f16ToF32(binary.LittleEndian.Uint16(block[:2]))
+	block, out = block[:18], out[:32]
 	for i := 0; i < 16; i++ {
 		out[i] = d * float32(kvaluesIQ4NL[block[2+i]&0x0f])
 		out[i+16] = d * float32(kvaluesIQ4NL[block[2+i]>>4])
@@ -311,6 +331,7 @@ func dequantIQ4_NL(block []byte) []float32 {
 // dequantIQ4_XS: 256 values, 136 bytes.
 func dequantIQ4_XSInto(block []byte, out []float32) {
 	d := f16ToF32(binary.LittleEndian.Uint16(block[:2]))
+	block, out = block[:136], out[:256]
 	scalesH := binary.LittleEndian.Uint16(block[2:4])
 	for g := 0; g < 8; g++ {
 		ls := int((block[4+g/2]>>(4*uint(g%2)))&0x0f) |

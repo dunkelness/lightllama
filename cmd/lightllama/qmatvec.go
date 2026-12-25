@@ -11,10 +11,12 @@ package main
 // layer (the Glimmer OOM shape: whole layers as []float32).
 //
 // Numeric contract: accumulation mirrors matvec/matvecParallel exactly —
-// per row, columns ascending, float64 sum of float64(w[c]*x[c]) with the
-// product rounded to float32 first. Block streaming visits columns in
-// the same order, so results are bit-identical to dequantize-then-matvec
-// (pinned by qmatvec_test.go for every GGML type), not merely close.
+// every path uses the shared dotAcc grouping (kernels.go): products
+// rounded to float32 first, accumulated in float64, column c into
+// accumulator c%4. Block streaming visits columns in the same order
+// and block sizes are multiples of 4, so results are bit-identical to
+// dequantize-then-matvec and to matmat per position (pinned by
+// qmatvec_test.go for every GGML type), not merely close.
 //
 // Layout contract: data is the GGUF flat order of a [cols rows] tensor,
 // i.e. row r is cols consecutive values starting at r*cols, the same
@@ -28,7 +30,6 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
-	"runtime"
 	"sync"
 )
 
@@ -38,6 +39,12 @@ type quantMatrix struct {
 	data []byte // rows*cols values in GGML encoding, row-major
 	rows int
 	cols int
+	// Cached at construction so the per-row hot path does no map or
+	// switch lookups: geometry, block decoder (nil for scalar types)
+	// and the scalar flag.
+	info   ggmlTypeInfo
+	decode func(block []byte, out []float32)
+	scalar bool
 }
 
 // newQuantMatrix validates geometry without copying data. data must be
@@ -58,10 +65,13 @@ func newQuantMatrix(typ uint32, data []byte, rows, cols int) (*quantMatrix, erro
 	if len(data) != want {
 		return nil, fmt.Errorf("quantMatrix %s: %d bytes for %dx%d, want %d", info.name, len(data), rows, cols, want)
 	}
-	if _, ok := blockDequantizerInto(typ); !ok && !isScalarType(typ) {
+	decode, ok := blockDequantizerInto(typ)
+	scalar := isScalarType(typ)
+	if !ok && !scalar {
 		return nil, fmt.Errorf("quantMatrix %s: no exact dequantizer", info.name)
 	}
-	return &quantMatrix{typ: typ, data: data, rows: rows, cols: cols}, nil
+	return &quantMatrix{typ: typ, data: data, rows: rows, cols: cols,
+		info: info, decode: decode, scalar: scalar}, nil
 }
 
 func isScalarType(typ uint32) bool {
@@ -150,30 +160,89 @@ func scalarValue(typ uint32, data []byte, i int) float32 {
 	return 0
 }
 
+// scalarRowDot is rowDot for scalar types, with the type switch hoisted
+// out of the element loop. The previous form called scalarValue (a
+// switch plus a slice expression) per element, which made an F16
+// 2048x2048 matvec ~10x slower than Q4_K on the VM. F32/F16/BF16 get
+// dedicated loops; the integer/F64 types keep scalarValue but share
+// the dotAcc grouping. Values are identical to scalarValue element
+// for element, so results stay bit-identical to dequant+matvec.
+func (q *quantMatrix) scalarRowDot(row int, x []float32) float32 {
+	var s0, s1, s2, s3 float64
+	base := row * q.cols
+	cols := q.cols
+	switch q.typ {
+	case 0: // F32
+		data := q.data[base*4 : (base+cols)*4]
+		c := 0
+		for ; c+4 <= cols; c += 4 {
+			d := data[c*4:]
+			s0 += float64(math.Float32frombits(uint32(d[0])|uint32(d[1])<<8|uint32(d[2])<<16|uint32(d[3])<<24) * x[c])
+			s1 += float64(math.Float32frombits(uint32(d[4])|uint32(d[5])<<8|uint32(d[6])<<16|uint32(d[7])<<24) * x[c+1])
+			s2 += float64(math.Float32frombits(uint32(d[8])|uint32(d[9])<<8|uint32(d[10])<<16|uint32(d[11])<<24) * x[c+2])
+			s3 += float64(math.Float32frombits(uint32(d[12])|uint32(d[13])<<8|uint32(d[14])<<16|uint32(d[15])<<24) * x[c+3])
+		}
+		for ; c < cols; c++ {
+			s0 += float64(scalarValue(q.typ, q.data, base+c) * x[c])
+		}
+	case 1: // F16
+		data := q.data[base*2 : (base+cols)*2]
+		c := 0
+		for ; c+4 <= cols; c += 4 {
+			d := data[c*2:]
+			s0 += float64(f16ToF32(uint16(d[0])|uint16(d[1])<<8) * x[c])
+			s1 += float64(f16ToF32(uint16(d[2])|uint16(d[3])<<8) * x[c+1])
+			s2 += float64(f16ToF32(uint16(d[4])|uint16(d[5])<<8) * x[c+2])
+			s3 += float64(f16ToF32(uint16(d[6])|uint16(d[7])<<8) * x[c+3])
+		}
+		for ; c < cols; c++ {
+			s0 += float64(scalarValue(q.typ, q.data, base+c) * x[c])
+		}
+	case 30: // BF16
+		data := q.data[base*2 : (base+cols)*2]
+		c := 0
+		for ; c+4 <= cols; c += 4 {
+			d := data[c*2:]
+			s0 += float64(math.Float32frombits(uint32(uint16(d[0])|uint16(d[1])<<8)<<16) * x[c])
+			s1 += float64(math.Float32frombits(uint32(uint16(d[2])|uint16(d[3])<<8)<<16) * x[c+1])
+			s2 += float64(math.Float32frombits(uint32(uint16(d[4])|uint16(d[5])<<8)<<16) * x[c+2])
+			s3 += float64(math.Float32frombits(uint32(uint16(d[6])|uint16(d[7])<<8)<<16) * x[c+3])
+		}
+		for ; c < cols; c++ {
+			s0 += float64(scalarValue(q.typ, q.data, base+c) * x[c])
+		}
+	default:
+		c := 0
+		for ; c+4 <= cols; c += 4 {
+			s0 += float64(scalarValue(q.typ, q.data, base+c) * x[c])
+			s1 += float64(scalarValue(q.typ, q.data, base+c+1) * x[c+1])
+			s2 += float64(scalarValue(q.typ, q.data, base+c+2) * x[c+2])
+			s3 += float64(scalarValue(q.typ, q.data, base+c+3) * x[c+3])
+		}
+		for ; c < cols; c++ {
+			s0 += float64(scalarValue(q.typ, q.data, base+c) * x[c])
+		}
+	}
+	return dotAcc{s0, s1, s2, s3}.sum()
+}
+
 // rowDot computes sum_c W[row,c]*x[c] streaming block by block.
 // scratch (len >= blockElems) is reused across blocks and rows.
 func (q *quantMatrix) rowDot(row int, x, scratch []float32) float32 {
-	info := ggmlTypes[q.typ]
-	var sum float64
-	if isScalarType(q.typ) {
-		base := row * q.cols
-		for c := 0; c < q.cols; c++ {
-			sum += float64(scalarValue(q.typ, q.data, base+c) * x[c])
-		}
-		return float32(sum)
+	if q.scalar {
+		return q.scalarRowDot(row, x)
 	}
-	decode, _ := blockDequantizerInto(q.typ)
+	info := q.info
 	blocksPerRow := q.cols / info.blockElems
 	rowBytes := blocksPerRow * info.blockBytes
 	data := q.data[row*rowBytes : (row+1)*rowBytes]
+	scratch = scratch[:info.blockElems]
+	var a dotAcc
 	for b := 0; b < blocksPerRow; b++ {
-		decode(data[b*info.blockBytes:(b+1)*info.blockBytes], scratch)
-		xb := x[b*info.blockElems : (b+1)*info.blockElems]
-		for c := 0; c < info.blockElems; c++ {
-			sum += float64(scratch[c] * xb[c])
-		}
+		q.decode(data[b*info.blockBytes:(b+1)*info.blockBytes], scratch)
+		a = a.add(scratch, x[b*info.blockElems:(b+1)*info.blockElems])
 	}
-	return float32(sum)
+	return a.sum()
 }
 
 // matvec computes q @ x, parallel over rows like matvecParallel. Each
@@ -189,13 +258,9 @@ func (q *quantMatrix) matvec(x []float32) ([]float32, error) {
 	if q.rows == 0 {
 		return out, nil
 	}
-	workers := runtime.NumCPU()
-	if workers > q.rows {
-		workers = q.rows
-	}
-	// Small matrices: goroutine setup costs more than the dot products.
-	if workers <= 1 || q.rows*q.cols < 1<<15 {
-		scratch := make([]float32, ggmlTypes[q.typ].blockElems)
+	workers := parallelWorkers(q.rows, q.rows*q.cols)
+	if workers <= 1 {
+		scratch := make([]float32, q.info.blockElems)
 		for r := 0; r < q.rows; r++ {
 			out[r] = q.rowDot(r, x, scratch)
 		}
@@ -211,7 +276,7 @@ func (q *quantMatrix) matvec(x []float32) ([]float32, error) {
 		wg.Add(1)
 		go func(start, end int) {
 			defer wg.Done()
-			scratch := make([]float32, ggmlTypes[q.typ].blockElems)
+			scratch := make([]float32, q.info.blockElems)
 			for r := start; r < end; r++ {
 				out[r] = q.rowDot(r, x, scratch)
 			}
@@ -241,12 +306,12 @@ func transposeBatch(xs [][]float32, cols int) []float32 {
 // with all n positions, instead of once per position as repeated
 // matvec does — for IQ types the decode (grid lookups, sign unpacking)
 // is most of the cost, so a 23-token chat prefill stops paying it 23
-// times per projection. Accumulation per (row, position) is still
-// columns-ascending float64 of float32 products, exactly as matvec, so
-// every out[p] is bit-identical to q.matvec(xs[p]) (pinned by
-// TestQuantMatmatBitIdenticalAllTypes). Parallel over rows; extra RAM
-// is the transposed batch (cols*n) plus per-worker sums (n float64)
-// and one block scratch.
+// times per projection. Accumulation per (row, position) uses the
+// same dotAcc grouping as matvec (column c into accumulator c%4,
+// tail into s0), so every out[p] is bit-identical to q.matvec(xs[p])
+// (pinned by TestQuantMatmatBitIdenticalAllTypes). Parallel over
+// rows; extra RAM is the transposed batch (cols*n) plus per-worker
+// sums (4n float64) and one block scratch.
 // matmatChunk bounds positions per matmat pass. The inner loop walks
 // sums[p]/xt column p for every weight element, so an unbounded batch
 // (a 152-token chat prompt) spills both out of cache and goes
@@ -255,6 +320,35 @@ func transposeBatch(xs [][]float32, cols int) []float32 {
 // VM. Chunking changes no arithmetic: each position still accumulates
 // columns ascending in float64, so results stay bit-identical.
 const matmatChunk = 32
+
+// matmatSegment folds one decoded weight segment w (columns
+// col0..col0+len(w)) into sums, laid out [4][n] to mirror dotAcc:
+// column c accumulates into sums[c%4], except tail columns
+// (c >= mainCols = cols&^3) which go to sums[0] as in dotAcc.add.
+// xt is the transposed batch ([cols][n]).
+func matmatSegment(sums []float64, n, col0, mainCols int, w, xt []float32) {
+	for c, wv := range w {
+		col := col0 + c
+		k := 0
+		if col < mainCols {
+			k = col & 3
+		}
+		acc := sums[k*n : (k+1)*n]
+		xc := xt[col*n : (col+1)*n]
+		for p := 0; p < n; p++ {
+			acc[p] += float64(wv * xc[p])
+		}
+	}
+}
+
+// matmatFinish combines the [4][n] sums into out[p][r] in dotAcc order.
+func matmatFinish(sums []float64, n, r int, out [][]float32) {
+	s0, s1 := sums[0:n], sums[n:2*n]
+	s2, s3 := sums[2*n:3*n], sums[3*n:4*n]
+	for p := 0; p < n; p++ {
+		out[p][r] = float32((s0[p] + s1[p]) + (s2[p] + s3[p]))
+	}
+}
 
 func (q *quantMatrix) matmat(xs [][]float32) ([][]float32, error) {
 	if len(xs) > matmatChunk {
@@ -285,51 +379,38 @@ func (q *quantMatrix) matmat(xs [][]float32) ([][]float32, error) {
 		return out, nil
 	}
 	xt := transposeBatch(xs, q.cols)
-	info := ggmlTypes[q.typ]
-	scalar := isScalarType(q.typ)
-	decode, _ := blockDequantizerInto(q.typ)
+	info := q.info
 	blocksPerRow := q.cols / info.blockElems
 	rowBytes := blocksPerRow * info.blockBytes
+	mainCols := q.cols &^ 3
 	rowRange := func(start, end int) {
 		scratch := make([]float32, info.blockElems)
-		sums := make([]float64, n)
+		var rowScratch []float32
+		if q.scalar {
+			// Decode the scalar row once instead of switching on the
+			// type per column; the segment loop then matches blocks.
+			rowScratch = make([]float32, q.cols)
+		}
+		sums := make([]float64, 4*n)
 		for r := start; r < end; r++ {
 			for p := range sums {
 				sums[p] = 0
 			}
-			if scalar {
-				base := r * q.cols
-				for c := 0; c < q.cols; c++ {
-					wv := scalarValue(q.typ, q.data, base+c)
-					xc := xt[c*n : (c+1)*n]
-					for p := 0; p < n; p++ {
-						sums[p] += float64(wv * xc[p])
-					}
-				}
+			if q.scalar {
+				_ = q.rowInto(r, rowScratch)
+				matmatSegment(sums, n, 0, mainCols, rowScratch, xt)
 			} else {
 				data := q.data[r*rowBytes : (r+1)*rowBytes]
 				for b := 0; b < blocksPerRow; b++ {
-					decode(data[b*info.blockBytes:(b+1)*info.blockBytes], scratch)
-					col0 := b * info.blockElems
-					for c := 0; c < info.blockElems; c++ {
-						wv := scratch[c]
-						xc := xt[(col0+c)*n : (col0+c+1)*n]
-						for p := 0; p < n; p++ {
-							sums[p] += float64(wv * xc[p])
-						}
-					}
+					q.decode(data[b*info.blockBytes:(b+1)*info.blockBytes], scratch)
+					matmatSegment(sums, n, b*info.blockElems, mainCols, scratch, xt)
 				}
 			}
-			for p := 0; p < n; p++ {
-				out[p][r] = float32(sums[p])
-			}
+			matmatFinish(sums, n, r, out)
 		}
 	}
-	workers := runtime.NumCPU()
-	if workers > q.rows {
-		workers = q.rows
-	}
-	if workers <= 1 || q.rows*q.cols*n < 1<<15 {
+	workers := parallelWorkers(q.rows, q.rows*q.cols*n)
+	if workers <= 1 {
 		rowRange(0, q.rows)
 		return out, nil
 	}
@@ -360,20 +441,39 @@ func (q *quantMatrix) rowInto(row int, dst []float32) error {
 	if len(dst) < q.cols {
 		return fmt.Errorf("quantMatrix %s: dst %d values, want %d", ggmlTypes[q.typ].name, len(dst), q.cols)
 	}
-	info := ggmlTypes[q.typ]
-	if isScalarType(q.typ) {
+	info := q.info
+	if q.scalar {
 		base := row * q.cols
-		for c := 0; c < q.cols; c++ {
-			dst[c] = scalarValue(q.typ, q.data, base+c)
+		dst = dst[:q.cols]
+		switch q.typ {
+		case 0: // F32
+			data := q.data[base*4 : (base+q.cols)*4]
+			for c := range dst {
+				dst[c] = math.Float32frombits(uint32(data[4*c]) | uint32(data[4*c+1])<<8 |
+					uint32(data[4*c+2])<<16 | uint32(data[4*c+3])<<24)
+			}
+		case 1: // F16
+			data := q.data[base*2 : (base+q.cols)*2]
+			for c := range dst {
+				dst[c] = f16ToF32(uint16(data[2*c]) | uint16(data[2*c+1])<<8)
+			}
+		case 30: // BF16
+			data := q.data[base*2 : (base+q.cols)*2]
+			for c := range dst {
+				dst[c] = math.Float32frombits(uint32(uint16(data[2*c])|uint16(data[2*c+1])<<8) << 16)
+			}
+		default:
+			for c := 0; c < q.cols; c++ {
+				dst[c] = scalarValue(q.typ, q.data, base+c)
+			}
 		}
 		return nil
 	}
-	decode, _ := blockDequantizerInto(q.typ)
 	blocksPerRow := q.cols / info.blockElems
 	rowBytes := blocksPerRow * info.blockBytes
 	data := q.data[row*rowBytes : (row+1)*rowBytes]
 	for b := 0; b < blocksPerRow; b++ {
-		decode(data[b*info.blockBytes:(b+1)*info.blockBytes],
+		q.decode(data[b*info.blockBytes:(b+1)*info.blockBytes],
 			dst[b*info.blockElems:(b+1)*info.blockElems])
 	}
 	return nil
@@ -467,30 +567,19 @@ func (w weightMatrix) matmat(xs [][]float32, rows, cols int) ([][]float32, error
 		return out, nil
 	}
 	xt := transposeBatch(xs, cols)
+	mainCols := cols &^ 3
 	rowRange := func(start, end int) {
-		sums := make([]float64, n)
+		sums := make([]float64, 4*n)
 		for r := start; r < end; r++ {
 			for p := range sums {
 				sums[p] = 0
 			}
-			base := r * cols
-			for c := 0; c < cols; c++ {
-				wv := w.f32[base+c]
-				xc := xt[c*n : (c+1)*n]
-				for p := 0; p < n; p++ {
-					sums[p] += float64(wv * xc[p])
-				}
-			}
-			for p := 0; p < n; p++ {
-				out[p][r] = float32(sums[p])
-			}
+			matmatSegment(sums, n, 0, mainCols, w.f32[r*cols:(r+1)*cols], xt)
+			matmatFinish(sums, n, r, out)
 		}
 	}
-	workers := runtime.NumCPU()
-	if workers > rows {
-		workers = rows
-	}
-	if workers <= 1 || rows*cols*n < 1<<15 {
+	workers := parallelWorkers(rows, rows*cols*n)
+	if workers <= 1 {
 		rowRange(0, rows)
 		return out, nil
 	}

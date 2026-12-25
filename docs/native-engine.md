@@ -102,6 +102,8 @@ for cold weights. Models are never downloaded whole.
 - Native dense small-model generation fast enough to retire llama.cpp in
   `run`/`serve`; fused QKV (qwen3.5) support.
 - Exactness tests token-by-token against llama.cpp per family.
-- Semantic embeddings, signed releases. (Tools/structured outputs
+- Encoder (bert/nomic) embeddings and dense projection heads;
+  causal pooled embeddings landed (`embeddings.go`). Signed releases.
+  (Tools/structured outputs
   landed in `serve`: prompt-instructed `<tool_call>` JSON + schema
   validation/repair, buffered rather than streamed.)

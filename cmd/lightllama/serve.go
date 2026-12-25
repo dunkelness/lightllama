@@ -23,9 +23,13 @@ package main
 //     waiting): one engine generates at a time, excess agent requests
 //     get an actionable 429 instead of queueing for a whole MoE turn,
 //     and a queued request whose client disconnects leaves the queue
-//   - embeddings are local feature-hashing vectors (lexical, L2
-//     normalised, dimensions honoured), NOT model embeddings; the
-//     X-LightLlama-Embedding header says so on every response
+//   - embeddings are semantic model vectors when the named GGUF
+//     assembles on the native engine (pooled final-norm hidden
+//     state, pooling from <arch>.pooling_type; embeddings.go),
+//     with an honest feature-hashing fallback (lexical, L2
+//     normalised) when it cannot; X-LightLlama-Embedding names
+//     the vector space on every response, and
+//     LIGHTLLAMA_EMBEDDINGS=model|hashing pins the choice
 //
 // Errors are explicit: unsupported content (images/audio), n>1,
 // logprobs, legacy context arrays/functions and invalid option
@@ -35,6 +39,8 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -599,17 +605,26 @@ func (s *serveMux) modelByID(w http.ResponseWriter, r *http.Request) {
 }
 
 // embed serves /api/embed, /api/embeddings and /v1/embeddings.
-// Honest limit: vectors are local feature hashing (word + character
-// n-grams, signed hashing, L2-normalised so cosine similarity is
-// meaningful lexically), NOT embeddings from the named model — no
-// architecture here exposes a pooled embedding head yet, and a
-// hash of the whole string (the old behaviour) made every pair of
-// texts equally dissimilar. The model name is still validated, the
-// requested dimensions are honoured, and the response carries
-// X-LightLlama-Embedding: feature-hashing so no client mistakes
-// these for semantic model vectors. keep_alive/options are accepted
-// and ignored: nothing is loaded to compute them, so /api/ps does
-// not claim the model is resident.
+//
+// Vector space, in order (LIGHTLLAMA_EMBEDDINGS, embeddings.go):
+// auto (default) computes semantic model embeddings when the
+// named GGUF assembles on the native engine — pooled final-norm
+// hidden state, pooling from <arch>.pooling_type — and falls back
+// to local feature hashing (word + character n-grams, signed
+// hashing, L2-normalised, lexical only) when it cannot, with the
+// reason in X-LightLlama-Embedding-Fallback. model makes the
+// fallback an error instead (a vector store must never silently
+// mix spaces); hashing never loads a model. Every response
+// carries X-LightLlama-Embedding: model-mean|model-cls|model-last|
+// feature-hashing so no client mistakes one space for another.
+//
+// Model vectors are native hidden size unless dimensions asks for
+// fewer (truncated + renormalised); more than native is a 400.
+// Hashing honours dimensions exactly (default 384). keep_alive is
+// real for model embeddings (the session registers in /api/ps);
+// truncate (Ollama, default true) caps over-long inputs at the
+// model's context instead of erroring. encoding_format=base64
+// returns OpenAI's float32-LE base64 in data[].embedding.
 const defaultEmbeddingDims = 384
 
 func featureEmbedding(text string, dims int) []float64 {
@@ -655,33 +670,82 @@ func featureEmbedding(text string, dims int) []float64 {
 	return out
 }
 
+// waitEngine takes the single-engine slot (genSem) through the
+// bounded queue shared by generation and model embeddings: one
+// forward at a time, at most maxQueue waiting, a client that
+// disconnects while queued leaves immediately. full=true means
+// the queue is saturated (caller answers 429); err is ctx.Err().
+func (s *serveMux) queueReserve() (full bool) {
+	s.queueMu.Lock()
+	defer s.queueMu.Unlock()
+	if s.queued >= s.maxQueue && len(s.genSem) > 0 {
+		return true
+	}
+	s.queued++
+	return false
+}
+
+// queueWait blocks on a queueReserve slot until the engine is free
+// or the client disconnects (leaving the queue immediately).
+func (s *serveMux) queueWait(ctx context.Context) (release func(), err error) {
+	select {
+	case s.genSem <- struct{}{}:
+	case <-ctx.Done():
+		s.queueMu.Lock()
+		s.queued--
+		s.queueMu.Unlock()
+		return nil, ctx.Err()
+	}
+	s.queueMu.Lock()
+	s.queued--
+	s.queueMu.Unlock()
+	if ctx.Err() != nil {
+		<-s.genSem
+		return nil, ctx.Err()
+	}
+	return func() { <-s.genSem }, nil
+}
+
+func (s *serveMux) waitEngine(ctx context.Context) (release func(), full bool, err error) {
+	if s.queueReserve() {
+		return nil, true, nil
+	}
+	release, err = s.queueWait(ctx)
+	return release, false, err
+}
+
 func (s *serveMux) embed(w http.ResponseWriter, r *http.Request) {
 	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
+	start := time.Now()
 	var payload struct {
 		Model          string           `json:"model"`
 		Input          flexibleTextList `json:"input"`
 		Prompt         string           `json:"prompt"`
 		EncodingFormat string           `json:"encoding_format"`
 		Dimensions     *int             `json:"dimensions"`
+		Truncate       *bool            `json:"truncate"`
+		KeepAlive      json.RawMessage  `json:"keep_alive"`
+		Options        *ollamaOptions   `json:"options"`
 	}
 	if !decodeJSONBody(w, r, &payload) {
 		return
 	}
-	if payload.EncodingFormat != "" && payload.EncodingFormat != "float" {
+	if payload.EncodingFormat != "" && payload.EncodingFormat != "float" && payload.EncodingFormat != "base64" {
 		writeAPIError(w, r, http.StatusBadRequest, "invalid_request",
-			"encoding_format "+strconv.Quote(payload.EncodingFormat)+" not supported, want \"float\"")
+			"encoding_format "+strconv.Quote(payload.EncodingFormat)+" not supported, want \"float\" or \"base64\"")
 		return
 	}
-	dims := defaultEmbeddingDims
-	if payload.Dimensions != nil {
-		if *payload.Dimensions < 1 || *payload.Dimensions > 4096 {
-			writeAPIError(w, r, http.StatusBadRequest, "invalid_request",
-				fmt.Sprintf("dimensions %d out of range 1-4096", *payload.Dimensions))
-			return
-		}
-		dims = *payload.Dimensions
+	if payload.Dimensions != nil && (*payload.Dimensions < 1 || *payload.Dimensions > 16384) {
+		writeAPIError(w, r, http.StatusBadRequest, "invalid_request",
+			fmt.Sprintf("dimensions %d out of range 1-16384", *payload.Dimensions))
+		return
+	}
+	keepAlive, err := parseKeepAlive(payload.KeepAlive)
+	if err != nil {
+		writeAPIError(w, r, http.StatusBadRequest, "invalid_request", err.Error())
+		return
 	}
 	if payload.Model == "" {
 		payload.Model = "qwen2.5:0.5b"
@@ -704,24 +768,160 @@ func (s *serveMux) embed(w http.ResponseWriter, r *http.Request) {
 			fmt.Sprintf("input has %d items, want at most 1024 per request", len(inputs)))
 		return
 	}
-	embeddings := make([][]float64, len(inputs))
-	data := make([]map[string]any, len(inputs))
-	promptTokens := 0
-	for i, in := range inputs {
+	for _, in := range inputs {
 		if strings.TrimSpace(in) == "" {
 			writeAPIError(w, r, http.StatusBadRequest, "invalid_request", "input must not be empty")
 			return
 		}
-		promptTokens += estimateTokens(in)
-		embeddings[i] = featureEmbedding(in, dims)
-		data[i] = map[string]any{"object": "embedding", "index": i, "embedding": embeddings[i]}
 	}
-	w.Header().Set("X-LightLlama-Embedding", "feature-hashing")
+	truncate := payload.Truncate == nil || *payload.Truncate
+	mode := embeddingMode()
+
+	var embeddings [][]float64
+	var info embedInfo
+	space := "feature-hashing"
+	fallbackReason := ""
+	if mode != "hashing" {
+		if eb, ok := s.backend.(embedBackend); ok {
+			// Model embeddings run a real forward: same bounded
+			// single-engine queue as generation, never concurrent
+			// with a chat turn on the shared session.
+			release, full, qerr := s.waitEngine(r.Context())
+			if full {
+				w.Header().Set("Retry-After", "30")
+				writeAPIError(w, r, http.StatusTooManyRequests, "rate_limit_exceeded",
+					fmt.Sprintf("generation queue full (%d waiting, one engine); retry later or raise LIGHTLLAMA_SERVE_QUEUE", s.maxQueue))
+				return
+			}
+			if qerr != nil {
+				return // client disconnected while queued
+			}
+			wasLoaded := s.isLoaded(m.Name)
+			vecs, einfo, eerr := eb.Embed(r.Context(), m, inputs, truncate)
+			if eerr == nil && payload.Dimensions != nil {
+				for i := range vecs {
+					if vecs[i], eerr = truncateDims(vecs[i], *payload.Dimensions); eerr != nil {
+						break
+					}
+				}
+				if eerr != nil {
+					// dimensions > native is a client error, not a
+					// fallback trigger: hashing at that size would
+					// silently change the vector space.
+					release()
+					writeAPIError(w, r, http.StatusBadRequest, "invalid_request", eerr.Error())
+					return
+				}
+			}
+			if eerr == nil {
+				embeddings, info, space = vecs, einfo, einfo.Mode
+				// Register keep_alive (/api/ps) now the session is
+				// really resident; acquire's Load is a cache hit.
+				if _, aerr := s.acquire(r.Context(), m, keepAlive); aerr == nil {
+					s.release(m)
+				}
+			} else if r.Context().Err() != nil {
+				release()
+				return
+			} else if errors.Is(eerr, errEmbedTooLong) {
+				// truncate=false overflow is a client error in
+				// every mode, never a hashing fallback.
+				release()
+				writeAPIError(w, r, http.StatusBadRequest, "invalid_request", eerr.Error())
+				return
+			} else if mode == "model" {
+				release()
+				if !wasLoaded {
+					s.backend.Unload(m)
+				}
+				if errors.Is(eerr, errEmbedUnavailable) {
+					writeAPIError(w, r, http.StatusUnprocessableEntity, "embedding_not_supported", eerr.Error())
+				} else if ce := classifyGenError(m, eerr, true); ce != nil {
+					var se *serveError
+					if errors.As(ce, &se) {
+						writeAPIError(w, r, se.status, se.code, se.msg)
+					} else {
+						writeAPIError(w, r, http.StatusInternalServerError, "embedding_failed", eerr.Error())
+					}
+				}
+				return
+			} else {
+				fallbackReason = eerr.Error()
+				if !wasLoaded {
+					// The failed attempt may have assembled a
+					// session; hashing must not leave the model
+					// resident or claim it in /api/ps.
+					s.backend.Unload(m)
+				}
+				fmt.Fprintf(os.Stderr, "serve: embeddings for %s fell back to feature-hashing: %v\n", m.Name, eerr)
+			}
+			release()
+		} else if mode == "model" {
+			writeAPIError(w, r, http.StatusUnprocessableEntity, "embedding_not_supported",
+				"LIGHTLLAMA_EMBEDDINGS=model but this backend has no model embedding path")
+			return
+		} else {
+			fallbackReason = "backend has no model embedding path"
+		}
+	}
+
+	promptTokens := info.PromptTokens
+	if embeddings == nil {
+		dims := defaultEmbeddingDims
+		if payload.Dimensions != nil {
+			dims = *payload.Dimensions
+		}
+		embeddings = make([][]float64, len(inputs))
+		promptTokens = 0
+		for i, in := range inputs {
+			promptTokens += estimateTokens(in)
+			embeddings[i] = featureEmbedding(in, dims)
+		}
+	}
+	data := make([]map[string]any, len(inputs))
+	for i := range inputs {
+		var emb any = embeddings[i]
+		if payload.EncodingFormat == "base64" {
+			emb = base64Embedding(embeddings[i])
+		}
+		data[i] = map[string]any{"object": "embedding", "index": i, "embedding": emb}
+	}
+	w.Header().Set("X-LightLlama-Embedding", space)
+	if fallbackReason != "" {
+		w.Header().Set("X-LightLlama-Embedding-Fallback", headerSafe(fallbackReason))
+	}
 	writeJSON(w, map[string]any{
 		"model": m.Name, "object": "list", "embeddings": embeddings,
 		"embedding": embeddings[0], "data": data,
-		"usage": map[string]any{"prompt_tokens": promptTokens, "total_tokens": promptTokens},
+		"usage":             map[string]any{"prompt_tokens": promptTokens, "total_tokens": promptTokens},
+		"prompt_eval_count": promptTokens,
+		"load_duration":     info.LoadDuration.Nanoseconds(),
+		"total_duration":    time.Since(start).Nanoseconds(),
 	})
+}
+
+// base64Embedding is OpenAI's encoding_format=base64: the vector as
+// little-endian float32 bytes, base64-encoded.
+func base64Embedding(vec []float64) string {
+	buf := make([]byte, 4*len(vec))
+	for i, v := range vec {
+		binary.LittleEndian.PutUint32(buf[i*4:], math.Float32bits(float32(v)))
+	}
+	return base64.StdEncoding.EncodeToString(buf)
+}
+
+// headerSafe flattens an error into a single-line header value.
+func headerSafe(s string) string {
+	s = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		return r
+	}, s)
+	if len(s) > 240 {
+		s = s[:240]
+	}
+	return s
 }
 
 // --- generation request parsing -----------------------------------------
@@ -1684,37 +1884,21 @@ func (s *serveMux) generate(w http.ResponseWriter, r *http.Request) {
 	// Bounded queue: one generation at a time (single engine), at
 	// most maxQueue waiting. Beyond that, 429 now beats heartbeats
 	// for the length of someone else's cold MoE turn.
-	s.queueMu.Lock()
-	if s.queued >= s.maxQueue && len(s.genSem) > 0 {
-		s.queueMu.Unlock()
+	if s.queueReserve() {
 		w.Header().Set("Retry-After", "30")
 		writeAPIError(w, r, http.StatusTooManyRequests, "rate_limit_exceeded",
 			fmt.Sprintf("generation queue full (%d waiting, one engine); retry later or raise LIGHTLLAMA_SERVE_QUEUE", s.maxQueue))
 		return
 	}
-	s.queued++
-	s.queueMu.Unlock()
 	ctx := r.Context()
 	deltas := make(chan thinkDelta, 64)
 	done := make(chan genRunResult, 1)
 	go func() {
-		// Wait for the engine, but leave the queue immediately if
-		// the client disconnects while waiting.
-		select {
-		case s.genSem <- struct{}{}:
-		case <-ctx.Done():
-			s.queueMu.Lock()
-			s.queued--
-			s.queueMu.Unlock()
-			done <- genRunResult{nil, ctx.Err()}
-			return
-		}
-		s.queueMu.Lock()
-		s.queued--
-		s.queueMu.Unlock()
-		if ctx.Err() != nil {
-			<-s.genSem
-			done <- genRunResult{nil, ctx.Err()}
+		// Wait for the engine (heartbeat streams meanwhile), but
+		// leave the queue immediately if the client disconnects.
+		release, qerr := s.queueWait(ctx)
+		if qerr != nil {
+			done <- genRunResult{nil, qerr}
 			return
 		}
 		emit := func(d thinkDelta) error {
@@ -1732,7 +1916,7 @@ func (s *serveMux) generate(w http.ResponseWriter, r *http.Request) {
 		// Free the engine before signalling: the next queued turn
 		// (or a fresh request) starts without waiting for this
 		// handler to finish writing its response.
-		<-s.genSem
+		release()
 		done <- genRunResult{out, err}
 	}()
 

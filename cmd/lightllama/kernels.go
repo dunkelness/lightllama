@@ -20,10 +20,8 @@ func rmsNorm(x []float32, weight []float32, eps float32) []float32 {
 	if len(x) == 0 {
 		return nil
 	}
-	var sum float64
-	for _, v := range x {
-		sum += float64(v * v)
-	}
+	a := dotAcc{}.add(x, x)
+	sum := (a.s0 + a.s1) + (a.s2 + a.s3)
 	scale := float32(1.0 / math.Sqrt(sum/float64(len(x))+float64(eps)))
 	out := make([]float32, len(x))
 	for i := range x {
@@ -70,14 +68,74 @@ func softmax(x []float32) []float32 {
 	return out
 }
 
+// dotAcc is the one accumulation scheme every matvec/matmat path in
+// this package shares, so quantized-streaming, resident-f32, serial,
+// parallel and batched results stay bit-identical to each other.
+//
+// A single float64 accumulator is latency-bound (each add waits on the
+// previous one): measured on the VM, a 2048 dot took 2.55us serially
+// vs 1.51us with four independent accumulators — the same speed as
+// float32 accumulation, so there is no reason to drop to f32 sums.
+// Products are still rounded to float32 first and accumulated in
+// float64 exactly as before; only the grouping changes (column c goes
+// to accumulator c%4, tail columns to s0, combined (s0+s1)+(s2+s3)).
+// Versus the old strictly-sequential sum the result can differ by a
+// few float64 ulps before the final float32 rounding — far below f32
+// resolution, but no longer guaranteed bit-equal to a naive loop.
+type dotAcc struct{ s0, s1, s2, s3 float64 }
+
+// add folds w·x into the accumulators and returns the updated value.
+// Value receiver plus local copies keep the four sums in registers;
+// a pointer receiver left them as memory RMWs and cost most of the
+// gain. len(w) must equal len(x), and for the grouping to match a
+// whole-row dot, segments must start at a column that is a multiple
+// of 4 (block sizes 32/256 guarantee this) and only the final
+// segment may have a non-multiple-of-4 length.
+func (a dotAcc) add(w, x []float32) dotAcc {
+	s0, s1, s2, s3 := a.s0, a.s1, a.s2, a.s3
+	n := len(w)
+	i := 0
+	for ; i+4 <= n; i += 4 {
+		s0 += float64(w[i] * x[i])
+		s1 += float64(w[i+1] * x[i+1])
+		s2 += float64(w[i+2] * x[i+2])
+		s3 += float64(w[i+3] * x[i+3])
+	}
+	for ; i < n; i++ {
+		s0 += float64(w[i] * x[i])
+	}
+	return dotAcc{s0, s1, s2, s3}
+}
+
+func (a dotAcc) sum() float32 {
+	return float32((a.s0 + a.s1) + (a.s2 + a.s3))
+}
+
+// dotF32 is w·x over the shorter length, in dotAcc grouping.
+func dotF32(w, x []float32) float32 {
+	n := len(w)
+	if len(x) < n {
+		n = len(x)
+	}
+	return dotAcc{}.add(w[:n], x[:n]).sum()
+}
+
 func matvec(w []float32, x []float32, rows, cols int) []float32 {
 	out := make([]float32, rows)
 	for r := 0; r < rows; r++ {
-		var sum float64
-		for c := 0; c < cols && c < len(x) && r*cols+c < len(w); c++ {
-			sum += float64(w[r*cols+c] * x[c])
+		// Legacy truncation semantics: a short w or x shortens the dot
+		// instead of panicking.
+		n := cols
+		if len(x) < n {
+			n = len(x)
 		}
-		out[r] = float32(sum)
+		if avail := len(w) - r*cols; avail < n {
+			n = avail
+		}
+		if n <= 0 {
+			continue
+		}
+		out[r] = dotF32(w[r*cols:r*cols+n], x[:n])
 	}
 	return out
 }
@@ -293,14 +351,7 @@ func attention(q []float32, cache *KVCache) []float32 {
 	scores := make([]float32, cache.Len())
 	scale := float32(1.0 / math.Sqrt(float64(len(q))))
 	for i := 0; i < cache.Len(); i++ {
-		k := cache.KVec(i)
-		var sum float64
-		for j := range q {
-			if j < len(k) {
-				sum += float64(q[j] * k[j])
-			}
-		}
-		scores[i] = float32(sum) * scale
+		scores[i] = dotF32(q, cache.KVec(i)) * scale
 	}
 	weights := softmax(scores)
 	for i := 0; i < cache.Len(); i++ {
@@ -331,11 +382,17 @@ func attentionGQA(q []float32, cache *KVCache, nHead, nKVHead, headDim int) []fl
 		scores := make([]float32, cache.Len())
 		for i := 0; i < cache.Len(); i++ {
 			k := cache.KVec(i)
-			var sum float64
-			for j := 0; j < headDim && kvHead*headDim+j < len(k) && j < len(qh); j++ {
-				sum += float64(qh[j] * k[kvHead*headDim+j])
+			off := kvHead * headDim
+			n := headDim
+			if len(qh) < n {
+				n = len(qh)
 			}
-			scores[i] = float32(sum) * scale
+			if avail := len(k) - off; avail < n {
+				n = avail
+			}
+			if n > 0 {
+				scores[i] = dotF32(qh[:n], k[off:off+n]) * scale
+			}
 		}
 		weights := softmax(scores)
 		for i := 0; i < cache.Len(); i++ {

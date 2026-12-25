@@ -24,6 +24,7 @@ func dequantQ4_KInto(block []byte, out []float32) {
 	// GGML Q4_K superblock: 256 values, 144 bytes.
 	d := f16ToF32(binary.LittleEndian.Uint16(block[0:2]))
 	dmin := f16ToF32(binary.LittleEndian.Uint16(block[2:4]))
+	out = out[:256]
 	scales := block[4:16]
 	qs := block[16:144]
 	is := 0
@@ -32,11 +33,17 @@ func dequantQ4_KInto(block []byte, out []float32) {
 		d1, m1 := d*float32(sc), dmin*float32(mn)
 		sc, mn = getScaleMinK4(is+1, scales)
 		d2, m2 := d*float32(sc), dmin*float32(mn)
-		for l := 0; l < 32; l++ {
+		for l := 0; l < 32; l += 4 {
 			out[j+l] = d1*float32(qs[l]&0x0f) - m1
+			out[j+l+1] = d1*float32(qs[l+1]&0x0f) - m1
+			out[j+l+2] = d1*float32(qs[l+2]&0x0f) - m1
+			out[j+l+3] = d1*float32(qs[l+3]&0x0f) - m1
 		}
-		for l := 0; l < 32; l++ {
+		for l := 0; l < 32; l += 4 {
 			out[j+32+l] = d2*float32(qs[l]>>4) - m2
+			out[j+33+l] = d2*float32(qs[l+1]>>4) - m2
+			out[j+34+l] = d2*float32(qs[l+2]>>4) - m2
+			out[j+35+l] = d2*float32(qs[l+3]>>4) - m2
 		}
 		qs = qs[32:]
 		is += 2

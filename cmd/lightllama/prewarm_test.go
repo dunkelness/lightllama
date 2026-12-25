@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // prewarmTestSet builds a synthetic 2-shard DeepSeek-like set: hidden
@@ -347,6 +348,56 @@ func TestPrewarmConcurrentCapNeverOvershoots(t *testing.T) {
 	}
 	if sum.DoneItems+sum.DeferredItems+sum.FailedItems+sum.BypassedItems+sum.EvictedItems != sum.PlanItems {
 		t.Fatalf("accounting: %+v", sum)
+	}
+}
+
+// Concurrency alone does not bound prewarm RAM (DeepSeek items reach
+// 129 MB): the in-flight byte cap must hold however many workers run,
+// while still completing the plan (oversize items fetch alone).
+func TestPrewarmInflightByteCap(t *testing.T) {
+	set := prewarmTestSet(t, false)
+	plan, err := buildPrewarmPlan(set, prewarmOptions{LayerLo: -1, LayerHi: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var largest int64
+	for _, it := range plan.Items {
+		if it.Bytes > largest {
+			largest = it.Bytes
+		}
+	}
+	const capBytes int64 = 300_000
+	var mu sync.Mutex
+	var cur, maxCur int64
+	fetch := func(it prewarmItem) ([]byte, error) {
+		mu.Lock()
+		cur += it.Bytes
+		if cur > maxCur {
+			maxCur = cur
+		}
+		mu.Unlock()
+		time.Sleep(5 * time.Millisecond) // force overlap
+		mu.Lock()
+		cur -= it.Bytes
+		mu.Unlock()
+		return bytes.Repeat([]byte{7}, int(it.Bytes)), nil
+	}
+	sum, err := runPrewarm(plan, testPrewarmCache(t, 1<<30),
+		prewarmOptions{Concurrency: 8, InflightBytes: capBytes},
+		filepath.Join(t.TempDir(), "m.json"), false, fetch, nil, nil)
+	if err != nil || !sum.Complete {
+		t.Fatalf("inflight-capped run: %+v err=%v", sum, err)
+	}
+	if sum.InflightBytes != capBytes {
+		t.Fatalf("summary inflight=%d want %d", sum.InflightBytes, capBytes)
+	}
+	limit := capBytes
+	if largest > limit {
+		limit = largest // one oversize item alone may exceed the cap
+	}
+	if maxCur > limit {
+		t.Fatalf("in-flight bytes peaked %d, limit %d (cap %d largest %d)",
+			maxCur, limit, capBytes, largest)
 	}
 }
 

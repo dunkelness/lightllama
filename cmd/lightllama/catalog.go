@@ -333,7 +333,7 @@ func parseModelURL(raw string) (Model, error) {
 
 // capabilityOrder fixes a stable, Ollama-flavoured ordering for display.
 var capabilityOrder = []string{
-	"completion", "chat", "tools", "thinking", "native-run", "run", "serve",
+	"completion", "chat", "tools", "thinking", "embedding", "native-run", "run", "serve",
 	"cdn-map", "inspect", "prewarm", "moe", "split-gguf",
 }
 
@@ -411,6 +411,19 @@ func deriveCapabilities(m Model, set *shardSet) []string {
 			caps["chat"] = true
 		}
 		caps["tools"], caps["thinking"] = true, true
+	}
+	// "embedding" (Ollama's capability name) only for a GGUF that
+	// declares pooling AND assembles on the generic native engine:
+	// encoder embedding models (bert/...) declare pooling too but
+	// cannot run here, and claiming it would send clients to the
+	// hashing fallback believing it semantic. Plain chat models
+	// still answer /api/embed with mean-pooled vectors, unclaimed.
+	if native && hasTokenizer && arch != "deepseek41" && arch != "qwen4exp" {
+		if pooling, declared, err := ggufPooling(info); err == nil && declared && pooling != "" {
+			if _, perr := parseArchConfig(info); perr == nil {
+				caps["embedding"] = true
+			}
+		}
 	}
 	if info.ExpertTensors > 0 {
 		caps["moe"] = true

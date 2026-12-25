@@ -30,7 +30,9 @@ prewarm + persistent cache move that cost offline, they do not remove it.
 `run`/`serve` still use llama.cpp for dense models and only map (not
 generate) huge MoE aliases; native generation is `native-run`/`hello` CLI
 only. No GPU kernels yet (Metal/CUDA/Vulkan pending), no signed releases,
-embeddings are feature-hashing, `ps`/`stop` are stubs.
+embeddings are pooled model vectors on the native engine with a
+labelled feature-hashing fallback (encoder/bert models not yet),
+`ps`/`stop` are stubs.
 
 Conclusion: LightLlama wins footprint, CDN-first storage and now native
 huge-MoE generation without the download, at ~300 MB RSS. llama.cpp wins
