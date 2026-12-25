@@ -26,7 +26,7 @@ import (
 	"time"
 )
 
-const version = "1.3.0"
+const version = "1.4.0"
 
 type Model struct {
 	Name     string  `json:"name"`
@@ -228,11 +228,8 @@ func runModel(m Model, prompt string) (string, error) {
 	if runtime.GOOS == "darwin" {
 		ngl = "99"
 	}
-	ctx := os.Getenv("LIGHTLLAMA_CONTEXT")
-	if ctx == "" {
-		ctx = "131072"
-	}
-	args := []string{"-m", modelPath, "-p", qualityPrompt(prompt), "-n", "128", "-c", ctx, "--temp", "0.2", "-ngl", ngl, "--no-display-prompt", "--single-turn", "--flash-attn", "on", "--cache-type-k", "q8_0", "--cache-type-v", "q8_0"}
+	ctx := fmt.Sprint(adaptiveContext(m, prompt))
+	args := []string{"-m", modelPath, "-p", qualityPrompt(ragContext(prompt)), "-n", "128", "-c", ctx, "--temp", "0.2", "-ngl", ngl, "--no-display-prompt", "--single-turn", "--flash-attn", "on", "--cache-type-k", "q8_0", "--cache-type-v", "q8_0"}
 	cmd := exec.Command(cli, args...)
 	var out bytes.Buffer
 	cmd.Stdout = &out
@@ -250,12 +247,15 @@ func runModel(m Model, prompt string) (string, error) {
 	if idx := strings.Index(text, "[ Prompt:"); idx >= 0 {
 		text = text[:idx]
 	}
-	return strings.TrimSpace(text), nil
+	answer := strings.TrimSpace(text)
+	remember("user", prompt)
+	remember("assistant", answer)
+	return answer, nil
 }
 
 func usage() {
 	fmt.Println("Usage: lightllama [command]")
-	fmt.Println("Commands: run list pull show rm cp create serve ps stop search fetch-experts engine inspect cache plan bench selftest context load-test fetch-decode version")
+	fmt.Println("Commands: run list pull show rm cp create serve ps stop search fetch-experts engine inspect cache plan bench selftest context load-test fetch-decode memory compact search-memory native version")
 }
 
 func main() {
@@ -385,6 +385,18 @@ func main() {
 		choices := moeTopK([]float32{0.1, 2, 0.5, 1, 0.2, 0.3, 0.4, 0.6}, 2)
 		n, hits, err := decodeFetchExperts(m, info, 0, choices)
 		fmt.Printf("decode expert fetch model=%s layer=0 choices=%v bytes=%d cache_hits=%d err=%v\n", m.Name, choices, n, hits, err)
+	case "memory":
+		fmt.Printf("records=%d path=%s\n", len(loadMemory()), memoryPath())
+	case "compact":
+		before, after := compactMemory()
+		fmt.Printf("compacted memory %d -> %d records\n", before, after)
+	case "search-memory":
+		for _, r := range searchMemory(strings.Join(args, " "), 5) {
+			fmt.Println(r.Role+":", r.Text)
+		}
+	case "native":
+		fmt.Println("LightLlama native engine: GGUF parser, weight loader, CDN/SSD expert fetch, kernels, forward block, sampler, RAG memory")
+		fmt.Println(forwardSelfTest())
 	case "context":
 		fmt.Println("LightLlama context/memory policy")
 		fmt.Println("default context: 131072 tokens (LIGHTLLAMA_CONTEXT=1048576 for 1M when model/RAM allow)")
