@@ -26,7 +26,7 @@ import (
 	"time"
 )
 
-const version = "1.1.0"
+const version = "1.2.0"
 
 type Model struct {
 	Name     string  `json:"name"`
@@ -253,7 +253,7 @@ func runModel(m Model, prompt string) (string, error) {
 
 func usage() {
 	fmt.Println("Usage: lightllama [command]")
-	fmt.Println("Commands: run list pull show rm cp create serve ps stop search fetch-experts engine inspect cache plan bench selftest context version")
+	fmt.Println("Commands: run list pull show rm cp create serve ps stop search fetch-experts engine inspect cache plan bench selftest context load-test fetch-decode version")
 }
 
 func main() {
@@ -365,6 +365,24 @@ func main() {
 			}
 			fmt.Printf("%s tensors=%d metadata=%d expert_tensors=%d header=%d time=%.3fs\n", name, info.TensorCount, info.MetadataCount, info.ExpertTensors, info.HeaderBytes, time.Since(start).Seconds())
 		}
+	case "load-test":
+		m, _ := resolve(args[0])
+		info, err := inspectModel(m)
+		must(err)
+		for _, t := range info.Tensors {
+			if t.Name == "token_embd.weight" || t.Name == "output_norm.weight" {
+				vals, hit, err := loadTensorRemote(m, info, t)
+				fmt.Printf("loaded %s type=%d dims=%v values=%d cache_hit=%v err=%v\n", t.Name, t.Type, t.Dims, len(vals), hit, err)
+				break
+			}
+		}
+	case "fetch-decode":
+		m, _ := resolve(args[0])
+		info, err := inspectModel(m)
+		must(err)
+		choices := moeTopK([]float32{0.1, 2, 0.5, 1, 0.2, 0.3, 0.4, 0.6}, 2)
+		n, hits, err := decodeFetchExperts(m, info, 0, choices)
+		fmt.Printf("decode expert fetch model=%s layer=0 choices=%v bytes=%d cache_hits=%d err=%v\n", m.Name, choices, n, hits, err)
 	case "context":
 		fmt.Println("LightLlama context/memory policy")
 		fmt.Println("default context: 131072 tokens (LIGHTLLAMA_CONTEXT=1048576 for 1M when model/RAM allow)")

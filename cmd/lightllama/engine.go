@@ -37,6 +37,7 @@ type GGUFInfo struct {
 	Tensors       []TensorInfo      `json:"tensors"`
 	ExpertTensors int               `json:"expert_tensors"`
 	HeaderBytes   int               `json:"header_bytes"`
+	DataStart     int64             `json:"data_start"`
 }
 
 var expertRe = regexp.MustCompile(`^blk\.(\d+)\.ffn_(gate|up|down)_exps\.weight$`)
@@ -95,10 +96,13 @@ func parseGGUF(data []byte) (*GGUFInfo, error) {
 		if expertRe.MatchString(name) {
 			info.ExpertTensors++
 		}
-		if len(info.Tensors) < 40 {
+		if true {
 			info.Tensors = append(info.Tensors, TensorInfo{name, dims, typ, offset})
 		}
 	}
+	pos, _ := r.Seek(0, io.SeekCurrent)
+	align := int64(32)
+	info.DataStart = (pos + align - 1) / align * align
 	return info, nil
 }
 
