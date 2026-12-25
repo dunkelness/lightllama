@@ -26,7 +26,7 @@ import (
 	"time"
 )
 
-const version = "0.7.0"
+const version = "0.8.0"
 
 type Model struct {
 	Name     string  `json:"name"`
@@ -226,7 +226,7 @@ func runModel(m Model, prompt string) (string, error) {
 	if runtime.GOOS == "darwin" {
 		ngl = "99"
 	}
-	cmd := exec.Command(cli, "-m", modelPath, "-p", prompt, "-n", "256", "-c", "4096", "--temp", "0.2", "-ngl", ngl, "--no-display-prompt", "--single-turn")
+	cmd := exec.Command(cli, "-m", modelPath, "-p", qualityPrompt(prompt), "-n", "128", "-c", "4096", "--temp", "0.2", "-ngl", ngl, "--no-display-prompt", "--single-turn")
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &out
@@ -362,6 +362,7 @@ func main() {
 		}
 	case "selftest":
 		fmt.Println(nativeSelfTest())
+		fmt.Println(nativeSelfTest2())
 	case "engine":
 		fmt.Println("llama.cpp: local runnable/cacheable models")
 		fmt.Println("colibri: optional MoE backend via COLI_BIN and COLI_MODEL")
