@@ -8,6 +8,7 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -351,7 +352,7 @@ func qwen4SyntheticModel(t *testing.T, info *GGUFInfo) *qwen4Model {
 // tensor as raw F32 GGML bytes through getRaw (the quantized-resident
 // path; F32 blocks are 1 element, so every synthetic shape is aligned)
 // and counts raw fetches.
-func qwen4SyntheticModelRaw(t *testing.T, info *GGUFInfo, rawCalls *int) *qwen4Model {
+func qwen4SyntheticModelRaw(t *testing.T, info *GGUFInfo, rawCalls *atomic.Int64) *qwen4Model {
 	t.Helper()
 	weights := map[string][]float32{}
 	for _, tn := range info.Tensors {
@@ -412,7 +413,7 @@ func qwen4SyntheticModelRaw(t *testing.T, info *GGUFInfo, rawCalls *int) *qwen4M
 			if !ok {
 				return TensorInfo{}, nil, fmt.Errorf("tensor %s not in fixture", name)
 			}
-			*rawCalls++
+			rawCalls.Add(1) // prefetchLayer calls getRaw concurrently
 			data := make([]byte, 4*len(vals))
 			for i, v := range vals {
 				binary.LittleEndian.PutUint32(data[i*4:], math.Float32bits(v))
@@ -480,7 +481,7 @@ func TestQwen4SyntheticTrunkForwardGenerate(t *testing.T) {
 func TestQwen4QuantizedResidentMatchesF32(t *testing.T) {
 	info := qwen4SyntheticInfo()
 	f32Model := qwen4SyntheticModel(t, info)
-	rawCalls := 0
+	var rawCalls atomic.Int64
 	rawModel := qwen4SyntheticModelRaw(t, info, &rawCalls)
 	run := func(m *qwen4Model) []float32 {
 		st := m.NewState()
@@ -495,7 +496,7 @@ func TestQwen4QuantizedResidentMatchesF32(t *testing.T) {
 		return step.Logits
 	}
 	want, got := run(f32Model), run(rawModel)
-	if rawCalls == 0 {
+	if rawCalls.Load() == 0 {
 		t.Fatal("getRaw never called; quantized-resident path not exercised")
 	}
 	for i := range want {

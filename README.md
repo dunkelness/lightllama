@@ -20,6 +20,8 @@ lightllama pull qwen4:35b-a3b
 lightllama show qwen4:35b-a3b
 lightllama run qwen2.5:0.5b "Hola, preséntate en una frase"
 lightllama run deepseek-v4.1:flash "Hola"
+lightllama prewarm deepseek-v4.1:flash --dry-run
+lightllama prewarm deepseek-v4.1:flash --max-bytes 500MB   # resumable; rerun to continue
 lightllama cp qwen2.5:0.5b mi-modelo
 lightllama create mi-modelo -f Modelfile
 lightllama rm mi-modelo
@@ -30,6 +32,17 @@ lightllama version
 ```
 
 `pull` maps the remote GGUF header only. It does not download the model.
+
+`prewarm` warms the SSD cache ahead of time with the deterministic trunk
+(everything except routed experts) plus the LM head in the exact 1024-row
+chunks decode requests, under the exact cache keys decode uses. It is
+resumable (manifest under `~/.lightllama/cache/prewarm/`, Ctrl-C safe,
+already-cached chunks are free), byte-capped per run with `--max-bytes`,
+narrowable with `--only deterministic|lm-head` / `--layers A-B`, and
+checkable without fetching via `--dry-run` / `--offline`. Routed experts
+and per-token embedding/engram rows stay on CDN until actually needed.
+For DeepSeek-V4.1-Flash the plan is ~6.15 GiB of the 233 GB model; after it
+completes, a cold token only pays routed experts on first use.
 
 `run` uses llama.cpp for runnable local/cached models. Huge MoE models generate natively with `lightllama native-run <model> <prompt>`: weights are fetched by HTTP Range from CDN into a persistent SSD chunk cache, experts only as the router chooses them, RAM stays for context/KV/operations. See `docs/native-engine.md` for measured numbers.
 

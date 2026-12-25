@@ -29,5 +29,6 @@ func speedEnvEnabled(name string) bool {
 // demand fetches could have used, so it stays switchable.
 func prefetchEnabled() bool { return speedEnvEnabled("LIGHTLLAMA_PREFETCH") }
 
-// prefillBatchEnabled gates layer-major batched prefill in archModel.
+// prefillBatchEnabled gates layer-major batched prefill in archModel
+// and qwen4Model (fase6: matmat projections + expert grouping there).
 func prefillBatchEnabled() bool { return speedEnvEnabled("LIGHTLLAMA_PREFILL_BATCH") }

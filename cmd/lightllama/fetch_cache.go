@@ -395,6 +395,43 @@ func (c *expertFetchCache) Get(key string, want int64, fetch func() ([]byte, err
 	return c.get(key, want, fetch, false)
 }
 
+// Has reports whether key is stored at exactly want bytes (want<=0: any
+// size), without reading the slice into RAM — the resume check for
+// offline prewarming, where Get on a hit would pull every already-warm
+// matrix back through memory just to prove it exists. The SSD file is
+// stat-verified, so an externally deleted/truncated chunk is a miss
+// (and its stale index entry is dropped), never a false hit. With
+// promote, a hit gets demand semantics (LRU promotion + prefetch-used
+// credit): prewarmed trunk is demanded data, not a prediction. Without
+// promote it is a pure read-only probe (dry-run / offline verify).
+func (c *expertFetchCache) Has(key string, want int64, promote bool) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.ensureScannedLocked()
+	if e, ok := c.memIndex[key]; ok && (want <= 0 || int64(len(e.data)) == want) {
+		if promote {
+			c.memLRU.MoveToBack(e.elem)
+			if se := c.lookupLocked(key); se != nil && se.ready {
+				c.markUsedLocked(se)
+			}
+		}
+		return true
+	}
+	e := c.lookupLocked(key)
+	if e == nil || !e.ready || (want > 0 && e.size != want) {
+		return false
+	}
+	fi, err := os.Stat(e.path)
+	if err != nil || !fi.Mode().IsRegular() || fi.Size() != e.size {
+		c.removeEntryLocked(e, false) // file gone/shrunk outside the cache
+		return false
+	}
+	if promote {
+		c.markUsedLocked(e)
+	}
+	return true
+}
+
 // Prefetch warms key without demand semantics: no promotion, no RAM
 // admission, no eviction of demanded data, and no CDN traffic at all when
 // admission would not fit. Returns true when the slice is cached afterwards

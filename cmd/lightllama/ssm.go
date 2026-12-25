@@ -582,6 +582,53 @@ func (l *ssmLayer) Step(x []float32, state *ssmState) ([]float32, error) {
 	if err != nil {
 		return nil, err
 	}
+	o := l.stepCore(qkvz, ba, state)
+	return ssmMatvec(w.QOut, w.Out, o, cfg.Hidden, cfg.valueDim())
+}
+
+// StepBatch runs a whole prefill chunk through the layer: the three
+// projections (qkvz, beta_alpha, out) are matmats over all positions —
+// each weight block decoded once for the chunk — while the recurrent
+// core (conv history, delta state) still steps position by position
+// in order, since position p's state is position p-1's output. That
+// split is exact: projections are position-independent, the core is
+// not. Results and final state are bit-identical to Step per position.
+func (l *ssmLayer) StepBatch(xs [][]float32, state *ssmState) ([][]float32, error) {
+	cfg, w := l.Cfg, l.Weights
+	if err := state.validate(cfg); err != nil {
+		return nil, err
+	}
+	for p, x := range xs {
+		if len(x) != cfg.Hidden {
+			return nil, fmt.Errorf("ssm: input %d has %d values, want hidden=%d", p, len(x), cfg.Hidden)
+		}
+		for _, v := range x {
+			if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+				return nil, fmt.Errorf("ssm: non-finite input %g at position %d", v, p)
+			}
+		}
+	}
+	qkvzAll, err := ssmMatmat(w.QQKVZ, w.QKVZ, xs, cfg.qkvzDim(), cfg.Hidden)
+	if err != nil {
+		return nil, err
+	}
+	baAll, err := ssmMatmat(w.QBetaAlpha, w.BetaAlpha, xs, 2*cfg.ValueHeads, cfg.Hidden)
+	if err != nil {
+		return nil, err
+	}
+	os := make([][]float32, len(xs))
+	for p := range xs {
+		os[p] = l.stepCore(qkvzAll[p], baAll[p], state)
+	}
+	return ssmMatmat(w.QOut, w.Out, os, cfg.Hidden, cfg.valueDim())
+}
+
+// stepCore is one token of recurrent state evolution between the input
+// projections and the output projection: beta/gate, causal conv, L2
+// norms, gated delta rule, gated RMSNorm. qkvz/ba are this token's
+// projection outputs; returns the gated o [valueDim] pre-out-projection.
+func (l *ssmLayer) stepCore(qkvz, ba []float32, state *ssmState) []float32 {
+	cfg, w := l.Cfg, l.Weights
 	beta := make([]float32, cfg.ValueHeads)
 	gate := make([]float32, cfg.ValueHeads)
 	for h := 0; h < cfg.ValueHeads; h++ {
@@ -614,7 +661,7 @@ func (l *ssmLayer) Step(x []float32, state *ssmState) ([]float32, error) {
 		}
 	}
 	state.Steps++
-	return ssmMatvec(w.QOut, w.Out, o, cfg.Hidden, cfg.valueDim())
+	return o
 }
 
 // ssmMatvec dots a projection in whichever form it was loaded.
@@ -623,4 +670,12 @@ func ssmMatvec(q *weightMatrix, f32 []float32, x []float32, rows, cols int) ([]f
 		return q.matvec(x, rows, cols)
 	}
 	return matvecParallel(f32, x, rows, cols), nil
+}
+
+// ssmMatmat is ssmMatvec for a prefill chunk (weightMatrix.matmat).
+func ssmMatmat(q *weightMatrix, f32 []float32, xs [][]float32, rows, cols int) ([][]float32, error) {
+	if q != nil {
+		return q.matmat(xs, rows, cols)
+	}
+	return weightMatrix{f32: f32, rows: rows, cols: cols}.matmat(xs, rows, cols)
 }

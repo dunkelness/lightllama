@@ -654,46 +654,69 @@ func groupedRMSNorm(x, w []float32, hidden, hc int, eps float32) []float32 {
 //	mixed  = mean_s sigmoid(gate_s) * xn_s
 //	inject = (inject_w @ xn) / hc        (nil for the final mixer)
 func (m *qwen4Model) hcMix(residual []float32, w hcWeights) (mixed, inject []float32, err error) {
-	cfg := m.Cfg
-	if len(residual) != cfg.hcDim() {
-		return nil, nil, fmt.Errorf("qwen4exp hc: residual %d values, want hc_dim=%d", len(residual), cfg.hcDim())
+	mixedAll, injectAll, err := m.hcMixBatch([][]float32{residual}, w)
+	if err != nil {
+		return nil, nil, err
 	}
-	xn := groupedRMSNorm(residual, w.Norm, cfg.Hidden, cfg.HC, cfg.Eps)
+	return mixedAll[0], injectAll[0], nil
+}
+
+// hcMixBatch is hcMix for a prefill chunk: the down/inject and up
+// projections are matmats over all positions (each weight block
+// decoded once per chunk, not once per token); norms and gating are
+// per position, unchanged. Bit-identical to hcMix per position.
+func (m *qwen4Model) hcMixBatch(residuals [][]float32, w hcWeights) (mixedAll, injectAll [][]float32, err error) {
+	cfg := m.Cfg
+	xnAll := make([][]float32, len(residuals))
+	for p, residual := range residuals {
+		if len(residual) != cfg.hcDim() {
+			return nil, nil, fmt.Errorf("qwen4exp hc: residual %d has %d values, want hc_dim=%d", p, len(residual), cfg.hcDim())
+		}
+		xnAll[p] = groupedRMSNorm(residual, w.Norm, cfg.Hidden, cfg.HC, cfg.Eps)
+	}
 	rows := cfg.LowRank
 	if w.HasInject {
 		rows += cfg.HC
 	}
-	loInject, err := w.DownInject.matvec(xn, rows, cfg.hcDim())
+	loInjectAll, err := w.DownInject.matmat(xnAll, rows, cfg.hcDim())
 	if err != nil {
 		return nil, nil, err
 	}
 	invHC := float32(1) / float32(cfg.HC)
-	lo := make([]float32, cfg.LowRank)
-	for i := range lo {
-		lo[i] = silu(loInject[i] * invHC)
-	}
-	if w.HasInject {
-		inject = make([]float32, cfg.HC)
-		for s := range inject {
-			inject[s] = loInject[cfg.LowRank+s] * invHC
+	loAll := make([][]float32, len(residuals))
+	injectAll = make([][]float32, len(residuals))
+	for p := range residuals {
+		loAll[p] = make([]float32, cfg.LowRank)
+		for i := range loAll[p] {
+			loAll[p][i] = silu(loInjectAll[p][i] * invHC)
+		}
+		if w.HasInject {
+			injectAll[p] = make([]float32, cfg.HC)
+			for s := range injectAll[p] {
+				injectAll[p][s] = loInjectAll[p][cfg.LowRank+s] * invHC
+			}
 		}
 	}
-	gate, err := w.Up.matvec(lo, cfg.hcDim(), cfg.LowRank)
+	gateAll, err := w.Up.matmat(loAll, cfg.hcDim(), cfg.LowRank)
 	if err != nil {
 		return nil, nil, err
 	}
-	mixed = make([]float32, cfg.Hidden)
-	for s := 0; s < cfg.HC; s++ {
-		gs := gate[s*cfg.Hidden : (s+1)*cfg.Hidden]
-		xs := xn[s*cfg.Hidden : (s+1)*cfg.Hidden]
-		for i := range mixed {
-			mixed[i] += sigmoid32(gs[i]) * xs[i]
+	mixedAll = make([][]float32, len(residuals))
+	for p := range residuals {
+		mixed := make([]float32, cfg.Hidden)
+		for s := 0; s < cfg.HC; s++ {
+			gs := gateAll[p][s*cfg.Hidden : (s+1)*cfg.Hidden]
+			xs := xnAll[p][s*cfg.Hidden : (s+1)*cfg.Hidden]
+			for i := range mixed {
+				mixed[i] += sigmoid32(gs[i]) * xs[i]
+			}
 		}
+		for i := range mixed {
+			mixed[i] *= invHC
+		}
+		mixedAll[p] = mixed
 	}
-	for i := range mixed {
-		mixed[i] *= invHC
-	}
-	return mixed, inject, nil
+	return mixedAll, injectAll, nil
 }
 
 // hcCombine scatters a block output back into every stream:
@@ -862,69 +885,96 @@ func (m *qwen4Model) loadQSA(layer int) (qsaWeights, error) {
 // selection so the current token sits in the tail (or completes a
 // block), exactly as the reference groups visible tokens.
 func (m *qwen4Model) qsaStep(layer int, x []float32, pos int, st *qsaState) ([]float32, error) {
-	cfg := m.Cfg
 	w, err := m.loadQSA(layer)
 	if err != nil {
 		return nil, err
 	}
-	selected := []int(nil)
+	out, err := m.qsaBatch(layer, [][]float32{x}, []int{pos}, st, w)
+	if err != nil {
+		return nil, err
+	}
+	return out[0], nil
+}
+
+// qsaBatch is qsaStep for a prefill chunk with weights already loaded:
+// indexer/Q/K/V/Wo projections are matmats over all positions, while
+// cache appends, QSA selection and attention step position by
+// position in order, so position p attends to exactly the cache a
+// token-by-token run would have built (causality is in the append
+// order, not in the projections). Bit-identical to qsaStep per token.
+func (m *qwen4Model) qsaBatch(layer int, xs [][]float32, poss []int, st *qsaState, w qsaWeights) ([][]float32, error) {
+	cfg := m.Cfg
+	if len(xs) != len(poss) {
+		return nil, fmt.Errorf("qwen4exp qsa layer %d: %d inputs but %d positions", layer, len(xs), len(poss))
+	}
+	var idxRawAll, qIdxAll [][]float32
+	var err error
 	if cfg.Compress[layer] > 0 {
-		raw, err := w.IdxK.matvec(x, cfg.IndexerDim, cfg.Hidden)
-		if err != nil {
+		if idxRawAll, err = w.IdxK.matmat(xs, cfg.IndexerDim, cfg.Hidden); err != nil {
 			return nil, err
 		}
-		st.IdxRaw = append(st.IdxRaw, raw)
-		st.Pos = append(st.Pos, pos)
-		qIdx, err := w.IdxQ.matvec(x, cfg.IndexerHeads*cfg.IndexerDim, cfg.Hidden)
-		if err != nil {
+		if qIdxAll, err = w.IdxQ.matmat(xs, cfg.IndexerHeads*cfg.IndexerDim, cfg.Hidden); err != nil {
 			return nil, err
-		}
-		for h := 0; h < cfg.IndexerHeads; h++ {
-			head := qIdx[h*cfg.IndexerDim : (h+1)*cfg.IndexerDim]
-			copy(head, rmsNorm(head, w.IdxQNorm, cfg.Eps))
-			m.ropePartial(head, pos)
-		}
-		selected = m.qsaSelect(layer, st, qIdx, w.IdxKN)
-	} else {
-		st.Pos = append(st.Pos, pos)
-		for i := range st.Pos {
-			selected = append(selected, i)
 		}
 	}
 	// attn_q rows are [q|gate] interleaved per head.
-	qFull, err := w.Wq.matvec(x, 2*cfg.NHead*cfg.HeadDim, cfg.Hidden)
+	qFullAll, err := w.Wq.matmat(xs, 2*cfg.NHead*cfg.HeadDim, cfg.Hidden)
 	if err != nil {
 		return nil, err
 	}
-	q := make([]float32, cfg.NHead*cfg.HeadDim)
-	gate := make([]float32, cfg.NHead*cfg.HeadDim)
-	for h := 0; h < cfg.NHead; h++ {
-		copy(q[h*cfg.HeadDim:(h+1)*cfg.HeadDim], qFull[h*2*cfg.HeadDim:h*2*cfg.HeadDim+cfg.HeadDim])
-		copy(gate[h*cfg.HeadDim:(h+1)*cfg.HeadDim], qFull[h*2*cfg.HeadDim+cfg.HeadDim:(h+1)*2*cfg.HeadDim])
-		head := q[h*cfg.HeadDim : (h+1)*cfg.HeadDim]
-		copy(head, rmsNorm(head, w.QNorm, cfg.Eps))
-		m.ropePartial(head, pos)
-	}
-	k, err := w.Wk.matvec(x, cfg.NKVHead*cfg.HeadDim, cfg.Hidden)
+	kAll, err := w.Wk.matmat(xs, cfg.NKVHead*cfg.HeadDim, cfg.Hidden)
 	if err != nil {
 		return nil, err
 	}
-	v, err := w.Wv.matvec(x, cfg.NKVHead*cfg.HeadDim, cfg.Hidden)
+	vAll, err := w.Wv.matmat(xs, cfg.NKVHead*cfg.HeadDim, cfg.Hidden)
 	if err != nil {
 		return nil, err
 	}
-	for h := 0; h < cfg.NKVHead; h++ {
-		head := k[h*cfg.HeadDim : (h+1)*cfg.HeadDim]
-		copy(head, rmsNorm(head, w.KNorm, cfg.Eps))
-		m.ropePartial(head, pos)
+	attnAll := make([][]float32, len(xs))
+	for p := range xs {
+		pos := poss[p]
+		selected := []int(nil)
+		if cfg.Compress[layer] > 0 {
+			st.IdxRaw = append(st.IdxRaw, idxRawAll[p])
+			st.Pos = append(st.Pos, pos)
+			qIdx := qIdxAll[p]
+			for h := 0; h < cfg.IndexerHeads; h++ {
+				head := qIdx[h*cfg.IndexerDim : (h+1)*cfg.IndexerDim]
+				copy(head, rmsNorm(head, w.IdxQNorm, cfg.Eps))
+				m.ropePartial(head, pos)
+			}
+			selected = m.qsaSelect(layer, st, qIdx, w.IdxKN)
+		} else {
+			st.Pos = append(st.Pos, pos)
+			for i := range st.Pos {
+				selected = append(selected, i)
+			}
+		}
+		qFull := qFullAll[p]
+		q := make([]float32, cfg.NHead*cfg.HeadDim)
+		gate := make([]float32, cfg.NHead*cfg.HeadDim)
+		for h := 0; h < cfg.NHead; h++ {
+			copy(q[h*cfg.HeadDim:(h+1)*cfg.HeadDim], qFull[h*2*cfg.HeadDim:h*2*cfg.HeadDim+cfg.HeadDim])
+			copy(gate[h*cfg.HeadDim:(h+1)*cfg.HeadDim], qFull[h*2*cfg.HeadDim+cfg.HeadDim:(h+1)*2*cfg.HeadDim])
+			head := q[h*cfg.HeadDim : (h+1)*cfg.HeadDim]
+			copy(head, rmsNorm(head, w.QNorm, cfg.Eps))
+			m.ropePartial(head, pos)
+		}
+		k, v := kAll[p], vAll[p]
+		for h := 0; h < cfg.NKVHead; h++ {
+			head := k[h*cfg.HeadDim : (h+1)*cfg.HeadDim]
+			copy(head, rmsNorm(head, w.KNorm, cfg.Eps))
+			m.ropePartial(head, pos)
+		}
+		st.K = append(st.K, k)
+		st.V = append(st.V, v)
+		attn := attentionGQASelected(q, st.K, st.V, selected, cfg.NHead, cfg.NKVHead, cfg.HeadDim)
+		for i := range attn { // sigmoid output gate, before wo
+			attn[i] *= sigmoid32(gate[i])
+		}
+		attnAll[p] = attn
 	}
-	st.K = append(st.K, k)
-	st.V = append(st.V, v)
-	attn := attentionGQASelected(q, st.K, st.V, selected, cfg.NHead, cfg.NKVHead, cfg.HeadDim)
-	for i := range attn { // sigmoid output gate, before wo
-		attn[i] *= sigmoid32(gate[i])
-	}
-	return w.Wo.matvec(attn, cfg.Hidden, cfg.NHead*cfg.HeadDim)
+	return w.Wo.matmat(attnAll, cfg.Hidden, cfg.NHead*cfg.HeadDim)
 }
 
 // attentionGQASelected is attentionGQA over an explicit index subset of
@@ -1063,36 +1113,107 @@ func (m *qwen4Model) loadPLE(layer int) (pleWeights, error) {
 // normalized gated vectors of previous tokens.
 func (m *qwen4Model) pleStep(residual []float32, token int, prev []int, st *pleState) error {
 	cfg := m.Cfg
-	ple := cfg.PLE
-	if m.src.pleRow == nil {
-		return fmt.Errorf("architecture qwen4exp: PLE layer %d but no per-layer table row source", ple.Layer)
-	}
-	w, err := m.loadPLE(ple.Layer)
+	w, err := m.loadPLE(cfg.PLE.Layer)
 	if err != nil {
 		return err
+	}
+	emb, err := m.pleEmb(token, prev)
+	if err != nil {
+		return err
+	}
+	keyRaw, err := w.Key.matvec(emb, cfg.hcDim(), cfg.Hidden)
+	if err != nil {
+		return err
+	}
+	value, err := w.Value.matvec(emb, cfg.Hidden, cfg.Hidden)
+	if err != nil {
+		return err
+	}
+	return m.pleApply(residual, keyRaw, value, w, st)
+}
+
+// pleEmb fetches one token's hashed PLE table rows, head-major.
+func (m *qwen4Model) pleEmb(token int, prev []int) ([]float32, error) {
+	cfg := m.Cfg
+	ple := cfg.PLE
+	if m.src.pleRow == nil {
+		return nil, fmt.Errorf("architecture qwen4exp: PLE layer %d but no per-layer table row source", ple.Layer)
 	}
 	rows := ple.hashRows(token, prev)
 	emb := make([]float32, 0, cfg.Hidden)
 	for h, row := range rows {
 		vals, err := m.src.pleRow(row)
 		if err != nil {
-			return fmt.Errorf("ple head %d row %d: %w", h, row, err)
+			return nil, fmt.Errorf("ple head %d row %d: %w", h, row, err)
 		}
 		if len(vals) != ple.HeadDim {
-			return fmt.Errorf("ple head %d row %d: %d values, want head_dim=%d", h, row, len(vals), ple.HeadDim)
+			return nil, fmt.Errorf("ple head %d row %d: %d values, want head_dim=%d", h, row, len(vals), ple.HeadDim)
 		}
 		emb = append(emb, vals...)
 	}
-	keyRaw, err := w.Key.matvec(emb, cfg.hcDim(), cfg.Hidden)
+	return emb, nil
+}
+
+// pleBatch is pleStep for a prefill chunk with weights already loaded:
+// hashed-row fetches run concurrently (16 heads x chunk positions of
+// small Range reads, previously serialized per token), ple_key and
+// ple_value are matmats over the chunk, and the gate/conv core steps
+// position by position (conv history is sequential state). prevBefore
+// is the predecessor window before tokens[0]. Bit-identical to pleStep
+// per token with the window advancing.
+func (m *qwen4Model) pleBatch(residuals [][]float32, tokens, prevBefore []int, st *pleState, w pleWeights) error {
+	cfg := m.Cfg
+	if len(residuals) != len(tokens) {
+		return fmt.Errorf("qwen4exp ple: %d residuals but %d tokens", len(residuals), len(tokens))
+	}
+	embs := make([][]float32, len(tokens))
+	errs := make([]error, len(tokens))
+	workers := fetchParallelWorkers()
+	if workers > len(tokens) {
+		workers = len(tokens)
+	}
+	sem := make(chan struct{}, workers)
+	var wg sync.WaitGroup
+	for p, token := range tokens {
+		wg.Add(1)
+		go func(p, token int) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			prev := append(append([]int(nil), prevBefore...), tokens[:p]...)
+			embs[p], errs[p] = m.pleEmb(token, prev)
+		}(p, token)
+	}
+	wg.Wait()
+	for p, err := range errs {
+		if err != nil {
+			return fmt.Errorf("ple pos %d: %w", p, err)
+		}
+	}
+	keyAll, err := w.Key.matmat(embs, cfg.hcDim(), cfg.Hidden)
 	if err != nil {
 		return err
 	}
+	valueAll, err := w.Value.matmat(embs, cfg.Hidden, cfg.Hidden)
+	if err != nil {
+		return err
+	}
+	for p := range tokens {
+		if err := m.pleApply(residuals[p], keyAll[p], valueAll[p], w, st); err != nil {
+			return fmt.Errorf("ple pos %d: %w", p, err)
+		}
+	}
+	return nil
+}
+
+// pleApply is the sequential PLE core: gate from key/query, dilated
+// conv over the carried history, residual update, history roll.
+// keyRaw/value are this token's ple_key/ple_value projection outputs.
+func (m *qwen4Model) pleApply(residual, keyRaw, value []float32, w pleWeights, st *pleState) error {
+	cfg := m.Cfg
+	ple := cfg.PLE
 	key := groupedRMSNorm(keyRaw, w.NormKey, cfg.Hidden, cfg.HC, cfg.Eps)
 	query := groupedRMSNorm(residual, w.NormQuery, cfg.Hidden, cfg.HC, cfg.Eps)
-	value, err := w.Value.matvec(emb, cfg.Hidden, cfg.Hidden)
-	if err != nil {
-		return err
-	}
 	gated := make([]float32, cfg.hcDim())
 	invSqrtH := 1 / math.Sqrt(float64(cfg.Hidden))
 	for s := 0; s < cfg.HC; s++ {
@@ -1241,53 +1362,84 @@ type qwen4Step struct {
 	Stats    fetchStats
 }
 
-// moeStep runs one layer's routed MoE + sigmoid-gated shared expert.
-func (m *qwen4Model) moeStep(layer int, x []float32) ([]float32, []ExpertChoice, fetchStats, error) {
+// qwen4MoEWeights is one layer's router + sigmoid-gated shared expert,
+// loaded once per layer (per token in decode, per chunk in prefill).
+type qwen4MoEWeights struct {
+	router, gate, up, down weightMatrix
+	sharedGate             []float32
+}
+
+func (m *qwen4Model) loadMoE(layer int) (qwen4MoEWeights, error) {
 	cfg := m.Cfg
 	p := fmt.Sprintf("blk.%d.", layer)
+	var w qwen4MoEWeights
+	var err error
+	if w.router, err = m.getMatrix(p+"ffn_gate_inp.weight", cfg.ExpertCount, cfg.Hidden); err != nil {
+		return w, err
+	}
+	if w.gate, err = m.getMatrix(p+"ffn_gate_shexp.weight", cfg.SharedInter, cfg.Hidden); err != nil {
+		return w, err
+	}
+	if w.up, err = m.getMatrix(p+"ffn_up_shexp.weight", cfg.SharedInter, cfg.Hidden); err != nil {
+		return w, err
+	}
+	if w.down, err = m.getMatrix(p+"ffn_down_shexp.weight", cfg.Hidden, cfg.SharedInter); err != nil {
+		return w, err
+	}
+	if w.sharedGate, err = m.getChecked(p+"ffn_gate_inp_shexp.weight", cfg.Hidden); err != nil {
+		return w, err
+	}
+	return w, nil
+}
+
+// moeStep runs one layer's routed MoE + sigmoid-gated shared expert.
+func (m *qwen4Model) moeStep(layer int, x []float32) ([]float32, []ExpertChoice, fetchStats, error) {
 	var stats fetchStats
-	router, err := m.getMatrix(p+"ffn_gate_inp.weight", cfg.ExpertCount, cfg.Hidden)
+	w, err := m.loadMoE(layer)
 	if err != nil {
 		return nil, nil, stats, err
 	}
-	logits, err := router.matvec(x, cfg.ExpertCount, cfg.Hidden)
+	outs, choicesAll, stats, err := m.moeBatch(layer, [][]float32{x}, w)
+	if err != nil {
+		var choices []ExpertChoice
+		if len(choicesAll) > 0 {
+			choices = choicesAll[0]
+		}
+		return nil, choices, stats, err
+	}
+	return outs[0], choicesAll[0], stats, nil
+}
+
+// moeBatch is moeStep for a prefill chunk with weights already loaded:
+// router and shared-expert projections are matmats, routed experts are
+// grouped by expert (moeForwardLogitsBatch: one fetch + one matmat
+// per distinct expert, not per position). Bit-identical per position.
+func (m *qwen4Model) moeBatch(layer int, xs [][]float32, w qwen4MoEWeights) ([][]float32, [][]ExpertChoice, fetchStats, error) {
+	cfg := m.Cfg
+	var stats fetchStats
+	logitsAll, err := w.router.matmat(xs, cfg.ExpertCount, cfg.Hidden)
 	if err != nil {
 		return nil, nil, stats, err
 	}
-	out, choices, st, err := moeForwardLogits(x, logits, cfg.ExpertTopK, layer, cfg.Router, m.src.experts)
-	stats.add(st)
+	outs, choicesAll, stats, err := moeForwardLogitsBatch(xs, logitsAll, cfg.ExpertTopK, layer, cfg.Router, m.src.experts)
 	if err != nil {
-		return nil, choices, stats, err
+		return nil, choicesAll, stats, err
 	}
-	gateW, err := m.getMatrix(p+"ffn_gate_shexp.weight", cfg.SharedInter, cfg.Hidden)
+	sharedAll, err := ffnWeightMatricesBatch(xs, w.gate, w.up, w.down, cfg.Hidden, cfg.SharedInter)
 	if err != nil {
-		return nil, choices, stats, err
+		return nil, choicesAll, stats, err
 	}
-	upW, err := m.getMatrix(p+"ffn_up_shexp.weight", cfg.SharedInter, cfg.Hidden)
-	if err != nil {
-		return nil, choices, stats, err
+	for p, x := range xs {
+		var dot float64
+		for i := range x {
+			dot += float64(w.sharedGate[i] * x[i])
+		}
+		weight := sigmoid32(float32(dot))
+		for i := range outs[p] {
+			outs[p][i] += weight * sharedAll[p][i]
+		}
 	}
-	downW, err := m.getMatrix(p+"ffn_down_shexp.weight", cfg.Hidden, cfg.SharedInter)
-	if err != nil {
-		return nil, choices, stats, err
-	}
-	sharedGateW, err := m.getChecked(p+"ffn_gate_inp_shexp.weight", cfg.Hidden)
-	if err != nil {
-		return nil, choices, stats, err
-	}
-	shared, err := ffnWeightMatrices(x, gateW, upW, downW, cfg.Hidden, cfg.SharedInter)
-	if err != nil {
-		return nil, choices, stats, err
-	}
-	var dot float64
-	for i := range x {
-		dot += float64(sharedGateW[i] * x[i])
-	}
-	weight := sigmoid32(float32(dot))
-	for i := range out {
-		out[i] += weight * shared[i]
-	}
-	return out, choices, stats, nil
+	return outs, choicesAll, stats, nil
 }
 
 // Forward runs one token at the state's next position. On error the
@@ -1398,7 +1550,227 @@ func (m *qwen4Model) Forward(token int, st *qwen4State) (qwen4Step, error) {
 	return step, nil
 }
 
-// Generate prefills prompt token-by-token, then samples up to maxNew
+// qwen4PrefillChunkSize bounds positions per layer-major chunk. The
+// chunk holds one wide residual per position (hcDim float32: 32 KiB
+// on the real model) plus per-phase intermediates (largest: SSM qkvz
+// 12288 float32/position), so 32 positions stay in single-digit MiB
+// while a chat template (~23 tokens) fits in one chunk. Longer
+// prompts reload each layer's trunk once per chunk instead of once
+// per token. A var so tests can exercise chunk boundaries.
+var qwen4PrefillChunkSize = 32
+
+// prefillBatch prefills the whole prompt layer-major (fase6), the
+// qwen4exp counterpart of archModel.prefillBatch. Token-by-token
+// Forward reloaded every layer's trunk from the SSD chunk cache at
+// every prompt position, re-decoded every quantized block per
+// position, re-fetched hot expert slices per position, and ran the
+// vocab x hidden lm-head at every position. Here, per chunk of
+// positions and per layer: trunk weights load once, every projection
+// (HC down/up, SSM qkvz/beta_alpha/out, QSA indexer/Q/K/V/Wo, PLE
+// key/value, router, shared expert) is a matmat decoding each block
+// once for the chunk, routed experts are grouped by expert (one fetch
+// + matmat per distinct expert), and the lm-head runs only on the
+// last prompt position. Sequential state (SSM conv/delta, QSA cache
+// appends + selection, PLE conv history) still steps position by
+// position in order inside each layer, so the result — logits,
+// residual, choices, and every state — is bit-identical to Forward
+// per token (pinned by TestQwen4PrefillBatchMatchesSequential).
+// Extra RAM is one chunk of residuals/intermediates plus one layer's
+// weights. On error the state is partially advanced: discard it.
+func (m *qwen4Model) prefillBatch(prompt []int, st *qwen4State, progress bool, genStart time.Time) (qwen4Step, error) {
+	var step qwen4Step
+	cfg := m.Cfg
+	if len(prompt) == 0 {
+		return step, fmt.Errorf("architecture qwen4exp: empty prompt")
+	}
+	if st == nil || len(st.SSM) != cfg.Layers || len(st.QSA) != cfg.Layers {
+		return step, fmt.Errorf("architecture qwen4exp: state does not match %d trunk layers (use NewState)", cfg.Layers)
+	}
+	for pos, token := range prompt {
+		if token < 0 || token >= cfg.Vocab {
+			return step, fmt.Errorf("architecture qwen4exp: prefill pos %d token %d out of vocab %d", pos, token, cfg.Vocab)
+		}
+	}
+	chunkSize := qwen4PrefillChunkSize
+	if chunkSize <= 0 {
+		chunkSize = 32
+	}
+	step.Choices = make([][]ExpertChoice, cfg.Layers)
+	for chunkStart := 0; chunkStart < len(prompt); chunkStart += chunkSize {
+		chunkEnd := chunkStart + chunkSize
+		if chunkEnd > len(prompt) {
+			chunkEnd = len(prompt)
+		}
+		chunk := prompt[chunkStart:chunkEnd]
+		lastChunk := chunkEnd == len(prompt)
+		startPos := st.Pos
+		prevBefore := append([]int(nil), st.Prev...)
+
+		// Embeddings: independent row fetches, bounded-parallel.
+		residuals := make([][]float32, len(chunk))
+		embErrs := make([]error, len(chunk))
+		workers := fetchParallelWorkers()
+		if workers > len(chunk) {
+			workers = len(chunk)
+		}
+		sem := make(chan struct{}, workers)
+		var wg sync.WaitGroup
+		for i, token := range chunk {
+			wg.Add(1)
+			go func(i, token int) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				row, err := m.src.embedRow(token)
+				if err != nil {
+					embErrs[i] = fmt.Errorf("embedding token %d: %w", token, err)
+					return
+				}
+				if len(row) != cfg.Hidden {
+					embErrs[i] = fmt.Errorf("embedding token %d: %d values, want hidden=%d", token, len(row), cfg.Hidden)
+					return
+				}
+				residual := make([]float32, cfg.hcDim())
+				for s := 0; s < cfg.HC; s++ {
+					copy(residual[s*cfg.Hidden:(s+1)*cfg.Hidden], row)
+				}
+				residuals[i] = residual
+			}(i, token)
+		}
+		wg.Wait()
+		for i, err := range embErrs {
+			if err != nil {
+				return step, fmt.Errorf("prefill pos %d: %w", chunkStart+i, err)
+			}
+		}
+
+		for layer := 0; layer < cfg.Layers; layer++ {
+			m.prefetchLayer(layer)
+			p := fmt.Sprintf("blk.%d.", layer)
+			// Load the layer's whole trunk once for the chunk.
+			var pleW pleWeights
+			if cfg.PLE != nil && cfg.PLE.Layer == layer {
+				var err error
+				if pleW, err = m.loadPLE(layer); err != nil {
+					return step, fmt.Errorf("prefill layer %d: %w", layer, err)
+				}
+			}
+			attnHC, err := m.loadHC(p+"hc_attn", true)
+			if err != nil {
+				return step, fmt.Errorf("prefill layer %d: %w", layer, err)
+			}
+			var ssm *ssmLayer
+			var qsaW qsaWeights
+			if cfg.Recurrent[layer] {
+				w, err := loadSSMWeightsRaw(nil, cfg.SSM, layer, m.src.get, m.src.getRaw)
+				if err != nil {
+					return step, fmt.Errorf("prefill layer %d: %w", layer, err)
+				}
+				if ssm, err = newSSMLayer(cfg.SSM, w); err != nil {
+					return step, fmt.Errorf("prefill layer %d: %w", layer, err)
+				}
+			} else if qsaW, err = m.loadQSA(layer); err != nil {
+				return step, fmt.Errorf("prefill layer %d: %w", layer, err)
+			}
+			ffnHC, err := m.loadHC(p+"hc_ffn", true)
+			if err != nil {
+				return step, fmt.Errorf("prefill layer %d: %w", layer, err)
+			}
+			moeW, err := m.loadMoE(layer)
+			if err != nil {
+				return step, fmt.Errorf("prefill layer %d: %w", layer, err)
+			}
+
+			if cfg.PLE != nil && cfg.PLE.Layer == layer {
+				if err := m.pleBatch(residuals, chunk, prevBefore, st.PLE, pleW); err != nil {
+					return step, fmt.Errorf("prefill layer %d ple: %w", layer, err)
+				}
+			}
+			mixed, injects, err := m.hcMixBatch(residuals, attnHC)
+			if err != nil {
+				return step, fmt.Errorf("prefill layer %d: %w", layer, err)
+			}
+			var branch [][]float32
+			if cfg.Recurrent[layer] {
+				branch, err = ssm.StepBatch(mixed, st.SSM[layer])
+				if err != nil {
+					return step, fmt.Errorf("prefill layer %d ssm: %w", layer, err)
+				}
+			} else {
+				poss := make([]int, len(chunk))
+				for i := range chunk {
+					poss[i] = startPos + i
+				}
+				branch, err = m.qsaBatch(layer, mixed, poss, st.QSA[layer], qsaW)
+				if err != nil {
+					return step, fmt.Errorf("prefill layer %d qsa: %w", layer, err)
+				}
+			}
+			for i := range chunk {
+				if err := m.hcCombine(residuals[i], branch[i], injects[i]); err != nil {
+					return step, fmt.Errorf("prefill layer %d: %w", layer, err)
+				}
+			}
+			mixed, injects, err = m.hcMixBatch(residuals, ffnHC)
+			if err != nil {
+				return step, fmt.Errorf("prefill layer %d: %w", layer, err)
+			}
+			branch, choicesAll, stats, err := m.moeBatch(layer, mixed, moeW)
+			step.Stats.add(stats)
+			if err != nil {
+				return step, fmt.Errorf("prefill layer %d moe: %w", layer, err)
+			}
+			if lastChunk {
+				step.Choices[layer] = choicesAll[len(choicesAll)-1]
+			}
+			for i := range chunk {
+				if err := m.hcCombine(residuals[i], branch[i], injects[i]); err != nil {
+					return step, fmt.Errorf("prefill layer %d: %w", layer, err)
+				}
+			}
+			if progress {
+				fmt.Fprintf(os.Stderr, "qwen4exp prefill layer=%d/%d chunk_pos=%d-%d/%d elapsed=%.1fs fetch_bytes=%d hits=%d misses=%d\n",
+					layer+1, cfg.Layers, chunkStart+1, chunkEnd, len(prompt),
+					time.Since(genStart).Seconds(), step.Stats.Bytes, step.Stats.CacheHits, step.Stats.CacheMisses)
+			}
+		}
+
+		if cfg.PLE != nil {
+			window := append(prevBefore, chunk...)
+			if keep := cfg.PLE.NGram - 1; len(window) > keep {
+				window = window[len(window)-keep:]
+			}
+			st.Prev = append([]int(nil), window...)
+		}
+		st.Pos += len(chunk)
+
+		if lastChunk {
+			step.Residual = residuals[len(residuals)-1]
+			headHC, err := m.loadHC("output_hc", false)
+			if err != nil {
+				return step, err
+			}
+			mixed, _, err := m.hcMix(step.Residual, headHC)
+			if err != nil {
+				return step, err
+			}
+			step.Mixed = mixed
+			logits, err := m.src.lmHead(mixed)
+			if err != nil {
+				return step, fmt.Errorf("lm-head: %w", err)
+			}
+			if len(logits) != cfg.Vocab {
+				return step, fmt.Errorf("lm-head: %d logits, want vocab %d", len(logits), cfg.Vocab)
+			}
+			step.Logits = logits
+		}
+	}
+	return step, nil
+}
+
+// Generate prefills the prompt layer-major (prefillBatch; token-by-token
+// Forward when LIGHTLLAMA_PREFILL_BATCH=0 or a single-token prompt), then
+// samples up to maxNew
 // tokens, stopping before an EOS token (not returned).
 func (m *qwen4Model) Generate(prompt []int, maxNew int, cfg SamplerConfig, eos []int, rng *rand.Rand) ([]int, fetchStats, error) {
 	var stats fetchStats
@@ -1427,15 +1799,23 @@ func (m *qwen4Model) Generate(prompt []int, maxNew int, cfg SamplerConfig, eos [
 	history := append([]int(nil), prompt...)
 	var step qwen4Step
 	var err error
-	for pos, token := range prompt {
-		step, err = m.Forward(token, st)
+	if len(prompt) > 1 && prefillBatchEnabled() {
+		step, err = m.prefillBatch(prompt, st, progress, genStart)
 		stats.add(step.Stats)
 		if err != nil {
-			return nil, stats, fmt.Errorf("prefill pos %d: %w", pos, err)
+			return nil, stats, err
 		}
-		if progress {
-			fmt.Fprintf(os.Stderr, "qwen4exp prefill pos=%d/%d token=%d elapsed=%.1fs fetch_bytes=%d hits=%d misses=%d\n",
-				pos+1, len(prompt), token, time.Since(genStart).Seconds(), stats.Bytes, stats.CacheHits, stats.CacheMisses)
+	} else {
+		for pos, token := range prompt {
+			step, err = m.Forward(token, st)
+			stats.add(step.Stats)
+			if err != nil {
+				return nil, stats, fmt.Errorf("prefill pos %d: %w", pos, err)
+			}
+			if progress {
+				fmt.Fprintf(os.Stderr, "qwen4exp prefill pos=%d/%d token=%d elapsed=%.1fs fetch_bytes=%d hits=%d misses=%d\n",
+					pos+1, len(prompt), token, time.Since(genStart).Seconds(), stats.Bytes, stats.CacheHits, stats.CacheMisses)
+			}
 		}
 	}
 	generated := []int{}

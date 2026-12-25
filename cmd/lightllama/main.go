@@ -344,7 +344,7 @@ func runModel(m Model, prompt string) (string, error) {
 
 func usage() {
 	fmt.Println("Usage: lightllama [command]")
-	fmt.Println("Commands: run list pull show rm cp create serve ps stop search fetch-experts engine inspect cache plan bench selftest context load-test fetch-decode memory compact search-memory native index-project project-search context-auto agent write-file doctor arch-map native-run hello-compare tokenize version")
+	fmt.Println("Commands: run list pull show rm cp create serve ps stop search fetch-experts engine inspect cache prewarm plan bench selftest context load-test fetch-decode memory compact search-memory native index-project project-search context-auto agent write-file doctor arch-map native-run hello-compare tokenize version")
 }
 
 func main() {
@@ -452,6 +452,10 @@ func main() {
 		fmt.Println(string(data))
 	case "cache":
 		fmt.Println(cacheStats())
+	case "prewarm", "warm-cache":
+		// Offline deterministic + LM-head cache warming, resumable
+		// and byte-capped; see prewarm.go / `prewarm --help`.
+		must(runPrewarmCommand(args, os.Stdout, os.Stderr))
 	case "plan":
 		m, err := resolve(args[0])
 		must(err)

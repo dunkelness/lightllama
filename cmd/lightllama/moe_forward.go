@@ -63,6 +63,20 @@ func (w expertFFNWeights) run(x []float32) ([]float32, error) {
 	return ffn(x, w.Gate, w.Up, w.Down, w.Hidden, w.Inter), nil
 }
 
+// runBatch executes the expert SwiGLU FFN for every position that
+// routed to this expert, sharing one pass over the weights (matmat).
+// Per-position results are bit-identical to run.
+func (w expertFFNWeights) runBatch(xs [][]float32) ([][]float32, error) {
+	if w.quantized() {
+		return ffnWeightMatricesBatch(xs, *w.QGate, *w.QUp, *w.QDown, w.Hidden, w.Inter)
+	}
+	return ffnWeightMatricesBatch(xs,
+		weightMatrix{f32: w.Gate, rows: w.Inter, cols: w.Hidden},
+		weightMatrix{f32: w.Up, rows: w.Inter, cols: w.Hidden},
+		weightMatrix{f32: w.Down, rows: w.Hidden, cols: w.Inter},
+		w.Hidden, w.Inter)
+}
+
 // shapesOK validates matrix shapes against Hidden/Inter for either form.
 func (w expertFFNWeights) shapesOK() bool {
 	if w.Hidden <= 0 || w.Inter <= 0 {
@@ -168,6 +182,117 @@ func moeForwardLogits(x, logits []float32, topK, layer int, cfg routerConfig, sr
 		return nil, choices, stats, firstErr
 	}
 	return out, choices, stats, nil
+}
+
+// moeForwardLogitsBatch is moeForwardLogits for a whole prefill chunk
+// at one layer: positions are grouped by routed expert, so each
+// distinct expert is fetched ONCE (not once per position that chose
+// it — a 23-token chat prompt re-read the same hot slices from SSD up
+// to 23 times) and its gate/up/down run as one matmat over its
+// positions. Fetch+compute runs on a bounded worker pool (one expert
+// resident per worker); accumulation per position stays in choice
+// order, so outputs are bit-identical to moeForwardLogits per
+// position. Stats count each distinct expert's slices once, which is
+// the traffic actually served.
+func moeForwardLogitsBatch(xs, logitsAll [][]float32, topK, layer int, cfg routerConfig, src expertSource) ([][]float32, [][]ExpertChoice, fetchStats, error) {
+	var stats fetchStats
+	if len(xs) == 0 || len(xs) != len(logitsAll) {
+		return nil, nil, stats, fmt.Errorf("moeForwardBatch: %d positions but %d router logit rows", len(xs), len(logitsAll))
+	}
+	if topK <= 0 {
+		return nil, nil, stats, fmt.Errorf("moeForwardBatch: topK must be > 0, got %d", topK)
+	}
+	if src == nil {
+		return nil, nil, stats, fmt.Errorf("moeForwardBatch: nil expert source")
+	}
+	hidden := len(xs[0])
+	choicesAll := make([][]ExpertChoice, len(xs))
+	type assignment struct{ pos, choice int }
+	groups := map[int][]assignment{}
+	var distinct []int
+	for pos := range xs {
+		if len(xs[pos]) != hidden || hidden == 0 {
+			return nil, nil, stats, fmt.Errorf("moeForwardBatch: xs[%d] has %d values, want %d", pos, len(xs[pos]), hidden)
+		}
+		choicesAll[pos] = moeRoute(logitsAll[pos], cfg, topK)
+		for ci, c := range choicesAll[pos] {
+			if _, ok := groups[c.Expert]; !ok {
+				distinct = append(distinct, c.Expert)
+			}
+			groups[c.Expert] = append(groups[c.Expert], assignment{pos, ci})
+		}
+	}
+	// outs[pos][choice] is written by exactly one expert job.
+	outs := make([][][]float32, len(xs))
+	for pos := range xs {
+		outs[pos] = make([][]float32, len(choicesAll[pos]))
+	}
+	perStats := make([]fetchStats, len(distinct))
+	perErr := make([]error, len(distinct))
+	workers := fetchParallelWorkers()
+	if workers > len(distinct) {
+		workers = len(distinct)
+	}
+	jobs := make(chan int)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for di := range jobs {
+				expert := distinct[di]
+				w, st, err := src(layer, expert)
+				perStats[di] = st
+				if err != nil {
+					perErr[di] = fmt.Errorf("layer %d expert %d: %w", layer, expert, err)
+					continue
+				}
+				if w.Hidden != hidden || !w.shapesOK() {
+					perErr[di] = fmt.Errorf("layer %d expert %d: weight shapes gate=%d up=%d down=%d quantized=%v for hidden=%d inter=%d",
+						layer, expert, len(w.Gate), len(w.Up), len(w.Down), w.quantized(), w.Hidden, w.Inter)
+					continue
+				}
+				assign := groups[expert]
+				sub := make([][]float32, len(assign))
+				for j, a := range assign {
+					sub[j] = xs[a.pos]
+				}
+				res, err := w.runBatch(sub)
+				if err != nil {
+					perErr[di] = fmt.Errorf("layer %d expert %d: %w", layer, expert, err)
+					continue
+				}
+				for j, a := range assign {
+					outs[a.pos][a.choice] = res[j]
+				}
+			}
+		}()
+	}
+	for di := range distinct {
+		jobs <- di
+	}
+	close(jobs)
+	wg.Wait()
+	var firstErr error
+	for di := range distinct {
+		stats.add(perStats[di])
+		if perErr[di] != nil && firstErr == nil {
+			firstErr = perErr[di]
+		}
+	}
+	if firstErr != nil {
+		return nil, choicesAll, stats, firstErr
+	}
+	out := make([][]float32, len(xs))
+	for pos := range xs {
+		out[pos] = make([]float32, hidden)
+		for ci, c := range choicesAll[pos] {
+			for j := range out[pos] {
+				out[pos][j] += c.Weight * outs[pos][ci][j]
+			}
+		}
+	}
+	return out, choicesAll, stats, nil
 }
 
 // prefetchExperts warms the SSD cache for predicted choices (router-trace

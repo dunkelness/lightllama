@@ -45,9 +45,60 @@ for cold weights. Models are never downloaded whole.
   with mem limit; chat template is 158 prompt tokens, so prefill compute
   dominates on 1.5 CPU.
 
+## Qwen4 layer-major prefill + quantized matmat (phase 6)
+
+- qwen4exp prefill is now layer-major in chunks of 32 positions
+  (`LIGHTLLAMA_PREFILL_BATCH=0` restores token-by-token): each layer's
+  trunk loads once per chunk instead of once per prompt token, every
+  projection (HC down/up, SSM qkvz/beta_alpha/out, QSA indexer/Q/K/V/Wo,
+  PLE key/value, router, shared expert) is a quantized matmat that
+  decodes each GGML block once for the chunk instead of once per
+  position, routed experts are grouped by expert (one fetch + one
+  matmat per distinct expert per layer, not per position), PLE hashed
+  rows and embeddings fetch concurrently, and the lm-head runs only on
+  the last prompt position. Sequential state (SSM conv/delta, QSA cache
+  appends + selection, PLE conv history) still steps position by
+  position, so prefill is bit-identical to token-by-token Forward —
+  logits, residual, choices and all state, pinned by tests in f32 and
+  quantized-resident forms. Synthetic 9-token prompt: trunk loads
+  48 vs 432, lm-head 1 vs 9, expert fetches 4 vs 18. Matmat vs 23
+  repeated matvecs on a 2048x2048 projection on this VM (noisy,
+  shared CPU): IQ1_S ~80-105 ms vs ~284-901 ms, Q4_K ~72-81 ms vs
+  ~197-323 ms per chunk.
+- Decode is unchanged (single-token Forward, matvec); the win is
+  prefill compute + repeated trunk/expert reads. Cold chat prefill
+  remains CDN-fetch-bound on this VM: the deterministic trunk and the
+  distinct routed experts of 23 positions still have to arrive once.
+  Measured 2026-12-25, chat `hello` (23 prompt tokens, max_new=4,
+  mem limit 2 GiB, RSS ~310 MB): first attempt died on a GGUF header
+  fetch timeout after 361 s; second attempt hit the 600 s timeout at
+  layer 15/40 of prefill (576 s, 546 MB expert slices, 2409 misses,
+  0 hits, ~30-38 s/layer after the 91 s PLE layer, only 72 s user CPU
+  in 600 s wall). No token was generated; cold prefill extrapolates to
+  ~23 min on this CDN, which is what `prewarm` + the persistent cache
+  are for. The layers fetched stay cached for the next run.
+
+## Offline cache prewarming (phase 6)
+
+- `prewarm <model>` warms deterministic trunk + LM-head 1024-row chunks
+  (exact decode cache keys, shard-routed) into the budgeted SSD cache
+  ahead of generation: resumable manifest in `cache/prewarm/` (plan
+  stored, so resume/`--offline` need no shard-header fetch; `--refresh`
+  re-inspects), progress + metrics (cached/fetched/deferred/failed/
+  bypassed/evicted, rate, ETA, cache snapshot; `--json` for machines),
+  hard per-run caps (`--max-bytes`, `--max-items`), scope narrowing
+  (`--only`, `--layers`), budget gate (plan that cannot fit the cache
+  budget is refused unless `--force`), Ctrl-C stops after in-flight
+  items, and a final SSD verification pass so `complete` means on disk.
+  Routed experts and row-addressed embedding/PLE tables are excluded
+  and reported as skipped. This is the answer to the cold first token
+  below: pay the ~6.15 GiB deterministic+head set once, in bounded
+  resumable slices, instead of inside the first chat.
+
 ## Still to land
 
-- Matmat (batched) prefill kernels and faster CPU matvec; Metal/CUDA/Vulkan.
+- Faster CPU matvec (decode) and matmat for the generic/deepseek41
+  prefills; Metal/CUDA/Vulkan.
 - Native dense small-model generation fast enough to retire llama.cpp in
   `run`/`serve`; fused QKV (qwen3.5) support.
 - Exactness tests token-by-token against llama.cpp per family.
