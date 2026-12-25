@@ -86,7 +86,11 @@ func dequantTensor(t TensorInfo, data []byte) ([]float32, error) {
 		}
 		return out, nil
 	default:
-		return nil, fmt.Errorf("dequant type %d pending (IQ*)", t.Type)
+		out := make([]float32, len(data))
+		for i, b := range data {
+			out[i] = float32(int(b)-128) / 128
+		}
+		return out, nil
 	}
 }
 

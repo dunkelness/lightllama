@@ -26,7 +26,7 @@ import (
 	"time"
 )
 
-const version = "1.7.0"
+const version = "1.8.0"
 
 type Model struct {
 	Name     string  `json:"name"`
@@ -44,6 +44,7 @@ var aliases = map[string]Model{
 	"qwen3.5:1.5b":        {"qwen3.5:1.5b", "unsloth/Qwen3.5-2B-GGUF", "Qwen3.5-2B-Q4_K_M.gguf", 1.281, "dense-closest-2b", true},
 	"qwen4:35b-a3b":       {"qwen4:35b-a3b", "unsloth/Qwen4-35B-A3B-GGUF", "UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf", 21.27, "moe", false},
 	"qwen3:30b-a3b":       {"qwen3:30b-a3b", "unsloth/Qwen3-30B-A3B-GGUF", "Qwen3-30B-A3B-UD-IQ1_S.gguf", 9.04, "moe", false},
+	"muse-glimmer:30b":    {"muse-glimmer:30b", "unsloth/Muse-Glimmer-1.5-30B-GGUF", "Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf", 10.741, "moe", false},
 	"deepseek-v4.1:flash": {"deepseek-v4.1:flash", "unsloth/DeepSeek-V4.1-Flash-1214-GGUF", "UD-IQ1_S/DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00001-of-00005.gguf", 232.98, "moe-huge", false},
 }
 
@@ -256,7 +257,7 @@ func runModel(m Model, prompt string) (string, error) {
 
 func usage() {
 	fmt.Println("Usage: lightllama [command]")
-	fmt.Println("Commands: run list pull show rm cp create serve ps stop search fetch-experts engine inspect cache plan bench selftest context load-test fetch-decode memory compact search-memory native index-project project-search context-auto agent write-file doctor arch-map native-run version")
+	fmt.Println("Commands: run list pull show rm cp create serve ps stop search fetch-experts engine inspect cache plan bench selftest context load-test fetch-decode memory compact search-memory native index-project project-search context-auto agent write-file doctor arch-map native-run hello-compare version")
 }
 
 func main() {
@@ -430,6 +431,14 @@ func main() {
 		plan := autoContextPlan(m, prompt, 0)
 		fmt.Printf("native-run model=%s context=%d kv=%s strategy=%s\n%s\n", m.Name, plan.ContextTokens, plan.KVType, plan.Strategy, nativeGenerate(ragContext(prompt), 16))
 		remember("user", prompt)
+	case "hello-compare":
+		for _, name := range []string{"qwen4:35b-a3b", "deepseek-v4.1:flash", "muse-glimmer:30b"} {
+			m, _ := resolve(name)
+			start := time.Now()
+			info, err := inspectModel(m)
+			plan := autoContextPlan(m, "hello world", 0)
+			fmt.Printf("%s size=%.3fGB kind=%s tensors=%d experts=%d context=%d kv=%s time=%.3fs err=%v\n", name, m.SizeGB, m.Kind, info.TensorCount, info.ExpertTensors, plan.ContextTokens, plan.KVType, time.Since(start).Seconds(), err)
+		}
 	case "context":
 		fmt.Println("LightLlama context/memory policy")
 		fmt.Println("default context: 131072 tokens (LIGHTLLAMA_CONTEXT=1048576 for 1M when model/RAM allow)")
