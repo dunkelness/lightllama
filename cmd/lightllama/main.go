@@ -26,7 +26,7 @@ import (
 	"time"
 )
 
-const version = "0.9.0"
+const version = "1.0.0"
 
 type Model struct {
 	Name     string  `json:"name"`
@@ -226,7 +226,12 @@ func runModel(m Model, prompt string) (string, error) {
 	if runtime.GOOS == "darwin" {
 		ngl = "99"
 	}
-	cmd := exec.Command(cli, "-m", modelPath, "-p", qualityPrompt(prompt), "-n", "128", "-c", "4096", "--temp", "0.2", "-ngl", ngl, "--no-display-prompt", "--single-turn")
+	ctx := os.Getenv("LIGHTLLAMA_CONTEXT")
+	if ctx == "" {
+		ctx = "131072"
+	}
+	args := []string{"-m", modelPath, "-p", qualityPrompt(prompt), "-n", "128", "-c", ctx, "--temp", "0.2", "-ngl", ngl, "--no-display-prompt", "--single-turn", "--flash-attn", "on", "--cache-type-k", "q8_0", "--cache-type-v", "q8_0"}
+	cmd := exec.Command(cli, args...)
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &out
@@ -248,7 +253,7 @@ func runModel(m Model, prompt string) (string, error) {
 
 func usage() {
 	fmt.Println("Usage: lightllama [command]")
-	fmt.Println("Commands: run list pull show rm cp create serve ps stop search fetch-experts engine inspect cache plan bench selftest version")
+	fmt.Println("Commands: run list pull show rm cp create serve ps stop search fetch-experts engine inspect cache plan bench selftest context version")
 }
 
 func main() {
@@ -360,6 +365,12 @@ func main() {
 			}
 			fmt.Printf("%s tensors=%d metadata=%d expert_tensors=%d header=%d time=%.3fs\n", name, info.TensorCount, info.MetadataCount, info.ExpertTensors, info.HeaderBytes, time.Since(start).Seconds())
 		}
+	case "context":
+		fmt.Println("LightLlama context/memory policy")
+		fmt.Println("default context: 131072 tokens (LIGHTLLAMA_CONTEXT=1048576 for 1M when model/RAM allow)")
+		fmt.Println("KV cache: q8_0 K/V, flash attention on, mmap weights, RAM reserved for context/operations")
+		fmt.Println("1M context estimate: depends on layers/KV heads/head dim; q8_0 halves KV vs f16, q4_0 quarters it with quality risk")
+		fmt.Println("HormigaAI rule: weights SSD/CDN, hot experts SSD/RAM, context/KV in RAM, cold experts never resident")
 	case "selftest":
 		fmt.Println(nativeSelfTest())
 		fmt.Println(nativeSelfTest2())
