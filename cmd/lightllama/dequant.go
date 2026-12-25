@@ -2,14 +2,12 @@ package main
 
 // GGML type geometry and the dequantizers that need no codebook.
 //
-// Exactness policy: a type is only marked exact when its block layout is a
-// plain scale/min/nibble packing that can be inverted arithmetically.
-// The IQ* family (and Q3_K scale packing) is NOT approximated here: IQ
-// values come from vector-quantization codebooks (grid tables + sign
-// packing) that this repo does not carry, so dequantTensor fails loudly
-// instead of returning plausible-looking garbage. Their block geometry is
-// still recorded so byte-level work (CDN range fetch, expert slicing,
-// tensor size accounting) is correct for IQ models.
+// Exactness policy: every type in ggmlTypes has an exact dequantizer
+// (scalar/Q* here and in native_more.go/forward.go/complete.go/
+// dequant_q3k.go, IQ* codebooks in iq.go + iq_grids.go). Each block
+// decoder also has an allocation-free Into twin used by the quantized
+// matvec in qmatvec.go, which dots weights block-by-block without ever
+// materializing a float32 tensor.
 
 import (
 	"encoding/binary"
@@ -138,13 +136,9 @@ func dequantF64(data []byte) []float32 {
 
 // Q5_0: fp16 scale, uint32 high bits, 16 packed nibbles.
 // Value = scale * (nibble + 16*highbit - 16), range -16..15 times scale.
-func dequantQ5_0(block []byte) []float32 {
-	if len(block) < 22 {
-		return nil
-	}
+func dequantQ5_0Into(block []byte, out []float32) {
 	scale := f16ToF32(binary.LittleEndian.Uint16(block[:2]))
 	qh := binary.LittleEndian.Uint32(block[2:6])
-	out := make([]float32, 32)
 	for i := 0; i < 16; i++ {
 		lo := int(block[6+i] & 0x0f)
 		hi := int(block[6+i] >> 4)
@@ -157,19 +151,23 @@ func dequantQ5_0(block []byte) []float32 {
 		out[i] = scale * float32(lo-16)
 		out[i+16] = scale * float32(hi-16)
 	}
+}
+
+func dequantQ5_0(block []byte) []float32 {
+	if len(block) < 22 {
+		return nil
+	}
+	out := make([]float32, 32)
+	dequantQ5_0Into(block, out)
 	return out
 }
 
 // Q5_1: fp16 scale, fp16 min, uint32 high bits, 16 packed nibbles.
 // Value = scale * (nibble + 16*highbit) + min.
-func dequantQ5_1(block []byte) []float32 {
-	if len(block) < 24 {
-		return nil
-	}
+func dequantQ5_1Into(block []byte, out []float32) {
 	scale := f16ToF32(binary.LittleEndian.Uint16(block[:2]))
 	minv := f16ToF32(binary.LittleEndian.Uint16(block[2:4]))
 	qh := binary.LittleEndian.Uint32(block[4:8])
-	out := make([]float32, 32)
 	for i := 0; i < 16; i++ {
 		lo := int(block[8+i] & 0x0f)
 		hi := int(block[8+i] >> 4)
@@ -182,20 +180,32 @@ func dequantQ5_1(block []byte) []float32 {
 		out[i] = scale*float32(lo) + minv
 		out[i+16] = scale*float32(hi) + minv
 	}
+}
+
+func dequantQ5_1(block []byte) []float32 {
+	if len(block) < 24 {
+		return nil
+	}
+	out := make([]float32, 32)
+	dequantQ5_1Into(block, out)
 	return out
 }
 
 // Q8_1: fp16 scale, fp16 block sum (dot-product aid, not needed to
 // dequantize), 32 int8 values. Value = scale * int8.
+func dequantQ8_1Into(block []byte, out []float32) {
+	scale := f16ToF32(binary.LittleEndian.Uint16(block[:2]))
+	for i := 0; i < 32; i++ {
+		out[i] = scale * float32(int8(block[4+i]))
+	}
+}
+
 func dequantQ8_1(block []byte) []float32 {
 	if len(block) < 36 {
 		return nil
 	}
-	scale := f16ToF32(binary.LittleEndian.Uint16(block[:2]))
 	out := make([]float32, 32)
-	for i := 0; i < 32; i++ {
-		out[i] = scale * float32(int8(block[4+i]))
-	}
+	dequantQ8_1Into(block, out)
 	return out
 }
 
@@ -204,14 +214,10 @@ func dequantQ8_1(block []byte) []float32 {
 // Q2_K: scales[16] (low nibble scale, high nibble min, one pair per 16
 // values), qs[64] packed 2-bit values, fp16 d, fp16 dmin.
 // Value = d*scale*q - dmin*min.
-func dequantQ2_K(block []byte) []float32 {
-	if len(block) < 84 {
-		return nil
-	}
+func dequantQ2_KInto(block []byte, out []float32) {
 	scales, qs := block[0:16], block[16:80]
 	d := f16ToF32(binary.LittleEndian.Uint16(block[80:82]))
 	dmin := f16ToF32(binary.LittleEndian.Uint16(block[82:84]))
-	out := make([]float32, 256)
 	is := 0
 	for n := 0; n < 256; n += 128 {
 		for shift := uint(0); shift < 8; shift += 2 {
@@ -227,20 +233,32 @@ func dequantQ2_K(block []byte) []float32 {
 		}
 		qs = qs[32:]
 	}
+}
+
+func dequantQ2_K(block []byte) []float32 {
+	if len(block) < 84 {
+		return nil
+	}
+	out := make([]float32, 256)
+	dequantQ2_KInto(block, out)
 	return out
 }
 
 // Q8_K: fp32 scale, 256 int8 values, 16 int16 partial sums (dot-product
 // aid, not needed to dequantize). Value = scale * int8.
+func dequantQ8_KInto(block []byte, out []float32) {
+	scale := math.Float32frombits(binary.LittleEndian.Uint32(block[:4]))
+	for i := 0; i < 256; i++ {
+		out[i] = scale * float32(int8(block[4+i]))
+	}
+}
+
 func dequantQ8_K(block []byte) []float32 {
 	if len(block) < 292 {
 		return nil
 	}
-	scale := math.Float32frombits(binary.LittleEndian.Uint32(block[:4]))
 	out := make([]float32, 256)
-	for i := 0; i < 256; i++ {
-		out[i] = scale * float32(int8(block[4+i]))
-	}
+	dequantQ8_KInto(block, out)
 	return out
 }
 

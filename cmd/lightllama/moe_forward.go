@@ -1,7 +1,9 @@
 package main
 
-// MoE forward: router -> expert fetch (CDN HTTP Range / SSD cache) -> dequant
-// -> per-expert SwiGLU FFN -> weighted residual sum.
+// MoE forward: router -> expert fetch (CDN HTTP Range / SSD cache) ->
+// per-expert SwiGLU FFN over the still-quantized slices (qmatvec.go) ->
+// weighted residual sum. Expert matrices are never expanded to float32
+// unless a row is not ggml-block-aligned.
 //
 // This is the decode-time path HormigaAI needs: dense/router weights stay
 // resident, routed experts are fetched only when the router picks them, in
@@ -9,11 +11,9 @@ package main
 // over the expert source so tests can drive it from a seeded cache while
 // production drives it from the remote GGUF.
 //
-// Honest limits: expert compute needs a dequantizer for the tensor type.
-// Scalar/Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/Q8_1/Q2_K/Q4_K/Q5_K/Q6_K/Q8_K work
-// today; IQ*/Q3_K expert tensors
-// (the current MoE aliases are IQ1_S) fetch and cache correctly but fail
-// dequant with an explicit error instead of fabricated weights.
+// Honest limits: expert compute needs an exact dequantizer for the
+// tensor type. Scalar/Q*/Q3_K/IQ* all have one (dequant.go, iq.go), so
+// IQ1_S experts compute directly from their 50-byte blocks.
 
 import (
 	"fmt"
@@ -39,11 +39,42 @@ func (s *fetchStats) add(o fetchStats) {
 	s.CacheMisses += o.CacheMisses
 }
 
-// expertFFNWeights is one dequantized routed expert: SwiGLU gate/up are
-// [Inter x Hidden], down is [Hidden x Inter], row-major.
+// expertFFNWeights is one routed expert: SwiGLU gate/up are
+// [Inter x Hidden], down is [Hidden x Inter], row-major. Weights arrive
+// either float32 (Gate/Up/Down: in-memory sources, tests, unaligned-row
+// fallback) or quantized-resident (QGate/QUp/QDown: CDN/shard sources,
+// the production path — no float32 expansion of the expert).
 type expertFFNWeights struct {
-	Gate, Up, Down []float32
-	Hidden, Inter  int
+	Gate, Up, Down    []float32
+	QGate, QUp, QDown *weightMatrix
+	Hidden, Inter     int
+}
+
+// quantized reports whether all three matrices are in weightMatrix form.
+func (w expertFFNWeights) quantized() bool {
+	return w.QGate != nil && w.QUp != nil && w.QDown != nil
+}
+
+// run executes the expert SwiGLU FFN in whichever form the weights are.
+func (w expertFFNWeights) run(x []float32) ([]float32, error) {
+	if w.quantized() {
+		return ffnWeightMatrices(x, *w.QGate, *w.QUp, *w.QDown, w.Hidden, w.Inter)
+	}
+	return ffn(x, w.Gate, w.Up, w.Down, w.Hidden, w.Inter), nil
+}
+
+// shapesOK validates matrix shapes against Hidden/Inter for either form.
+func (w expertFFNWeights) shapesOK() bool {
+	if w.Hidden <= 0 || w.Inter <= 0 {
+		return false
+	}
+	if w.quantized() {
+		return w.QGate.rows == w.Inter && w.QGate.cols == w.Hidden &&
+			w.QUp.rows == w.Inter && w.QUp.cols == w.Hidden &&
+			w.QDown.rows == w.Hidden && w.QDown.cols == w.Inter
+	}
+	return len(w.Gate) >= w.Inter*w.Hidden && len(w.Up) >= w.Inter*w.Hidden &&
+		len(w.Down) >= w.Hidden*w.Inter
 }
 
 // expertSource loads one expert of one layer. Implementations must return
@@ -69,6 +100,22 @@ func moeForward(x, routerW []float32, nExpert, topK, layer int, cfg routerConfig
 		return nil, nil, stats, fmt.Errorf("moeForward: nil expert source")
 	}
 	logits := matvecParallel(routerW, x, nExpert, len(x))
+	return moeForwardLogits(x, logits, topK, layer, cfg, src)
+}
+
+// moeForwardLogits is moeForward with router logits already computed
+// (the architecture path dots a quantized-resident router matrix).
+func moeForwardLogits(x, logits []float32, topK, layer int, cfg routerConfig, src expertSource) ([]float32, []ExpertChoice, fetchStats, error) {
+	var stats fetchStats
+	if len(x) == 0 {
+		return nil, nil, stats, fmt.Errorf("moeForward: empty hidden state")
+	}
+	if topK <= 0 {
+		return nil, nil, stats, fmt.Errorf("moeForward: topK must be > 0, got %d", topK)
+	}
+	if src == nil {
+		return nil, nil, stats, fmt.Errorf("moeForward: nil expert source")
+	}
 	choices := moeRoute(logits, cfg, topK)
 
 	type result struct {
@@ -88,12 +135,17 @@ func moeForward(x, routerW []float32, nExpert, topK, layer int, cfg routerConfig
 				results[i].err = fmt.Errorf("layer %d expert %d: %w", layer, c.Expert, err)
 				return
 			}
-			if w.Hidden != len(x) || len(w.Gate) < w.Inter*w.Hidden || len(w.Up) < w.Inter*w.Hidden || len(w.Down) < w.Hidden*w.Inter {
-				results[i].err = fmt.Errorf("layer %d expert %d: weight shapes gate=%d up=%d down=%d for hidden=%d inter=%d",
-					layer, c.Expert, len(w.Gate), len(w.Up), len(w.Down), w.Hidden, w.Inter)
+			if w.Hidden != len(x) || !w.shapesOK() {
+				results[i].err = fmt.Errorf("layer %d expert %d: weight shapes gate=%d up=%d down=%d quantized=%v for hidden=%d inter=%d",
+					layer, c.Expert, len(w.Gate), len(w.Up), len(w.Down), w.quantized(), w.Hidden, w.Inter)
 				return
 			}
-			results[i].out = ffn(x, w.Gate, w.Up, w.Down, w.Hidden, w.Inter)
+			out, err := w.run(x)
+			if err != nil {
+				results[i].err = fmt.Errorf("layer %d expert %d: %w", layer, c.Expert, err)
+				return
+			}
+			results[i].out = out
 		}(i, c)
 	}
 	wg.Wait()
@@ -171,7 +223,10 @@ func forwardBlockMoE(x []float32, w moeBlockWeights, kv *KVCache, pos int, src e
 		x[i] += moeOut[i]
 	}
 	if w.Shared != nil {
-		shared := ffn(h, w.Shared.Gate, w.Shared.Up, w.Shared.Down, w.Shared.Hidden, w.Shared.Inter)
+		shared, err := w.Shared.run(h)
+		if err != nil {
+			return x, choices, stats, fmt.Errorf("shared expert: %w", err)
+		}
 		for i := range x {
 			x[i] += shared[i]
 		}
@@ -179,10 +234,36 @@ func forwardBlockMoE(x []float32, w moeBlockWeights, kv *KVCache, pos int, src e
 	return x, choices, stats, nil
 }
 
+// expertWeightsFromSlices wraps three raw expert slices (gate/up/down)
+// as quantized-resident matrices. Rows are [hidden] for gate/up and
+// [inter] for down; if either width is not ggml-block-aligned the slices
+// fall back to whole-slice dequant (correct, just not memory-bounded).
+func expertWeightsFromSlices(tensors []TensorInfo, slices [][]byte, hidden, inter int) (expertFFNWeights, error) {
+	shapes := [][2]int{{inter, hidden}, {inter, hidden}, {hidden, inter}}
+	mats := make([]weightMatrix, 3)
+	for i, t := range tensors {
+		rows, cols := shapes[i][0], shapes[i][1]
+		if q, err := newQuantMatrix(t.Type, slices[i], rows, cols); err == nil {
+			mats[i] = weightMatrix{q: q, rows: rows, cols: cols}
+			continue
+		}
+		slice := TensorInfo{Name: t.Name, Dims: t.Dims[:2], Type: t.Type}
+		vals, err := dequantTensor(slice, slices[i])
+		if err != nil {
+			return expertFFNWeights{}, fmt.Errorf("%s: %w", t.Name, err)
+		}
+		if len(vals) != rows*cols {
+			return expertFFNWeights{}, fmt.Errorf("%s: dequantized %d values, want %d", t.Name, len(vals), rows*cols)
+		}
+		mats[i] = weightMatrix{f32: vals, rows: rows, cols: cols}
+	}
+	return expertFFNWeights{QGate: &mats[0], QUp: &mats[1], QDown: &mats[2], Hidden: hidden, Inter: inter}, nil
+}
+
 // cdnExpertSource builds an expertSource over a remote GGUF: each expert is
-// three HTTP Range slices (gate/up/down) through the SSD chunk cache, then
-// dequantized. GGUF expert tensors are [ne0, ne1, nExpert] with the expert
-// axis slowest, so one expert is one contiguous slice per matrix.
+// three HTTP Range slices (gate/up/down) through the SSD chunk cache, kept
+// quantized for the FFN. GGUF expert tensors are [ne0, ne1, nExpert] with
+// the expert axis slowest, so one expert is one contiguous slice per matrix.
 func cdnExpertSource(m Model, info *GGUFInfo) expertSource {
 	byName := make(map[string]TensorInfo, len(info.Tensors))
 	for _, t := range info.Tensors {
@@ -212,7 +293,7 @@ func cdnExpertSource(m Model, info *GGUFInfo) expertSource {
 			return expertFFNWeights{}, stats, fmt.Errorf("layer %d expert shapes gate=%v up=%v down=%v inconsistent for hidden=%d inter=%d",
 				layer, tensors[0].Dims, tensors[1].Dims, tensors[2].Dims, hidden, inter)
 		}
-		parts := make([][]float32, 3)
+		parts := make([][]byte, 3)
 		for i, t := range tensors {
 			data, hit, err := fetchExpertSlice(m, info, t, expert)
 			stats.Bytes += int64(len(data))
@@ -225,17 +306,13 @@ func cdnExpertSource(m Model, info *GGUFInfo) expertSource {
 			if err != nil {
 				return expertFFNWeights{}, stats, fmt.Errorf("%s: %w", t.Name, err)
 			}
-			slice := TensorInfo{Name: t.Name, Dims: t.Dims[:2], Type: t.Type}
-			vals, err := dequantTensor(slice, data)
-			if err != nil {
-				return expertFFNWeights{}, stats, fmt.Errorf("%s expert %d: %w", t.Name, expert, err)
-			}
-			if len(vals) != hidden*inter {
-				return expertFFNWeights{}, stats, fmt.Errorf("%s expert %d: dequantized %d values, want %d", t.Name, expert, len(vals), hidden*inter)
-			}
-			parts[i] = vals
+			parts[i] = data
 		}
-		return expertFFNWeights{Gate: parts[0], Up: parts[1], Down: parts[2], Hidden: hidden, Inter: inter}, stats, nil
+		w, err := expertWeightsFromSlices(tensors, parts, hidden, inter)
+		if err != nil {
+			return expertFFNWeights{}, stats, fmt.Errorf("expert %d: %w", expert, err)
+		}
+		return w, stats, nil
 	}
 }
 

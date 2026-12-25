@@ -20,28 +20,32 @@ package main
 //   - attention logit softcapping (final logit softcapping is),
 //   - split GGUFs whose later shards are not mapped (block_count > layers
 //     present in the tensor table),
-//   - per-layer-varying head counts / sliding-window patterns (the GGUF
-//     parser currently keeps only "array[n] first=..." for such keys).
+//   - per-layer-varying head counts (typed metadata arrays exist now,
+//     but head geometry is still scalar). Sliding-window patterns ARE
+//     implemented: per-layer SWA/NoPE for Glimmer, see glimmer.go.
 //
 // Memory shape (HormigaAI): mapping a model loads nothing. Dense/resident
-// weights (attention, norms, router, shared expert, dense FFN) load lazily
-// per layer on first use and stay resident dequantized; routed experts are
-// fetched per token through expertSource; the embedding is fetched one row
-// per token and the lm-head is streamed in row chunks, so neither
-// vocab-sized matrix is ever materialized whole (unless a row is not
-// ggml-block-aligned, where the fallback is one whole-tensor load).
-// Dequantized-f32 residency is the known cost: a quantized-resident matvec
-// does not exist yet, so resident RAM is ~4 bytes/weight, not the on-disk
-// quantized size.
+// projection matrices (attention, router, shared expert, dense FFN) load
+// lazily per layer on first use and stay resident in their on-disk GGML
+// encoding, dotted block-by-block by the quantized matvec in qmatvec.go —
+// resident RAM is the quantized size, not 4 bytes/weight. Only vectors
+// (norms, biases) dequantize to float32; they are hidden-sized. Routed
+// experts are fetched per token through expertSource and likewise stay
+// quantized; the embedding is fetched one row per token and the lm-head
+// is streamed in quantized row chunks, so neither vocab-sized matrix is
+// ever materialized whole (unless a row is not ggml-block-aligned, where
+// the fallback is one whole-tensor dequantized load).
 
 import (
 	"fmt"
 	"math"
 	"math/rand"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 // archConfig is everything the forward pass needs that is not a weight.
@@ -63,7 +67,14 @@ type archConfig struct {
 	RopeScale float64 // linear scaling factor; 1 = none
 	Eps       float32 // RMSNorm epsilon
 
-	SlidingWindow int // 0 = full attention; applied to every layer
+	SlidingWindow   int     // 0 = full attention
+	SlidingPattern  []bool  // per-layer SWA (Glimmer [1,1,1,0]*13); nil = every layer slides
+	PostNormEps     float32 // post-attention/post-FFN norm eps; 0 = Eps (Glimmer: 1e-8)
+	CenteredNorms   bool    // block norms are centered, gain stored already +1-shifted (Glimmer GGUF)
+	EmbedNorm       bool    // weightless RMSNorm on embedding rows (Glimmer)
+	QKScale         float32 // extra Q multiplier after QK-norm; 1 = none/absorbed in q_norm weight
+	LogitScale      float32 // multiplies logits before FinalSoftcap; 1 = none (Glimmer: 0.19611613)
+	RopeInterleaved bool    // ggml NORM adjacent-pair RoPE (Glimmer) vs NeoX half-split
 
 	ExpertCount   int // 0 = dense-only model
 	ExpertTopK    int
@@ -81,10 +92,21 @@ type archConfig struct {
 }
 
 func (c archConfig) String() string {
-	return fmt.Sprintf("arch=%s family=%s hidden=%d layers=%d vocab=%d heads=%d/%d head_dim=%d rope_dim=%d rope_base=%g eps=%g experts=%d topk=%d router=%s renorm=%v scale=%g tied=%v sliding=%d",
+	pat := ""
+	if c.SlidingPattern != nil {
+		n := 0
+		for _, s := range c.SlidingPattern {
+			if s {
+				n++
+			}
+		}
+		pat = fmt.Sprintf(" swa_layers=%d/%d", n, len(c.SlidingPattern))
+	}
+	return fmt.Sprintf("arch=%s family=%s hidden=%d layers=%d vocab=%d heads=%d/%d head_dim=%d rope_dim=%d rope_base=%g eps=%g experts=%d topk=%d router=%s renorm=%v scale=%g tied=%v sliding=%d%s post_eps=%g centered=%v embed_norm=%v qk_scale=%g logit_scale=%g rope_interleaved=%v",
 		c.Arch, c.Family, c.Hidden, c.Layers, c.Vocab, c.NHead, c.NKVHead, c.HeadDim,
 		c.RopeDim, c.RopeBase, c.Eps, c.ExpertCount, c.ExpertTopK, c.RouterMode,
-		c.RouterRenorm, c.RouterScale, c.Tied, c.SlidingWindow)
+		c.RouterRenorm, c.RouterScale, c.Tied, c.SlidingWindow, pat, c.PostNormEps,
+		c.CenteredNorms, c.EmbedNorm, c.QKScale, c.LogitScale, c.RopeInterleaved)
 }
 
 // --- GGUF metadata access -------------------------------------------------
@@ -178,7 +200,7 @@ func parseArchConfig(info *GGUFInfo) (archConfig, error) {
 	if info == nil {
 		return archConfig{}, fmt.Errorf("architecture: nil GGUF info")
 	}
-	cfg := archConfig{Arch: info.Metadata["general.architecture"], RopeScale: 1, EmbedScale: 1, RouterScale: 1}
+	cfg := archConfig{Arch: info.Metadata["general.architecture"], RopeScale: 1, EmbedScale: 1, RouterScale: 1, QKScale: 1, LogitScale: 1}
 	switch a := strings.ToLower(cfg.Arch); {
 	case strings.Contains(a, "qwen"):
 		cfg.Family = "qwen"
@@ -188,6 +210,17 @@ func parseArchConfig(info *GGUFInfo) (archConfig, error) {
 		cfg.Family = "glimmer"
 	default:
 		cfg.Family = "generic"
+	}
+	if strings.EqualFold(cfg.Arch, "qwen4exp") {
+		// Hyper-connection trunk: assembled by loadQwen4ModelShards
+		// (qwen4exp.go), never by this generic residual-stream path.
+		return cfg, fmt.Errorf("architecture qwen4exp: use the qwen4exp trunk assembly (hyper-connections/QSA/PLE), not the generic architecture path")
+	}
+	if strings.EqualFold(cfg.Arch, "deepseek41") {
+		// Hyper-connection streams + shared-KV MLA + compressed/indexed
+		// attention + Engram: assembled by loadDS41ModelShards
+		// (deepseek41.go), never by this generic path.
+		return cfg, fmt.Errorf("architecture deepseek41: use the deepseek41 assembly (hyper-connections/MLA/indexer/engram), not the generic architecture path")
 	}
 	idx := tensorIndex(info)
 	for _, t := range info.Tensors {
@@ -305,6 +338,43 @@ func parseArchConfig(info *GGUFInfo) (archConfig, error) {
 	if v := archMetaFloat(info, cfg.Arch, ".embedding_scale", 0); v > 0 {
 		cfg.EmbedScale = float32(v)
 	}
+	// Sliding-window pattern (Glimmer SWA/NoPE hybrid). A pattern with
+	// no window, or a window pattern we cannot read exactly, is an
+	// assembly error, not a guess (see glimmer.go).
+	pat, err := parseSlidingPattern(info, cfg)
+	if err != nil {
+		return cfg, err
+	}
+	if pat != nil && cfg.SlidingWindow <= 0 {
+		return cfg, fmt.Errorf("architecture %s: sliding_window_pattern present but attention.sliding_window=%d", cfg.Arch, cfg.SlidingWindow)
+	}
+	cfg.SlidingPattern = pat
+	// Logit scale: applied before the softcap. Glimmer stores
+	// logit_scale=0.19611613; some converters call it output_multiplier.
+	if v := archMetaFloat(info, cfg.Arch, ".logit_scale", 0); v > 0 {
+		cfg.LogitScale = float32(v)
+	} else if v := archMetaFloat(info, cfg.Arch, ".output_multiplier", 0); v > 0 {
+		cfg.LogitScale = float32(v)
+	}
+	// QK scale: only when metadata carries it. The Glimmer GGUF has no
+	// such key because 3.87 is absorbed into attn_q_norm.weight;
+	// applying it here as well would square the factor.
+	for _, suffix := range []string{".attention.qk_scale_factor", ".qk_scale_factor", ".attention.qk_scale"} {
+		if v := archMetaFloat(info, cfg.Arch, suffix, 0); v > 0 {
+			cfg.QKScale = float32(v)
+			break
+		}
+	}
+	if cfg.Family == "glimmer" {
+		// Centered block norms (gain stored +1-shifted), weightless
+		// embedding norm, post-norm eps 1e-8, NORM-layout RoPE on the
+		// sliding layers only. See glimmer.go for the full contract.
+		cfg.CenteredNorms = true
+		cfg.EmbedNorm = true
+		cfg.RopeInterleaved = true
+		cfg.PostNormEps = float32(archMetaFloat(info, cfg.Arch, ".attention.post_norm_rms_epsilon",
+			archMetaFloat(info, cfg.Arch, ".post_norm_eps", 1e-8)))
+	}
 	// MoE scalars. Expert geometry comes from the expert tensors when the
 	// metadata is absent; top-k cannot be guessed.
 	for _, t := range info.Tensors {
@@ -360,36 +430,46 @@ func parseArchConfig(info *GGUFInfo) (archConfig, error) {
 
 // --- assembled model --------------------------------------------------------
 
-// tensorGetter loads one resident tensor by name (CDN/SSD or in-memory).
+// tensorGetter loads one resident tensor by name (CDN/SSD or in-memory),
+// dequantized. Used for vectors (norms/biases) and as the matrix fallback.
 type tensorGetter func(name string) ([]float32, error)
+
+// rawTensorGetter loads one resident tensor's raw GGML bytes plus its
+// header, for quantized-resident matrices. Nil means the source only has
+// float32 tensors (in-memory models); matrices then stay float32.
+type rawTensorGetter func(name string) (TensorInfo, []byte, error)
 
 type pendingTensor struct {
 	name string
-	dst  *[]float32
-	want int
+	dst  *[]float32    // vector destination (exactly one of dst/mdst)
+	mdst *weightMatrix // matrix destination
+	want int           // element count
+	rows int           // matrix shape when mdst != nil
+	cols int
 }
 
 type archLayer struct {
 	MoE bool
 
-	AttnNorm, PostAttnNorm   []float32
-	Wq, Wk, Wv, Wo, AttnGate []float32
-	Bq, Bk, Bv, Bo           []float32 // optional (Qwen2-style)
-	QNorm, KNorm, VNorm      []float32 // optional per-head norms (Qwen3-style)
-	FFNNorm, PostFFNNorm     []float32
+	AttnNorm, PostAttnNorm []float32
+	Wq, Wk, Wv, Wo         weightMatrix
+	AttnGate               weightMatrix // optional (Glimmer gated attention)
+	Bq, Bk, Bv, Bo         []float32    // optional (Qwen2-style)
+	QNorm, KNorm, VNorm    []float32    // optional per-head norms (Qwen3-style)
+	FFNNorm, PostFFNNorm   []float32
 
 	// Dense FFN (MoE=false).
-	Gate, Up, Down []float32
+	Gate, Up, Down weightMatrix
 	Inter          int
 
 	// MoE FFN (MoE=true). Experts themselves come from archModel.Experts.
-	Router     []float32
+	Router     weightMatrix
 	RouterBias []float32 // exp_probs_b, optional
 	RouterCfg  routerConfig
 	Shared     *expertFFNWeights
 	SharedGate []float32 // optional sigmoid gate (Qwen2-MoE shared expert)
 
-	sharedGateW, sharedUpW, sharedDownW []float32
+	sharedGateW, sharedUpW, sharedDownW weightMatrix
 	sharedInter                         int
 	pending                             []pendingTensor
 	loaded                              bool
@@ -397,37 +477,118 @@ type archLayer struct {
 	loadErr                             error
 }
 
-func (l *archLayer) ensureLoaded(get tensorGetter) error {
+// loadOne loads a single pending tensor into its destination.
+func (l *archLayer) loadOne(p pendingTensor, get tensorGetter, getRaw rawTensorGetter) error {
+	if p.mdst != nil && getRaw != nil {
+		// Quantized-resident: keep the GGML bytes, never expand
+		// the layer to float32. Only a row-alignment failure
+		// (cols not a block multiple) falls back to dequant.
+		t, data, err := getRaw(p.name)
+		if err != nil {
+			return fmt.Errorf("%s: %w", p.name, err)
+		}
+		if q, qerr := newQuantMatrix(t.Type, data, p.rows, p.cols); qerr == nil {
+			*p.mdst = weightMatrix{q: q, rows: p.rows, cols: p.cols}
+			return nil
+		}
+		vals, err := dequantTensor(t, data)
+		if err != nil {
+			return fmt.Errorf("%s: %w", p.name, err)
+		}
+		if len(vals) != p.want {
+			return fmt.Errorf("%s: %d values, want %d", p.name, len(vals), p.want)
+		}
+		*p.mdst = weightMatrix{f32: vals, rows: p.rows, cols: p.cols}
+		return nil
+	}
+	vals, err := get(p.name)
+	if err != nil {
+		return fmt.Errorf("%s: %w", p.name, err)
+	}
+	if len(vals) != p.want {
+		return fmt.Errorf("%s: %d values, want %d", p.name, len(vals), p.want)
+	}
+	if p.mdst != nil {
+		*p.mdst = weightMatrix{f32: vals, rows: p.rows, cols: p.cols}
+	} else {
+		*p.dst = vals
+	}
+	return nil
+}
+
+func (l *archLayer) ensureLoaded(get tensorGetter, getRaw rawTensorGetter) error {
 	if l.loaded {
 		return l.loadErr
 	}
 	l.loadOnce.Do(func() {
-		for _, p := range l.pending {
-			vals, err := get(p.name)
-			if err != nil {
-				l.loadErr = fmt.Errorf("%s: %w", p.name, err)
-				return
+		// Fetch the layer's tensors concurrently (bounded) on the
+		// remote/quantized path: sequential HTTP Range fetches made
+		// first-token latency pure CDN round-trips (measured ~3 MB/s
+		// aggregate on the Glimmer alias, CPU idle). Peak RAM is
+		// unchanged — every tensor ends resident in the layer either
+		// way — and destinations are distinct, so assignment is
+		// race-free. The float32/in-memory path stays sequential:
+		// parallel dequant fallbacks would multiply peak RAM.
+		workers := 1
+		if getRaw != nil {
+			workers = 4
+			if v := os.Getenv("LIGHTLLAMA_FETCH_PARALLEL"); v != "" {
+				if n, err := strconv.Atoi(v); err == nil && n >= 1 && n <= 16 {
+					workers = n
+				}
 			}
-			if len(vals) != p.want {
-				l.loadErr = fmt.Errorf("%s: %d values, want %d", p.name, len(vals), p.want)
-				return
+		}
+		if workers > len(l.pending) {
+			workers = len(l.pending)
+		}
+		if workers <= 1 {
+			for _, p := range l.pending {
+				if err := l.loadOne(p, get, getRaw); err != nil {
+					l.loadErr = err
+					return
+				}
 			}
-			*p.dst = vals
+		} else {
+			errs := make([]error, len(l.pending))
+			sem := make(chan struct{}, workers)
+			var wg sync.WaitGroup
+			for i, p := range l.pending {
+				wg.Add(1)
+				go func(i int, p pendingTensor) {
+					defer wg.Done()
+					sem <- struct{}{}
+					defer func() { <-sem }()
+					errs[i] = l.loadOne(p, get, getRaw)
+				}(i, p)
+			}
+			wg.Wait()
+			for _, err := range errs {
+				if err != nil {
+					l.loadErr = err
+					return
+				}
+			}
 		}
 		l.loaded = true
 		if l.sharedInter > 0 {
-			l.Shared = &expertFFNWeights{Gate: l.sharedGateW, Up: l.sharedUpW, Down: l.sharedDownW, Hidden: len(l.sharedGateW) / l.sharedInter, Inter: l.sharedInter}
+			l.Shared = &expertFFNWeights{QGate: &l.sharedGateW, QUp: &l.sharedUpW, QDown: &l.sharedDownW,
+				Hidden: l.sharedGateW.cols, Inter: l.sharedInter}
 		}
 	})
 	return l.loadErr
 }
 
-// unload drops dequantized resident weights; pending specs remain so the
-// layer can reload from SSD chunk cache. HormigaAI: RAM for context/ops,
-// weights stream from SSD/CDN instead of accumulating every layer.
+// unload drops resident weights (quantized bytes or float32 vectors);
+// pending specs remain so the layer can reload from SSD chunk cache.
+// HormigaAI: RAM for context/ops, weights stream from SSD/CDN instead of
+// accumulating every layer.
 func (l *archLayer) unload() {
 	for _, p := range l.pending {
-		*p.dst = nil
+		if p.mdst != nil {
+			*p.mdst = weightMatrix{}
+		} else {
+			*p.dst = nil
+		}
 	}
 	l.Shared = nil
 	l.loaded = false
@@ -449,6 +610,7 @@ type archModel struct {
 	embedRow  func(token int) ([]float32, error)
 	lmHead    func(h []float32) ([]float32, error) // h is final-normed
 	get       tensorGetter
+	getRaw    rawTensorGetter // nil = float32-only source
 	loadOnce  sync.Once
 	loadErr   error
 }
@@ -456,13 +618,13 @@ type archModel struct {
 // assembleArch validates every layer against the tensor table and wires
 // lazy resident loads. It performs no I/O itself: get/embedRow/lmHead/
 // experts are the caller's sources (CDN or in-memory).
-func assembleArch(info *GGUFInfo, cfg archConfig, get tensorGetter, experts expertSource,
+func assembleArch(info *GGUFInfo, cfg archConfig, get tensorGetter, getRaw rawTensorGetter, experts expertSource,
 	embedRow func(int) ([]float32, error), lmHead func([]float32) ([]float32, error)) (*archModel, error) {
 	if get == nil || embedRow == nil || lmHead == nil {
 		return nil, fmt.Errorf("architecture %s: nil weight source", cfg.Arch)
 	}
 	idx := tensorIndex(info)
-	m := &archModel{Cfg: cfg, Experts: experts, embedRow: embedRow, lmHead: lmHead, get: get}
+	m := &archModel{Cfg: cfg, Experts: experts, embedRow: embedRow, lmHead: lmHead, get: get, getRaw: getRaw}
 	if _, ok := idx["output_norm.weight"]; !ok {
 		return nil, fmt.Errorf("architecture %s: output_norm.weight missing", cfg.Arch)
 	}
@@ -483,7 +645,7 @@ func assembleArch(info *GGUFInfo, cfg archConfig, get tensorGetter, experts expe
 			}
 			n *= int(d)
 		}
-		l.pending = append(l.pending, pendingTensor{name, dst, n})
+		l.pending = append(l.pending, pendingTensor{name: name, dst: dst, want: n})
 		return nil
 	}
 	opt := func(l *archLayer, name string, dims []uint64, dst *[]float32) error {
@@ -491,6 +653,26 @@ func assembleArch(info *GGUFInfo, cfg archConfig, get tensorGetter, experts expe
 			return nil
 		}
 		return want(l, name, dims, dst)
+	}
+	// wantMat/optMat register a [cols rows] projection matrix: resident
+	// quantized when the source offers raw bytes, float32 otherwise.
+	wantMat := func(l *archLayer, name string, dims []uint64, dst *weightMatrix) error {
+		t, ok := idx[name]
+		if !ok {
+			return fmt.Errorf("architecture %s: required tensor %s missing", cfg.Arch, name)
+		}
+		if len(dims) != 2 || len(t.Dims) != 2 || t.Dims[0] != dims[0] || t.Dims[1] != dims[1] {
+			return fmt.Errorf("architecture %s: %s dims %v, want %v", cfg.Arch, name, t.Dims, dims)
+		}
+		cols, rows := int(dims[0]), int(dims[1])
+		l.pending = append(l.pending, pendingTensor{name: name, mdst: dst, want: rows * cols, rows: rows, cols: cols})
+		return nil
+	}
+	optMat := func(l *archLayer, name string, dims []uint64, dst *weightMatrix) error {
+		if _, ok := idx[name]; !ok {
+			return nil
+		}
+		return wantMat(l, name, dims, dst)
 	}
 	H := uint64(cfg.Hidden)
 	qRows, kvRows := uint64(cfg.NHead*cfg.HeadDim), uint64(cfg.NKVHead*cfg.HeadDim)
@@ -500,11 +682,11 @@ func assembleArch(info *GGUFInfo, cfg archConfig, get tensorGetter, experts expe
 		steps := []func() error{
 			func() error { return opt(l, p+"attn_norm.weight", []uint64{H}, &l.AttnNorm) },
 			func() error { return opt(l, p+"post_attention_norm.weight", []uint64{H}, &l.PostAttnNorm) },
-			func() error { return want(l, p+"attn_q.weight", []uint64{H, qRows}, &l.Wq) },
-			func() error { return want(l, p+"attn_k.weight", []uint64{H, kvRows}, &l.Wk) },
-			func() error { return want(l, p+"attn_v.weight", []uint64{H, kvRows}, &l.Wv) },
-			func() error { return want(l, p+"attn_output.weight", []uint64{qRows, H}, &l.Wo) },
-			func() error { return opt(l, p+"attn_gate.weight", []uint64{H, qRows}, &l.AttnGate) },
+			func() error { return wantMat(l, p+"attn_q.weight", []uint64{H, qRows}, &l.Wq) },
+			func() error { return wantMat(l, p+"attn_k.weight", []uint64{H, kvRows}, &l.Wk) },
+			func() error { return wantMat(l, p+"attn_v.weight", []uint64{H, kvRows}, &l.Wv) },
+			func() error { return wantMat(l, p+"attn_output.weight", []uint64{qRows, H}, &l.Wo) },
+			func() error { return optMat(l, p+"attn_gate.weight", []uint64{H, qRows}, &l.AttnGate) },
 			func() error { return opt(l, p+"attn_q.bias", []uint64{qRows}, &l.Bq) },
 			func() error { return opt(l, p+"attn_k.bias", []uint64{kvRows}, &l.Bk) },
 			func() error { return opt(l, p+"attn_v.bias", []uint64{kvRows}, &l.Bv) },
@@ -513,7 +695,15 @@ func assembleArch(info *GGUFInfo, cfg archConfig, get tensorGetter, experts expe
 			func() error { return opt(l, p+"attn_k_norm.weight", []uint64{uint64(cfg.HeadDim)}, &l.KNorm) },
 			func() error { return opt(l, p+"attn_v_norm.weight", []uint64{uint64(cfg.HeadDim)}, &l.VNorm) },
 			func() error { return opt(l, p+"ffn_norm.weight", []uint64{H}, &l.FFNNorm) },
-			func() error { return opt(l, p+"post_ffn_norm.weight", []uint64{H}, &l.PostFFNNorm) },
+			// Glimmer spells it post_ffw_norm; other converters
+			// post_ffn_norm. Exactly one is registered: silently
+			// ignoring the real name dropped the norm entirely.
+			func() error {
+				if _, ok := idx[p+"post_ffw_norm.weight"]; ok {
+					return opt(l, p+"post_ffw_norm.weight", []uint64{H}, &l.PostFFNNorm)
+				}
+				return opt(l, p+"post_ffn_norm.weight", []uint64{H}, &l.PostFFNNorm)
+			},
 		}
 		for _, step := range steps {
 			if err := step(); err != nil {
@@ -523,8 +713,8 @@ func assembleArch(info *GGUFInfo, cfg archConfig, get tensorGetter, experts expe
 		if idx[p+"attn_norm.weight"].Name == "" && idx[p+"post_attention_norm.weight"].Name == "" {
 			return nil, fmt.Errorf("architecture %s: layer %d has neither attn_norm nor post_attention_norm", cfg.Arch, i)
 		}
-		if idx[p+"ffn_norm.weight"].Name == "" && idx[p+"post_ffn_norm.weight"].Name == "" {
-			return nil, fmt.Errorf("architecture %s: layer %d has neither ffn_norm nor post_ffn_norm", cfg.Arch, i)
+		if idx[p+"ffn_norm.weight"].Name == "" && idx[p+"post_ffn_norm.weight"].Name == "" && idx[p+"post_ffw_norm.weight"].Name == "" {
+			return nil, fmt.Errorf("architecture %s: layer %d has neither ffn_norm nor post_ffn_norm/post_ffw_norm", cfg.Arch, i)
 		}
 		_, hasExperts := idx[p+"ffn_gate_exps.weight"]
 		_, hasDense := idx[p+"ffn_gate.weight"]
@@ -544,7 +734,7 @@ func assembleArch(info *GGUFInfo, cfg archConfig, get tensorGetter, experts expe
 				}
 			}
 			l.RouterCfg = routerConfig{Mode: cfg.RouterMode, Renorm: cfg.RouterRenorm, Scale: cfg.RouterScale}
-			if err := want(l, p+"ffn_gate_inp.weight", []uint64{H, uint64(cfg.ExpertCount)}, &l.Router); err != nil {
+			if err := wantMat(l, p+"ffn_gate_inp.weight", []uint64{H, uint64(cfg.ExpertCount)}, &l.Router); err != nil {
 				return nil, err
 			}
 			if err := opt(l, p+"exp_probs_b.bias", []uint64{uint64(cfg.ExpertCount)}, &l.RouterBias); err != nil {
@@ -565,13 +755,13 @@ func assembleArch(info *GGUFInfo, cfg archConfig, get tensorGetter, experts expe
 				for _, s := range []struct {
 					name string
 					dims []uint64
-					dst  *[]float32
+					dst  *weightMatrix
 				}{
 					{p + "ffn_gate_shexp.weight", []uint64{H, si}, &l.sharedGateW},
 					{p + "ffn_up_shexp.weight", []uint64{H, si}, &l.sharedUpW},
 					{p + "ffn_down_shexp.weight", []uint64{si, H}, &l.sharedDownW},
 				} {
-					if err := want(l, s.name, s.dims, s.dst); err != nil {
+					if err := wantMat(l, s.name, s.dims, s.dst); err != nil {
 						return nil, err
 					}
 				}
@@ -597,13 +787,13 @@ func assembleArch(info *GGUFInfo, cfg archConfig, get tensorGetter, experts expe
 			for _, s := range []struct {
 				name string
 				dims []uint64
-				dst  *[]float32
+				dst  *weightMatrix
 			}{
 				{p + "ffn_gate.weight", []uint64{H, inter}, &l.Gate},
 				{p + "ffn_up.weight", []uint64{H, inter}, &l.Up},
 				{p + "ffn_down.weight", []uint64{inter, H}, &l.Down},
 			} {
-				if err := want(l, s.name, s.dims, s.dst); err != nil {
+				if err := wantMat(l, s.name, s.dims, s.dst); err != nil {
 					return nil, err
 				}
 			}
@@ -647,7 +837,7 @@ func archModelFromTensors(info *GGUFInfo, tensors map[string][]float32, experts 
 	lmHead := func(h []float32) ([]float32, error) {
 		return matvecParallel(head, h, cfg.Vocab, cfg.Hidden), nil
 	}
-	return assembleArch(info, cfg, get, experts, embedRow, lmHead)
+	return assembleArch(info, cfg, get, nil, experts, embedRow, lmHead)
 }
 
 // --- CDN assembly -----------------------------------------------------------
@@ -723,6 +913,64 @@ func chunkedLMHead(h []float32, vocab, hidden, chunkRows int,
 	return logits, nil
 }
 
+// rawRowFetcher fetches the raw GGML bytes of rows [start,start+count)
+// of a [hidden rows] tensor, without dequantizing.
+type rawRowFetcher func(start, count int) ([]byte, error)
+
+// tensorRawRowFetcher is tensorRowFetcher without the dequant step, for
+// the quantized lm-head. ok=false when rows are not block-aligned.
+func tensorRawRowFetcher(m Model, info *GGUFInfo, t TensorInfo, hidden int) (rawRowFetcher, bool) {
+	rowBytes, aligned := tensorRowBytes(t, hidden)
+	if !aligned {
+		return nil, false
+	}
+	return func(start, count int) ([]byte, error) {
+		length := int64(count) * rowBytes
+		byteStart := info.DataStart + int64(t.Offset) + int64(start)*rowBytes
+		// Same cache key as tensorRowFetcher: raw and dequantized row
+		// loads share SSD chunks.
+		key := fmt.Sprintf("%s/%s:%s:rows:%d:%d:%d:%d", m.Repo, m.File, t.Name, start, count, byteStart, length)
+		data, _, err := cacheChunkSized(key, length, func() ([]byte, error) {
+			return fetchRange(hfURL(m), byteStart, length)
+		})
+		return data, err
+	}, true
+}
+
+// chunkedLMHeadQuantized is chunkedLMHead over raw quantized row chunks:
+// each chunk is dotted block-by-block (qmatvec.go), so peak RAM is one
+// chunk of GGML bytes plus logits, never chunkRows*hidden float32.
+func chunkedLMHeadQuantized(h []float32, vocab, hidden, chunkRows int, typ uint32,
+	fetchRaw rawRowFetcher) ([]float32, error) {
+	if chunkRows <= 0 {
+		chunkRows = 1024
+	}
+	if len(h) != hidden {
+		return nil, fmt.Errorf("lm-head: h has %d values, want hidden %d", len(h), hidden)
+	}
+	logits := make([]float32, vocab)
+	for start := 0; start < vocab; start += chunkRows {
+		count := chunkRows
+		if start+count > vocab {
+			count = vocab - start
+		}
+		data, err := fetchRaw(start, count)
+		if err != nil {
+			return nil, err
+		}
+		q, err := newQuantMatrix(typ, data, count, hidden)
+		if err != nil {
+			return nil, fmt.Errorf("lm-head rows [%d,%d): %w", start, start+count, err)
+		}
+		part, err := q.matvec(h)
+		if err != nil {
+			return nil, err
+		}
+		copy(logits[start:], part)
+	}
+	return logits, nil
+}
+
 // loadArchModel maps a remote GGUF into an archModel. It performs no
 // weight I/O: resident tensors load per layer on first Forward, experts
 // per routed token, embedding rows and lm-head chunks per token, all
@@ -753,28 +1001,46 @@ func loadArchModel(m Model, info *GGUFInfo) (*archModel, error) {
 		vals, _, err := loadTensorRemote(m, info, t)
 		return vals, err
 	}
+	getRaw := func(name string) (TensorInfo, []byte, error) {
+		t, ok := idx[name]
+		if !ok {
+			return TensorInfo{}, nil, fmt.Errorf("tensor %s not in mapped GGUF", name)
+		}
+		data, _, err := fetchTensorRawRemote(m, info, t)
+		return t, data, err
+	}
 	embedRows := tensorRowFetcher(m, info, embd, cfg.Hidden)
 	embedRow := func(token int) ([]float32, error) { return embedRows(token, 1) }
-	headRows := tensorRowFetcher(m, info, headTensor, cfg.Hidden)
-	lmHead := func(h []float32) ([]float32, error) {
-		return chunkedLMHead(h, cfg.Vocab, cfg.Hidden, 1024, headRows)
+	var lmHead func(h []float32) ([]float32, error)
+	if headRaw, aligned := tensorRawRowFetcher(m, info, headTensor, cfg.Hidden); aligned {
+		lmHead = func(h []float32) ([]float32, error) {
+			return chunkedLMHeadQuantized(h, cfg.Vocab, cfg.Hidden, 1024, headTensor.Type, headRaw)
+		}
+	} else {
+		headRows := tensorRowFetcher(m, info, headTensor, cfg.Hidden)
+		lmHead = func(h []float32) ([]float32, error) {
+			return chunkedLMHead(h, cfg.Vocab, cfg.Hidden, 1024, headRows)
+		}
 	}
 	var experts expertSource
 	if cfg.ExpertCount > 0 {
 		experts = cdnExpertSource(m, info)
 	}
-	return assembleArch(info, cfg, get, experts, embedRow, lmHead)
+	return assembleArch(info, cfg, get, getRaw, experts, embedRow, lmHead)
 }
 
 // --- forward ----------------------------------------------------------------
 
 func (m *archModel) NewKV() []*KVCache {
-	max := m.KVMax
-	if max <= 0 {
-		max = m.Cfg.SlidingWindow
-	}
 	kv := make([]*KVCache, len(m.Layers))
 	for i := range kv {
+		// Per-layer cap: sliding layers keep the window, global
+		// (NoPE) layers keep everything. An explicit KVMax overrides
+		// both (caller-imposed memory bound).
+		max := m.KVMax
+		if max <= 0 {
+			max = m.Cfg.kvMaxForLayer(i)
+		}
 		kv[i] = &KVCache{Quant: m.KVQuant, Max: max}
 	}
 	return kv
@@ -826,14 +1092,18 @@ func (m *archModel) Forward(token, pos int, kv []*KVCache) (archStep, error) {
 		return step, fmt.Errorf("embedding token %d: %d values, want %d", token, len(row), cfg.Hidden)
 	}
 	x := append([]float32(nil), row...)
-	if cfg.EmbedScale != 1 {
+	if cfg.EmbedNorm {
+		// Glimmer: weightless RMSNorm on the embedding row instead
+		// of an embedding scale.
+		x = rmsNorm(x, nil, cfg.Eps)
+	} else if cfg.EmbedScale != 1 {
 		for i := range x {
 			x[i] *= cfg.EmbedScale
 		}
 	}
 	step.Choices = make([][]ExpertChoice, len(m.Layers))
 	for i, l := range m.Layers {
-		if err := l.ensureLoaded(m.get); err != nil {
+		if err := l.ensureLoaded(m.get, m.getRaw); err != nil {
 			return step, fmt.Errorf("layer %d: %w", i, err)
 		}
 		choices, stats, err := m.layerForward(x, l, i, kv[i], pos)
@@ -855,11 +1125,8 @@ func (m *archModel) Forward(token, pos int, kv []*KVCache) (archStep, error) {
 	if len(logits) != cfg.Vocab {
 		return step, fmt.Errorf("lm-head: %d logits, want vocab %d", len(logits), cfg.Vocab)
 	}
-	if cfg.FinalSoftcap > 0 {
-		for i, v := range logits {
-			logits[i] = cfg.FinalSoftcap * float32(math.Tanh(float64(v/cfg.FinalSoftcap)))
-		}
-	}
+	// Logit scale first, then softcap (Glimmer: 20*tanh(v*0.19611613/20)).
+	applyLogitScaleSoftcap(logits, cfg.LogitScale, cfg.FinalSoftcap)
 	step.Logits = logits
 	return step, nil
 }
@@ -872,10 +1139,16 @@ func addBias(dst, bias []float32) {
 	}
 }
 
-// ropeHead applies half-split RoPE to the first RopeDim values of one head.
-// Scale 1 reuses ropeHalf; linear scaling needs a fractional position.
+// ropeHead applies RoPE to the first RopeDim values of one head:
+// interleaved adjacent pairs (ggml NORM) for Glimmer, half-split (NeoX)
+// otherwise. Scale 1 reuses ropeHalf; linear scaling needs a fractional
+// position.
 func (m *archModel) ropeHead(head []float32, pos int) {
 	cfg := m.Cfg
+	if cfg.RopeInterleaved {
+		ropeInterleavedInPlace(head[:cfg.RopeDim], pos, cfg.RopeBase, cfg.RopeScale)
+		return
+	}
 	if cfg.RopeScale == 1 {
 		copy(head[:cfg.RopeDim], ropeHalf(head[:cfg.RopeDim], pos, cfg.RopeBase))
 		return
@@ -902,27 +1175,49 @@ func (m *archModel) layerForward(x []float32, l *archLayer, layer int, kv *KVCac
 	// Attention sub-block.
 	h := x
 	if l.AttnNorm != nil {
-		h = rmsNorm(x, l.AttnNorm, cfg.Eps)
+		h = cfg.blockNorm(x, l.AttnNorm, false)
 	}
-	q := matvecParallel(l.Wq, h, cfg.NHead*cfg.HeadDim, cfg.Hidden)
-	k := matvecParallel(l.Wk, h, cfg.NKVHead*cfg.HeadDim, cfg.Hidden)
-	v := matvecParallel(l.Wv, h, cfg.NKVHead*cfg.HeadDim, cfg.Hidden)
+	q, err := l.Wq.matvec(h, cfg.NHead*cfg.HeadDim, cfg.Hidden)
+	if err != nil {
+		return nil, stats, fmt.Errorf("attn_q: %w", err)
+	}
+	k, err := l.Wk.matvec(h, cfg.NKVHead*cfg.HeadDim, cfg.Hidden)
+	if err != nil {
+		return nil, stats, fmt.Errorf("attn_k: %w", err)
+	}
+	v, err := l.Wv.matvec(h, cfg.NKVHead*cfg.HeadDim, cfg.Hidden)
+	if err != nil {
+		return nil, stats, fmt.Errorf("attn_v: %w", err)
+	}
 	addBias(q, l.Bq)
 	addBias(k, l.Bk)
 	addBias(v, l.Bv)
+	// Glimmer global layers are NoPE: no rotation at all there.
+	useRoPE := cfg.layerRoPE(layer)
 	for head := 0; head < cfg.NHead; head++ {
 		hs := q[head*cfg.HeadDim : (head+1)*cfg.HeadDim]
 		if l.QNorm != nil {
 			copy(hs, rmsNorm(hs, l.QNorm, cfg.Eps))
 		}
-		m.ropeHead(hs, pos)
+		if cfg.QKScale != 1 {
+			// Explicit qk_scale_factor from metadata. Absent in the
+			// Glimmer GGUF, where 3.87 lives in attn_q_norm.weight.
+			for i := range hs {
+				hs[i] *= cfg.QKScale
+			}
+		}
+		if useRoPE {
+			m.ropeHead(hs, pos)
+		}
 	}
 	for head := 0; head < cfg.NKVHead; head++ {
 		ks := k[head*cfg.HeadDim : (head+1)*cfg.HeadDim]
 		if l.KNorm != nil {
 			copy(ks, rmsNorm(ks, l.KNorm, cfg.Eps))
 		}
-		m.ropeHead(ks, pos)
+		if useRoPE {
+			m.ropeHead(ks, pos)
+		}
 		if l.VNorm != nil {
 			vs := v[head*cfg.HeadDim : (head+1)*cfg.HeadDim]
 			copy(vs, rmsNorm(vs, l.VNorm, cfg.Eps))
@@ -930,16 +1225,22 @@ func (m *archModel) layerForward(x []float32, l *archLayer, layer int, kv *KVCac
 	}
 	kv.Append(k, v)
 	attn := attentionGQA(q, kv, cfg.NHead, cfg.NKVHead, cfg.HeadDim)
-	if l.AttnGate != nil {
-		gate := matvecParallel(l.AttnGate, h, cfg.NHead*cfg.HeadDim, cfg.Hidden)
+	if l.AttnGate.present() {
+		gate, err := l.AttnGate.matvec(h, cfg.NHead*cfg.HeadDim, cfg.Hidden)
+		if err != nil {
+			return nil, stats, fmt.Errorf("attn_gate: %w", err)
+		}
 		if err := applyAttnGate(attn, gate); err != nil {
 			return nil, stats, err
 		}
 	}
-	attnOut := matvecParallel(l.Wo, attn, cfg.Hidden, cfg.NHead*cfg.HeadDim)
+	attnOut, err := l.Wo.matvec(attn, cfg.Hidden, cfg.NHead*cfg.HeadDim)
+	if err != nil {
+		return nil, stats, fmt.Errorf("attn_output: %w", err)
+	}
 	addBias(attnOut, l.Bo)
 	if l.PostAttnNorm != nil {
-		attnOut = rmsNorm(attnOut, l.PostAttnNorm, cfg.Eps)
+		attnOut = cfg.blockNorm(attnOut, l.PostAttnNorm, true)
 	}
 	for i := range x {
 		x[i] += attnOut[i]
@@ -947,21 +1248,28 @@ func (m *archModel) layerForward(x []float32, l *archLayer, layer int, kv *KVCac
 	// FFN / MoE sub-block.
 	h = x
 	if l.FFNNorm != nil {
-		h = rmsNorm(x, l.FFNNorm, cfg.Eps)
+		h = cfg.blockNorm(x, l.FFNNorm, false)
 	}
 	var ffnOut []float32
 	var choices []ExpertChoice
 	if l.MoE {
 		routerCfg := l.RouterCfg
 		routerCfg.Bias = l.RouterBias
-		out, ch, st, err := moeForward(h, l.Router, cfg.ExpertCount, cfg.ExpertTopK, layer, routerCfg, m.Experts)
+		logits, err := l.Router.matvec(h, cfg.ExpertCount, cfg.Hidden)
+		if err != nil {
+			return nil, stats, fmt.Errorf("ffn_gate_inp: %w", err)
+		}
+		out, ch, st, err := moeForwardLogits(h, logits, cfg.ExpertTopK, layer, routerCfg, m.Experts)
 		stats.add(st)
 		if err != nil {
 			return ch, stats, err
 		}
 		choices, ffnOut = ch, out
 		if l.Shared != nil {
-			shared := ffn(h, l.Shared.Gate, l.Shared.Up, l.Shared.Down, l.Shared.Hidden, l.Shared.Inter)
+			shared, err := l.Shared.run(h)
+			if err != nil {
+				return choices, stats, fmt.Errorf("shared expert: %w", err)
+			}
 			weight := float32(1)
 			if l.SharedGate != nil { // Qwen2-MoE gated shared expert
 				var dot float64
@@ -977,10 +1285,14 @@ func (m *archModel) layerForward(x []float32, l *archLayer, layer int, kv *KVCac
 			}
 		}
 	} else {
-		ffnOut = ffn(h, l.Gate, l.Up, l.Down, cfg.Hidden, l.Inter)
+		out, err := ffnWeightMatrices(h, l.Gate, l.Up, l.Down, cfg.Hidden, l.Inter)
+		if err != nil {
+			return nil, stats, err
+		}
+		ffnOut = out
 	}
 	if l.PostFFNNorm != nil {
-		ffnOut = rmsNorm(ffnOut, l.PostFFNNorm, cfg.Eps)
+		ffnOut = cfg.blockNorm(ffnOut, l.PostFFNNorm, true)
 	}
 	for i := range x {
 		x[i] += ffnOut[i]
@@ -1017,11 +1329,19 @@ func (m *archModel) Generate(prompt []int, maxNew int, cfg SamplerConfig, eos []
 	history := append([]int(nil), prompt...)
 	var step archStep
 	var err error
+	// LIGHTLLAMA_PROGRESS=1: per-token stderr progress. A 30B dense
+	// prefill on a small VM is minutes per token; without this the run
+	// is indistinguishable from a hang/OOM.
+	progress := os.Getenv("LIGHTLLAMA_PROGRESS") != ""
+	genStart := time.Now()
 	for pos, token := range prompt {
 		step, err = m.Forward(token, pos, kv)
 		stats.add(step.Stats)
 		if err != nil {
 			return nil, stats, fmt.Errorf("prefill pos %d: %w", pos, err)
+		}
+		if progress {
+			fmt.Fprintf(os.Stderr, "generate: prefill %d/%d elapsed=%.1fs\n", pos+1, len(prompt), time.Since(genStart).Seconds())
 		}
 	}
 	generated := []int{}
@@ -1043,6 +1363,9 @@ func (m *archModel) Generate(prompt []int, maxNew int, cfg SamplerConfig, eos []
 		stats.add(step.Stats)
 		if err != nil {
 			return generated, stats, fmt.Errorf("decode pos %d: %w", pos, err)
+		}
+		if progress {
+			fmt.Fprintf(os.Stderr, "generate: decode token=%d generated=%d elapsed=%.1fs\n", next, len(generated), time.Since(genStart).Seconds())
 		}
 		pos++
 	}

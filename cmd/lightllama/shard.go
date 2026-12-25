@@ -218,7 +218,7 @@ func mergeShardInfos(m Model, infos []*GGUFInfo) (*shardSet, error) {
 		return nil, fmt.Errorf("model %s (%s): %d shard headers for %d shard files", m.Name, m.File, len(infos), len(files))
 	}
 	set := &shardSet{Model: m, Files: files, Shards: infos, byName: map[string]shardTensor{}}
-	merged := &GGUFInfo{Metadata: map[string]string{}}
+	merged := &GGUFInfo{Metadata: map[string]string{}, MetadataArrays: map[string]ggufArray{}}
 	splitTensorsCount, haveSplitTensorsCount := 0, false
 
 	for i, info := range infos {
@@ -267,6 +267,22 @@ func mergeShardInfos(m Model, infos []*GGUFInfo) (*shardSet, error) {
 				return nil, fmt.Errorf("shard %d (%s): metadata %s=%q conflicts with earlier %q", i, files[i], k, truncateMetaValue(v), truncateMetaValue(prev))
 			}
 			merged.Metadata[k] = v
+		}
+		// Typed metadata arrays union the same way: identical repeats
+		// are fine, differing values (exact uint64 PLE constants
+		// included) are a corrupt set. The summary string in Metadata
+		// alone would miss a same-length, same-first-element conflict.
+		for k, a := range info.MetadataArrays {
+			if prev, ok := merged.MetadataArrays[k]; ok && !prev.equal(a) {
+				return nil, fmt.Errorf("shard %d (%s): metadata array %s (%s) conflicts with earlier (%s)",
+					i, files[i], k, a.summary(), prev.summary())
+			}
+			cp := a
+			cp.Uints = append([]uint64(nil), a.Uints...)
+			cp.Ints = append([]int64(nil), a.Ints...)
+			cp.Floats = append([]float64(nil), a.Floats...)
+			cp.Strings = append([]string(nil), a.Strings...)
+			merged.MetadataArrays[k] = cp
 		}
 		// Tokenizer arrays normally live only in shard 0.
 		if merged.TokenizerTokens, err = mergeShardSlice(merged.TokenizerTokens, info.TokenizerTokens, "tokenizer.ggml.tokens", i); err != nil {
@@ -432,7 +448,7 @@ func (s *shardSet) expertSource() expertSource {
 			return expertFFNWeights{}, stats, fmt.Errorf("layer %d expert shapes gate=%v up=%v down=%v inconsistent for hidden=%d inter=%d",
 				layer, tensors[0].Dims, tensors[1].Dims, tensors[2].Dims, hidden, inter)
 		}
-		parts := make([][]float32, 3)
+		parts := make([][]byte, 3)
 		for i, name := range names {
 			data, hit, err := s.fetchExpertSlice(name, expert)
 			stats.Bytes += int64(len(data))
@@ -445,17 +461,13 @@ func (s *shardSet) expertSource() expertSource {
 			if err != nil {
 				return expertFFNWeights{}, stats, fmt.Errorf("%s: %w", name, err)
 			}
-			slice := TensorInfo{Name: name, Dims: tensors[i].Dims[:2], Type: tensors[i].Type}
-			vals, err := dequantTensor(slice, data)
-			if err != nil {
-				return expertFFNWeights{}, stats, fmt.Errorf("%s expert %d: %w", name, expert, err)
-			}
-			if len(vals) != hidden*inter {
-				return expertFFNWeights{}, stats, fmt.Errorf("%s expert %d: dequantized %d values, want %d", name, expert, len(vals), hidden*inter)
-			}
-			parts[i] = vals
+			parts[i] = data
 		}
-		return expertFFNWeights{Gate: parts[0], Up: parts[1], Down: parts[2], Hidden: hidden, Inter: inter}, stats, nil
+		w, err := expertWeightsFromSlices(tensors, parts, hidden, inter)
+		if err != nil {
+			return expertFFNWeights{}, stats, fmt.Errorf("expert %d: %w", expert, err)
+		}
+		return w, stats, nil
 	}
 }
 

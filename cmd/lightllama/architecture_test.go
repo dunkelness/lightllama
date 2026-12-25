@@ -3,6 +3,7 @@ package main
 import (
 	"math"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -275,8 +276,11 @@ func moeMeta(arch string, extra map[string]string) map[string]string {
 
 // Expert e: gate=(e+1)I, up=I, down=I, inter=hidden=4.
 func moeExpertSource(fetched *[]int) expertSource {
+	var mu sync.Mutex // moeForwardLogits fetches experts concurrently
 	return func(layer, expert int) (expertFFNWeights, fetchStats, error) {
+		mu.Lock()
 		*fetched = append(*fetched, expert)
+		mu.Unlock()
 		gate := make([]float32, 16)
 		ident := make([]float32, 16)
 		for i := 0; i < 4; i++ {

@@ -33,8 +33,10 @@ func tensorBytes(t TensorInfo) uint64 {
 }
 
 // dequantTensor converts raw tensor bytes to float32 via the exact
-// dequantizers in dequant.go. IQ*/Q3_K (codebook types) fail loudly via
-// validateDequant: fabricated weights would produce confident garbage.
+// dequantizers. Prefer quantMatrix (qmatvec.go) when only a matvec is
+// needed: this allocates rows*cols float32, which is exactly the OOM
+// shape for large layers. Unknown/non-block-multiple tensors fail via
+// validateDequant instead of returning fabricated weights.
 func dequantTensor(t TensorInfo, data []byte) ([]float32, error) {
 	if err := validateDequant(t); err != nil {
 		return nil, err
@@ -43,9 +45,15 @@ func dequantTensor(t TensorInfo, data []byte) ([]float32, error) {
 	var out []float32
 	if fn, ok := scalarDequantizer(t.Type); ok {
 		out = fn(data)
-	} else if fn, ok := blockDequantizer(t.Type); ok {
+	} else if fn, ok := blockDequantizerInto(t.Type); ok {
+		// One preallocated output, blocks decoded in place: no per-block
+		// slice allocation. Callers that only need a matvec should use
+		// quantMatrix instead and skip this tensor-sized buffer entirely.
+		out = make([]float32, 0, tensorElements(t))
+		scratch := make([]float32, info.blockElems)
 		for i := 0; i+info.blockBytes <= len(data); i += info.blockBytes {
-			out = append(out, fn(data[i:i+info.blockBytes])...)
+			fn(data[i:i+info.blockBytes], scratch)
+			out = append(out, scratch...)
 		}
 	} else {
 		return nil, fmt.Errorf("tensor %s: %s marked exact but has no dequantizer", t.Name, info.name)
@@ -94,16 +102,23 @@ func cacheChunkSized(key string, want int64, fetch func() ([]byte, error)) ([]by
 	return data, false, nil
 }
 
-func loadTensorRemote(m Model, info *GGUFInfo, t TensorInfo) ([]float32, bool, error) {
+// fetchTensorRawRemote pulls a tensor's raw GGML bytes (CDN Range / SSD
+// cache) without dequantizing: the quantized-resident path. The cache
+// key matches the dequantized load, so both share cached chunks.
+func fetchTensorRawRemote(m Model, info *GGUFInfo, t TensorInfo) ([]byte, bool, error) {
 	length := int64(tensorBytes(t))
 	if length <= 0 {
 		return nil, false, fmt.Errorf("%s: unknown GGUF tensor type %d, cannot size fetch", t.Name, t.Type)
 	}
 	start := info.DataStart + int64(t.Offset)
 	key := fmt.Sprintf("%s/%s:%s:%d:%d", m.Repo, m.File, t.Name, start, length)
-	data, hit, err := cacheChunkSized(key, length, func() ([]byte, error) {
+	return cacheChunkSized(key, length, func() ([]byte, error) {
 		return fetchRange(hfURL(m), start, length)
 	})
+}
+
+func loadTensorRemote(m Model, info *GGUFInfo, t TensorInfo) ([]float32, bool, error) {
+	data, hit, err := fetchTensorRawRemote(m, info, t)
 	if err != nil {
 		return nil, hit, err
 	}

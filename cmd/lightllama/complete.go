@@ -9,15 +9,11 @@ import (
 	"strings"
 )
 
-func dequantQ5_K(block []byte) []float32 {
+func dequantQ5_KInto(block []byte, out []float32) {
 	// GGML Q5_K: 256 values, 176 bytes: d,dmin,scales[12],qh[32],qs[128].
-	if len(block) < 176 {
-		return nil
-	}
 	d := f16ToF32(binary.LittleEndian.Uint16(block[0:2]))
 	dmin := f16ToF32(binary.LittleEndian.Uint16(block[2:4]))
 	scales, qh, qs := block[4:16], block[16:48], block[48:176]
-	out := make([]float32, 256)
 	is, u1, u2 := 0, 1, 2
 	for j := 0; j < 256; j += 64 {
 		sc, mn := getScaleMinK4(is, scales)
@@ -43,17 +39,21 @@ func dequantQ5_K(block []byte) []float32 {
 		u1 <<= 2
 		u2 <<= 2
 	}
+}
+
+func dequantQ5_K(block []byte) []float32 {
+	if len(block) < 176 {
+		return nil
+	}
+	out := make([]float32, 256)
+	dequantQ5_KInto(block, out)
 	return out
 }
 
-func dequantQ6_K(block []byte) []float32 {
+func dequantQ6_KInto(block []byte, out []float32) {
 	// GGML Q6_K: 256 values, 210 bytes: ql[128], qh[64], scales[16], d f16.
-	if len(block) < 210 {
-		return nil
-	}
 	ql, qh, scales := block[0:128], block[128:192], block[192:208]
 	d := f16ToF32(binary.LittleEndian.Uint16(block[208:210]))
-	out := make([]float32, 256)
 	for n := 0; n < 256; n += 128 {
 		for l := 0; l < 32; l++ {
 			is := l / 16
@@ -70,6 +70,14 @@ func dequantQ6_K(block []byte) []float32 {
 		qh = qh[32:]
 		scales = scales[8:]
 	}
+}
+
+func dequantQ6_K(block []byte) []float32 {
+	if len(block) < 210 {
+		return nil
+	}
+	out := make([]float32, 256)
+	dequantQ6_KInto(block, out)
 	return out
 }
 

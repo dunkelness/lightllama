@@ -20,16 +20,12 @@ func getScaleMinK4(j int, q []byte) (uint8, uint8) {
 	return (q[j+4] & 0x0f) | ((q[j-4] >> 6) << 4), (q[j+4] >> 4) | ((q[j] >> 6) << 4)
 }
 
-func dequantQ4_K(block []byte) []float32 {
+func dequantQ4_KInto(block []byte, out []float32) {
 	// GGML Q4_K superblock: 256 values, 144 bytes.
-	if len(block) < 144 {
-		return nil
-	}
 	d := f16ToF32(binary.LittleEndian.Uint16(block[0:2]))
 	dmin := f16ToF32(binary.LittleEndian.Uint16(block[2:4]))
 	scales := block[4:16]
 	qs := block[16:144]
-	out := make([]float32, 256)
 	is := 0
 	for j := 0; j < 256; j += 64 {
 		sc, mn := getScaleMinK4(is, scales)
@@ -45,6 +41,14 @@ func dequantQ4_K(block []byte) []float32 {
 		qs = qs[32:]
 		is += 2
 	}
+}
+
+func dequantQ4_K(block []byte) []float32 {
+	if len(block) < 144 {
+		return nil
+	}
+	out := make([]float32, 256)
+	dequantQ4_KInto(block, out)
 	return out
 }
 

@@ -558,7 +558,13 @@ func main() {
 		prompt := strings.Join(args[1:], " ")
 		plan := autoContextPlan(m, prompt, 0)
 		fmt.Printf("native-run model=%s context=%d kv=%s strategy=%s\n", m.Name, plan.ContextTokens, plan.KVType, plan.Strategy)
-		text, err := nativeDecode(m, prompt, 128)
+		maxNew := 128
+		if v := os.Getenv("LIGHTLLAMA_MAX_NEW"); v != "" {
+			if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+				maxNew = n
+			}
+		}
+		text, err := nativeDecode(m, prompt, maxNew)
 		if err != nil {
 			must(err)
 		} else {

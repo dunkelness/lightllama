@@ -3,14 +3,13 @@ package main
 // Gated DeltaNet (the "SSM" / linear-attention layers) for qwen4exp
 // (Qwen4-35B-A3B) and the same fused GGUF layout in qwen35/qwen35moe.
 //
-// This is deliberately a self-contained layer, not yet wired into
-// architecture.go: a qwen4exp trunk is NOT embedding -> attn/FFN blocks ->
-// output_norm. Its residual stream is 4 hyper-connection streams
-// (hc_*_norm/down_inject/up, 8192 wide), the non-recurrent layers are
-// gated QSA attention with an indexer, blk.1 carries PLE n-gram
-// embeddings and blk.40 is an MTP draft block, so parseArchConfig still
-// refuses the model as a whole. What this file removes is the first
-// blocker it named (blk.0.ssm_a): the recurrent mixer itself, exact
+// This is deliberately a self-contained layer: a qwen4exp trunk is NOT
+// embedding -> attn/FFN blocks -> output_norm. Its residual stream is 4
+// hyper-connection streams (hc_*_norm/down_inject/up, 8192 wide), the
+// non-recurrent layers are gated QSA attention with an indexer, blk.1
+// carries PLE n-gram embeddings and blk.40 is an MTP draft block, so
+// parseArchConfig refuses the model as a whole and qwen4exp.go assembles
+// the trunk around this mixer. The recurrent mixer itself is exact
 // against the llama.cpp qwen4exp graph (build_layer_attn_linear):
 //
 //	qkvz   = attn_qkv_gate.weight @ x      rows [q | k | v | z]
@@ -212,22 +211,46 @@ type ssmWeights struct {
 	A         []float32 // ssm_a [Hv], each -exp(A_log) <= 0
 	Norm      []float32 // ssm_norm.weight [state_size]
 	Out       []float32 // ssm_out.weight [valueDim, hidden]
+
+	// Quantized-resident alternatives to QKVZ/BetaAlpha/Out (raw GGML
+	// bytes via qmatvec.go). When set, the matching []float32 field is
+	// nil and Step dots the quantized matrix directly; results are
+	// bit-identical to the dequantized path.
+	QQKVZ, QBetaAlpha, QOut *weightMatrix
 }
 
 func (w ssmWeights) validate(cfg ssmConfig) error {
+	for _, q := range []struct {
+		name string
+		m    *weightMatrix
+		rows int
+		cols int
+	}{
+		{"attn_qkv_gate.weight", w.QQKVZ, cfg.qkvzDim(), cfg.Hidden},
+		{"ssm_beta_alpha.weight", w.QBetaAlpha, 2 * cfg.ValueHeads, cfg.Hidden},
+		{"ssm_out.weight", w.QOut, cfg.Hidden, cfg.valueDim()},
+	} {
+		if q.m != nil && (q.m.rows != q.rows || q.m.cols != q.cols || !q.m.present()) {
+			return fmt.Errorf("ssm: %s quantized shape %dx%d, want %dx%d", q.name, q.m.rows, q.m.cols, q.rows, q.cols)
+		}
+	}
 	for _, f := range []struct {
 		name string
 		vals []float32
 		want int
+		skip bool // quantized-resident form supplied instead
 	}{
-		{"attn_qkv_gate.weight", w.QKVZ, cfg.Hidden * cfg.qkvzDim()},
-		{"ssm_beta_alpha.weight", w.BetaAlpha, cfg.Hidden * 2 * cfg.ValueHeads},
-		{"ssm_conv1d.weight", w.Conv1D, cfg.ConvKernel * cfg.convChannels()},
-		{"ssm_dt.bias", w.DtBias, cfg.ValueHeads},
-		{"ssm_a", w.A, cfg.ValueHeads},
-		{"ssm_norm.weight", w.Norm, cfg.StateSize},
-		{"ssm_out.weight", w.Out, cfg.valueDim() * cfg.Hidden},
+		{"attn_qkv_gate.weight", w.QKVZ, cfg.Hidden * cfg.qkvzDim(), w.QQKVZ != nil},
+		{"ssm_beta_alpha.weight", w.BetaAlpha, cfg.Hidden * 2 * cfg.ValueHeads, w.QBetaAlpha != nil},
+		{"ssm_conv1d.weight", w.Conv1D, cfg.ConvKernel * cfg.convChannels(), false},
+		{"ssm_dt.bias", w.DtBias, cfg.ValueHeads, false},
+		{"ssm_a", w.A, cfg.ValueHeads, false},
+		{"ssm_norm.weight", w.Norm, cfg.StateSize, false},
+		{"ssm_out.weight", w.Out, cfg.valueDim() * cfg.Hidden, w.QOut != nil},
 	} {
+		if f.skip {
+			continue
+		}
 		if len(f.vals) != f.want {
 			return fmt.Errorf("ssm: %s has %d values, want %d", f.name, len(f.vals), f.want)
 		}
@@ -265,6 +288,65 @@ func loadSSMWeights(info *GGUFInfo, cfg ssmConfig, layer int, get tensorGetter) 
 			return w, fmt.Errorf("%s: %w", name, err)
 		}
 		*dst[i] = vals
+	}
+	if err := w.validate(cfg); err != nil {
+		return w, err
+	}
+	return w, nil
+}
+
+// loadSSMWeightsRaw is loadSSMWeights with the three projection
+// matrices loaded quantized-resident when getRaw is non-nil (raw GGML
+// bytes, qmatvec.go); vectors still dequantize through get. A nil
+// getRaw is exactly loadSSMWeights.
+func loadSSMWeightsRaw(info *GGUFInfo, cfg ssmConfig, layer int, get tensorGetter, getRaw rawTensorGetter) (ssmWeights, error) {
+	if getRaw == nil {
+		return loadSSMWeights(info, cfg, layer, get)
+	}
+	var w ssmWeights
+	if get == nil {
+		return w, fmt.Errorf("ssm: nil weight source")
+	}
+	if info != nil {
+		if err := validateSSMLayer(info, cfg, layer); err != nil {
+			return w, err
+		}
+	}
+	names := ssmLayerTensors(layer)
+	mat := func(name string, rows, cols int) (*weightMatrix, error) {
+		t, data, err := getRaw(name)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", name, err)
+		}
+		if q, qerr := newQuantMatrix(t.Type, data, rows, cols); qerr == nil {
+			return &weightMatrix{q: q, rows: rows, cols: cols}, nil
+		}
+		vals, err := dequantTensor(t, data)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", name, err)
+		}
+		if len(vals) != rows*cols {
+			return nil, fmt.Errorf("%s: %d values, want %dx%d", name, len(vals), rows, cols)
+		}
+		return &weightMatrix{f32: vals, rows: rows, cols: cols}, nil
+	}
+	var err error
+	if w.QQKVZ, err = mat(names[0], cfg.qkvzDim(), cfg.Hidden); err != nil {
+		return w, err
+	}
+	if w.QBetaAlpha, err = mat(names[1], 2*cfg.ValueHeads, cfg.Hidden); err != nil {
+		return w, err
+	}
+	dst := []*[]float32{&w.Conv1D, &w.DtBias, &w.A, &w.Norm}
+	for i, name := range names[2:6] {
+		vals, err := get(name)
+		if err != nil {
+			return w, fmt.Errorf("%s: %w", name, err)
+		}
+		*dst[i] = vals
+	}
+	if w.QOut, err = mat(names[6], cfg.Hidden, cfg.valueDim()); err != nil {
+		return w, err
 	}
 	if err := w.validate(cfg); err != nil {
 		return w, err
@@ -492,8 +574,14 @@ func (l *ssmLayer) Step(x []float32, state *ssmState) ([]float32, error) {
 		return nil, err
 	}
 
-	qkvz := matvecParallel(w.QKVZ, x, cfg.qkvzDim(), cfg.Hidden)
-	ba := matvecParallel(w.BetaAlpha, x, 2*cfg.ValueHeads, cfg.Hidden)
+	qkvz, err := ssmMatvec(w.QQKVZ, w.QKVZ, x, cfg.qkvzDim(), cfg.Hidden)
+	if err != nil {
+		return nil, err
+	}
+	ba, err := ssmMatvec(w.QBetaAlpha, w.BetaAlpha, x, 2*cfg.ValueHeads, cfg.Hidden)
+	if err != nil {
+		return nil, err
+	}
 	beta := make([]float32, cfg.ValueHeads)
 	gate := make([]float32, cfg.ValueHeads)
 	for h := 0; h < cfg.ValueHeads; h++ {
@@ -526,5 +614,13 @@ func (l *ssmLayer) Step(x []float32, state *ssmState) ([]float32, error) {
 		}
 	}
 	state.Steps++
-	return matvecParallel(w.Out, o, cfg.Hidden, cfg.valueDim()), nil
+	return ssmMatvec(w.QOut, w.Out, o, cfg.Hidden, cfg.valueDim())
+}
+
+// ssmMatvec dots a projection in whichever form it was loaded.
+func ssmMatvec(q *weightMatrix, f32 []float32, x []float32, rows, cols int) ([]float32, error) {
+	if q != nil {
+		return q.matvec(x, rows, cols)
+	}
+	return matvecParallel(f32, x, rows, cols), nil
 }

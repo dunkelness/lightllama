@@ -21,6 +21,30 @@ import (
 	"sync"
 )
 
+// tensorRawRowFetcher is tensorRowFetcher without the dequant step,
+// routed to the owning shard, for the quantized lm-head. ok=false when
+// rows are not block-aligned (caller keeps the dequantized chunk path).
+func (s *shardSet) tensorRawRowFetcher(name string, hidden int) (rawRowFetcher, uint32, bool) {
+	st, ok := s.tensor(name)
+	if !ok {
+		return nil, 0, false
+	}
+	rowBytes, aligned := tensorRowBytes(st.Tensor, hidden)
+	if !aligned {
+		return nil, 0, false
+	}
+	sm := s.shardModel(st.Shard)
+	return func(start, count int) ([]byte, error) {
+		length := int64(count) * rowBytes
+		byteStart := st.absOffset() + int64(start)*rowBytes
+		key := fmt.Sprintf("%s/%s:%s:rows:%d:%d:%d:%d", sm.Repo, sm.File, name, start, count, byteStart, length)
+		data, _, err := cacheChunkSized(key, length, func() ([]byte, error) {
+			return fetchRange(hfURL(sm), byteStart, length)
+		})
+		return data, err
+	}, st.Tensor.Type, true
+}
+
 // shardTensorRowFetcher is tensorRowFetcher routed to the owning shard:
 // row Ranges use that shard's file and DataStart, and the SSD cache key
 // carries the shard file name so rows never collide across shards.
@@ -95,21 +119,36 @@ func loadArchModelShards(set *shardSet) (*archModel, error) {
 		vals, _, err := set.loadTensor(name)
 		return vals, err
 	}
+	getRaw := func(name string) (TensorInfo, []byte, error) {
+		st, ok := set.tensor(name)
+		if !ok {
+			return TensorInfo{}, nil, fmt.Errorf("tensor %s not in any of %d shard(s) of %s", name, len(set.Files), set.Model.File)
+		}
+		data, _, err := set.fetchTensorRaw(name)
+		return st.Tensor, data, err
+	}
 	embedRows, err := set.tensorRowFetcher("token_embd.weight", cfg.Hidden)
 	if err != nil {
 		return nil, err
 	}
 	embedRow := func(token int) ([]float32, error) { return embedRows(token, 1) }
-	headRows, err := set.tensorRowFetcher(headName, cfg.Hidden)
-	if err != nil {
-		return nil, err
-	}
-	lmHead := func(h []float32) ([]float32, error) {
-		return chunkedLMHead(h, cfg.Vocab, cfg.Hidden, 1024, headRows)
+	var lmHead func(h []float32) ([]float32, error)
+	if headRaw, headType, aligned := set.tensorRawRowFetcher(headName, cfg.Hidden); aligned {
+		lmHead = func(h []float32) ([]float32, error) {
+			return chunkedLMHeadQuantized(h, cfg.Vocab, cfg.Hidden, 1024, headType, headRaw)
+		}
+	} else {
+		headRows, err := set.tensorRowFetcher(headName, cfg.Hidden)
+		if err != nil {
+			return nil, err
+		}
+		lmHead = func(h []float32) ([]float32, error) {
+			return chunkedLMHead(h, cfg.Vocab, cfg.Hidden, 1024, headRows)
+		}
 	}
 	var experts expertSource
 	if cfg.ExpertCount > 0 {
 		experts = set.expertSource()
 	}
-	return assembleArch(info, cfg, get, experts, embedRow, lmHead)
+	return assembleArch(info, cfg, get, getRaw, experts, embedRow, lmHead)
 }

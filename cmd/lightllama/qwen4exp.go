@@ -1,0 +1,1585 @@
+package main
+
+// Qwen4 (qwen4exp) trunk assembly: hyper-connections + hybrid
+// Gated-DeltaNet/QSA layers + PLE n-gram embedding + routed MoE.
+//
+// This is the assembly architecture.go deliberately refuses: there is no
+// single residual stream and no output_norm. The residual is hc parallel
+// streams of width Hidden (flat layout stream-major: stream s occupies
+// [s*Hidden,(s+1)*Hidden), matching the GGUF [8192] norm gammas loaded
+// as [n_embd, hc] by llama.cpp). Per trunk layer, in order:
+//
+//	if PLE layer: residual += ple(residual, token, predecessors)
+//	mixed, inject = hcMix(residual, hc_attn_*)
+//	residual = hcCombine(residual, mixer(mixed), inject)   // SSM or QSA
+//	mixed, inject = hcMix(residual, hc_ffn_*)
+//	residual = hcCombine(residual, moe(mixed), inject)
+//	final: logits = output.weight @ hcMix(residual, output_hc_*)  (no inject)
+//
+// Formulas follow the llama.cpp qwen4exp graph (build_hc_mix /
+// build_hc_combine / build_layer_attn / build_qsa_sel / build_ple),
+// cross-checked against the real Qwen4-35B-A3B UD-IQ1_S header:
+// hidden 2048, hc 4, low_rank 256, 41 blocks = 40 trunk + 1 MTP (blk.40,
+// not executed here), 30 recurrent + 10 QSA layers, 16 Q heads / 2 KV
+// heads x 256 with interleaved [q|gate] per head, partial IMRoPE on the
+// first 64 dims (sections 11/11/10/0; text positions are equal on all
+// axes, so this is plain NeoX half-split RoPE on that prefix), indexer
+// 4 heads x 128, compress ratio 4, budget 2048, PLE on layer 1 only
+// (ngram 3, 16 heads x 128 over a 160,003,584-row IQ4_NL table in
+// shard 2), 256 experts top-8 + sigmoid-gated shared expert.
+//
+// Memory shape (HormigaAI): assembly performs no weight I/O. Resident
+// weights are loaded per layer per token through the tensor getter and
+// dropped after the layer (dequantized f32 residency of all 40 layers
+// would be ~7 GiB, more than the target machines have); routed experts
+// come through expertSource, embedding/PLE rows are single-row fetches,
+// and the lm-head streams in row chunks. Dense projections load through
+// getMatrix: quantized-resident (qmatvec.go, raw GGML bytes, bit-identical
+// to dequantize-then-matvec) when the source supplies raw bytes, f32
+// otherwise (in-memory fixtures, unaligned rows).
+
+import (
+	"fmt"
+	"math"
+	"math/rand"
+	"os"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// qwen4Config is everything the trunk forward needs that is not a weight.
+type qwen4Config struct {
+	Hidden  int
+	Vocab   int
+	Layers  int // trunk layers (block_count - nextn_predict_layers)
+	Blocks  int // block_count as written in the file
+	NextN   int // MTP blocks at the end, not executed
+	Eps     float32
+	HC      int // hyper-connection streams
+	LowRank int // HC down-projection width
+
+	NHead     int
+	NKVHead   int
+	HeadDim   int
+	RopeDim   int
+	RopeBase  float64
+	Sections  [4]int // IMRoPE sections, sum = RopeDim/2
+	Recurrent []bool // per trunk layer
+	Compress  []int  // per trunk layer QSA compress ratio, 0 = dense
+
+	IndexerHeads int
+	IndexerDim   int
+	IndexerTopK  int // token budget; blocks kept = top_k / ratio
+
+	SSM ssmConfig
+
+	ExpertCount int
+	ExpertTopK  int
+	ExpertInter int
+	SharedInter int
+	Router      routerConfig
+
+	PLE *pleConfig // nil when the file carries no PLE
+}
+
+func (c qwen4Config) hcDim() int { return c.HC * c.Hidden }
+
+func (c qwen4Config) String() string {
+	ple := "none"
+	if c.PLE != nil {
+		ple = fmt.Sprintf("layer%d", c.PLE.Layer)
+	}
+	return fmt.Sprintf("arch=qwen4exp hidden=%d layers=%d/%d vocab=%d hc=%d low_rank=%d heads=%d/%d head_dim=%d rope_dim=%d experts=%d topk=%d indexer=%dx%d top_k=%d ple=%s",
+		c.Hidden, c.Layers, c.Blocks, c.Vocab, c.HC, c.LowRank, c.NHead, c.NKVHead,
+		c.HeadDim, c.RopeDim, c.ExpertCount, c.ExpertTopK, c.IndexerHeads, c.IndexerDim, c.IndexerTopK, ple)
+}
+
+// pleConfig is the PLE n-gram hash embedding geometry + hash constants.
+type pleConfig struct {
+	Layer       int
+	NGram       int // 3: orders 2 and 3 are hashed
+	HeadsPer    int // heads per order (8)
+	Heads       int // (NGram-1)*HeadsPer (16)
+	HeadDim     int // row width (128); Heads*HeadDim must equal Hidden
+	ConvKernel  int // dilated depthwise conv taps (4), dilation = NGram
+	EOS         int // window-reset token (248044)
+	ImageToken  int // stand-in for image positions (text path: unused)
+	Multipliers []uint64
+	Offsets     []uint64
+	VocabSizes  []uint64
+	TableRows   uint64
+}
+
+// qwen4Sources are the weight sources assembly wires together. get loads
+// one resident tensor dequantized; pleRow fetches one row of the PLE
+// table (never the whole 11.5 GiB tensor).
+type qwen4Sources struct {
+	get      tensorGetter
+	getRaw   rawTensorGetter // optional; nil = float32-only source
+	experts  expertSource
+	embedRow func(token int) ([]float32, error)
+	lmHead   func(h []float32) ([]float32, error)
+	pleRow   func(row uint64) ([]float32, error)
+}
+
+type qwen4Model struct {
+	Cfg qwen4Config
+	src qwen4Sources
+}
+
+// --- config parsing ---------------------------------------------------------
+
+func qwen4RequireTensor(idx map[string]TensorInfo, name string, dims ...uint64) error {
+	t, ok := idx[name]
+	if !ok {
+		return fmt.Errorf("architecture qwen4exp: required tensor %s missing", name)
+	}
+	// GGUF writers sometimes pad trailing 1 dims; tensorIndex already
+	// trims them, so compare exact after trimming the expectation too.
+	want := dims
+	for len(want) > 1 && want[len(want)-1] == 1 {
+		want = want[:len(want)-1]
+	}
+	if len(t.Dims) != len(want) {
+		return fmt.Errorf("architecture qwen4exp: %s dims %v, want %v", name, t.Dims, dims)
+	}
+	for i := range want {
+		if t.Dims[i] != want[i] {
+			return fmt.Errorf("architecture qwen4exp: %s dims %v, want %v", name, t.Dims, dims)
+		}
+	}
+	return nil
+}
+
+// parseQwen4Config derives the trunk config from metadata (typed arrays
+// included) + tensor shapes and validates every trunk tensor's shape.
+// Anything it cannot execute exactly fails here with the key/tensor
+// named, instead of producing plausible garbage mid-generation.
+func parseQwen4Config(info *GGUFInfo) (qwen4Config, error) {
+	var cfg qwen4Config
+	if info == nil {
+		return cfg, fmt.Errorf("architecture qwen4exp: nil GGUF info")
+	}
+	arch := info.Metadata["general.architecture"]
+	if arch != "qwen4exp" {
+		return cfg, fmt.Errorf("architecture %s: not qwen4exp", arch)
+	}
+	idx := tensorIndex(info)
+	embd, ok := idx["token_embd.weight"]
+	if !ok || len(embd.Dims) != 2 {
+		return cfg, fmt.Errorf("architecture qwen4exp: token_embd.weight missing or dims %v, want [hidden vocab]", embd.Dims)
+	}
+	cfg.Hidden, cfg.Vocab = int(embd.Dims[0]), int(embd.Dims[1])
+	if cfg.Hidden <= 0 || cfg.Vocab <= 0 {
+		return cfg, fmt.Errorf("architecture qwen4exp: token_embd dims %v", embd.Dims)
+	}
+	if err := qwen4RequireTensor(idx, "output.weight", uint64(cfg.Hidden), uint64(cfg.Vocab)); err != nil {
+		return cfg, err
+	}
+	if v := archMetaInt(info, arch, ".embedding_length", cfg.Hidden); v != cfg.Hidden {
+		return cfg, fmt.Errorf("architecture qwen4exp: embedding_length=%d but token_embd hidden=%d", v, cfg.Hidden)
+	}
+	cfg.Blocks = archMetaInt(info, arch, ".block_count", 0)
+	if cfg.Blocks <= 0 {
+		return cfg, fmt.Errorf("architecture qwen4exp: block_count missing; trunk/MTP split cannot be guessed")
+	}
+	cfg.NextN = archMetaInt(info, arch, ".nextn_predict_layers", 0)
+	if cfg.NextN < 0 || cfg.NextN >= cfg.Blocks {
+		return cfg, fmt.Errorf("architecture qwen4exp: nextn_predict_layers=%d with block_count=%d", cfg.NextN, cfg.Blocks)
+	}
+	cfg.Layers = cfg.Blocks - cfg.NextN
+	cfg.Eps = float32(archMetaFloat(info, arch, ".attention.layer_norm_rms_epsilon", 0))
+	if cfg.Eps <= 0 {
+		return cfg, fmt.Errorf("architecture qwen4exp: attention.layer_norm_rms_epsilon=%g, want > 0", cfg.Eps)
+	}
+	cfg.HC = archMetaInt(info, arch, ".hyper_connection.count", 0)
+	cfg.LowRank = archMetaInt(info, arch, ".hyper_connection.low_rank", 0)
+	if cfg.HC <= 1 {
+		return cfg, fmt.Errorf("architecture qwen4exp: hyper_connection.count=%d, want > 1", cfg.HC)
+	}
+	if cfg.LowRank <= 0 {
+		return cfg, fmt.Errorf("architecture qwen4exp: hyper_connection.low_rank=%d, want > 0", cfg.LowRank)
+	}
+	cfg.NHead = archMetaInt(info, arch, ".attention.head_count", 0)
+	cfg.NKVHead = archMetaInt(info, arch, ".attention.head_count_kv", 0)
+	cfg.HeadDim = archMetaInt(info, arch, ".attention.key_length", 0)
+	if v := archMetaInt(info, arch, ".attention.value_length", cfg.HeadDim); v != cfg.HeadDim {
+		return cfg, fmt.Errorf("architecture qwen4exp: attention value_length=%d != key_length=%d", v, cfg.HeadDim)
+	}
+	if cfg.NHead <= 0 || cfg.NKVHead <= 0 || cfg.HeadDim <= 0 || cfg.NHead%cfg.NKVHead != 0 {
+		return cfg, fmt.Errorf("architecture qwen4exp: heads %d/%d head_dim %d inconsistent", cfg.NHead, cfg.NKVHead, cfg.HeadDim)
+	}
+	cfg.RopeDim = archMetaInt(info, arch, ".rope.dimension_count", 0)
+	cfg.RopeBase = archMetaFloat(info, arch, ".rope.freq_base", 0)
+	if cfg.RopeDim <= 0 || cfg.RopeDim > cfg.HeadDim || cfg.RopeDim%2 != 0 || cfg.RopeBase <= 0 {
+		return cfg, fmt.Errorf("architecture qwen4exp: rope dimension_count=%d freq_base=%g head_dim=%d", cfg.RopeDim, cfg.RopeBase, cfg.HeadDim)
+	}
+	if secs, present, err := metadataArrayInts(info, arch, ".rope.dimension_sections"); err != nil {
+		return cfg, err
+	} else if present {
+		if len(secs) != 4 {
+			return cfg, fmt.Errorf("architecture qwen4exp: rope.dimension_sections has %d entries, want 4", len(secs))
+		}
+		sum := int64(0)
+		for i, s := range secs {
+			if s < 0 {
+				return cfg, fmt.Errorf("architecture qwen4exp: rope.dimension_sections[%d]=%d", i, s)
+			}
+			cfg.Sections[i] = int(s)
+			sum += s
+		}
+		if sum != int64(cfg.RopeDim/2) {
+			return cfg, fmt.Errorf("architecture qwen4exp: rope sections %v sum %d, want rope_dim/2=%d", cfg.Sections, sum, cfg.RopeDim/2)
+		}
+	} else {
+		cfg.Sections = [4]int{cfg.RopeDim / 2, 0, 0, 0}
+	}
+
+	// Per-layer pattern: typed arrays are authoritative. recurrent_layers
+	// covers all blocks (MTP included) in the real file; a trunk-length
+	// array is accepted too. Without it, fall back to the
+	// full_attention_interval pattern llama.cpp uses, but only when the
+	// tensor table agrees (ssm_a presence) on every trunk layer.
+	rec, recPresent, err := metadataArrayInts(info, arch, ".attention.recurrent_layers")
+	if err != nil {
+		return cfg, err
+	}
+	cfg.Recurrent = make([]bool, cfg.Layers)
+	if recPresent {
+		if len(rec) != cfg.Blocks && len(rec) != cfg.Layers {
+			return cfg, fmt.Errorf("architecture qwen4exp: attention.recurrent_layers has %d entries, want block_count=%d or trunk=%d", len(rec), cfg.Blocks, cfg.Layers)
+		}
+		for i := 0; i < cfg.Layers; i++ {
+			if rec[i] != 0 && rec[i] != 1 {
+				return cfg, fmt.Errorf("architecture qwen4exp: recurrent_layers[%d]=%d, want 0/1", i, rec[i])
+			}
+			cfg.Recurrent[i] = rec[i] == 1
+		}
+	} else {
+		interval := archMetaInt(info, arch, ".full_attention_interval", 0)
+		if interval <= 0 {
+			return cfg, fmt.Errorf("architecture qwen4exp: neither recurrent_layers array nor full_attention_interval; layer pattern cannot be guessed")
+		}
+		for i := 0; i < cfg.Layers; i++ {
+			cfg.Recurrent[i] = (i+1)%interval != 0
+		}
+	}
+	for i := 0; i < cfg.Layers; i++ {
+		if got := isSSMLayer(info, i); got != cfg.Recurrent[i] {
+			return cfg, fmt.Errorf("architecture qwen4exp: layer %d recurrent=%v in metadata but ssm_a presence=%v", i, cfg.Recurrent[i], got)
+		}
+	}
+	comp, compPresent, err := metadataArrayInts(info, arch, ".attention.compress_ratios")
+	if err != nil {
+		return cfg, err
+	}
+	cfg.Compress = make([]int, cfg.Layers)
+	if compPresent {
+		if len(comp) != cfg.Blocks && len(comp) != cfg.Layers {
+			return cfg, fmt.Errorf("architecture qwen4exp: attention.compress_ratios has %d entries, want block_count=%d or trunk=%d", len(comp), cfg.Blocks, cfg.Layers)
+		}
+		for i := 0; i < cfg.Layers; i++ {
+			if comp[i] < 0 {
+				return cfg, fmt.Errorf("architecture qwen4exp: compress_ratios[%d]=%d", i, comp[i])
+			}
+			cfg.Compress[i] = int(comp[i])
+			if cfg.Recurrent[i] && cfg.Compress[i] != 0 {
+				return cfg, fmt.Errorf("architecture qwen4exp: recurrent layer %d has compress_ratio=%d", i, cfg.Compress[i])
+			}
+		}
+	}
+	anyQSA := false
+	for i := 0; i < cfg.Layers; i++ {
+		if !cfg.Recurrent[i] && cfg.Compress[i] > 0 {
+			anyQSA = true
+		}
+		if _, hasIndexer := idx[fmt.Sprintf("blk.%d.indexer.q_proj.weight", i)]; hasIndexer && cfg.Compress[i] == 0 {
+			return cfg, fmt.Errorf("architecture qwen4exp: layer %d has indexer tensors but compress_ratio=0; refusing to ignore QSA selection", i)
+		}
+	}
+	if anyQSA {
+		cfg.IndexerHeads = archMetaInt(info, arch, ".attention.indexer.head_count", 0)
+		cfg.IndexerDim = archMetaInt(info, arch, ".attention.indexer.key_length", 0)
+		cfg.IndexerTopK = archMetaInt(info, arch, ".attention.indexer.top_k", 0)
+		if cfg.IndexerHeads <= 0 || cfg.IndexerDim <= 0 || cfg.IndexerTopK <= 0 {
+			return cfg, fmt.Errorf("architecture qwen4exp: indexer heads=%d dim=%d top_k=%d, want all > 0", cfg.IndexerHeads, cfg.IndexerDim, cfg.IndexerTopK)
+		}
+		if cfg.RopeDim > cfg.IndexerDim {
+			return cfg, fmt.Errorf("architecture qwen4exp: rope_dim=%d exceeds indexer dim=%d", cfg.RopeDim, cfg.IndexerDim)
+		}
+		for i := 0; i < cfg.Layers; i++ {
+			if r := cfg.Compress[i]; r == 1 || (r > 0 && cfg.IndexerTopK%r != 0) {
+				return cfg, fmt.Errorf("architecture qwen4exp: layer %d compress_ratio=%d must be > 1 and divide indexer top_k=%d", i, r, cfg.IndexerTopK)
+			}
+		}
+	}
+
+	anySSM := false
+	for _, r := range cfg.Recurrent {
+		anySSM = anySSM || r
+	}
+	if anySSM {
+		ssm, err := parseSSMConfig(info)
+		if err != nil {
+			return cfg, err
+		}
+		if ssm.Hidden != cfg.Hidden {
+			return cfg, fmt.Errorf("architecture qwen4exp: ssm hidden=%d != model hidden=%d", ssm.Hidden, cfg.Hidden)
+		}
+		cfg.SSM = ssm
+	}
+
+	cfg.ExpertCount = archMetaInt(info, arch, ".expert_count", 0)
+	cfg.ExpertTopK = archMetaInt(info, arch, ".expert_used_count", 0)
+	cfg.ExpertInter = archMetaInt(info, arch, ".expert_feed_forward_length", 0)
+	cfg.SharedInter = archMetaInt(info, arch, ".expert_shared_feed_forward_length", cfg.ExpertInter)
+	if cfg.ExpertCount <= 0 || cfg.ExpertTopK <= 0 || cfg.ExpertTopK > cfg.ExpertCount || cfg.ExpertInter <= 0 || cfg.SharedInter <= 0 {
+		return cfg, fmt.Errorf("architecture qwen4exp: experts=%d topk=%d inter=%d shared_inter=%d inconsistent",
+			cfg.ExpertCount, cfg.ExpertTopK, cfg.ExpertInter, cfg.SharedInter)
+	}
+	cfg.Router = routerConfig{Mode: "softmax", Renorm: true, Scale: 1}
+	if gf := archMetaInt(info, arch, ".expert_gating_func", 0); gf != 0 {
+		switch gf {
+		case 1:
+			cfg.Router.Mode = "softmax"
+		case 2:
+			cfg.Router.Mode = "sigmoid"
+		default:
+			return cfg, fmt.Errorf("architecture qwen4exp: expert_gating_func=%d unknown (1=softmax 2=sigmoid)", gf)
+		}
+	}
+	if v, ok := archMetaBool(info, arch, ".expert_weights_norm"); ok {
+		cfg.Router.Renorm = v
+	}
+	if v := archMetaFloat(info, arch, ".expert_weights_scale", 0); v > 0 {
+		cfg.Router.Scale = float32(v)
+	}
+
+	ple, err := parsePLEConfig(info, &cfg, idx)
+	if err != nil {
+		return cfg, err
+	}
+	cfg.PLE = ple
+
+	if err := validateQwen4Tensors(info, &cfg, idx); err != nil {
+		return cfg, err
+	}
+	return cfg, nil
+}
+
+func parsePLEConfig(info *GGUFInfo, cfg *qwen4Config, idx map[string]TensorInfo) (*pleConfig, error) {
+	arch := "qwen4exp"
+	layers, present, err := metadataArrayInts(info, arch, ".ple.layers")
+	if err != nil {
+		return nil, err
+	}
+	_, hasTable := idx["per_layer_token_embd.weight"]
+	if !present {
+		if hasTable {
+			return nil, fmt.Errorf("architecture qwen4exp: per_layer_token_embd.weight present but ple.layers metadata absent; refusing to ignore PLE")
+		}
+		return nil, nil
+	}
+	if len(layers) != 1 {
+		return nil, fmt.Errorf("architecture qwen4exp: ple.layers has %d entries, only one PLE layer is supported", len(layers))
+	}
+	ple := &pleConfig{Layer: int(layers[0])}
+	if ple.Layer < 0 || ple.Layer >= cfg.Layers {
+		return nil, fmt.Errorf("architecture qwen4exp: ple layer %d outside trunk 0..%d", ple.Layer, cfg.Layers-1)
+	}
+	if !cfg.Recurrent[ple.Layer] {
+		return nil, fmt.Errorf("architecture qwen4exp: ple layer %d is not a recurrent layer", ple.Layer)
+	}
+	ple.NGram = archMetaInt(info, arch, ".ple.ngram_size", 0)
+	ple.HeadsPer = archMetaInt(info, arch, ".ple.heads_per_ngram", 0)
+	ple.ConvKernel = archMetaInt(info, arch, ".ple.conv_kernel", 0)
+	ple.EOS = archMetaInt(info, arch, ".ple.eos_token_id", -1)
+	ple.ImageToken = archMetaInt(info, arch, ".ple.image_token_id", ple.EOS)
+	ple.HeadDim = archMetaInt(info, arch, ".embedding_length_per_layer_input", 0)
+	if ple.NGram < 2 || ple.HeadsPer <= 0 || ple.ConvKernel <= 0 || ple.EOS < 0 || ple.HeadDim <= 0 {
+		return nil, fmt.Errorf("architecture qwen4exp: ple ngram=%d heads_per=%d conv_kernel=%d eos=%d head_dim=%d inconsistent",
+			ple.NGram, ple.HeadsPer, ple.ConvKernel, ple.EOS, ple.HeadDim)
+	}
+	ple.Heads = (ple.NGram - 1) * ple.HeadsPer
+	if ple.Heads*ple.HeadDim != cfg.Hidden {
+		return nil, fmt.Errorf("architecture qwen4exp: ple heads %d x head_dim %d = %d, want hidden=%d (ple_key/value input)",
+			ple.Heads, ple.HeadDim, ple.Heads*ple.HeadDim, cfg.Hidden)
+	}
+	mults, ok, err := metadataArrayUints(info, arch, ".ple.layer_multipliers")
+	if err != nil {
+		return nil, err
+	}
+	if !ok || len(mults) < ple.NGram {
+		return nil, fmt.Errorf("architecture qwen4exp: ple.layer_multipliers has %d entries, want at least ngram_size=%d", len(mults), ple.NGram)
+	}
+	ple.Multipliers = mults[:ple.NGram]
+	offsets, ok, err := metadataArrayUints(info, arch, ".ple.head_offsets")
+	if err != nil {
+		return nil, err
+	}
+	if !ok || len(offsets) != ple.Heads {
+		return nil, fmt.Errorf("architecture qwen4exp: ple.head_offsets has %d entries, want heads=%d", len(offsets), ple.Heads)
+	}
+	sizes, ok, err := metadataArrayUints(info, arch, ".ple.head_vocab_sizes")
+	if err != nil {
+		return nil, err
+	}
+	if !ok || len(sizes) != ple.Heads {
+		return nil, fmt.Errorf("architecture qwen4exp: ple.head_vocab_sizes has %d entries, want heads=%d", len(sizes), ple.Heads)
+	}
+	ple.Offsets, ple.VocabSizes = offsets, sizes
+	table, ok := idx["per_layer_token_embd.weight"]
+	if !ok || len(table.Dims) != 2 || int(table.Dims[0]) != ple.HeadDim {
+		return nil, fmt.Errorf("architecture qwen4exp: per_layer_token_embd.weight dims %v, want [%d rows]", table.Dims, ple.HeadDim)
+	}
+	ple.TableRows = table.Dims[1]
+	for h := 0; h < ple.Heads; h++ {
+		if ple.VocabSizes[h] == 0 || ple.Offsets[h]+ple.VocabSizes[h] > ple.TableRows {
+			return nil, fmt.Errorf("architecture qwen4exp: ple head %d range [%d,%d) outside table rows=%d",
+				h, ple.Offsets[h], ple.Offsets[h]+ple.VocabSizes[h], ple.TableRows)
+		}
+	}
+	return ple, nil
+}
+
+// validateQwen4Tensors checks every trunk tensor shape against the
+// config. MTP tensors (blk.<Layers>.*) are deliberately not validated:
+// the trunk never reads them.
+func validateQwen4Tensors(info *GGUFInfo, cfg *qwen4Config, idx map[string]TensorInfo) error {
+	H, hcDim := uint64(cfg.Hidden), uint64(cfg.hcDim())
+	lr, hc := uint64(cfg.LowRank), uint64(cfg.HC)
+	if err := qwen4RequireTensor(idx, "output_hc_norm.weight", hcDim); err != nil {
+		return err
+	}
+	if err := qwen4RequireTensor(idx, "output_hc_down.weight", hcDim, lr); err != nil {
+		return err
+	}
+	if err := qwen4RequireTensor(idx, "output_hc_up.weight", lr, hcDim); err != nil {
+		return err
+	}
+	for i := 0; i < cfg.Layers; i++ {
+		p := fmt.Sprintf("blk.%d.", i)
+		for _, sub := range []string{"attn", "ffn"} {
+			if err := qwen4RequireTensor(idx, p+"hc_"+sub+"_norm.weight", hcDim); err != nil {
+				return err
+			}
+			if err := qwen4RequireTensor(idx, p+"hc_"+sub+"_down_inject.weight", hcDim, lr+hc); err != nil {
+				return err
+			}
+			if err := qwen4RequireTensor(idx, p+"hc_"+sub+"_up.weight", lr, hcDim); err != nil {
+				return err
+			}
+		}
+		if cfg.Recurrent[i] {
+			if err := validateSSMLayer(info, cfg.SSM, i); err != nil {
+				return err
+			}
+		} else {
+			qRows := uint64(cfg.NHead * cfg.HeadDim)
+			kvRows := uint64(cfg.NKVHead * cfg.HeadDim)
+			// attn_q rows are [q|gate] interleaved per head: 2x qRows.
+			if err := qwen4RequireTensor(idx, p+"attn_q.weight", H, 2*qRows); err != nil {
+				return err
+			}
+			if err := qwen4RequireTensor(idx, p+"attn_k.weight", H, kvRows); err != nil {
+				return err
+			}
+			if err := qwen4RequireTensor(idx, p+"attn_v.weight", H, kvRows); err != nil {
+				return err
+			}
+			if err := qwen4RequireTensor(idx, p+"attn_output.weight", qRows, H); err != nil {
+				return err
+			}
+			if err := qwen4RequireTensor(idx, p+"attn_q_norm.weight", uint64(cfg.HeadDim)); err != nil {
+				return err
+			}
+			if err := qwen4RequireTensor(idx, p+"attn_k_norm.weight", uint64(cfg.HeadDim)); err != nil {
+				return err
+			}
+			if cfg.Compress[i] > 0 {
+				if err := qwen4RequireTensor(idx, p+"indexer.q_proj.weight", H, uint64(cfg.IndexerHeads*cfg.IndexerDim)); err != nil {
+					return err
+				}
+				if err := qwen4RequireTensor(idx, p+"indexer.k_proj.weight", H, uint64(cfg.IndexerDim)); err != nil {
+					return err
+				}
+				if err := qwen4RequireTensor(idx, p+"indexer.q_norm.weight", uint64(cfg.IndexerDim)); err != nil {
+					return err
+				}
+				if err := qwen4RequireTensor(idx, p+"indexer.k_norm.weight", uint64(cfg.IndexerDim)); err != nil {
+					return err
+				}
+			}
+		}
+		if cfg.PLE != nil && cfg.PLE.Layer == i {
+			if err := qwen4RequireTensor(idx, p+"ple_key.weight", H, hcDim); err != nil {
+				return err
+			}
+			if err := qwen4RequireTensor(idx, p+"ple_value.weight", H, H); err != nil {
+				return err
+			}
+			for _, n := range []string{"ple_norm_key.weight", "ple_norm_query.weight", "ple_norm_conv.weight"} {
+				if err := qwen4RequireTensor(idx, p+n, hcDim); err != nil {
+					return err
+				}
+			}
+			if err := qwen4RequireTensor(idx, p+"ple_conv1d.weight", uint64(cfg.PLE.ConvKernel), hcDim); err != nil {
+				return err
+			}
+		}
+		// Routed MoE + gated shared expert on every trunk layer.
+		if err := qwen4RequireTensor(idx, p+"ffn_gate_inp.weight", H, uint64(cfg.ExpertCount)); err != nil {
+			return err
+		}
+		if err := qwen4RequireTensor(idx, p+"ffn_gate_exps.weight", H, uint64(cfg.ExpertInter), uint64(cfg.ExpertCount)); err != nil {
+			return err
+		}
+		if err := qwen4RequireTensor(idx, p+"ffn_up_exps.weight", H, uint64(cfg.ExpertInter), uint64(cfg.ExpertCount)); err != nil {
+			return err
+		}
+		if err := qwen4RequireTensor(idx, p+"ffn_down_exps.weight", uint64(cfg.ExpertInter), H, uint64(cfg.ExpertCount)); err != nil {
+			return err
+		}
+		if err := qwen4RequireTensor(idx, p+"ffn_gate_shexp.weight", H, uint64(cfg.SharedInter)); err != nil {
+			return err
+		}
+		if err := qwen4RequireTensor(idx, p+"ffn_up_shexp.weight", H, uint64(cfg.SharedInter)); err != nil {
+			return err
+		}
+		if err := qwen4RequireTensor(idx, p+"ffn_down_shexp.weight", uint64(cfg.SharedInter), H); err != nil {
+			return err
+		}
+		if err := qwen4RequireTensor(idx, p+"ffn_gate_inp_shexp.weight", H); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// --- hyper-connections ------------------------------------------------------
+
+// hcWeights is one HC mixer. DownInject is the merged
+// [down(LowRank) | inject(HC)] projection; the final output mixer has
+// only LowRank rows and no inject (HasInject=false).
+type hcWeights struct {
+	Norm       []float32    // [hcDim], grouped per stream
+	DownInject weightMatrix // [(LowRank+HC) x hcDim] or [LowRank x hcDim]
+	Up         weightMatrix // [hcDim x LowRank]
+	HasInject  bool
+}
+
+func (m *qwen4Model) loadHC(prefix string, hasInject bool) (hcWeights, error) {
+	cfg := m.Cfg
+	var w hcWeights
+	w.HasInject = hasInject
+	rows := cfg.LowRank
+	downName := prefix + "_down.weight"
+	if hasInject {
+		rows += cfg.HC
+		downName = prefix + "_down_inject.weight"
+	}
+	var err error
+	if w.Norm, err = m.getChecked(prefix+"_norm.weight", cfg.hcDim()); err != nil {
+		return w, err
+	}
+	if w.DownInject, err = m.getMatrix(downName, rows, cfg.hcDim()); err != nil {
+		return w, err
+	}
+	if w.Up, err = m.getMatrix(prefix+"_up.weight", cfg.hcDim(), cfg.LowRank); err != nil {
+		return w, err
+	}
+	return w, nil
+}
+
+func (m *qwen4Model) getChecked(name string, want int) ([]float32, error) {
+	vals, err := m.src.get(name)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", name, err)
+	}
+	if len(vals) != want {
+		return nil, fmt.Errorf("%s: %d values, want %d", name, len(vals), want)
+	}
+	return vals, nil
+}
+
+// getMatrix loads one projection matrix quantized-resident when raw
+// bytes are available (mirrors archLayer.loadOne: only a row-alignment
+// failure falls back to dequantizing the same bytes).
+func (m *qwen4Model) getMatrix(name string, rows, cols int) (weightMatrix, error) {
+	if m.src.getRaw != nil {
+		t, data, err := m.src.getRaw(name)
+		if err != nil {
+			return weightMatrix{}, fmt.Errorf("%s: %w", name, err)
+		}
+		if q, qerr := newQuantMatrix(t.Type, data, rows, cols); qerr == nil {
+			return weightMatrix{q: q, rows: rows, cols: cols}, nil
+		}
+		vals, err := dequantTensor(t, data)
+		if err != nil {
+			return weightMatrix{}, fmt.Errorf("%s: %w", name, err)
+		}
+		if len(vals) != rows*cols {
+			return weightMatrix{}, fmt.Errorf("%s: %d values, want %dx%d", name, len(vals), rows, cols)
+		}
+		return weightMatrix{f32: vals, rows: rows, cols: cols}, nil
+	}
+	vals, err := m.getChecked(name, rows*cols)
+	if err != nil {
+		return weightMatrix{}, err
+	}
+	return weightMatrix{f32: vals, rows: rows, cols: cols}, nil
+}
+
+// groupedRMSNorm normalizes each HC stream separately with its own
+// gamma slice: out[s*H+i] = rms_norm(x[s*H:(s+1)*H])[i] * w[s*H+i].
+// The converter already folded the (1+w) zero-centred gammas.
+func groupedRMSNorm(x, w []float32, hidden, hc int, eps float32) []float32 {
+	out := make([]float32, len(x))
+	for s := 0; s < hc; s++ {
+		copy(out[s*hidden:(s+1)*hidden],
+			rmsNorm(x[s*hidden:(s+1)*hidden], w[s*hidden:(s+1)*hidden], eps))
+	}
+	return out
+}
+
+// hcMix reduces the hc streams to one Hidden vector and returns the raw
+// (pre-sigmoid, already 1/hc-scaled) inject weights:
+//
+//	xn     = grouped_rms_norm(residual, norm)
+//	lo     = silu((down @ xn) / hc)
+//	gate   = up @ lo
+//	mixed  = mean_s sigmoid(gate_s) * xn_s
+//	inject = (inject_w @ xn) / hc        (nil for the final mixer)
+func (m *qwen4Model) hcMix(residual []float32, w hcWeights) (mixed, inject []float32, err error) {
+	cfg := m.Cfg
+	if len(residual) != cfg.hcDim() {
+		return nil, nil, fmt.Errorf("qwen4exp hc: residual %d values, want hc_dim=%d", len(residual), cfg.hcDim())
+	}
+	xn := groupedRMSNorm(residual, w.Norm, cfg.Hidden, cfg.HC, cfg.Eps)
+	rows := cfg.LowRank
+	if w.HasInject {
+		rows += cfg.HC
+	}
+	loInject, err := w.DownInject.matvec(xn, rows, cfg.hcDim())
+	if err != nil {
+		return nil, nil, err
+	}
+	invHC := float32(1) / float32(cfg.HC)
+	lo := make([]float32, cfg.LowRank)
+	for i := range lo {
+		lo[i] = silu(loInject[i] * invHC)
+	}
+	if w.HasInject {
+		inject = make([]float32, cfg.HC)
+		for s := range inject {
+			inject[s] = loInject[cfg.LowRank+s] * invHC
+		}
+	}
+	gate, err := w.Up.matvec(lo, cfg.hcDim(), cfg.LowRank)
+	if err != nil {
+		return nil, nil, err
+	}
+	mixed = make([]float32, cfg.Hidden)
+	for s := 0; s < cfg.HC; s++ {
+		gs := gate[s*cfg.Hidden : (s+1)*cfg.Hidden]
+		xs := xn[s*cfg.Hidden : (s+1)*cfg.Hidden]
+		for i := range mixed {
+			mixed[i] += sigmoid32(gs[i]) * xs[i]
+		}
+	}
+	for i := range mixed {
+		mixed[i] *= invHC
+	}
+	return mixed, inject, nil
+}
+
+// hcCombine scatters a block output back into every stream:
+// residual_s += 2*sigmoid(inject_s) * blockOut. The factor 2 centres
+// the weight on 1, so zero inject is a plain residual add per stream.
+func (m *qwen4Model) hcCombine(residual, blockOut, inject []float32) error {
+	cfg := m.Cfg
+	if len(residual) != cfg.hcDim() || len(blockOut) != cfg.Hidden || len(inject) != cfg.HC {
+		return fmt.Errorf("qwen4exp hc combine: residual=%d block=%d inject=%d, want %d/%d/%d",
+			len(residual), len(blockOut), len(inject), cfg.hcDim(), cfg.Hidden, cfg.HC)
+	}
+	for s := 0; s < cfg.HC; s++ {
+		w := 2 * sigmoid32(inject[s])
+		rs := residual[s*cfg.Hidden : (s+1)*cfg.Hidden]
+		for i := range rs {
+			rs[i] += w * blockOut[i]
+		}
+	}
+	return nil
+}
+
+// --- QSA attention ----------------------------------------------------------
+
+// qsaState is one QSA layer's cache: post-norm/RoPE K and V per token,
+// plus the raw (pre-norm, pre-RoPE) indexer key per token. Positions are
+// the absolute sequence positions, in append order.
+type qsaState struct {
+	K, V   [][]float32
+	IdxRaw [][]float32
+	Pos    []int
+}
+
+// ropePartial applies NeoX half-split RoPE to the first RopeDim values
+// of one head and leaves the rest untouched. For text, IMRoPE positions
+// are equal on the t/h/w axes, so the section split does not change the
+// angles; the sections are still validated at assembly.
+func (m *qwen4Model) ropePartial(head []float32, pos int) {
+	cfg := m.Cfg
+	copy(head[:cfg.RopeDim], ropeHalf(head[:cfg.RopeDim], pos, cfg.RopeBase))
+}
+
+// qsaSelect picks the token indices (into the cache, ascending) that the
+// current query attends to: the top IndexerTopK/Compress complete
+// blocks by indexer score, plus the incomplete tail block in full.
+// Below the budget every complete block fits and the result is exactly
+// dense attention. idxRaw includes the current token (appended first),
+// qIdx is the normed+roped indexer query [IndexerHeads*IndexerDim],
+// and kNorm is the indexer key norm applied to pooled keys.
+func (m *qwen4Model) qsaSelect(layer int, st *qsaState, qIdx, kNorm []float32) []int {
+	cfg := m.Cfg
+	n := len(st.IdxRaw)
+	ratio := cfg.Compress[layer]
+	all := func() []int {
+		out := make([]int, n)
+		for i := range out {
+			out[i] = i
+		}
+		return out
+	}
+	if ratio <= 0 || n == 0 {
+		return all()
+	}
+	complete := n / ratio
+	keepBlocks := cfg.IndexerTopK / ratio
+	if complete <= keepBlocks {
+		return all()
+	}
+	scores := make([]float32, complete)
+	scale := float32(1 / math.Sqrt(float64(cfg.IndexerDim)))
+	for b := 0; b < complete; b++ {
+		pooled := make([]float32, cfg.IndexerDim)
+		for j := 0; j < ratio; j++ {
+			raw := st.IdxRaw[b*ratio+j]
+			for i := range pooled {
+				pooled[i] += raw[i] / float32(ratio)
+			}
+		}
+		pooled = rmsNorm(pooled, kNorm, cfg.Eps)
+		m.ropePartial(pooled, st.Pos[b*ratio]) // block-start position
+		var score float32
+		for h := 0; h < cfg.IndexerHeads; h++ {
+			qh := qIdx[h*cfg.IndexerDim : (h+1)*cfg.IndexerDim]
+			var dot float32
+			for i := range pooled {
+				dot += qh[i] * pooled[i]
+			}
+			if dot > 0 { // relu per head, then sum
+				score += dot
+			}
+		}
+		scores[b] = score * scale
+	}
+	blocks := make([]int, complete)
+	for b := range blocks {
+		blocks[b] = b
+	}
+	sort.Slice(blocks, func(a, b int) bool {
+		if scores[blocks[a]] != scores[blocks[b]] {
+			return scores[blocks[a]] > scores[blocks[b]]
+		}
+		return blocks[a] < blocks[b] // deterministic ties
+	})
+	selected := make([]int, 0, cfg.IndexerTopK+ratio)
+	for _, b := range blocks[:keepBlocks] {
+		for j := 0; j < ratio; j++ {
+			selected = append(selected, b*ratio+j)
+		}
+	}
+	for i := complete * ratio; i < n; i++ { // incomplete tail, always kept
+		selected = append(selected, i)
+	}
+	sort.Ints(selected)
+	return selected
+}
+
+type qsaWeights struct {
+	Wq, Wk, Wv, Wo  weightMatrix
+	QNorm, KNorm    []float32
+	IdxQ, IdxK      weightMatrix
+	IdxQNorm, IdxKN []float32
+}
+
+func (m *qwen4Model) loadQSA(layer int) (qsaWeights, error) {
+	cfg := m.Cfg
+	p := fmt.Sprintf("blk.%d.", layer)
+	var w qsaWeights
+	var err error
+	qRows, kvRows := cfg.NHead*cfg.HeadDim, cfg.NKVHead*cfg.HeadDim
+	if w.Wq, err = m.getMatrix(p+"attn_q.weight", 2*qRows, cfg.Hidden); err != nil {
+		return w, err
+	}
+	if w.Wk, err = m.getMatrix(p+"attn_k.weight", kvRows, cfg.Hidden); err != nil {
+		return w, err
+	}
+	if w.Wv, err = m.getMatrix(p+"attn_v.weight", kvRows, cfg.Hidden); err != nil {
+		return w, err
+	}
+	if w.Wo, err = m.getMatrix(p+"attn_output.weight", cfg.Hidden, qRows); err != nil {
+		return w, err
+	}
+	if w.QNorm, err = m.getChecked(p+"attn_q_norm.weight", cfg.HeadDim); err != nil {
+		return w, err
+	}
+	if w.KNorm, err = m.getChecked(p+"attn_k_norm.weight", cfg.HeadDim); err != nil {
+		return w, err
+	}
+	if cfg.Compress[layer] > 0 {
+		if w.IdxQ, err = m.getMatrix(p+"indexer.q_proj.weight", cfg.IndexerHeads*cfg.IndexerDim, cfg.Hidden); err != nil {
+			return w, err
+		}
+		if w.IdxK, err = m.getMatrix(p+"indexer.k_proj.weight", cfg.IndexerDim, cfg.Hidden); err != nil {
+			return w, err
+		}
+		if w.IdxQNorm, err = m.getChecked(p+"indexer.q_norm.weight", cfg.IndexerDim); err != nil {
+			return w, err
+		}
+		if w.IdxKN, err = m.getChecked(p+"indexer.k_norm.weight", cfg.IndexerDim); err != nil {
+			return w, err
+		}
+	}
+	return w, nil
+}
+
+// qsaStep runs one token of gated QSA attention. x is the HC-mixed
+// stream. The indexer reads the same x; its raw key is cached before
+// selection so the current token sits in the tail (or completes a
+// block), exactly as the reference groups visible tokens.
+func (m *qwen4Model) qsaStep(layer int, x []float32, pos int, st *qsaState) ([]float32, error) {
+	cfg := m.Cfg
+	w, err := m.loadQSA(layer)
+	if err != nil {
+		return nil, err
+	}
+	selected := []int(nil)
+	if cfg.Compress[layer] > 0 {
+		raw, err := w.IdxK.matvec(x, cfg.IndexerDim, cfg.Hidden)
+		if err != nil {
+			return nil, err
+		}
+		st.IdxRaw = append(st.IdxRaw, raw)
+		st.Pos = append(st.Pos, pos)
+		qIdx, err := w.IdxQ.matvec(x, cfg.IndexerHeads*cfg.IndexerDim, cfg.Hidden)
+		if err != nil {
+			return nil, err
+		}
+		for h := 0; h < cfg.IndexerHeads; h++ {
+			head := qIdx[h*cfg.IndexerDim : (h+1)*cfg.IndexerDim]
+			copy(head, rmsNorm(head, w.IdxQNorm, cfg.Eps))
+			m.ropePartial(head, pos)
+		}
+		selected = m.qsaSelect(layer, st, qIdx, w.IdxKN)
+	} else {
+		st.Pos = append(st.Pos, pos)
+		for i := range st.Pos {
+			selected = append(selected, i)
+		}
+	}
+	// attn_q rows are [q|gate] interleaved per head.
+	qFull, err := w.Wq.matvec(x, 2*cfg.NHead*cfg.HeadDim, cfg.Hidden)
+	if err != nil {
+		return nil, err
+	}
+	q := make([]float32, cfg.NHead*cfg.HeadDim)
+	gate := make([]float32, cfg.NHead*cfg.HeadDim)
+	for h := 0; h < cfg.NHead; h++ {
+		copy(q[h*cfg.HeadDim:(h+1)*cfg.HeadDim], qFull[h*2*cfg.HeadDim:h*2*cfg.HeadDim+cfg.HeadDim])
+		copy(gate[h*cfg.HeadDim:(h+1)*cfg.HeadDim], qFull[h*2*cfg.HeadDim+cfg.HeadDim:(h+1)*2*cfg.HeadDim])
+		head := q[h*cfg.HeadDim : (h+1)*cfg.HeadDim]
+		copy(head, rmsNorm(head, w.QNorm, cfg.Eps))
+		m.ropePartial(head, pos)
+	}
+	k, err := w.Wk.matvec(x, cfg.NKVHead*cfg.HeadDim, cfg.Hidden)
+	if err != nil {
+		return nil, err
+	}
+	v, err := w.Wv.matvec(x, cfg.NKVHead*cfg.HeadDim, cfg.Hidden)
+	if err != nil {
+		return nil, err
+	}
+	for h := 0; h < cfg.NKVHead; h++ {
+		head := k[h*cfg.HeadDim : (h+1)*cfg.HeadDim]
+		copy(head, rmsNorm(head, w.KNorm, cfg.Eps))
+		m.ropePartial(head, pos)
+	}
+	st.K = append(st.K, k)
+	st.V = append(st.V, v)
+	attn := attentionGQASelected(q, st.K, st.V, selected, cfg.NHead, cfg.NKVHead, cfg.HeadDim)
+	for i := range attn { // sigmoid output gate, before wo
+		attn[i] *= sigmoid32(gate[i])
+	}
+	return w.Wo.matvec(attn, cfg.Hidden, cfg.NHead*cfg.HeadDim)
+}
+
+// attentionGQASelected is attentionGQA over an explicit index subset of
+// the cache (QSA selection), in the given order.
+func attentionGQASelected(q []float32, K, V [][]float32, selected []int, nHead, nKVHead, headDim int) []float32 {
+	out := make([]float32, nHead*headDim)
+	if len(selected) == 0 || nHead <= 0 || nKVHead <= 0 || headDim <= 0 || nHead%nKVHead != 0 {
+		return out
+	}
+	group := nHead / nKVHead
+	scale := float32(1 / math.Sqrt(float64(headDim)))
+	for head := 0; head < nHead; head++ {
+		kvHead := head / group
+		qh := q[head*headDim : (head+1)*headDim]
+		scores := make([]float32, len(selected))
+		for si, ci := range selected {
+			kv := K[ci][kvHead*headDim : (kvHead+1)*headDim]
+			var sum float64
+			for j := range qh {
+				sum += float64(qh[j] * kv[j])
+			}
+			scores[si] = float32(sum) * scale
+		}
+		weights := softmax(scores)
+		for si, ci := range selected {
+			vv := V[ci][kvHead*headDim : (kvHead+1)*headDim]
+			for j := range vv {
+				out[head*headDim+j] += weights[si] * vv[j]
+			}
+		}
+	}
+	return out
+}
+
+// --- PLE n-gram embedding ---------------------------------------------------
+
+// pleHashRows computes the table row for every PLE head for one token.
+// prev holds predecessor tokens oldest-first (only the last NGram-1 are
+// read; missing entries count as EOS). An EOS predecessor cuts the
+// window: it and everything before it read as EOS. The token's own EOS
+// does not cut its own window. For order n (2..NGram) and its heads:
+//
+//	mixed = (t0*m0) ^ (t1*m1) ^ ... ^ (t[n-1]*m[n-1])   (uint64 wrap)
+//	row   = offset[h] + mixed % vocab_size[h]
+func (c *pleConfig) hashRows(token int, prev []int) []uint64 {
+	ctx := make([]int, c.NGram)
+	ctx[0] = token
+	cut := false
+	for s := 1; s < c.NGram; s++ {
+		t := -1
+		if s <= len(prev) {
+			t = prev[len(prev)-s]
+		}
+		if cut || t < 0 || t == c.EOS {
+			cut = true
+			ctx[s] = c.EOS
+		} else {
+			ctx[s] = t
+		}
+	}
+	rows := make([]uint64, c.Heads)
+	for n := 2; n <= c.NGram; n++ {
+		mixed := uint64(ctx[0]) * c.Multipliers[0]
+		for j := 1; j < n; j++ {
+			mixed ^= uint64(ctx[j]) * c.Multipliers[j]
+		}
+		base := (n - 2) * c.HeadsPer
+		for g := 0; g < c.HeadsPer; g++ {
+			h := base + g
+			rows[h] = c.Offsets[h] + mixed%c.VocabSizes[h]
+		}
+	}
+	return rows
+}
+
+// pleState is the dilated-conv history: (kernel-1)*ngram normalized
+// gated vectors, oldest first, zero at sequence start.
+type pleState struct {
+	History [][]float32
+}
+
+func newPLEState(cfg qwen4Config) *pleState {
+	hist := (cfg.PLE.ConvKernel - 1) * cfg.PLE.NGram
+	st := &pleState{History: make([][]float32, hist)}
+	for i := range st.History {
+		st.History[i] = make([]float32, cfg.hcDim())
+	}
+	return st
+}
+
+type pleWeights struct {
+	Key, Value                   weightMatrix
+	NormKey, NormQuery, NormConv []float32
+	Conv                         []float32 // [kernel, hcDim], tap-fast per channel
+}
+
+func (m *qwen4Model) loadPLE(layer int) (pleWeights, error) {
+	cfg := m.Cfg
+	p := fmt.Sprintf("blk.%d.", layer)
+	var w pleWeights
+	var err error
+	if w.Key, err = m.getMatrix(p+"ple_key.weight", cfg.hcDim(), cfg.Hidden); err != nil {
+		return w, err
+	}
+	if w.Value, err = m.getMatrix(p+"ple_value.weight", cfg.Hidden, cfg.Hidden); err != nil {
+		return w, err
+	}
+	if w.NormKey, err = m.getChecked(p+"ple_norm_key.weight", cfg.hcDim()); err != nil {
+		return w, err
+	}
+	if w.NormQuery, err = m.getChecked(p+"ple_norm_query.weight", cfg.hcDim()); err != nil {
+		return w, err
+	}
+	if w.NormConv, err = m.getChecked(p+"ple_norm_conv.weight", cfg.hcDim()); err != nil {
+		return w, err
+	}
+	if w.Conv, err = m.getChecked(p+"ple_conv1d.weight", cfg.PLE.ConvKernel*cfg.hcDim()); err != nil {
+		return w, err
+	}
+	return w, nil
+}
+
+// pleStep adds the PLE contribution into the wide residual (in place)
+// before the PLE layer's HC mixer:
+//
+//	emb   = concat of hashed table rows, head-major        [Hidden]
+//	key   = grouped_norm(ple_key @ emb, ple_norm_key)      [hcDim]
+//	query = grouped_norm(residual, ple_norm_query)         [hcDim]
+//	gate_s = sigmoid(sign(dot_s) * sqrt(max(|dot_s|,1e-6))),
+//	         dot_s = (key_s . query_s) / sqrt(Hidden)
+//	gated_s = gate_s * (ple_value @ emb)                   [hcDim]
+//	conv  = silu(dilated depthwise conv1d(grouped_norm(gated, ple_norm_conv)))
+//	residual += gated + conv
+//
+// The conv tap k reads (kernel-1-k)*ngram tokens back; history is the
+// normalized gated vectors of previous tokens.
+func (m *qwen4Model) pleStep(residual []float32, token int, prev []int, st *pleState) error {
+	cfg := m.Cfg
+	ple := cfg.PLE
+	if m.src.pleRow == nil {
+		return fmt.Errorf("architecture qwen4exp: PLE layer %d but no per-layer table row source", ple.Layer)
+	}
+	w, err := m.loadPLE(ple.Layer)
+	if err != nil {
+		return err
+	}
+	rows := ple.hashRows(token, prev)
+	emb := make([]float32, 0, cfg.Hidden)
+	for h, row := range rows {
+		vals, err := m.src.pleRow(row)
+		if err != nil {
+			return fmt.Errorf("ple head %d row %d: %w", h, row, err)
+		}
+		if len(vals) != ple.HeadDim {
+			return fmt.Errorf("ple head %d row %d: %d values, want head_dim=%d", h, row, len(vals), ple.HeadDim)
+		}
+		emb = append(emb, vals...)
+	}
+	keyRaw, err := w.Key.matvec(emb, cfg.hcDim(), cfg.Hidden)
+	if err != nil {
+		return err
+	}
+	key := groupedRMSNorm(keyRaw, w.NormKey, cfg.Hidden, cfg.HC, cfg.Eps)
+	query := groupedRMSNorm(residual, w.NormQuery, cfg.Hidden, cfg.HC, cfg.Eps)
+	value, err := w.Value.matvec(emb, cfg.Hidden, cfg.Hidden)
+	if err != nil {
+		return err
+	}
+	gated := make([]float32, cfg.hcDim())
+	invSqrtH := 1 / math.Sqrt(float64(cfg.Hidden))
+	for s := 0; s < cfg.HC; s++ {
+		var dot float64
+		ks := key[s*cfg.Hidden : (s+1)*cfg.Hidden]
+		qs := query[s*cfg.Hidden : (s+1)*cfg.Hidden]
+		for i := range ks {
+			dot += float64(ks[i] * qs[i])
+		}
+		dot *= invSqrtH
+		signed := math.Copysign(math.Sqrt(math.Max(math.Abs(dot), 1e-6)), dot)
+		gate := sigmoid32(float32(signed))
+		gs := gated[s*cfg.Hidden : (s+1)*cfg.Hidden]
+		for i := range gs {
+			gs[i] = gate * value[i]
+		}
+	}
+	normalized := groupedRMSNorm(gated, w.NormConv, cfg.Hidden, cfg.HC, cfg.Eps)
+	convOut := make([]float32, cfg.hcDim())
+	kern, dil := ple.ConvKernel, ple.NGram
+	for c := 0; c < cfg.hcDim(); c++ {
+		var sum float32
+		for k := 0; k < kern; k++ {
+			back := (kern - 1 - k) * dil
+			var in float32
+			if back == 0 {
+				in = normalized[c]
+			} else {
+				in = st.History[len(st.History)-back][c]
+			}
+			sum += w.Conv[c*kern+k] * in
+		}
+		convOut[c] = silu(sum)
+	}
+	for i := range residual {
+		residual[i] += gated[i] + convOut[i]
+	}
+	if len(st.History) > 0 {
+		copy(st.History, st.History[1:])
+		st.History[len(st.History)-1] = normalized
+	}
+	return nil
+}
+
+// fetchParallelWorkers bounds concurrent CDN Range fetches
+// (LIGHTLLAMA_FETCH_PARALLEL, default 8, same knob as archLayer).
+// Sequential fetches measured ~2.5 MB/s aggregate on this alias: a
+// first token is ~2 GB of dense+expert slices, so layer tensors are
+// prefetched concurrently into the SSD chunk cache and the real loads
+// then hit it. Prefetch errors are ignored; the load that needs the
+// tensor surfaces them with its name.
+func fetchParallelWorkers() int {
+	workers := 8
+	if v := os.Getenv("LIGHTLLAMA_FETCH_PARALLEL"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 1 && n <= 16 {
+			workers = n
+		}
+	}
+	return workers
+}
+
+func (m *qwen4Model) layerTensorNames(layer int) []string {
+	cfg := m.Cfg
+	p := fmt.Sprintf("blk.%d.", layer)
+	names := []string{}
+	for _, sub := range []string{"attn", "ffn"} {
+		names = append(names, p+"hc_"+sub+"_norm.weight",
+			p+"hc_"+sub+"_down_inject.weight", p+"hc_"+sub+"_up.weight")
+	}
+	if cfg.Recurrent[layer] {
+		names = append(names, ssmLayerTensors(layer)...)
+	} else {
+		names = append(names, p+"attn_q.weight", p+"attn_k.weight", p+"attn_v.weight",
+			p+"attn_output.weight", p+"attn_q_norm.weight", p+"attn_k_norm.weight")
+		if cfg.Compress[layer] > 0 {
+			names = append(names, p+"indexer.q_proj.weight", p+"indexer.k_proj.weight",
+				p+"indexer.q_norm.weight", p+"indexer.k_norm.weight")
+		}
+	}
+	if cfg.PLE != nil && cfg.PLE.Layer == layer {
+		names = append(names, p+"ple_key.weight", p+"ple_value.weight",
+			p+"ple_norm_key.weight", p+"ple_norm_query.weight",
+			p+"ple_norm_conv.weight", p+"ple_conv1d.weight")
+	}
+	return append(names, p+"ffn_gate_inp.weight", p+"ffn_gate_shexp.weight",
+		p+"ffn_up_shexp.weight", p+"ffn_down_shexp.weight", p+"ffn_gate_inp_shexp.weight")
+}
+
+func (m *qwen4Model) prefetchLayer(layer int) {
+	if m.src.getRaw == nil {
+		return
+	}
+	names := m.layerTensorNames(layer)
+	workers := fetchParallelWorkers()
+	if workers > len(names) {
+		workers = len(names)
+	}
+	if workers <= 1 {
+		return
+	}
+	sem := make(chan struct{}, workers)
+	var wg sync.WaitGroup
+	for _, name := range names {
+		wg.Add(1)
+		go func(name string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			_, _, _ = m.src.getRaw(name) // warm SSD cache; load surfaces errors
+		}(name)
+	}
+	wg.Wait()
+}
+
+// --- trunk forward ----------------------------------------------------------
+
+type qwen4State struct {
+	SSM  []*ssmState // per trunk layer, nil on QSA layers
+	QSA  []*qsaState // per trunk layer, nil on recurrent layers
+	PLE  *pleState   // nil when no PLE
+	Prev []int       // last NGram-1 tokens, oldest first (PLE window)
+	Pos  int
+}
+
+func (m *qwen4Model) NewState() *qwen4State {
+	cfg := m.Cfg
+	st := &qwen4State{SSM: make([]*ssmState, cfg.Layers), QSA: make([]*qsaState, cfg.Layers)}
+	for i := 0; i < cfg.Layers; i++ {
+		if cfg.Recurrent[i] {
+			st.SSM[i] = newSSMState(cfg.SSM)
+		} else {
+			st.QSA[i] = &qsaState{}
+		}
+	}
+	if cfg.PLE != nil {
+		st.PLE = newPLEState(cfg)
+	}
+	return st
+}
+
+type qwen4Step struct {
+	Residual []float32 // wide hc residual after the last trunk layer
+	Mixed    []float32 // final HC mixer output (the output norm)
+	Logits   []float32
+	Choices  [][]ExpertChoice
+	Stats    fetchStats
+}
+
+// moeStep runs one layer's routed MoE + sigmoid-gated shared expert.
+func (m *qwen4Model) moeStep(layer int, x []float32) ([]float32, []ExpertChoice, fetchStats, error) {
+	cfg := m.Cfg
+	p := fmt.Sprintf("blk.%d.", layer)
+	var stats fetchStats
+	router, err := m.getMatrix(p+"ffn_gate_inp.weight", cfg.ExpertCount, cfg.Hidden)
+	if err != nil {
+		return nil, nil, stats, err
+	}
+	logits, err := router.matvec(x, cfg.ExpertCount, cfg.Hidden)
+	if err != nil {
+		return nil, nil, stats, err
+	}
+	out, choices, st, err := moeForwardLogits(x, logits, cfg.ExpertTopK, layer, cfg.Router, m.src.experts)
+	stats.add(st)
+	if err != nil {
+		return nil, choices, stats, err
+	}
+	gateW, err := m.getMatrix(p+"ffn_gate_shexp.weight", cfg.SharedInter, cfg.Hidden)
+	if err != nil {
+		return nil, choices, stats, err
+	}
+	upW, err := m.getMatrix(p+"ffn_up_shexp.weight", cfg.SharedInter, cfg.Hidden)
+	if err != nil {
+		return nil, choices, stats, err
+	}
+	downW, err := m.getMatrix(p+"ffn_down_shexp.weight", cfg.Hidden, cfg.SharedInter)
+	if err != nil {
+		return nil, choices, stats, err
+	}
+	sharedGateW, err := m.getChecked(p+"ffn_gate_inp_shexp.weight", cfg.Hidden)
+	if err != nil {
+		return nil, choices, stats, err
+	}
+	shared, err := ffnWeightMatrices(x, gateW, upW, downW, cfg.Hidden, cfg.SharedInter)
+	if err != nil {
+		return nil, choices, stats, err
+	}
+	var dot float64
+	for i := range x {
+		dot += float64(sharedGateW[i] * x[i])
+	}
+	weight := sigmoid32(float32(dot))
+	for i := range out {
+		out[i] += weight * shared[i]
+	}
+	return out, choices, stats, nil
+}
+
+// Forward runs one token at the state's next position. On error the
+// state may already hold this token in earlier layers: discard it.
+func (m *qwen4Model) Forward(token int, st *qwen4State) (qwen4Step, error) {
+	var step qwen4Step
+	cfg := m.Cfg
+	if token < 0 || token >= cfg.Vocab {
+		return step, fmt.Errorf("architecture qwen4exp: token %d out of vocab %d", token, cfg.Vocab)
+	}
+	if st == nil || len(st.SSM) != cfg.Layers || len(st.QSA) != cfg.Layers {
+		return step, fmt.Errorf("architecture qwen4exp: state does not match %d trunk layers (use NewState)", cfg.Layers)
+	}
+	row, err := m.src.embedRow(token)
+	if err != nil {
+		return step, fmt.Errorf("embedding token %d: %w", token, err)
+	}
+	if len(row) != cfg.Hidden {
+		return step, fmt.Errorf("embedding token %d: %d values, want hidden=%d", token, len(row), cfg.Hidden)
+	}
+	residual := make([]float32, cfg.hcDim())
+	for s := 0; s < cfg.HC; s++ {
+		copy(residual[s*cfg.Hidden:(s+1)*cfg.Hidden], row)
+	}
+	step.Choices = make([][]ExpertChoice, cfg.Layers)
+	for layer := 0; layer < cfg.Layers; layer++ {
+		m.prefetchLayer(layer)
+		p := fmt.Sprintf("blk.%d.", layer)
+		if cfg.PLE != nil && cfg.PLE.Layer == layer {
+			if err := m.pleStep(residual, token, st.Prev, st.PLE); err != nil {
+				return step, fmt.Errorf("layer %d ple: %w", layer, err)
+			}
+		}
+		attnHC, err := m.loadHC(p+"hc_attn", true)
+		if err != nil {
+			return step, fmt.Errorf("layer %d: %w", layer, err)
+		}
+		mixed, inject, err := m.hcMix(residual, attnHC)
+		if err != nil {
+			return step, fmt.Errorf("layer %d: %w", layer, err)
+		}
+		var branch []float32
+		if cfg.Recurrent[layer] {
+			w, err := loadSSMWeightsRaw(nil, cfg.SSM, layer, m.src.get, m.src.getRaw)
+			if err != nil {
+				return step, fmt.Errorf("layer %d: %w", layer, err)
+			}
+			l, err := newSSMLayer(cfg.SSM, w)
+			if err != nil {
+				return step, fmt.Errorf("layer %d: %w", layer, err)
+			}
+			branch, err = l.Step(mixed, st.SSM[layer])
+			if err != nil {
+				return step, fmt.Errorf("layer %d ssm: %w", layer, err)
+			}
+		} else {
+			branch, err = m.qsaStep(layer, mixed, st.Pos, st.QSA[layer])
+			if err != nil {
+				return step, fmt.Errorf("layer %d qsa: %w", layer, err)
+			}
+		}
+		if err := m.hcCombine(residual, branch, inject); err != nil {
+			return step, fmt.Errorf("layer %d: %w", layer, err)
+		}
+		ffnHC, err := m.loadHC(p+"hc_ffn", true)
+		if err != nil {
+			return step, fmt.Errorf("layer %d: %w", layer, err)
+		}
+		mixed, inject, err = m.hcMix(residual, ffnHC)
+		if err != nil {
+			return step, fmt.Errorf("layer %d: %w", layer, err)
+		}
+		branch, choices, stats, err := m.moeStep(layer, mixed)
+		step.Stats.add(stats)
+		step.Choices[layer] = choices
+		if err != nil {
+			return step, fmt.Errorf("layer %d moe: %w", layer, err)
+		}
+		if err := m.hcCombine(residual, branch, inject); err != nil {
+			return step, fmt.Errorf("layer %d: %w", layer, err)
+		}
+	}
+	step.Residual = residual
+	headHC, err := m.loadHC("output_hc", false)
+	if err != nil {
+		return step, err
+	}
+	mixed, _, err := m.hcMix(residual, headHC)
+	if err != nil {
+		return step, err
+	}
+	step.Mixed = mixed
+	logits, err := m.src.lmHead(mixed)
+	if err != nil {
+		return step, fmt.Errorf("lm-head: %w", err)
+	}
+	if len(logits) != cfg.Vocab {
+		return step, fmt.Errorf("lm-head: %d logits, want vocab %d", len(logits), cfg.Vocab)
+	}
+	step.Logits = logits
+	if cfg.PLE != nil {
+		st.Prev = append(st.Prev, token)
+		if keep := cfg.PLE.NGram - 1; len(st.Prev) > keep {
+			st.Prev = append([]int(nil), st.Prev[len(st.Prev)-keep:]...)
+		}
+	}
+	st.Pos++
+	return step, nil
+}
+
+// Generate prefills prompt token-by-token, then samples up to maxNew
+// tokens, stopping before an EOS token (not returned).
+func (m *qwen4Model) Generate(prompt []int, maxNew int, cfg SamplerConfig, eos []int, rng *rand.Rand) ([]int, fetchStats, error) {
+	var stats fetchStats
+	if len(prompt) == 0 {
+		return nil, stats, fmt.Errorf("architecture qwen4exp: empty prompt")
+	}
+	if maxNew < 0 {
+		return nil, stats, fmt.Errorf("architecture qwen4exp: maxNew=%d", maxNew)
+	}
+	if rng == nil {
+		seed := cfg.Seed
+		if seed < 0 {
+			seed = 1
+		}
+		rng = rand.New(rand.NewSource(seed))
+	}
+	isEOS := make(map[int]bool, len(eos))
+	for _, id := range eos {
+		if id >= 0 {
+			isEOS[id] = true
+		}
+	}
+	st := m.NewState()
+	progress := os.Getenv("LIGHTLLAMA_PROGRESS") != ""
+	genStart := time.Now()
+	history := append([]int(nil), prompt...)
+	var step qwen4Step
+	var err error
+	for pos, token := range prompt {
+		step, err = m.Forward(token, st)
+		stats.add(step.Stats)
+		if err != nil {
+			return nil, stats, fmt.Errorf("prefill pos %d: %w", pos, err)
+		}
+		if progress {
+			fmt.Fprintf(os.Stderr, "qwen4exp prefill pos=%d/%d token=%d elapsed=%.1fs fetch_bytes=%d hits=%d misses=%d\n",
+				pos+1, len(prompt), token, time.Since(genStart).Seconds(), stats.Bytes, stats.CacheHits, stats.CacheMisses)
+		}
+	}
+	generated := []int{}
+	for len(generated) < maxNew {
+		next := sampleLogits(step.Logits, cfg, history, rng)
+		if next < 0 {
+			return generated, stats, fmt.Errorf("architecture qwen4exp: sampler returned %d", next)
+		}
+		if isEOS[next] {
+			break
+		}
+		generated = append(generated, next)
+		history = append(history, next)
+		if len(generated) >= maxNew {
+			break
+		}
+		step, err = m.Forward(next, st)
+		stats.add(step.Stats)
+		if err != nil {
+			return generated, stats, fmt.Errorf("decode pos %d: %w", st.Pos, err)
+		}
+		if progress {
+			fmt.Fprintf(os.Stderr, "qwen4exp decode generated=%d token=%d elapsed=%.1fs fetch_bytes=%d hits=%d misses=%d\n",
+				len(generated), next, time.Since(genStart).Seconds(), stats.Bytes, stats.CacheHits, stats.CacheMisses)
+		}
+	}
+	return generated, stats, nil
+}
+
+// --- assembly ---------------------------------------------------------------
+
+func assembleQwen4(info *GGUFInfo, src qwen4Sources) (*qwen4Model, error) {
+	cfg, err := parseQwen4Config(info)
+	if err != nil {
+		return nil, err
+	}
+	if src.get == nil || src.experts == nil || src.embedRow == nil || src.lmHead == nil {
+		return nil, fmt.Errorf("architecture qwen4exp: nil weight source")
+	}
+	if cfg.PLE != nil && src.pleRow == nil {
+		return nil, fmt.Errorf("architecture qwen4exp: PLE layer %d but no per-layer table row source", cfg.PLE.Layer)
+	}
+	return &qwen4Model{Cfg: cfg, src: src}, nil
+}
+
+// loadQwen4ModelShards maps a split qwen4exp GGUF into a trunk model:
+// config/tokenizer from the merged view, every weight from its owning
+// shard (the PLE table lives alone in shard 2 of the real model).
+// Assembly performs no weight I/O beyond dequantizability checks.
+func loadQwen4ModelShards(set *shardSet) (*qwen4Model, error) {
+	if set == nil || set.Merged == nil {
+		return nil, fmt.Errorf("architecture qwen4exp: nil shard set")
+	}
+	info := set.Merged
+	cfg, err := parseQwen4Config(info)
+	if err != nil {
+		return nil, err
+	}
+	for _, name := range []string{"token_embd.weight", "output.weight", "per_layer_token_embd.weight"} {
+		if name == "per_layer_token_embd.weight" && cfg.PLE == nil {
+			continue
+		}
+		st, ok := set.tensor(name)
+		if !ok {
+			return nil, fmt.Errorf("architecture qwen4exp: %s not in any of %d shard(s) of %s", name, len(set.Files), set.Model.File)
+		}
+		if err := validateDequant(st.Tensor); err != nil {
+			return nil, fmt.Errorf("architecture qwen4exp: %s (shard %d/%d %s): %w", name, st.Shard+1, len(set.Files), st.File, err)
+		}
+	}
+	get := func(name string) ([]float32, error) {
+		vals, _, err := set.loadTensor(name)
+		return vals, err
+	}
+	getRaw := func(name string) (TensorInfo, []byte, error) {
+		st, ok := set.tensor(name)
+		if !ok {
+			return TensorInfo{}, nil, fmt.Errorf("tensor %s not in any of %d shard(s) of %s", name, len(set.Files), set.Model.File)
+		}
+		data, _, err := set.fetchTensorRaw(name)
+		return st.Tensor, data, err
+	}
+	embedRows, err := set.tensorRowFetcher("token_embd.weight", cfg.Hidden)
+	if err != nil {
+		return nil, err
+	}
+	src := qwen4Sources{
+		get:      get,
+		getRaw:   getRaw,
+		experts:  set.expertSource(),
+		embedRow: func(token int) ([]float32, error) { return embedRows(token, 1) },
+	}
+	if headRaw, headType, aligned := set.tensorRawRowFetcher("output.weight", cfg.Hidden); aligned {
+		var headOnce sync.Once
+		src.lmHead = func(h []float32) ([]float32, error) {
+			headOnce.Do(func() {
+				// Warm the SSD cache for all head chunks concurrently;
+				// sequential chunk fetches dominated first-token latency.
+				sem := make(chan struct{}, fetchParallelWorkers())
+				var wg sync.WaitGroup
+				for start := 0; start < cfg.Vocab; start += 1024 {
+					count := 1024
+					if start+count > cfg.Vocab {
+						count = cfg.Vocab - start
+					}
+					wg.Add(1)
+					go func(start, count int) {
+						defer wg.Done()
+						sem <- struct{}{}
+						defer func() { <-sem }()
+						_, _ = headRaw(start, count)
+					}(start, count)
+				}
+				wg.Wait()
+			})
+			return chunkedLMHeadQuantized(h, cfg.Vocab, cfg.Hidden, 1024, headType, headRaw)
+		}
+	} else {
+		headRows, err := set.tensorRowFetcher("output.weight", cfg.Hidden)
+		if err != nil {
+			return nil, err
+		}
+		src.lmHead = func(h []float32) ([]float32, error) {
+			return chunkedLMHead(h, cfg.Vocab, cfg.Hidden, 1024, headRows)
+		}
+	}
+	if cfg.PLE != nil {
+		pleRows, err := set.tensorRowFetcher("per_layer_token_embd.weight", cfg.PLE.HeadDim)
+		if err != nil {
+			return nil, err
+		}
+		src.pleRow = func(row uint64) ([]float32, error) {
+			if row >= cfg.PLE.TableRows {
+				return nil, fmt.Errorf("ple row %d outside table rows=%d", row, cfg.PLE.TableRows)
+			}
+			return pleRows(int(row), 1)
+		}
+	}
+	return assembleQwen4(info, src)
+}
+
+// isQwen4Exp reports whether the merged header is a qwen4exp model, for
+// decode wiring. The trunk assembly above replaces parseArchConfig,
+// which refuses this architecture by design.
+func isQwen4Exp(info *GGUFInfo) bool {
+	return info != nil && strings.EqualFold(info.Metadata["general.architecture"], "qwen4exp")
+}

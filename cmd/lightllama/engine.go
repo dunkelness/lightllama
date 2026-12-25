@@ -36,15 +36,94 @@ type TensorInfo struct {
 	Offset uint64   `json:"offset"`
 }
 
+// ggufArray is one typed GGUF metadata array (type 9). Exactly one of
+// the value slices is populated, by element type: unsigned integers and
+// bools in Uints (bools as 0/1), signed integers in Ints, floats in
+// Floats, strings in Strings. Keeping the values typed is load-bearing
+// for qwen4exp: recurrent_layers / compress_ratios are per-layer arrays
+// and the PLE hash multipliers are uint64 constants that a float64 (or
+// the old "array[n] first=..." summary) would silently corrupt.
+type ggufArray struct {
+	ElemType uint32    `json:"elem_type"`
+	Uints    []uint64  `json:"uints,omitempty"`
+	Ints     []int64   `json:"ints,omitempty"`
+	Floats   []float64 `json:"floats,omitempty"`
+	Strings  []string  `json:"strings,omitempty"`
+}
+
+// len is the element count, whichever slice carries the values.
+func (a ggufArray) len() int {
+	switch {
+	case a.Uints != nil:
+		return len(a.Uints)
+	case a.Ints != nil:
+		return len(a.Ints)
+	case a.Floats != nil:
+		return len(a.Floats)
+	default:
+		return len(a.Strings)
+	}
+}
+
+// equal reports exact equality (element type and values). Floats compare
+// bitwise through their float64 values; NaN payloads in metadata would
+// compare unequal and surface as a shard conflict, which is the safe side.
+func (a ggufArray) equal(b ggufArray) bool {
+	if a.ElemType != b.ElemType || a.len() != b.len() {
+		return false
+	}
+	for i := range a.Uints {
+		if a.Uints[i] != b.Uints[i] {
+			return false
+		}
+	}
+	for i := range a.Ints {
+		if a.Ints[i] != b.Ints[i] {
+			return false
+		}
+	}
+	for i := range a.Floats {
+		if a.Floats[i] != b.Floats[i] {
+			return false
+		}
+	}
+	for i := range a.Strings {
+		if a.Strings[i] != b.Strings[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// summary is the legacy Metadata string form, kept so existing readers
+// (archMetaIsArray, inspect output) keep working unchanged.
+func (a ggufArray) summary() string {
+	first := ""
+	switch {
+	case len(a.Uints) > 0:
+		first = fmt.Sprint(a.Uints[0])
+	case len(a.Ints) > 0:
+		first = fmt.Sprint(a.Ints[0])
+	case len(a.Floats) > 0:
+		first = fmt.Sprint(a.Floats[0])
+	case len(a.Strings) > 0:
+		first = a.Strings[0]
+	}
+	return fmt.Sprintf("array[%d] first=%s", a.len(), first)
+}
+
 type GGUFInfo struct {
 	Version       uint32            `json:"version"`
 	TensorCount   uint64            `json:"tensor_count"`
 	MetadataCount uint64            `json:"metadata_count"`
 	Metadata      map[string]string `json:"metadata"`
-	Tensors       []TensorInfo      `json:"tensors"`
-	ExpertTensors int               `json:"expert_tensors"`
-	HeaderBytes   int               `json:"header_bytes"`
-	DataStart     int64             `json:"data_start"`
+	// MetadataArrays holds every non-tokenizer metadata array typed.
+	// Tokenizer arrays keep their dedicated fields below.
+	MetadataArrays map[string]ggufArray `json:"metadata_arrays,omitempty"`
+	Tensors        []TensorInfo         `json:"tensors"`
+	ExpertTensors  int                  `json:"expert_tensors"`
+	HeaderBytes    int                  `json:"header_bytes"`
+	DataStart      int64                `json:"data_start"`
 	// Tokenizer arrays are kept typed (and out of JSON: inspect output
 	// would otherwise dump the whole vocabulary). Everything else the
 	// tokenizer needs (model, pre, bos/eos ids, chat template) is a
@@ -64,7 +143,7 @@ func parseGGUF(data []byte) (*GGUFInfo, error) {
 	if _, err := io.ReadFull(r, magic); err != nil || string(magic) != "GGUF" {
 		return nil, fmt.Errorf("not GGUF")
 	}
-	info := &GGUFInfo{Metadata: map[string]string{}, HeaderBytes: len(data)}
+	info := &GGUFInfo{Metadata: map[string]string{}, MetadataArrays: map[string]ggufArray{}, HeaderBytes: len(data)}
 	if err := read(&info.Version); err != nil {
 		return nil, err
 	}
@@ -114,6 +193,22 @@ func parseGGUF(data []byte) (*GGUFInfo, error) {
 			}
 			info.TokenizerScores = vals
 			info.Metadata[key] = fmt.Sprintf("array[%d]", len(vals))
+			continue
+		}
+		if typ == 9 {
+			// Every other array is kept typed: per-layer patterns
+			// (qwen4exp recurrent_layers/compress_ratios), rope
+			// sections and PLE hash constants are unrecoverable
+			// from a summary string.
+			arr, err := readGGUFArrayTyped(r)
+			if err != nil {
+				if errors.Is(err, errTruncatedGGUF) {
+					return info, err
+				}
+				return info, fmt.Errorf("metadata %s: %w", key, err)
+			}
+			info.MetadataArrays[key] = arr
+			info.Metadata[key] = arr.summary()
 			continue
 		}
 		val, err := readGGUFValue(r, typ)
@@ -187,6 +282,217 @@ func readGGUFArrayHeader(r *bytes.Reader, typ uint32) (elem uint32, n uint64, er
 		return 0, 0, fmt.Errorf("array too large: %d", n)
 	}
 	return elem, n, nil
+}
+
+// readGGUFArrayTyped reads one metadata array (the type-9 tag is already
+// consumed) preserving exact element values. A buffer that ends inside
+// the array is errTruncatedGGUF, so header Range fetching grows instead
+// of reporting a corrupt model.
+func readGGUFArrayTyped(r *bytes.Reader) (ggufArray, error) {
+	var elem uint32
+	var n uint64
+	rd := func(v any) error {
+		if err := binary.Read(r, binary.LittleEndian, v); err != nil {
+			return fmt.Errorf("%w: array element: %v", errTruncatedGGUF, err)
+		}
+		return nil
+	}
+	if err := rd(&elem); err != nil {
+		return ggufArray{}, err
+	}
+	if err := rd(&n); err != nil {
+		return ggufArray{}, err
+	}
+	if n > 4_000_000 {
+		return ggufArray{}, fmt.Errorf("array too large: %d", n)
+	}
+	// Fixed-size elements: a count that cannot fit in the remaining
+	// buffer is a truncated header, not an allocation request.
+	elemBytes := map[uint32]uint64{0: 1, 1: 1, 7: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 10: 8, 11: 8, 12: 8, 8: 8}
+	size, ok := elemBytes[elem]
+	if !ok {
+		return ggufArray{}, fmt.Errorf("unsupported array element type %d", elem)
+	}
+	if n*size > uint64(r.Len()) {
+		return ggufArray{}, fmt.Errorf("%w: array of %d x %d bytes, %d available", errTruncatedGGUF, n, size, r.Len())
+	}
+	arr := ggufArray{ElemType: elem}
+	switch elem {
+	case 0, 7: // uint8, bool
+		arr.Uints = make([]uint64, 0, n)
+		for i := uint64(0); i < n; i++ {
+			var v uint8
+			if err := rd(&v); err != nil {
+				return arr, err
+			}
+			if elem == 7 && v > 1 {
+				return arr, fmt.Errorf("bool array element %d is %d, want 0/1", i, v)
+			}
+			arr.Uints = append(arr.Uints, uint64(v))
+		}
+	case 1: // int8
+		arr.Ints = make([]int64, 0, n)
+		for i := uint64(0); i < n; i++ {
+			var v int8
+			if err := rd(&v); err != nil {
+				return arr, err
+			}
+			arr.Ints = append(arr.Ints, int64(v))
+		}
+	case 2: // uint16
+		arr.Uints = make([]uint64, 0, n)
+		for i := uint64(0); i < n; i++ {
+			var v uint16
+			if err := rd(&v); err != nil {
+				return arr, err
+			}
+			arr.Uints = append(arr.Uints, uint64(v))
+		}
+	case 3: // int16
+		arr.Ints = make([]int64, 0, n)
+		for i := uint64(0); i < n; i++ {
+			var v int16
+			if err := rd(&v); err != nil {
+				return arr, err
+			}
+			arr.Ints = append(arr.Ints, int64(v))
+		}
+	case 4: // uint32
+		arr.Uints = make([]uint64, 0, n)
+		for i := uint64(0); i < n; i++ {
+			var v uint32
+			if err := rd(&v); err != nil {
+				return arr, err
+			}
+			arr.Uints = append(arr.Uints, uint64(v))
+		}
+	case 5: // int32
+		arr.Ints = make([]int64, 0, n)
+		for i := uint64(0); i < n; i++ {
+			var v int32
+			if err := rd(&v); err != nil {
+				return arr, err
+			}
+			arr.Ints = append(arr.Ints, int64(v))
+		}
+	case 6: // float32
+		arr.Floats = make([]float64, 0, n)
+		for i := uint64(0); i < n; i++ {
+			var v uint32
+			if err := rd(&v); err != nil {
+				return arr, err
+			}
+			arr.Floats = append(arr.Floats, float64(math.Float32frombits(v)))
+		}
+	case 8: // string
+		arr.Strings = make([]string, 0, n)
+		for i := uint64(0); i < n; i++ {
+			s, err := readGGUFString(r)
+			if err != nil {
+				return arr, err
+			}
+			arr.Strings = append(arr.Strings, s)
+		}
+	case 10: // uint64 (PLE hash multipliers live here)
+		arr.Uints = make([]uint64, 0, n)
+		for i := uint64(0); i < n; i++ {
+			var v uint64
+			if err := rd(&v); err != nil {
+				return arr, err
+			}
+			arr.Uints = append(arr.Uints, v)
+		}
+	case 11: // int64
+		arr.Ints = make([]int64, 0, n)
+		for i := uint64(0); i < n; i++ {
+			var v int64
+			if err := rd(&v); err != nil {
+				return arr, err
+			}
+			arr.Ints = append(arr.Ints, v)
+		}
+	case 12: // float64
+		arr.Floats = make([]float64, 0, n)
+		for i := uint64(0); i < n; i++ {
+			var v uint64
+			if err := rd(&v); err != nil {
+				return arr, err
+			}
+			arr.Floats = append(arr.Floats, math.Float64frombits(v))
+		}
+	}
+	return arr, nil
+}
+
+// metadataArray finds a typed array by exact key, else by deterministic
+// suffix scan (same convention as archMeta in architecture.go).
+func metadataArray(info *GGUFInfo, arch, suffix string) (ggufArray, bool) {
+	if info == nil || len(info.MetadataArrays) == 0 {
+		return ggufArray{}, false
+	}
+	if arch != "" {
+		if a, ok := info.MetadataArrays[arch+suffix]; ok {
+			return a, true
+		}
+	}
+	keys := make([]string, 0, len(info.MetadataArrays))
+	for k := range info.MetadataArrays {
+		if strings.HasSuffix(k, suffix) &&
+			!strings.HasPrefix(k, "tokenizer.") && !strings.HasPrefix(k, "general.") {
+			keys = append(keys, k)
+		}
+	}
+	if len(keys) == 0 {
+		return ggufArray{}, false
+	}
+	sort.Strings(keys)
+	return info.MetadataArrays[keys[0]], true
+}
+
+// metadataArrayUints returns the array as uint64s. Signed elements must
+// be non-negative; anything else is an error, never a wrap.
+func metadataArrayUints(info *GGUFInfo, arch, suffix string) ([]uint64, bool, error) {
+	a, ok := metadataArray(info, arch, suffix)
+	if !ok {
+		return nil, false, nil
+	}
+	if a.Uints != nil {
+		return append([]uint64(nil), a.Uints...), true, nil
+	}
+	if a.Ints != nil {
+		out := make([]uint64, len(a.Ints))
+		for i, v := range a.Ints {
+			if v < 0 {
+				return nil, true, fmt.Errorf("metadata %s%s[%d]=%d is negative, want unsigned", arch, suffix, i, v)
+			}
+			out[i] = uint64(v)
+		}
+		return out, true, nil
+	}
+	return nil, true, fmt.Errorf("metadata %s%s is element type %d, want integer array", arch, suffix, a.ElemType)
+}
+
+// metadataArrayInts returns the array as int64s. Unsigned elements must
+// fit; the PLE multipliers deliberately do NOT go through here.
+func metadataArrayInts(info *GGUFInfo, arch, suffix string) ([]int64, bool, error) {
+	a, ok := metadataArray(info, arch, suffix)
+	if !ok {
+		return nil, false, nil
+	}
+	if a.Ints != nil {
+		return append([]int64(nil), a.Ints...), true, nil
+	}
+	if a.Uints != nil {
+		out := make([]int64, len(a.Uints))
+		for i, v := range a.Uints {
+			if v > math.MaxInt64 {
+				return nil, true, fmt.Errorf("metadata %s%s[%d]=%d overflows int64", arch, suffix, i, v)
+			}
+			out[i] = int64(v)
+		}
+		return out, true, nil
+	}
+	return nil, true, fmt.Errorf("metadata %s%s is element type %d, want integer array", arch, suffix, a.ElemType)
 }
 
 func readGGUFStringArray(r *bytes.Reader, typ uint32) ([]string, error) {

@@ -15,35 +15,47 @@ import (
 	"sync"
 )
 
+// f16ToF32 converts IEEE fp16 to fp32 by bit manipulation (exact for
+// every input, including subnormals, -0, Inf and NaN; exhaustively
+// checked against the arithmetic definition in qmatvec_test.go). It is
+// on the hot path of every block dequantizer and the quantized matvec,
+// where the previous math.Ldexp version dominated F16/Q* scale decoding.
 func f16ToF32(h uint16) float32 {
 	sign := uint32(h>>15) & 1
-	exp := int((h>>10)&0x1f) - 15
+	exp := (h >> 10) & 0x1f
 	frac := uint32(h & 0x3ff)
-	if exp == -15 {
+	switch {
+	case exp == 0:
 		if frac == 0 {
-			return float32(math.Float32frombits(sign << 31))
+			return math.Float32frombits(sign << 31)
 		}
-		return float32(math.Ldexp(float64(frac)/1024, -14)) * float32(1-2*int(sign))
-	}
-	if exp == 16 {
-		if frac != 0 {
-			return float32(math.NaN())
+		// Subnormal: frac * 2^-24, exact in fp32.
+		v := float32(frac) * float32(math.Ldexp(1, -24))
+		if sign != 0 {
+			return -v
 		}
-		return float32(math.Inf(1 - 2*int(sign)))
+		return v
+	case exp == 0x1f:
+		return math.Float32frombits(sign<<31 | 0x7f800000 | frac<<13)
+	default:
+		return math.Float32frombits(sign<<31 | uint32(exp+112)<<23 | frac<<13)
 	}
-	return float32(math.Ldexp(1+float64(frac)/1024, exp)) * float32(1-2*int(sign))
 }
 
-func dequantQ8_0(block []byte) []float32 {
+func dequantQ8_0Into(block []byte, out []float32) {
 	// GGML Q8_0 block: fp16 scale + 32 int8 values.
-	if len(block) < 34 {
-		return nil
-	}
 	scale := f16ToF32(binary.LittleEndian.Uint16(block[:2]))
-	out := make([]float32, 32)
 	for i := 0; i < 32; i++ {
 		out[i] = scale * float32(int8(block[2+i]))
 	}
+}
+
+func dequantQ8_0(block []byte) []float32 {
+	if len(block) < 34 {
+		return nil
+	}
+	out := make([]float32, 32)
+	dequantQ8_0Into(block, out)
 	return out
 }
 
@@ -137,34 +149,42 @@ func nativeSelfTest2() string {
 	return fmt.Sprintf("q8[0]=%.1f q8[31]=%.1f tokens=%v text=%s sampled=%d matvec=%v", q8[0], q8[31], ids, detokenizeBytes(ids), sampled, par)
 }
 
-func dequantQ4_0(block []byte) []float32 {
+func dequantQ4_0Into(block []byte, out []float32) {
 	// GGML Q4_0: fp16 scale + 16 bytes packed nibbles for 32 values.
-	if len(block) < 18 {
-		return nil
-	}
 	scale := f16ToF32(binary.LittleEndian.Uint16(block[:2]))
-	out := make([]float32, 32)
 	for i := 0; i < 16; i++ {
 		b := block[2+i]
 		out[i] = scale * float32(int(b&0x0f)-8)
 		out[i+16] = scale * float32(int(b>>4)-8)
 	}
+}
+
+func dequantQ4_0(block []byte) []float32 {
+	if len(block) < 18 {
+		return nil
+	}
+	out := make([]float32, 32)
+	dequantQ4_0Into(block, out)
 	return out
 }
 
-func dequantQ4_1(block []byte) []float32 {
+func dequantQ4_1Into(block []byte, out []float32) {
 	// GGML Q4_1: fp16 scale, fp16 min + packed nibbles.
-	if len(block) < 20 {
-		return nil
-	}
 	scale := f16ToF32(binary.LittleEndian.Uint16(block[:2]))
 	minv := f16ToF32(binary.LittleEndian.Uint16(block[2:4]))
-	out := make([]float32, 32)
 	for i := 0; i < 16; i++ {
 		b := block[4+i]
 		out[i] = scale*float32(b&0x0f) + minv
 		out[i+16] = scale*float32(b>>4) + minv
 	}
+}
+
+func dequantQ4_1(block []byte) []float32 {
+	if len(block) < 20 {
+		return nil
+	}
+	out := make([]float32, 32)
+	dequantQ4_1Into(block, out)
 	return out
 }
 

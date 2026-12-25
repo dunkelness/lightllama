@@ -105,13 +105,43 @@ type ExpertChoice struct {
 // Mode "" or "softmax": softmax over all experts, take top-k (Qwen MoE;
 // Renorm=true matches norm_topk_prob). Mode "sigmoid": selection score is
 // sigmoid(logit)+Bias[i], weight is sigmoid(logit) (DeepSeek noaux_tc;
-// group-limited gating is not implemented). Scale multiplies final weights
-// (routed_scaling_factor). Zero value = legacy softmax+renorm.
+// group-limited gating is not implemented). Mode "sqrtsoftplus"
+// (expert_gating_func=4, DeepSeek V4/V4.1): weight is
+// sqrt(softplus(logit)), selection score is weight+Bias[i] — the bias
+// steers selection only, never the weight. Scale multiplies final weights
+// (routed_scaling_factor). RenormEps is added to the renorm denominator
+// (DeepSeek V4.1 uses 1e-20). Clamp, when > 0, is the SwiGLU clamp the
+// routed experts of this layer apply (gate capped above, up within
+// +-Clamp); moeForward/ds41 honour it, moeRoute ignores it.
+// Zero value = legacy softmax+renorm.
 type routerConfig struct {
-	Mode   string
-	Renorm bool
-	Scale  float32
-	Bias   []float32
+	Mode      string
+	Renorm    bool
+	Scale     float32
+	Bias      []float32
+	RenormEps float64
+	Clamp     float32
+}
+
+// sqrtSoftplus is sqrt(log(1+exp(x))) without overflow for large |x|.
+func sqrtSoftplus(x float32) float32 {
+	return float32(math.Sqrt(float64(softplus32(x))))
+}
+
+// swigluClampMid is silu(min(gate,clamp)) * clamp(up,-clamp,clamp), the
+// DeepSeek V4/V4.1 expert activation (clamp<=0 = plain SwiGLU).
+func swigluClampMid(gate, up, clamp float32) float32 {
+	if clamp > 0 {
+		if gate > clamp {
+			gate = clamp
+		}
+		if up > clamp {
+			up = clamp
+		} else if up < -clamp {
+			up = -clamp
+		}
+	}
+	return silu(gate) * up
 }
 
 func moeTopK(logits []float32, k int) []ExpertChoice {
@@ -132,9 +162,13 @@ func moeRoute(logits []float32, cfg routerConfig, k int) []ExpertChoice {
 	}
 	score := make([]float32, len(logits))  // selection score
 	weight := make([]float32, len(logits)) // pre-renorm expert weight
-	if cfg.Mode == "sigmoid" {
+	if cfg.Mode == "sigmoid" || cfg.Mode == "sqrtsoftplus" {
 		for i, v := range logits {
-			weight[i] = float32(1 / (1 + math.Exp(float64(-v))))
+			if cfg.Mode == "sigmoid" {
+				weight[i] = float32(1 / (1 + math.Exp(float64(-v))))
+			} else {
+				weight[i] = sqrtSoftplus(v)
+			}
 			score[i] = weight[i]
 			if i < len(cfg.Bias) {
 				score[i] += cfg.Bias[i]
@@ -157,15 +191,15 @@ func moeRoute(logits []float32, cfg routerConfig, k int) []ExpertChoice {
 		return idx[a] < idx[b]
 	})
 	idx = idx[:k]
-	var sum float32
+	var sum float64
 	for _, i := range idx {
-		sum += weight[i]
+		sum += float64(weight[i])
 	}
 	out := make([]ExpertChoice, k)
 	for i, e := range idx {
 		w := weight[e]
-		if renorm && sum > 0 {
-			w /= sum
+		if renorm && sum+cfg.RenormEps > 0 {
+			w = float32(float64(w) / (sum + cfg.RenormEps))
 		}
 		out[i] = ExpertChoice{e, w * scale}
 	}

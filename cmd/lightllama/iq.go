@@ -33,11 +33,9 @@ package main
 //	IQ4_XS  136B: d, scalesH u16, scalesL[4] (6-bit signed group
 //	              scales, offset -32), nibbles[128] in 16-byte planes.
 //
-// Integration note: blockDequantizer in dequant.go does not dispatch to
-// these yet and ggmlTypes still marks IQ types exact=false, so
-// dequantTensor keeps refusing IQ tensors until that dispatch is wired
-// (iqBlockDequantizer below is the switch to merge in). The functions
-// themselves are complete and golden-tested in iq_test.go.
+// Wired into blockDequantizer (dequant.go) and blockDequantizerInto
+// (qmatvec.go); golden-tested in iq_test.go, and the streaming matvec
+// over IQ blocks is bit-identical to dequant+matvec (qmatvec_test.go).
 
 import "encoding/binary"
 
@@ -94,12 +92,8 @@ func iqGrid4(out []float32, base int, grid uint32, signs uint8, scale float32) {
 }
 
 // dequantIQ2_XXS: 256 values, 66 bytes.
-func dequantIQ2_XXS(block []byte) []float32 {
-	if len(block) < 66 {
-		return nil
-	}
+func dequantIQ2_XXSInto(block []byte, out []float32) {
 	d := f16ToF32(binary.LittleEndian.Uint16(block[:2]))
-	out := make([]float32, 256)
 	for g := 0; g < 8; g++ {
 		aux := binary.LittleEndian.Uint32(block[6+8*g:])
 		// Group scale: d * (0.5 + top nibble) * 0.25, as in GGML.
@@ -110,16 +104,20 @@ func dequantIQ2_XXS(block []byte) []float32 {
 			iqGrid8(out, 8*i, iq2xxsGrid[block[2+8*g+lane]], signs, db)
 		}
 	}
+}
+
+func dequantIQ2_XXS(block []byte) []float32 {
+	if len(block) < 66 {
+		return nil
+	}
+	out := make([]float32, 256)
+	dequantIQ2_XXSInto(block, out)
 	return out
 }
 
 // dequantIQ2_XS: 256 values, 74 bytes.
-func dequantIQ2_XS(block []byte) []float32 {
-	if len(block) < 74 {
-		return nil
-	}
+func dequantIQ2_XSInto(block []byte, out []float32) {
 	d := f16ToF32(binary.LittleEndian.Uint16(block[:2]))
-	out := make([]float32, 256)
 	for g := 0; g < 8; g++ {
 		for lane := 0; lane < 4; lane++ {
 			i := 4*g + lane
@@ -130,16 +128,20 @@ func dequantIQ2_XS(block []byte) []float32 {
 			iqGrid8(out, 8*i, iq2xsGrid[word&0x1ff], signs, db)
 		}
 	}
+}
+
+func dequantIQ2_XS(block []byte) []float32 {
+	if len(block) < 74 {
+		return nil
+	}
+	out := make([]float32, 256)
+	dequantIQ2_XSInto(block, out)
 	return out
 }
 
 // dequantIQ2_S: 256 values, 82 bytes.
-func dequantIQ2_S(block []byte) []float32 {
-	if len(block) < 82 {
-		return nil
-	}
+func dequantIQ2_SInto(block []byte, out []float32) {
 	d := f16ToF32(binary.LittleEndian.Uint16(block[:2]))
-	out := make([]float32, 256)
 	for g := 0; g < 8; g++ {
 		for lane := 0; lane < 4; lane++ {
 			i := 4*g + lane
@@ -150,16 +152,20 @@ func dequantIQ2_S(block []byte) []float32 {
 			iqGrid8(out, 8*i, iq2sGrid[index], block[34+i], db)
 		}
 	}
+}
+
+func dequantIQ2_S(block []byte) []float32 {
+	if len(block) < 82 {
+		return nil
+	}
+	out := make([]float32, 256)
+	dequantIQ2_SInto(block, out)
 	return out
 }
 
 // dequantIQ3_XXS: 256 values, 98 bytes.
-func dequantIQ3_XXS(block []byte) []float32 {
-	if len(block) < 98 {
-		return nil
-	}
+func dequantIQ3_XXSInto(block []byte, out []float32) {
 	d := f16ToF32(binary.LittleEndian.Uint16(block[:2]))
-	out := make([]float32, 256)
 	for g := 0; g < 8; g++ {
 		aux := binary.LittleEndian.Uint32(block[66+4*g:])
 		db := d * (0.5 + float32(aux>>28)) * 0.5
@@ -170,16 +176,20 @@ func dequantIQ3_XXS(block []byte) []float32 {
 			iqGrid4(out, 8*i+4, iq3xxsGrid[block[3+2*i]], signs>>4, db)
 		}
 	}
+}
+
+func dequantIQ3_XXS(block []byte) []float32 {
+	if len(block) < 98 {
+		return nil
+	}
+	out := make([]float32, 256)
+	dequantIQ3_XXSInto(block, out)
 	return out
 }
 
 // dequantIQ3_S: 256 values, 110 bytes.
-func dequantIQ3_S(block []byte) []float32 {
-	if len(block) < 110 {
-		return nil
-	}
+func dequantIQ3_SInto(block []byte, out []float32) {
 	d := f16ToF32(binary.LittleEndian.Uint16(block[:2]))
-	out := make([]float32, 256)
 	for g := 0; g < 8; g++ {
 		local := (block[106+g/2] >> (4 * uint(g%2))) & 0x0f
 		db := d * float32(1+2*int(local))
@@ -194,6 +204,14 @@ func dequantIQ3_S(block []byte) []float32 {
 			}
 		}
 	}
+}
+
+func dequantIQ3_S(block []byte) []float32 {
+	if len(block) < 110 {
+		return nil
+	}
+	out := make([]float32, 256)
+	dequantIQ3_SInto(block, out)
 	return out
 }
 
@@ -207,12 +225,8 @@ func iq1Lane(out []float32, base, index int, scale, delta float32) {
 }
 
 // dequantIQ1_S: 256 values, 50 bytes.
-func dequantIQ1_S(block []byte) []float32 {
-	if len(block) < 50 {
-		return nil
-	}
+func dequantIQ1_SInto(block []byte, out []float32) {
 	d := f16ToF32(binary.LittleEndian.Uint16(block[:2]))
-	out := make([]float32, 256)
 	for g := 0; g < 8; g++ {
 		high := binary.LittleEndian.Uint16(block[34+2*g:])
 		scale := d * float32(2*int((high>>12)&0x07)+1)
@@ -227,6 +241,14 @@ func dequantIQ1_S(block []byte) []float32 {
 			iq1Lane(out, 8*i, index, scale, delta)
 		}
 	}
+}
+
+func dequantIQ1_S(block []byte) []float32 {
+	if len(block) < 50 {
+		return nil
+	}
+	out := make([]float32, 256)
+	dequantIQ1_SInto(block, out)
 	return out
 }
 
@@ -234,10 +256,7 @@ func dequantIQ1_S(block []byte) []float32 {
 // across the top nibbles of the four scale words; each word's low 12
 // bits hold four 3-bit odd local scales (two groups per word, one
 // scale per pair of lanes).
-func dequantIQ1_M(block []byte) []float32 {
-	if len(block) < 56 {
-		return nil
-	}
+func dequantIQ1_MInto(block []byte, out []float32) {
 	var words [4]uint16
 	var dBits uint16
 	for k := 0; k < 4; k++ {
@@ -245,7 +264,6 @@ func dequantIQ1_M(block []byte) []float32 {
 		dBits |= (words[k] >> 12) << (4 * uint(k))
 	}
 	d := f16ToF32(dBits)
-	out := make([]float32, 256)
 	for g := 0; g < 8; g++ {
 		for lane := 0; lane < 4; lane++ {
 			i := 4*g + lane
@@ -261,31 +279,39 @@ func dequantIQ1_M(block []byte) []float32 {
 			iq1Lane(out, 8*i, index, scale, delta)
 		}
 	}
+}
+
+func dequantIQ1_M(block []byte) []float32 {
+	if len(block) < 56 {
+		return nil
+	}
+	out := make([]float32, 256)
+	dequantIQ1_MInto(block, out)
 	return out
 }
 
 // dequantIQ4_NL: 32 values, 18 bytes.
-func dequantIQ4_NL(block []byte) []float32 {
-	if len(block) < 18 {
-		return nil
-	}
+func dequantIQ4_NLInto(block []byte, out []float32) {
 	d := f16ToF32(binary.LittleEndian.Uint16(block[:2]))
-	out := make([]float32, 32)
 	for i := 0; i < 16; i++ {
 		out[i] = d * float32(kvaluesIQ4NL[block[2+i]&0x0f])
 		out[i+16] = d * float32(kvaluesIQ4NL[block[2+i]>>4])
 	}
+}
+
+func dequantIQ4_NL(block []byte) []float32 {
+	if len(block) < 18 {
+		return nil
+	}
+	out := make([]float32, 32)
+	dequantIQ4_NLInto(block, out)
 	return out
 }
 
 // dequantIQ4_XS: 256 values, 136 bytes.
-func dequantIQ4_XS(block []byte) []float32 {
-	if len(block) < 136 {
-		return nil
-	}
+func dequantIQ4_XSInto(block []byte, out []float32) {
 	d := f16ToF32(binary.LittleEndian.Uint16(block[:2]))
 	scalesH := binary.LittleEndian.Uint16(block[2:4])
-	out := make([]float32, 256)
 	for g := 0; g < 8; g++ {
 		ls := int((block[4+g/2]>>(4*uint(g%2)))&0x0f) |
 			int((scalesH>>(2*uint(g)))&0x03)<<4
@@ -296,5 +322,13 @@ func dequantIQ4_XS(block []byte) []float32 {
 			out[32*g+i+16] = db * float32(kvaluesIQ4NL[qs[i]>>4])
 		}
 	}
+}
+
+func dequantIQ4_XS(block []byte) []float32 {
+	if len(block) < 136 {
+		return nil
+	}
+	out := make([]float32, 256)
+	dequantIQ4_XSInto(block, out)
 	return out
 }
