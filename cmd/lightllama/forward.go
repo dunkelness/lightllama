@@ -56,21 +56,21 @@ type transformerWeights struct {
 	Dim, Hidden       int
 }
 
-func forwardBlock(x []float32, w transformerWeights, kv *kvCache, pos int) []float32 {
+func forwardBlock(x []float32, w transformerWeights, kv *KVCache, pos int) []float32 {
 	h := rmsNorm(x, w.AttnNorm, 1e-5)
 	q := matvecParallel(w.Wq, h, w.Dim, w.Dim)
 	k := matvecParallel(w.Wk, h, w.Dim, w.Dim)
 	v := matvecParallel(w.Wv, h, w.Dim, w.Dim)
 	q = rope(q, pos, 10000)
 	k = rope(k, pos, 10000)
-	kv.append(k, v)
-	attn := attention(q, kv, w.Dim)
+	kv.Append(k, v)
+	attn := attention(q, kv)
 	attnOut := matvecParallel(w.Wo, attn, w.Dim, w.Dim)
 	for i := range x {
 		x[i] += attnOut[i]
 	}
 	h = rmsNorm(x, w.FFNNorm, 1e-5)
-	ffn := siluFFN(w.Wgate, w.Wup, w.Wdown, h, w.Dim, w.Hidden)
+	ffn := ffn(h, w.Wgate, w.Wup, w.Wdown, w.Dim, w.Hidden)
 	for i := range x {
 		x[i] += ffn[i]
 	}
@@ -130,7 +130,7 @@ func forwardSelfTest() string {
 		Wgate:   make([]float32, hidden*dim), Wup: make([]float32, hidden*dim), Wdown: make([]float32, dim*hidden),
 		Dim: dim, Hidden: hidden,
 	}
-	kv := &kvCache{}
+	kv := &KVCache{}
 	out := forwardBlock([]float32{1, 2, 3, 4}, w, kv, 0)
 	emb := embedTFIDF("hola mundo hola", 16)
 	return fmt.Sprintf("q4k[0]=%.1f q4k[32]=%.1f forward=%v emb0=%.3f gpu=%s", q4k[0], q4k[32], out, emb[0], gpuInfo())
