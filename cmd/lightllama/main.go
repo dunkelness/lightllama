@@ -26,7 +26,7 @@ import (
 	"time"
 )
 
-const version = "1.4.0"
+const version = "1.5.0"
 
 type Model struct {
 	Name     string  `json:"name"`
@@ -228,8 +228,9 @@ func runModel(m Model, prompt string) (string, error) {
 	if runtime.GOOS == "darwin" {
 		ngl = "99"
 	}
-	ctx := fmt.Sprint(adaptiveContext(m, prompt))
-	args := []string{"-m", modelPath, "-p", qualityPrompt(ragContext(prompt)), "-n", "128", "-c", ctx, "--temp", "0.2", "-ngl", ngl, "--no-display-prompt", "--single-turn", "--flash-attn", "on", "--cache-type-k", "q8_0", "--cache-type-v", "q8_0"}
+	plan := autoContextPlan(m, prompt, 0)
+	ctx := fmt.Sprint(plan.ContextTokens)
+	args := []string{"-m", modelPath, "-p", qualityPrompt(ragContext(prompt)), "-n", "128", "-c", ctx, "--temp", "0.2", "-ngl", ngl, "--no-display-prompt", "--single-turn", "--flash-attn", "on", "--cache-type-k", plan.KVType, "--cache-type-v", plan.KVType}
 	cmd := exec.Command(cli, args...)
 	var out bytes.Buffer
 	cmd.Stdout = &out
@@ -255,7 +256,7 @@ func runModel(m Model, prompt string) (string, error) {
 
 func usage() {
 	fmt.Println("Usage: lightllama [command]")
-	fmt.Println("Commands: run list pull show rm cp create serve ps stop search fetch-experts engine inspect cache plan bench selftest context load-test fetch-decode memory compact search-memory native version")
+	fmt.Println("Commands: run list pull show rm cp create serve ps stop search fetch-experts engine inspect cache plan bench selftest context load-test fetch-decode memory compact search-memory native index-project project-search context-auto version")
 }
 
 func main() {
@@ -397,6 +398,18 @@ func main() {
 	case "native":
 		fmt.Println("LightLlama native engine: GGUF parser, weight loader, CDN/SSD expert fetch, kernels, forward block, sampler, RAG memory")
 		fmt.Println(forwardSelfTest())
+	case "index-project":
+		files, chunks, tokens, err := indexProject(args[0])
+		must(err)
+		fmt.Printf("indexed project=%s files=%d chunks=%d estimated_tokens=%d index=%s\n", args[0], files, chunks, tokens, projectIndexPath(args[0]))
+	case "project-search":
+		for _, c := range searchProject(args[0], strings.Join(args[1:], " "), 5) {
+			fmt.Printf("%s @%d\n%s\n", c.Path, c.Offset, c.Text[:min(500, len(c.Text))])
+		}
+	case "context-auto":
+		m, _ := resolve(args[0])
+		plan := autoContextPlan(m, strings.Join(args[1:], " "), 0)
+		fmt.Printf("estimated=%d context=%d kv=%s strategy=%s\n", plan.EstimatedTokens, plan.ContextTokens, plan.KVType, plan.Strategy)
 	case "context":
 		fmt.Println("LightLlama context/memory policy")
 		fmt.Println("default context: 131072 tokens (LIGHTLLAMA_CONTEXT=1048576 for 1M when model/RAM allow)")
