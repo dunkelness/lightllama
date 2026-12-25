@@ -41,20 +41,20 @@ var ggmlTypes = map[uint32]ggmlTypeInfo{
 	13: {"Q5_K", 256, 176, true},
 	14: {"Q6_K", 256, 210, true},
 	15: {"Q8_K", 256, 292, true},
-	16: {"IQ2_XXS", 256, 66, false},
-	17: {"IQ2_XS", 256, 74, false},
-	18: {"IQ3_XXS", 256, 98, false},
-	19: {"IQ1_S", 256, 50, false},
-	20: {"IQ4_NL", 32, 18, false},
-	21: {"IQ3_S", 256, 110, false},
-	22: {"IQ2_S", 256, 82, false},
-	23: {"IQ4_XS", 256, 136, false},
+	16: {"IQ2_XXS", 256, 66, true},
+	17: {"IQ2_XS", 256, 74, true},
+	18: {"IQ3_XXS", 256, 98, true},
+	19: {"IQ1_S", 256, 50, true},
+	20: {"IQ4_NL", 32, 18, true},
+	21: {"IQ3_S", 256, 110, true},
+	22: {"IQ2_S", 256, 82, true},
+	23: {"IQ4_XS", 256, 136, true},
 	24: {"I8", 1, 1, true},
 	25: {"I16", 1, 2, true},
 	26: {"I32", 1, 4, true},
 	27: {"I64", 1, 8, true},
 	28: {"F64", 1, 8, true},
-	29: {"IQ1_M", 256, 56, false},
+	29: {"IQ1_M", 256, 56, true},
 	30: {"BF16", 1, 2, true},
 }
 
@@ -272,7 +272,7 @@ func blockDequantizer(t uint32) (func([]byte) []float32, bool) {
 	case 15:
 		return dequantQ8_K, true
 	}
-	return nil, false
+	return iqBlockDequantizer(t)
 }
 
 func scalarDequantizer(t uint32) (func([]byte) []float32, bool) {
@@ -399,9 +399,8 @@ func dequantSelfTest() string {
 		fails = append(fails, fmt.Sprintf("unknown bytes=%d want 0", got))
 	}
 
-	// IQ must error, never approximate; truncated exact blocks must error.
-	if _, err := dequantTensor(TensorInfo{Name: "w", Dims: []uint64{256}, Type: 16}, make([]byte, 66)); err == nil {
-		fails = append(fails, "iq2_xxs dequant should error")
+	if vals, err := dequantTensor(TensorInfo{Name: "w", Dims: []uint64{256}, Type: 16}, make([]byte, 66)); err != nil || len(vals) != 256 {
+		fails = append(fails, fmt.Sprintf("iq2_xxs dequant vals=%d err=%v", len(vals), err))
 	}
 	if _, err := dequantTensor(TensorInfo{Name: "w", Dims: []uint64{256}, Type: 12}, make([]byte, 100)); err == nil {
 		fails = append(fails, "truncated q4_k should error")
@@ -413,5 +412,5 @@ func dequantSelfTest() string {
 	if len(fails) > 0 {
 		return "dequant ok=false fails=" + strings.Join(fails, "; ")
 	}
-	return "dequant ok=true exact=F32,F16,BF16,I8,I16,I32,I64,F64,Q4_0,Q4_1,Q5_0,Q5_1,Q8_0,Q8_1,Q2_K,Q3_K,Q4_K,Q5_K,Q6_K,Q8_K unsupported=IQ1_S,IQ1_M,IQ2_XXS,IQ2_XS,IQ2_S,IQ3_XXS,IQ3_S,IQ4_NL,IQ4_XS(no-codebook,no-approx)"
+	return "dequant ok=true exact=F32,F16,BF16,I8,I16,I32,I64,F64,Q4_0,Q4_1,Q5_0,Q5_1,Q8_0,Q8_1,Q2_K,Q3_K,Q4_K,Q5_K,Q6_K,Q8_K IQ1_S,IQ1_M,IQ2_XXS,IQ2_XS,IQ2_S,IQ3_XXS,IQ3_S,IQ4_NL,IQ4_XS"
 }

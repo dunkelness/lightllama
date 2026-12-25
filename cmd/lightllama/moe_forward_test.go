@@ -150,11 +150,11 @@ func TestExpertSliceBytesIQ(t *testing.T) {
 	}
 }
 
-// Unsupported dequant must error, never fabricate.
-func TestDequantUnsupportedIQ(t *testing.T) {
+func TestDequantSupportedIQ(t *testing.T) {
 	tn := TensorInfo{Name: "blk.0.ffn_gate_exps.weight", Dims: []uint64{256}, Type: 19}
-	if _, err := dequantTensor(tn, make([]byte, 50)); err == nil || !strings.Contains(err.Error(), "IQ1_S") {
-		t.Fatalf("err=%v", err)
+	vals, err := dequantTensor(tn, make([]byte, 50))
+	if err != nil || len(vals) != 256 {
+		t.Fatalf("vals=%d err=%v", len(vals), err)
 	}
 }
 

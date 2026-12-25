@@ -151,6 +151,9 @@ func archMetaIsArray(info *GGUFInfo, arch, suffix string) bool {
 func tensorIndex(info *GGUFInfo) map[string]TensorInfo {
 	idx := make(map[string]TensorInfo, len(info.Tensors))
 	for _, t := range info.Tensors {
+		for len(t.Dims) > 1 && t.Dims[len(t.Dims)-1] == 1 {
+			t.Dims = t.Dims[:len(t.Dims)-1]
+		}
 		idx[t.Name] = t
 	}
 	return idx
@@ -166,7 +169,6 @@ var unsupportedTensors = []struct{ fragment, why string }{
 	{"ssm_", "SSM/hybrid layers not implemented"},
 	{"shortconv", "hybrid convolution layers not implemented"},
 	{"attn_qkv", "fused QKV tensor not implemented (want attn_q/k/v)"},
-	{"attn_gate", "gated attention not implemented"},
 	{"attn_sinks", "attention sinks not implemented"},
 }
 
@@ -196,6 +198,9 @@ func parseArchConfig(info *GGUFInfo) (archConfig, error) {
 		}
 	}
 	embd, ok := idx["token_embd.weight"]
+	for len(embd.Dims) > 2 && embd.Dims[len(embd.Dims)-1] == 1 {
+		embd.Dims = embd.Dims[:len(embd.Dims)-1]
+	}
 	if !ok || len(embd.Dims) != 2 {
 		return cfg, fmt.Errorf("architecture %s: token_embd.weight missing or dims %v, want [hidden vocab]", cfg.Arch, embd.Dims)
 	}
@@ -367,11 +372,11 @@ type pendingTensor struct {
 type archLayer struct {
 	MoE bool
 
-	AttnNorm, PostAttnNorm []float32
-	Wq, Wk, Wv, Wo         []float32
-	Bq, Bk, Bv, Bo         []float32 // optional (Qwen2-style)
-	QNorm, KNorm, VNorm    []float32 // optional per-head norms (Qwen3-style)
-	FFNNorm, PostFFNNorm   []float32
+	AttnNorm, PostAttnNorm   []float32
+	Wq, Wk, Wv, Wo, AttnGate []float32
+	Bq, Bk, Bv, Bo           []float32 // optional (Qwen2-style)
+	QNorm, KNorm, VNorm      []float32 // optional per-head norms (Qwen3-style)
+	FFNNorm, PostFFNNorm     []float32
 
 	// Dense FFN (MoE=false).
 	Gate, Up, Down []float32
@@ -387,11 +392,15 @@ type archLayer struct {
 	sharedGateW, sharedUpW, sharedDownW []float32
 	sharedInter                         int
 	pending                             []pendingTensor
+	loaded                              bool
 	loadOnce                            sync.Once
 	loadErr                             error
 }
 
 func (l *archLayer) ensureLoaded(get tensorGetter) error {
+	if l.loaded {
+		return l.loadErr
+	}
 	l.loadOnce.Do(func() {
 		for _, p := range l.pending {
 			vals, err := get(p.name)
@@ -405,12 +414,25 @@ func (l *archLayer) ensureLoaded(get tensorGetter) error {
 			}
 			*p.dst = vals
 		}
-		l.pending = nil
+		l.loaded = true
 		if l.sharedInter > 0 {
 			l.Shared = &expertFFNWeights{Gate: l.sharedGateW, Up: l.sharedUpW, Down: l.sharedDownW, Hidden: len(l.sharedGateW) / l.sharedInter, Inter: l.sharedInter}
 		}
 	})
 	return l.loadErr
+}
+
+// unload drops dequantized resident weights; pending specs remain so the
+// layer can reload from SSD chunk cache. HormigaAI: RAM for context/ops,
+// weights stream from SSD/CDN instead of accumulating every layer.
+func (l *archLayer) unload() {
+	for _, p := range l.pending {
+		*p.dst = nil
+	}
+	l.Shared = nil
+	l.loaded = false
+	l.loadOnce = sync.Once{}
+	l.loadErr = nil
 }
 
 type archModel struct {
@@ -482,6 +504,7 @@ func assembleArch(info *GGUFInfo, cfg archConfig, get tensorGetter, experts expe
 			func() error { return want(l, p+"attn_k.weight", []uint64{H, kvRows}, &l.Wk) },
 			func() error { return want(l, p+"attn_v.weight", []uint64{H, kvRows}, &l.Wv) },
 			func() error { return want(l, p+"attn_output.weight", []uint64{qRows, H}, &l.Wo) },
+			func() error { return opt(l, p+"attn_gate.weight", []uint64{H, qRows}, &l.AttnGate) },
 			func() error { return opt(l, p+"attn_q.bias", []uint64{qRows}, &l.Bq) },
 			func() error { return opt(l, p+"attn_k.bias", []uint64{kvRows}, &l.Bk) },
 			func() error { return opt(l, p+"attn_v.bias", []uint64{kvRows}, &l.Bv) },
@@ -814,6 +837,9 @@ func (m *archModel) Forward(token, pos int, kv []*KVCache) (archStep, error) {
 			return step, fmt.Errorf("layer %d: %w", i, err)
 		}
 		choices, stats, err := m.layerForward(x, l, i, kv[i], pos)
+		if len(m.Layers) > 8 {
+			l.unload()
+		}
 		step.Stats.add(stats)
 		if err != nil {
 			return step, fmt.Errorf("layer %d: %w", i, err)
@@ -904,6 +930,12 @@ func (m *archModel) layerForward(x []float32, l *archLayer, layer int, kv *KVCac
 	}
 	kv.Append(k, v)
 	attn := attentionGQA(q, kv, cfg.NHead, cfg.NKVHead, cfg.HeadDim)
+	if l.AttnGate != nil {
+		gate := matvecParallel(l.AttnGate, h, cfg.NHead*cfg.HeadDim, cfg.Hidden)
+		if err := applyAttnGate(attn, gate); err != nil {
+			return nil, stats, err
+		}
+	}
 	attnOut := matvecParallel(l.Wo, attn, cfg.Hidden, cfg.NHead*cfg.HeadDim)
 	addBias(attnOut, l.Bo)
 	if l.PostAttnNorm != nil {

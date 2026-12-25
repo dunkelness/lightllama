@@ -1,0 +1,115 @@
+package main
+
+// Shard-aware architecture assembly.
+//
+// loadArchModel (architecture.go) loads every tensor from one Model file
+// at Merged.DataStart offsets. Handing it a split model's merged view
+// (the old nativeDecode wiring) fetches tensors living in shards 2..N
+// from shard 1's file at wrong offsets — for DeepSeek-V4.1-Flash shard
+// 1/5 is a 5,782,365-byte header-only file, so those Ranges are past
+// EOF or, worse, silently wrong bytes on other splits. This file is the
+// multi-shard counterpart: config/tokenizer come from the merged view,
+// but resident weights, routed experts, embedding rows and lm-head rows
+// are all fetched from the shard that owns the tensor, reusing the
+// shardSet loaders in shard.go. Assembly still performs no weight I/O
+// beyond the up-front embedding/head dequantizability check, and
+// unsupported architecture pieces (MLA, SSM, IQ embedding, ...) fail
+// here with the tensor named, never as fabricated generation.
+
+import (
+	"fmt"
+	"sync"
+)
+
+// shardTensorRowFetcher is tensorRowFetcher routed to the owning shard:
+// row Ranges use that shard's file and DataStart, and the SSD cache key
+// carries the shard file name so rows never collide across shards.
+func (s *shardSet) tensorRowFetcher(name string, hidden int) (func(start, count int) ([]float32, error), error) {
+	st, ok := s.tensor(name)
+	if !ok {
+		return nil, fmt.Errorf("tensor %s not in any of %d shard(s) of %s", name, len(s.Files), s.Model.File)
+	}
+	rowBytes, aligned := tensorRowBytes(st.Tensor, hidden)
+	if !aligned {
+		var once sync.Once
+		var whole []float32
+		var wholeErr error
+		return func(start, count int) ([]float32, error) {
+			once.Do(func() { whole, _, wholeErr = s.loadTensor(name) })
+			if wholeErr != nil {
+				return nil, wholeErr
+			}
+			if (start+count)*hidden > len(whole) {
+				return nil, fmt.Errorf("%s: rows [%d,%d) beyond %d values", name, start, start+count, len(whole))
+			}
+			return append([]float32(nil), whole[start*hidden:(start+count)*hidden]...), nil
+		}, nil
+	}
+	sm := s.shardModel(st.Shard)
+	return func(start, count int) ([]float32, error) {
+		length := int64(count) * rowBytes
+		byteStart := st.absOffset() + int64(start)*rowBytes
+		key := fmt.Sprintf("%s/%s:%s:rows:%d:%d:%d:%d", sm.Repo, sm.File, name, start, count, byteStart, length)
+		data, _, err := cacheChunkSized(key, length, func() ([]byte, error) {
+			return fetchRange(hfURL(sm), byteStart, length)
+		})
+		if err != nil {
+			return nil, err
+		}
+		slice := TensorInfo{Name: name, Dims: []uint64{uint64(hidden), uint64(count)}, Type: st.Tensor.Type}
+		return dequantTensor(slice, data)
+	}, nil
+}
+
+// loadArchModelShards maps a (possibly split) model into an archModel
+// with every weight source routed per shard. Single-file models behave
+// exactly like loadArchModel, through a 1-shard set.
+func loadArchModelShards(set *shardSet) (*archModel, error) {
+	if set == nil || set.Merged == nil {
+		return nil, fmt.Errorf("architecture: nil shard set")
+	}
+	info := set.Merged
+	cfg, err := parseArchConfig(info)
+	if err != nil {
+		return nil, err
+	}
+	embd, ok := set.tensor("token_embd.weight")
+	if !ok {
+		return nil, fmt.Errorf("architecture %s: token_embd.weight not in any of %d shard(s) of %s", cfg.Arch, len(set.Files), set.Model.File)
+	}
+	if err := validateDequant(embd.Tensor); err != nil {
+		return nil, fmt.Errorf("architecture %s: token_embd.weight (shard %d/%d %s): %w", cfg.Arch, embd.Shard+1, len(set.Files), embd.File, err)
+	}
+	headName := "token_embd.weight"
+	if !cfg.Tied {
+		headName = "output.weight"
+		head, ok := set.tensor(headName)
+		if !ok {
+			return nil, fmt.Errorf("architecture %s: output.weight not in any of %d shard(s) of %s", cfg.Arch, len(set.Files), set.Model.File)
+		}
+		if err := validateDequant(head.Tensor); err != nil {
+			return nil, fmt.Errorf("architecture %s: output.weight (shard %d/%d %s): %w", cfg.Arch, head.Shard+1, len(set.Files), head.File, err)
+		}
+	}
+	get := func(name string) ([]float32, error) {
+		vals, _, err := set.loadTensor(name)
+		return vals, err
+	}
+	embedRows, err := set.tensorRowFetcher("token_embd.weight", cfg.Hidden)
+	if err != nil {
+		return nil, err
+	}
+	embedRow := func(token int) ([]float32, error) { return embedRows(token, 1) }
+	headRows, err := set.tensorRowFetcher(headName, cfg.Hidden)
+	if err != nil {
+		return nil, err
+	}
+	lmHead := func(h []float32) ([]float32, error) {
+		return chunkedLMHead(h, cfg.Vocab, cfg.Hidden, 1024, headRows)
+	}
+	var experts expertSource
+	if cfg.ExpertCount > 0 {
+		experts = set.expertSource()
+	}
+	return assembleArch(info, cfg, get, experts, embedRow, lmHead)
+}

@@ -658,7 +658,7 @@ func TestChunkedLMHeadAndRowBytes(t *testing.T) {
 	}
 }
 
-// loadArchModel maps without I/O and refuses an IQ embedding up front.
+// loadArchModel maps without I/O; IQ embedding geometry is validated.
 func TestLoadArchModelMappingOnly(t *testing.T) {
 	f := denseQwenFixture()
 	m, err := loadArchModel(Model{Name: "x", Repo: "r", File: "f.gguf"}, f.info)
@@ -675,7 +675,7 @@ func TestLoadArchModelMappingOnly(t *testing.T) {
 		}
 	}
 	if _, err := loadArchModel(Model{Name: "x", Repo: "r", File: "f.gguf"}, f.info); err == nil ||
-		!strings.Contains(err.Error(), "IQ1_S") {
+		!strings.Contains(err.Error(), "dims") {
 		t.Fatalf("IQ embedding err=%v", err)
 	}
 }

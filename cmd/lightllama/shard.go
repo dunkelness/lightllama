@@ -181,6 +181,15 @@ func mergeShardSlice[T comparable](dst, src []T, what string, shard int) ([]T, e
 	return dst, nil
 }
 
+// truncateMetaValue keeps merge-conflict errors readable when a value
+// is a long template/padding string.
+func truncateMetaValue(v string) string {
+	if len(v) > 80 {
+		return v[:80] + fmt.Sprintf("...[%d bytes]", len(v))
+	}
+	return v
+}
+
 func splitMetadataInt(info *GGUFInfo, key string, shard int) (int, bool, error) {
 	v, ok := info.Metadata[key]
 	if !ok {
@@ -246,12 +255,16 @@ func mergeShardInfos(m Model, infos []*GGUFInfo) (*shardSet, error) {
 		}
 		// Metadata union; identical repeats are fine (some writers copy
 		// KV into every shard), differing values are a corrupt set.
+		// Padding keys are the exception: unsloth writes a
+		// "unsloth.reflink_pad" string of spaces whose length varies
+		// per shard to align the header, so it must neither conflict
+		// nor land in the merged metadata.
 		for k, v := range info.Metadata {
-			if k == "split.no" {
+			if k == "split.no" || strings.HasSuffix(k, ".reflink_pad") || strings.HasSuffix(k, ".padding") {
 				continue
 			}
 			if prev, ok := merged.Metadata[k]; ok && prev != v {
-				return nil, fmt.Errorf("shard %d (%s): metadata %s=%q conflicts with earlier %q", i, files[i], k, v, prev)
+				return nil, fmt.Errorf("shard %d (%s): metadata %s=%q conflicts with earlier %q", i, files[i], k, truncateMetaValue(v), truncateMetaValue(prev))
 			}
 			merged.Metadata[k] = v
 		}

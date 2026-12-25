@@ -1,0 +1,300 @@
+package main
+
+// Exact IQ (i-quant) dequantizers: IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS,
+// IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL and IQ4_XS.
+//
+// The block layouts, scale/sign packing and arithmetic follow the GGML
+// reference dequantize_row_iq* functions (MIT, the ggml authors); the
+// codebook tables they index live in iq_grids.go with the MIT notice.
+// There is no approximation anywhere here: every output is
+// scale * codebook value (times an explicit or parity-completed sign),
+// exactly as GGML computes it. A short block returns nil, matching the
+// other block dequantizers, so dequantTensor reports the truncation
+// instead of fabricating the tail.
+//
+// Layout summary (all multi-byte fields little-endian, d is fp16):
+//
+//	IQ2_XXS 66B:  d, then 8 groups of {index[4], aux u32}. The aux word
+//	              holds four 7-bit sign fields and a 4-bit group scale.
+//	IQ2_XS  74B:  d, u16 lane words[32] (9-bit grid index + 7 sign
+//	              bits), scales[8] (one nibble per pair of lanes).
+//	IQ2_S   82B:  d, index[32], sign[32], qh[8] (2 high index bits per
+//	              lane), scales[8].
+//	IQ3_XXS 98B:  d, index[64] (two 4-value grid rows per lane),
+//	              aux u32[8] as in IQ2_XXS.
+//	IQ3_S   110B: d, index[64], qh[8] (1 high index bit per row),
+//	              sign[32], scales[4] (one nibble per group).
+//	IQ1_S   50B:  d, index[32], qh u16[8] (3 high index bits per lane,
+//	              3-bit odd group scale, delta sign bit).
+//	IQ1_M   56B:  index[32], qh[16] (high index bits + delta sign),
+//	              scale words u16[4] whose top nibbles assemble the
+//	              fp16 d and whose low bits hold odd local scales.
+//	IQ4_NL  18B:  d, nibbles[16] into kvaluesIQ4NL, low plane first.
+//	IQ4_XS  136B: d, scalesH u16, scalesL[4] (6-bit signed group
+//	              scales, offset -32), nibbles[128] in 16-byte planes.
+//
+// Integration note: blockDequantizer in dequant.go does not dispatch to
+// these yet and ggmlTypes still marks IQ types exact=false, so
+// dequantTensor keeps refusing IQ tensors until that dispatch is wired
+// (iqBlockDequantizer below is the switch to merge in). The functions
+// themselves are complete and golden-tested in iq_test.go.
+
+import "encoding/binary"
+
+// iqBlockDequantizer returns the per-block IQ decoder for a GGML type
+// id, for merging into blockDequantizer in dequant.go.
+func iqBlockDequantizer(t uint32) (func([]byte) []float32, bool) {
+	switch t {
+	case 16:
+		return dequantIQ2_XXS, true
+	case 17:
+		return dequantIQ2_XS, true
+	case 18:
+		return dequantIQ3_XXS, true
+	case 19:
+		return dequantIQ1_S, true
+	case 20:
+		return dequantIQ4_NL, true
+	case 21:
+		return dequantIQ3_S, true
+	case 22:
+		return dequantIQ2_S, true
+	case 23:
+		return dequantIQ4_XS, true
+	case 29:
+		return dequantIQ1_M, true
+	}
+	return nil, false
+}
+
+// iqGrid8 writes one 8-value unsigned grid row (IQ2 family) into
+// out[base:base+8] as scale*value with per-value signs from the sign
+// byte (bit j set means negative). Grid bytes are the little-endian
+// bytes of the packed uint64, matching GGML's int8 view of the table.
+func iqGrid8(out []float32, base int, grid uint64, signs uint8, scale float32) {
+	for j := 0; j < 8; j++ {
+		v := scale * float32(uint8(grid>>(8*uint(j))))
+		if signs&(1<<uint(j)) != 0 {
+			v = -v
+		}
+		out[base+j] = v
+	}
+}
+
+// iqGrid4 is iqGrid8 for the 4-value IQ3 grid rows; signs are the low
+// 4 bits of the lane's sign byte, shifted by the caller for row two.
+func iqGrid4(out []float32, base int, grid uint32, signs uint8, scale float32) {
+	for j := 0; j < 4; j++ {
+		v := scale * float32(uint8(grid>>(8*uint(j))))
+		if signs&(1<<uint(j)) != 0 {
+			v = -v
+		}
+		out[base+j] = v
+	}
+}
+
+// dequantIQ2_XXS: 256 values, 66 bytes.
+func dequantIQ2_XXS(block []byte) []float32 {
+	if len(block) < 66 {
+		return nil
+	}
+	d := f16ToF32(binary.LittleEndian.Uint16(block[:2]))
+	out := make([]float32, 256)
+	for g := 0; g < 8; g++ {
+		aux := binary.LittleEndian.Uint32(block[6+8*g:])
+		// Group scale: d * (0.5 + top nibble) * 0.25, as in GGML.
+		db := d * (0.5 + float32(aux>>28)) * 0.25
+		for lane := 0; lane < 4; lane++ {
+			i := 4*g + lane
+			signs := ksignsIQ2XS[(aux>>(7*uint(lane)))&0x7f]
+			iqGrid8(out, 8*i, iq2xxsGrid[block[2+8*g+lane]], signs, db)
+		}
+	}
+	return out
+}
+
+// dequantIQ2_XS: 256 values, 74 bytes.
+func dequantIQ2_XS(block []byte) []float32 {
+	if len(block) < 74 {
+		return nil
+	}
+	d := f16ToF32(binary.LittleEndian.Uint16(block[:2]))
+	out := make([]float32, 256)
+	for g := 0; g < 8; g++ {
+		for lane := 0; lane < 4; lane++ {
+			i := 4*g + lane
+			word := binary.LittleEndian.Uint16(block[2+2*i:])
+			local := (block[66+g] >> (4 * uint(lane/2))) & 0x0f
+			db := d * (0.5 + float32(local)) * 0.25
+			signs := ksignsIQ2XS[word>>9]
+			iqGrid8(out, 8*i, iq2xsGrid[word&0x1ff], signs, db)
+		}
+	}
+	return out
+}
+
+// dequantIQ2_S: 256 values, 82 bytes.
+func dequantIQ2_S(block []byte) []float32 {
+	if len(block) < 82 {
+		return nil
+	}
+	d := f16ToF32(binary.LittleEndian.Uint16(block[:2]))
+	out := make([]float32, 256)
+	for g := 0; g < 8; g++ {
+		for lane := 0; lane < 4; lane++ {
+			i := 4*g + lane
+			index := int(block[2+i]) |
+				int((block[66+g]>>(2*uint(lane)))&0x03)<<8
+			local := (block[74+g] >> (4 * uint(lane/2))) & 0x0f
+			db := d * (0.5 + float32(local)) * 0.25
+			iqGrid8(out, 8*i, iq2sGrid[index], block[34+i], db)
+		}
+	}
+	return out
+}
+
+// dequantIQ3_XXS: 256 values, 98 bytes.
+func dequantIQ3_XXS(block []byte) []float32 {
+	if len(block) < 98 {
+		return nil
+	}
+	d := f16ToF32(binary.LittleEndian.Uint16(block[:2]))
+	out := make([]float32, 256)
+	for g := 0; g < 8; g++ {
+		aux := binary.LittleEndian.Uint32(block[66+4*g:])
+		db := d * (0.5 + float32(aux>>28)) * 0.5
+		for lane := 0; lane < 4; lane++ {
+			i := 4*g + lane
+			signs := ksignsIQ2XS[(aux>>(7*uint(lane)))&0x7f]
+			iqGrid4(out, 8*i, iq3xxsGrid[block[2+2*i]], signs, db)
+			iqGrid4(out, 8*i+4, iq3xxsGrid[block[3+2*i]], signs>>4, db)
+		}
+	}
+	return out
+}
+
+// dequantIQ3_S: 256 values, 110 bytes.
+func dequantIQ3_S(block []byte) []float32 {
+	if len(block) < 110 {
+		return nil
+	}
+	d := f16ToF32(binary.LittleEndian.Uint16(block[:2]))
+	out := make([]float32, 256)
+	for g := 0; g < 8; g++ {
+		local := (block[106+g/2] >> (4 * uint(g%2))) & 0x0f
+		db := d * float32(1+2*int(local))
+		for lane := 0; lane < 4; lane++ {
+			i := 4*g + lane
+			signs := block[74+i]
+			for row := 0; row < 2; row++ {
+				index := int(block[2+2*i+row]) |
+					int((block[66+g]>>(2*uint(lane)+uint(row)))&0x01)<<8
+				iqGrid4(out, 8*i+4*row, iq3sGrid[index],
+					signs>>(4*uint(row)), db)
+			}
+		}
+	}
+	return out
+}
+
+// iq1Lane writes one 8-value ternary grid row shifted by delta
+// (+-0.125) and scaled, the shared IQ1_S/IQ1_M lane arithmetic.
+func iq1Lane(out []float32, base, index int, scale, delta float32) {
+	grid := iq1sGrid[index]
+	for j := 0; j < 8; j++ {
+		out[base+j] = scale * (float32(int8(grid>>(8*uint(j)))) + delta)
+	}
+}
+
+// dequantIQ1_S: 256 values, 50 bytes.
+func dequantIQ1_S(block []byte) []float32 {
+	if len(block) < 50 {
+		return nil
+	}
+	d := f16ToF32(binary.LittleEndian.Uint16(block[:2]))
+	out := make([]float32, 256)
+	for g := 0; g < 8; g++ {
+		high := binary.LittleEndian.Uint16(block[34+2*g:])
+		scale := d * float32(2*int((high>>12)&0x07)+1)
+		delta := float32(0.125)
+		if high&0x8000 != 0 {
+			delta = -0.125
+		}
+		for lane := 0; lane < 4; lane++ {
+			i := 4*g + lane
+			index := int(block[2+i]) |
+				int((high>>(3*uint(lane)))&0x07)<<8
+			iq1Lane(out, 8*i, index, scale, delta)
+		}
+	}
+	return out
+}
+
+// dequantIQ1_M: 256 values, 56 bytes. The fp16 block scale is split
+// across the top nibbles of the four scale words; each word's low 12
+// bits hold four 3-bit odd local scales (two groups per word, one
+// scale per pair of lanes).
+func dequantIQ1_M(block []byte) []float32 {
+	if len(block) < 56 {
+		return nil
+	}
+	var words [4]uint16
+	var dBits uint16
+	for k := 0; k < 4; k++ {
+		words[k] = binary.LittleEndian.Uint16(block[48+2*k:])
+		dBits |= (words[k] >> 12) << (4 * uint(k))
+	}
+	d := f16ToF32(dBits)
+	out := make([]float32, 256)
+	for g := 0; g < 8; g++ {
+		for lane := 0; lane < 4; lane++ {
+			i := 4*g + lane
+			high := block[32+i/2] >> (4 * uint(i%2))
+			index := int(block[i]) | int(high&0x07)<<8
+			local := (words[g/2] >>
+				(6*uint(g%2) + 3*uint(lane/2))) & 0x07
+			scale := d * float32(2*int(local)+1)
+			delta := float32(0.125)
+			if high&0x08 != 0 {
+				delta = -0.125
+			}
+			iq1Lane(out, 8*i, index, scale, delta)
+		}
+	}
+	return out
+}
+
+// dequantIQ4_NL: 32 values, 18 bytes.
+func dequantIQ4_NL(block []byte) []float32 {
+	if len(block) < 18 {
+		return nil
+	}
+	d := f16ToF32(binary.LittleEndian.Uint16(block[:2]))
+	out := make([]float32, 32)
+	for i := 0; i < 16; i++ {
+		out[i] = d * float32(kvaluesIQ4NL[block[2+i]&0x0f])
+		out[i+16] = d * float32(kvaluesIQ4NL[block[2+i]>>4])
+	}
+	return out
+}
+
+// dequantIQ4_XS: 256 values, 136 bytes.
+func dequantIQ4_XS(block []byte) []float32 {
+	if len(block) < 136 {
+		return nil
+	}
+	d := f16ToF32(binary.LittleEndian.Uint16(block[:2]))
+	scalesH := binary.LittleEndian.Uint16(block[2:4])
+	out := make([]float32, 256)
+	for g := 0; g < 8; g++ {
+		ls := int((block[4+g/2]>>(4*uint(g%2)))&0x0f) |
+			int((scalesH>>(2*uint(g)))&0x03)<<4
+		db := d * float32(ls-32)
+		qs := block[8+16*g : 8+16*g+16]
+		for i := 0; i < 16; i++ {
+			out[32*g+i] = db * float32(kvaluesIQ4NL[qs[i]&0x0f])
+			out[32*g+i+16] = db * float32(kvaluesIQ4NL[qs[i]>>4])
+		}
+	}
+	return out
+}

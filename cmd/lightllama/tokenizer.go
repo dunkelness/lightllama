@@ -168,7 +168,13 @@ func tokenizerForModel(m Model) (*Tokenizer, *GGUFInfo, error) {
 		tok, err := tokenizerFromGGUF(info)
 		return tok, info, err
 	}
-	info, err := inspectModel(m)
+	// Vocabulary/merges live in shard 1's header even for split models;
+	// map that shard explicitly in case the catalog names a later one.
+	first := m
+	if models, err := shardModels(m); err == nil && len(models) > 0 {
+		first = models[0]
+	}
+	info, err := inspectModel(first)
 	if err != nil {
 		return nil, info, err
 	}

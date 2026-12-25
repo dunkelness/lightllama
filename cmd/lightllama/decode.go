@@ -22,7 +22,10 @@ func nativeDecode(m Model, prompt string, maxNew int) (string, error) {
 	if err != nil {
 		ids, _ = tok.Encode(prompt, EncodeOptions{})
 	}
-	arch, err := loadArchModel(m, info)
+	// Shard-aware assembly: info (merged) is only the metadata/tokenizer
+	// view; weights must be fetched from each tensor's owning shard,
+	// never from shard 1 at merged offsets.
+	arch, err := loadArchModelShards(set)
 	if err != nil {
 		return "", fmt.Errorf("native architecture assembly: %w", err)
 	}

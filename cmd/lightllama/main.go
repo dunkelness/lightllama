@@ -22,6 +22,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -40,6 +41,7 @@ type Model struct {
 var aliases = map[string]Model{
 	"qwen2.5:0.5b":        {"qwen2.5:0.5b", "bartowski/Qwen2.5-0.5B-Instruct-GGUF", "Qwen2.5-0.5B-Instruct-Q4_K_M.gguf", 0.398, "dense-tiny", true},
 	"qwen3.5:4b":          {"qwen3.5:4b", "unsloth/Qwen3.5-4B-GGUF", "Qwen3.5-4B-Q4_K_M.gguf", 2.741, "dense", true},
+	"qwen3.5:0.8b":        {"qwen3.5:0.8b", "unsloth/Qwen3.5-0.8B-GGUF", "Qwen3.5-0.8B-Q4_K_M.gguf", 0.533, "dense", true},
 	"qwen3.5:2b":          {"qwen3.5:2b", "unsloth/Qwen3.5-2B-GGUF", "Qwen3.5-2B-Q4_K_M.gguf", 1.281, "dense", true},
 	"qwen3.5:1.5b":        {"qwen3.5:1.5b", "unsloth/Qwen3.5-2B-GGUF", "Qwen3.5-2B-Q4_K_M.gguf", 1.281, "dense-closest-2b", true},
 	"qwen4:35b-a3b":       {"qwen4:35b-a3b", "unsloth/Qwen4-35B-A3B-GGUF", "UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf", 21.27, "moe", false},
@@ -92,9 +94,53 @@ func hfURL(m Model) string {
 	return "https://huggingface.co/" + m.Repo + "/resolve/main/" + url.PathEscape(m.File) + "?download=true"
 }
 
+// parseContentRange parses a 206 Content-Range header
+// ("bytes <start>-<end>/<total>", total may be "*"). ok=false when the
+// header is absent or malformed; total=-1 when the server hides it.
+func parseContentRange(h string) (start, end, total int64, ok bool) {
+	rest, found := strings.CutPrefix(strings.TrimSpace(h), "bytes ")
+	if !found {
+		return 0, 0, 0, false
+	}
+	span, totalStr, found := strings.Cut(rest, "/")
+	if !found {
+		return 0, 0, 0, false
+	}
+	startStr, endStr, found := strings.Cut(span, "-")
+	if !found {
+		return 0, 0, 0, false
+	}
+	var err error
+	if start, err = strconv.ParseInt(strings.TrimSpace(startStr), 10, 64); err != nil {
+		return 0, 0, 0, false
+	}
+	if end, err = strconv.ParseInt(strings.TrimSpace(endStr), 10, 64); err != nil {
+		return 0, 0, 0, false
+	}
+	total = -1
+	if totalStr = strings.TrimSpace(totalStr); totalStr != "*" {
+		if total, err = strconv.ParseInt(totalStr, 10, 64); err != nil {
+			return 0, 0, 0, false
+		}
+	}
+	if start < 0 || end < start || (total >= 0 && end >= total) {
+		return 0, 0, 0, false
+	}
+	return start, end, total, true
+}
+
 // fetchRange pulls one HTTP Range slice from the CDN. Expert/router fetch
 // during decode depends on this, so transient EOF/5xx/429 are retried with
 // backoff and short reads are errors, never silently truncated weights.
+// The one legitimate short read is EOF: when the requested span runs past
+// the end of the file, a correct CDN answers 206 with only the bytes up
+// to EOF and a Content-Range ending at total-1. That case must return
+// the short slice, not an error — split-GGUF shard 1 of
+// DeepSeek-V4.1-Flash is a 5,782,365-byte header-only file, so the second
+// 4MiB header Range legitimately returns 1,588,061 bytes; rejecting it
+// truncated tokenizer.ggml.merges at the 4MiB boundary. Callers that
+// need an exact length (expert slices, tensor loads) already enforce it
+// via cacheChunkSized, so an EOF-short slice can never pass as weights.
 func fetchRange(rawURL string, start, length int64) ([]byte, error) {
 	client := &http.Client{Timeout: 120 * time.Second}
 	var lastErr error
@@ -122,17 +168,27 @@ func fetchRange(rawURL string, start, length int64) ([]byte, error) {
 			resp.Body.Close()
 			return nil, fmt.Errorf("CDN did not honor HTTP Range; status=%s", resp.Status)
 		}
+		contentRange := resp.Header.Get("Content-Range")
 		data, err := io.ReadAll(io.LimitReader(resp.Body, length))
 		resp.Body.Close()
 		if err != nil {
 			lastErr = err
 			continue
 		}
-		if int64(len(data)) != length {
-			lastErr = fmt.Errorf("CDN range fetch short read: %d of %d bytes at %d", len(data), length, start)
-			continue
+		if int64(len(data)) == length {
+			return data, nil
 		}
-		return data, nil
+		// Short read: accept only a proven EOF — Content-Range starts
+		// where we asked, the body matches the span exactly, and the
+		// span ends at the file's last byte. Anything else is a
+		// truncated transfer and is retried, never returned.
+		if crStart, crEnd, crTotal, ok := parseContentRange(contentRange); ok &&
+			crStart == start && crTotal > 0 && crEnd == crTotal-1 &&
+			int64(len(data)) == crEnd-crStart+1 && int64(len(data)) < length {
+			return data, nil
+		}
+		lastErr = fmt.Errorf("CDN range fetch short read: %d of %d bytes at %d (Content-Range %q)", len(data), length, start, contentRange)
+		continue
 	}
 	return nil, fmt.Errorf("CDN range fetch bytes=%d-%d failed after retries: %w", start, start+length-1, lastErr)
 }
@@ -379,9 +435,20 @@ func main() {
 	case "inspect":
 		m, err := resolve(args[0])
 		must(err)
-		info, err := inspectModel(m)
+		// Merged view over every shard: shard 1 alone misses the
+		// tensors (and, for DeepSeek-V4.1-Flash, is only the
+		// 5,782,365-byte header file).
+		set, err := inspectShardModel(m)
 		must(err)
-		data, _ := json.MarshalIndent(info, "", "  ")
+		info := set.Merged
+		out := struct {
+			*GGUFInfo
+			Shards          int      `json:"shards"`
+			ShardFiles      []string `json:"shard_files"`
+			TokenizerTokens int      `json:"tokenizer_tokens"`
+			TokenizerMerges int      `json:"tokenizer_merges"`
+		}{info, set.shardCount(), set.Files, len(info.TokenizerTokens), len(info.TokenizerMerges)}
+		data, _ := json.MarshalIndent(out, "", "  ")
 		fmt.Println(string(data))
 	case "cache":
 		fmt.Println(cacheStats())
@@ -393,21 +460,22 @@ func main() {
 		for _, name := range []string{"qwen2.5:0.5b", "qwen3.5:4b", "qwen4:35b-a3b", "deepseek-v4.1:flash"} {
 			m, _ := resolve(name)
 			start := time.Now()
-			info, err := inspectModel(m)
+			set, err := inspectShardModel(m)
 			if err != nil {
 				fmt.Printf("%s error=%v time=%.3fs\n", name, err, time.Since(start).Seconds())
 				continue
 			}
-			fmt.Printf("%s tensors=%d metadata=%d expert_tensors=%d header=%d time=%.3fs\n", name, info.TensorCount, info.MetadataCount, info.ExpertTensors, info.HeaderBytes, time.Since(start).Seconds())
+			info := set.Merged
+			fmt.Printf("%s shards=%d tensors=%d metadata=%d expert_tensors=%d header=%d time=%.3fs\n", name, set.shardCount(), info.TensorCount, info.MetadataCount, info.ExpertTensors, info.HeaderBytes, time.Since(start).Seconds())
 		}
 	case "load-test":
 		m, _ := resolve(args[0])
-		info, err := inspectModel(m)
+		set, err := inspectShardModel(m)
 		must(err)
-		for _, t := range info.Tensors {
-			if t.Name == "token_embd.weight" || t.Name == "output_norm.weight" {
-				vals, hit, err := loadTensorRemote(m, info, t)
-				fmt.Printf("loaded %s type=%d dims=%v values=%d cache_hit=%v err=%v\n", t.Name, t.Type, t.Dims, len(vals), hit, err)
+		for _, st := range set.Tensors {
+			if st.Tensor.Name == "token_embd.weight" || st.Tensor.Name == "output_norm.weight" {
+				vals, hit, err := set.loadTensor(st.Tensor.Name)
+				fmt.Printf("loaded %s shard=%d/%d type=%d dims=%v values=%d cache_hit=%v err=%v\n", st.Tensor.Name, st.Shard+1, set.shardCount(), st.Tensor.Type, st.Tensor.Dims, len(vals), hit, err)
 				break
 			}
 		}
@@ -425,21 +493,22 @@ func main() {
 		if len(args) > 2 {
 			fmt.Sscan(args[2], &topK)
 		}
-		info, err := inspectModel(m)
+		set, err := inspectShardModel(m)
 		must(err)
+		info := set.Merged
 		if topK <= 0 {
 			topK = metadataInt(info, ".expert_used_count", 2)
 		}
-		routerW, hidden, nExpert, routerHit, err := loadRouterWeight(m, info, layer)
+		routerW, hidden, nExpert, routerHit, err := set.loadRouterWeight(layer)
 		must(err)
 		x := probeHidden(hidden)
 		choices := moeRoute(matvecParallel(routerW, x, nExpert, hidden), routerConfig{Renorm: true}, topK)
 		fmt.Printf("fetch-decode model=%s layer=%d hidden=%d experts=%d topk=%d router_cache_hit=%v probe_hidden=deterministic-not-a-token\n", m.Name, layer, hidden, nExpert, topK, routerHit)
 		fmt.Printf("router choices=%v\n", choices)
-		raw, err := decodeFetchExperts(m, info, layer, choices)
+		raw, err := set.decodeFetchExperts(layer, choices)
 		fmt.Printf("expert fetch bytes=%d slices=%d cache_hits=%d cache_misses=%d err=%v\n", raw.Bytes, raw.Slices, raw.CacheHits, raw.CacheMisses, err)
 		must(err)
-		out, _, stats, err := moeForward(x, routerW, nExpert, topK, layer, routerConfig{Renorm: true}, cdnExpertSource(m, info))
+		out, _, stats, err := moeForward(x, routerW, nExpert, topK, layer, routerConfig{Renorm: true}, set.expertSource())
 		if err != nil {
 			fmt.Printf("moe forward blocked after fetch: bytes=%d cache_hits=%d err=%v\n", stats.Bytes, stats.CacheHits, err)
 			break
@@ -480,9 +549,10 @@ func main() {
 		fmt.Print(doctor())
 	case "arch-map":
 		m, _ := resolve(args[0])
-		info, err := inspectModel(m)
+		set, err := inspectShardModel(m)
 		must(err)
-		fmt.Printf("model=%s tensors=%d experts=%d map=%v\n", m.Name, info.TensorCount, info.ExpertTensors, architectureMap(info))
+		info := set.Merged
+		fmt.Printf("model=%s shards=%d tensors=%d experts=%d map=%v\n", m.Name, set.shardCount(), info.TensorCount, info.ExpertTensors, architectureMap(info))
 	case "native-run":
 		m, _ := resolve(args[0])
 		prompt := strings.Join(args[1:], " ")
@@ -490,7 +560,7 @@ func main() {
 		fmt.Printf("native-run model=%s context=%d kv=%s strategy=%s\n", m.Name, plan.ContextTokens, plan.KVType, plan.Strategy)
 		text, err := nativeDecode(m, prompt, 128)
 		if err != nil {
-			fmt.Println("native generation blocked:", err)
+			must(err)
 		} else {
 			fmt.Println(text)
 		}
@@ -501,13 +571,13 @@ func main() {
 		for _, name := range []string{"qwen4:35b-a3b", "deepseek-v4.1:flash", "muse-glimmer:30b"} {
 			m, _ := resolve(name)
 			start := time.Now()
-			info, err := inspectModel(m)
+			set, err := inspectShardModel(m)
 			plan := autoContextPlan(m, "hello world", 0)
-			tensors, experts := uint64(0), 0
-			if info != nil {
-				tensors, experts = info.TensorCount, info.ExpertTensors
+			tensors, experts, shards := uint64(0), 0, 0
+			if set != nil {
+				tensors, experts, shards = set.Merged.TensorCount, set.Merged.ExpertTensors, set.shardCount()
 			}
-			fmt.Printf("%s size=%.3fGB kind=%s tensors=%d experts=%d context=%d kv=%s time=%.3fs err=%v\n", name, m.SizeGB, m.Kind, tensors, experts, plan.ContextTokens, plan.KVType, time.Since(start).Seconds(), err)
+			fmt.Printf("%s size=%.3fGB kind=%s shards=%d tensors=%d experts=%d context=%d kv=%s time=%.3fs err=%v\n", name, m.SizeGB, m.Kind, shards, tensors, experts, plan.ContextTokens, plan.KVType, time.Since(start).Seconds(), err)
 		}
 	case "context":
 		fmt.Println("LightLlama context/memory policy")

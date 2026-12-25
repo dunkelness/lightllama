@@ -123,10 +123,16 @@ func parseGGUF(data []byte) (*GGUFInfo, error) {
 			}
 			return info, fmt.Errorf("metadata %s: %w", key, err)
 		}
-		// Cap bulk metadata for display, but never drop tokenizer or
-		// architecture keys: they can sit past entry 80 and the native
-		// engine needs them.
-		if len(info.Metadata) < 80 || strings.HasPrefix(key, "tokenizer.") || key == "general.architecture" || key == "general.alignment" {
+		// Cap bulk metadata for display, but never drop keys the
+		// native engine needs: tokenizer.*, general.* (architecture,
+		// alignment), split.* (shard validation in shard.go) and
+		// architecture scalars can all sit past entry 80. Array
+		// values arrive here already summarized as "array[n] ...",
+		// so only long free-text values are bulk.
+		if len(info.Metadata) < 80 || len(val) <= 512 ||
+			strings.HasPrefix(key, "tokenizer.") ||
+			strings.HasPrefix(key, "general.") ||
+			strings.HasPrefix(key, "split.") {
 			info.Metadata[key] = val
 		}
 	}
@@ -319,21 +325,35 @@ func readGGUFValue(r *bytes.Reader, typ uint32) (string, error) {
 
 // inspectModel maps only the GGUF header from the CDN (HormigaAI: never
 // the whole model). Vocabularies make headers big — measured metadata
-// ends: Qwen4-35B-A3B ~10.9MB, DeepSeek-V4.1-Flash ~5.8MB,
-// Muse-Glimmer-30B ~13.1MB — so fetch in 4MB steps and stop as soon as
+// ends: Qwen4-35B-A3B ~10.9MB, DeepSeek-V4.1-Flash ~5.8MB (its whole
+// shard 1/5 is a 5,782,365-byte header-only file),
+// Muse-Glimmer-30B ~13.1MB — so fetch in 4MiB steps and stop as soon as
 // the header parses complete, instead of always pulling a fixed 16MB
-// or silently returning a partial tensor table.
+// or silently returning a partial tensor table. For split models this
+// maps ONE shard; inspectShardModel (shard.go) merges all of them.
 func inspectModel(m Model) (*GGUFInfo, error) {
-	var chunks []byte
-	const step = 4 * 1024 * 1024
+	return inspectHeader(func(start, length int64) ([]byte, error) {
+		return fetchRange(hfURL(m), start, length)
+	}, 4*1024*1024)
+}
+
+// inspectHeader grows a header buffer by Range steps until parseGGUF
+// succeeds. A short chunk (< step) is EOF — fetchRange only returns one
+// when Content-Range proves the span ended at the file's last byte —
+// so a still-truncated parse after it is a genuinely truncated file.
+// A fetch error is never swallowed as EOF: doing so masked the real
+// CDN error and surfaced as "tokenizer.ggml.merges truncated" at the
+// 4MiB boundary for DeepSeek-V4.1-Flash shard 1/5.
+func inspectHeader(fetch func(start, length int64) ([]byte, error), step int64) (*GGUFInfo, error) {
 	const maxHeader = 64 * 1024 * 1024
-	for len(chunks) < maxHeader {
-		chunk, err := fetchRange(hfURL(m), int64(len(chunks)), step)
+	var chunks []byte
+	for int64(len(chunks)) < maxHeader {
+		chunk, err := fetch(int64(len(chunks)), step)
 		if err != nil {
-			if len(chunks) == 0 {
-				return nil, err
-			}
-			break // EOF inside the step: parse what we have
+			return nil, fmt.Errorf("GGUF header fetch at byte %d (%d bytes already mapped): %w", len(chunks), len(chunks), err)
+		}
+		if len(chunk) == 0 {
+			break
 		}
 		chunks = append(chunks, chunk...)
 		info, err := parseGGUF(chunks)
@@ -343,8 +363,8 @@ func inspectModel(m Model) (*GGUFInfo, error) {
 		if !errors.Is(err, errTruncatedGGUF) {
 			return info, err
 		}
-		if len(chunk) < step {
-			break
+		if int64(len(chunk)) < step {
+			break // EOF: the file really ends inside the header
 		}
 	}
 	return parseGGUF(chunks)
