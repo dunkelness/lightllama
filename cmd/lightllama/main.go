@@ -26,7 +26,7 @@ import (
 	"time"
 )
 
-const version = "1.2.0"
+const version = "1.3.0"
 
 type Model struct {
 	Name     string  `json:"name"`
@@ -40,6 +40,8 @@ type Model struct {
 var aliases = map[string]Model{
 	"qwen2.5:0.5b":        {"qwen2.5:0.5b", "bartowski/Qwen2.5-0.5B-Instruct-GGUF", "Qwen2.5-0.5B-Instruct-Q4_K_M.gguf", 0.398, "dense-tiny", true},
 	"qwen3.5:4b":          {"qwen3.5:4b", "unsloth/Qwen3.5-4B-GGUF", "Qwen3.5-4B-Q4_K_M.gguf", 2.741, "dense", true},
+	"qwen3.5:2b": {"qwen3.5:2b", "unsloth/Qwen3.5-2B-GGUF", "Qwen3.5-2B-Q4_K_M.gguf", 1.281, "dense", true},
+	"qwen3.5:1.5b": {"qwen3.5:1.5b", "unsloth/Qwen3.5-2B-GGUF", "Qwen3.5-2B-Q4_K_M.gguf", 1.281, "dense-closest-2b", true},
 	"qwen4:35b-a3b":       {"qwen4:35b-a3b", "unsloth/Qwen4-35B-A3B-GGUF", "UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf", 21.27, "moe", false},
 	"qwen3:30b-a3b":       {"qwen3:30b-a3b", "unsloth/Qwen3-30B-A3B-GGUF", "Qwen3-30B-A3B-UD-IQ1_S.gguf", 9.04, "moe", false},
 	"deepseek-v4.1:flash": {"deepseek-v4.1:flash", "unsloth/DeepSeek-V4.1-Flash-1214-GGUF", "UD-IQ1_S/DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00001-of-00005.gguf", 232.98, "moe-huge", false},
@@ -356,6 +358,8 @@ func main() {
 		fmt.Println(enginePlan(m))
 	case "bench":
 		for _, name := range []string{"qwen2.5:0.5b", "qwen3.5:4b", "qwen4:35b-a3b", "deepseek-v4.1:flash"} {
+	"qwen3.5:2b": {"qwen3.5:2b", "unsloth/Qwen3.5-2B-GGUF", "Qwen3.5-2B-Q4_K_M.gguf", 1.281, "dense", true},
+	"qwen3.5:1.5b": {"qwen3.5:1.5b", "unsloth/Qwen3.5-2B-GGUF", "Qwen3.5-2B-Q4_K_M.gguf", 1.281, "dense-closest-2b", true},
 			m, _ := resolve(name)
 			start := time.Now()
 			info, err := inspectModel(m)
