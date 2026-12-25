@@ -565,7 +565,14 @@ func downloadLlama(vendor string) error {
 	}
 	resp, err := http.Get("https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=1")
 	if err != nil {
-		return err
+		archive := filepath.Join(vendor, "llama-b13707-"+wanted)
+		if err := download("https://github.com/ggml-org/llama.cpp/releases/download/b13707/llama-b13707-"+wanted, archive); err != nil {
+			return err
+		}
+		if strings.HasSuffix(archive, ".zip") {
+			return unzip(archive, vendor)
+		}
+		return untarGz(archive, vendor)
 	}
 	defer resp.Body.Close()
 	var releases []struct {
@@ -575,7 +582,14 @@ func downloadLlama(vendor string) error {
 		} `json:"assets"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&releases); err != nil || len(releases) == 0 {
-		return fmt.Errorf("llama.cpp release lookup failed")
+		archive := filepath.Join(vendor, "llama-b13707-"+wanted)
+		if err := download("https://github.com/ggml-org/llama.cpp/releases/download/b13707/llama-b13707-"+wanted, archive); err != nil {
+			return err
+		}
+		if strings.HasSuffix(archive, ".zip") {
+			return unzip(archive, vendor)
+		}
+		return untarGz(archive, vendor)
 	}
 	for _, asset := range releases[0].Assets {
 		if strings.HasSuffix(asset.Name, wanted) {
@@ -589,7 +603,14 @@ func downloadLlama(vendor string) error {
 			return untarGz(archive, vendor)
 		}
 	}
-	return fmt.Errorf("llama.cpp asset %s not found", wanted)
+	archive := filepath.Join(vendor, "llama-b13707-"+wanted)
+	if err := download("https://github.com/ggml-org/llama.cpp/releases/download/b13707/llama-b13707-"+wanted, archive); err != nil {
+		return err
+	}
+	if strings.HasSuffix(archive, ".zip") {
+		return unzip(archive, vendor)
+	}
+	return untarGz(archive, vendor)
 }
 
 func untarGz(archive, dest string) error {
@@ -614,6 +635,12 @@ func untarGz(archive, dest string) error {
 		target := filepath.Join(dest, hdr.Name)
 		if hdr.FileInfo().IsDir() {
 			_ = os.MkdirAll(target, 0o755)
+			continue
+		}
+		if hdr.Typeflag == tar.TypeSymlink || hdr.Typeflag == tar.TypeLink {
+			_ = os.MkdirAll(filepath.Dir(target), 0o755)
+			_ = os.Remove(target)
+			_ = os.Symlink(hdr.Linkname, target)
 			continue
 		}
 		_ = os.MkdirAll(filepath.Dir(target), 0o755)
