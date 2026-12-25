@@ -169,3 +169,52 @@ func nativeSelfTest2() string {
 	par := matvecParallel([]float32{1, 2, 3, 4}, []float32{10, 20}, 2, 2)
 	return fmt.Sprintf("q8[0]=%.1f q8[31]=%.1f tokens=%v text=%s sampled=%d matvec=%v", q8[0], q8[31], ids, detokenizeBytes(ids), sampled, par)
 }
+
+func dequantQ4_0(block []byte) []float32 {
+	// GGML Q4_0: fp16 scale + 16 bytes packed nibbles for 32 values.
+	if len(block) < 18 {
+		return nil
+	}
+	scale := f16ToF32(binary.LittleEndian.Uint16(block[:2]))
+	out := make([]float32, 32)
+	for i := 0; i < 16; i++ {
+		b := block[2+i]
+		out[i] = scale * float32(int(b&0x0f)-8)
+		out[i+16] = scale * float32(int(b>>4)-8)
+	}
+	return out
+}
+
+func dequantQ4_1(block []byte) []float32 {
+	// GGML Q4_1: fp16 scale, fp16 min + packed nibbles.
+	if len(block) < 20 {
+		return nil
+	}
+	scale := f16ToF32(binary.LittleEndian.Uint16(block[:2]))
+	minv := f16ToF32(binary.LittleEndian.Uint16(block[2:4]))
+	out := make([]float32, 32)
+	for i := 0; i < 16; i++ {
+		b := block[4+i]
+		out[i] = scale*float32(b&0x0f) + minv
+		out[i+16] = scale*float32(b>>4) + minv
+	}
+	return out
+}
+
+// BPE merge skeleton: applies ranked merges to byte tokens.
+func bpeMerge(tokens []string, ranks map[string]int) []string {
+	for len(tokens) > 1 {
+		bestRank := int(^uint(0) >> 1)
+		bestIdx := -1
+		for i := 0; i+1 < len(tokens); i++ {
+			if rank, ok := ranks[tokens[i]+" "+tokens[i+1]]; ok && rank < bestRank {
+				bestRank, bestIdx = rank, i
+			}
+		}
+		if bestIdx < 0 {
+			break
+		}
+		tokens = append(append(append([]string{}, tokens[:bestIdx]...), tokens[bestIdx]+tokens[bestIdx+1]), tokens[bestIdx+2:]...)
+	}
+	return tokens
+}
