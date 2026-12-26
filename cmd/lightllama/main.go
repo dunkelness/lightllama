@@ -1072,7 +1072,7 @@ func main() {
 	case "--version", "-v", "version":
 		must(requireExactArgs("lightllama version", args, 0))
 		fmt.Println("lightllama version is", buildVersion())
-	case "update":
+	case "update", "upgrade", "self-update":
 		must(runUpdateCommand(args, os.Stdout))
 	case "list":
 		if len(args) > 1 || (len(args) == 1 && args[0] != "--remote") {

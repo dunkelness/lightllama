@@ -1,14 +1,28 @@
 # Mac mini M1: update, test the three big models, evaluate
 
-Status at v1.9.0 packaging: code and assets are built and checksummed, but
-no GitHub Release exists yet, so `curl … | sh` and `lightllama update`
-cannot fetch a release until the maintainer publishes it (exact steps in
-README, "Publishing a release"). Until then use the zip route below; it
-needs no Go and no git.
+No GitHub Release exists yet. Two routes work today:
+- Old binary without the `update` command: one-command bootstrap
+  below (downloads latest main source tarball, builds with Go,
+  replaces the old binary, keeps `.bak`). Needs Go, no git.
+- New binary: `lightllama update` falls back to the same main
+  channel automatically when no Release is published
+  (`--channel main` forces it, `--channel release` disables it).
 
 ## Update on the Mac
 
-Zip route (works today, prebuilt darwin-arm64 binary):
+Bootstrap / latest optimized main (replaces an old binary that
+says `unknown command "update"`):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/dunkelness/lightllama/main/install.sh | sh
+hash -r
+lightllama version
+lightllama update --check
+lightllama doctor
+```
+
+From then on `lightllama update` self-updates (main channel until
+the first Release, then the Release). Zip route (no Go):
 
 ```bash
 # download lightllama-binaries.zip + lightllama-checksums.txt, then:

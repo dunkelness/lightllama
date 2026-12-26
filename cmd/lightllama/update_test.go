@@ -320,10 +320,18 @@ func TestUpdateNoReleaseYet(t *testing.T) {
 	srv := rel.server(t)
 	exe := writeExe(t, fakeELF("old"))
 	var out bytes.Buffer
+	// No Release: --check falls back to reporting the main channel
+	// instead of erroring (update must work pre-first-release).
 	err := testUpdater(srv, exe, "dev+abc1234", &out).run(context.Background(), updateOptions{check: true})
-	if err == nil || !strings.Contains(err.Error(), "no GitHub Release is published") ||
-		!strings.Contains(err.Error(), "LIGHTLLAMA_ZIP") {
-		t.Fatalf("want clear no-release error with fallback routes, got %v", err)
+	if err != nil || !strings.Contains(out.String(), "no GitHub Release published yet") ||
+		!strings.Contains(out.String(), "main channel") {
+		t.Fatalf("want main-channel fallback report, err=%v out:\n%s", err, out.String())
+	}
+	// Explicit release channel still errors clearly.
+	out.Reset()
+	err = testUpdater(srv, exe, "dev+abc1234", &out).run(context.Background(), updateOptions{check: true, channel: "release"})
+	if err == nil {
+		t.Fatal("release channel with no release: want error")
 	}
 }
 
@@ -498,5 +506,42 @@ func TestParseUpdateArgs(t *testing.T) {
 		if _, err := parseUpdateArgs(bad); err == nil {
 			t.Errorf("parseUpdateArgs(%v) = nil error, want usage error", bad)
 		}
+	}
+}
+
+func TestParseUpdateChannel(t *testing.T) {
+	for args, want := range map[string]string{
+		"--channel main": "main", "--channel=release": "release", "--main": "main", "": "",
+	} {
+		var a []string
+		if args != "" {
+			a = strings.Fields(args)
+		}
+		o, err := parseUpdateArgs(a)
+		if err != nil || o.channel != want {
+			t.Errorf("parseUpdateArgs(%q) = %+v, %v; want channel %q", args, o, err, want)
+		}
+	}
+	if _, err := parseUpdateArgs([]string{"--channel", "beta"}); err == nil {
+		t.Error("invalid channel accepted")
+	}
+	if _, err := parseUpdateArgs([]string{"--channel", "main", "--version", "v1.9.0"}); err == nil {
+		t.Error("main+version accepted")
+	}
+}
+
+func TestExtractSourceTarGzRejectsTraversal(t *testing.T) {
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	for _, name := range []string{"lightllama-main/go.mod", "lightllama-main/../evil"} {
+		body := []byte("module x\n")
+		_ = tw.WriteHeader(&tar.Header{Name: name, Mode: 0o644, Size: int64(len(body))})
+		_, _ = tw.Write(body)
+	}
+	tw.Close()
+	gz.Close()
+	if _, err := extractSourceTarGz(buf.Bytes(), t.TempDir()); err == nil {
+		t.Error("traversing source tarball accepted")
 	}
 }

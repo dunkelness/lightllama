@@ -16,7 +16,8 @@
 #   2. Release archive lightllama_<version>_<os>_<arch>.tar.gz
 #   3. Release raw binary lightllama-<os>-<arch> (older-style release)
 #   4. Source build: this checkout if run inside the repo, else
-#      git clone + go build (needs git+Go; LIGHTLLAMA_NO_SOURCE=1 skips)
+#      latest main tarball + go build (Go only, no git) — the
+#      bootstrap that replaces an old binary lacking `update`
 # Overrides: LIGHTLLAMA_VERSION=v1.9.0 (default: latest release,
 #            falling back to v1.9.0) LIGHTLLAMA_INSTALL_DIR=$HOME/.local/bin
 #            LIGHTLLAMA_DOWNLOAD_BASE=https://.../releases/download/v1.9.0
@@ -196,11 +197,22 @@ if [ "${LIGHTLLAMA_NO_SOURCE:-}" != "1" ] && command -v go >/dev/null 2>&1; then
     echo "Building from this checkout ($SCRIPT_DIR) with Go (dev version, not $VERSION)..."
     (cd "$SCRIPT_DIR" && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$TMP/lightllama" ./cmd/lightllama)
     finish "$TMP/lightllama"
-  elif command -v git >/dev/null 2>&1; then
-    echo "Building from source: git clone https://github.com/dunkelness/lightllama.git (needs network; dev version, not $VERSION)..."
-    git clone --depth 1 https://github.com/dunkelness/lightllama.git "$TMP/src"
-    (cd "$TMP/src" && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$TMP/lightllama" ./cmd/lightllama)
-    finish "$TMP/lightllama"
+  else
+    # No Release yet / old binary without `update`: bootstrap from
+    # latest main source tarball (no git needed, Go only). This is
+    # the one-command route that replaces an old binary in place.
+    echo "No release asset; building latest main from source tarball (needs Go, no git)..."
+    if fetch "https://codeload.github.com/dunkelness/lightllama/tar.gz/refs/heads/main" "$TMP/main.tar.gz"; then
+      mkdir -p "$TMP/src"
+      tar -xzf "$TMP/main.tar.gz" -C "$TMP/src" --strip-components=1
+      (cd "$TMP/src" && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$TMP/lightllama" ./cmd/lightllama)
+      finish "$TMP/lightllama"
+    elif command -v git >/dev/null 2>&1; then
+      echo "Tarball failed; git clone fallback..."
+      git clone --depth 1 https://github.com/dunkelness/lightllama.git "$TMP/src"
+      (cd "$TMP/src" && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$TMP/lightllama" ./cmd/lightllama)
+      finish "$TMP/lightllama"
+    fi
   fi
 fi
 

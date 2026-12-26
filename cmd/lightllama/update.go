@@ -40,12 +40,14 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -64,7 +66,7 @@ const (
 	updateMaxMetaBytes   = 4 << 20
 )
 
-const updateUsage = `usage: lightllama update [--check] [--force] [--version vX.Y.Z]
+const updateUsage = `usage: lightllama update [--check] [--force] [--version vX.Y.Z] [--channel auto|release|main]
 
 Checks the latest GitHub Release of dunkelness/lightllama and,
 unless --check is given, downloads the prebuilt binary for this
@@ -74,13 +76,18 @@ keeping the previous one as <exe>.bak for rollback.
 
   --check          only report whether an update exists; write nothing
   --force          reinstall even if already current, or downgrade
-  --version vX.Y.Z update to a specific release tag instead of latest`
+  --version vX.Y.Z update to a specific release tag instead of latest
+  --channel main   build latest main from source (needs Go); auto
+                   falls back to this when no Release is published`
 
 type updateOptions struct {
 	check   bool
 	force   bool
 	version string // "" = latest
+	channel string // "", "auto", "release", "main"
 }
+
+var errNoRelease = errors.New("no GitHub Release published")
 
 func parseUpdateArgs(args []string) (updateOptions, error) {
 	var o updateOptions
@@ -98,9 +105,27 @@ func parseUpdateArgs(args []string) (updateOptions, error) {
 			o.version = args[i]
 		case strings.HasPrefix(a, "--version="):
 			o.version = strings.TrimPrefix(a, "--version=")
+		case a == "--channel":
+			if i+1 >= len(args) {
+				return o, fmt.Errorf("--channel needs a value\n%s", updateUsage)
+			}
+			i++
+			o.channel = args[i]
+		case strings.HasPrefix(a, "--channel="):
+			o.channel = strings.TrimPrefix(a, "--channel=")
+		case a == "--main":
+			o.channel = "main"
 		default:
 			return o, fmt.Errorf("unknown update argument %q\n%s", a, updateUsage)
 		}
+	}
+	switch o.channel {
+	case "", "auto", "release", "main":
+	default:
+		return o, fmt.Errorf("invalid --channel %q (want auto, release or main)", o.channel)
+	}
+	if o.channel == "main" && o.version != "" {
+		return o, fmt.Errorf("--channel main cannot be combined with --version")
 	}
 	if o.version != "" {
 		v := strings.TrimSpace(o.version)
@@ -177,8 +202,15 @@ type ghRelease struct {
 }
 
 func (u *updater) run(ctx context.Context, opts updateOptions) error {
+	if opts.channel == "main" {
+		return u.updateFromMain(ctx, opts)
+	}
 	rel, err := u.fetchRelease(ctx, opts.version)
 	if err != nil {
+		if errors.Is(err, errNoRelease) && opts.version == "" && opts.channel != "release" {
+			fmt.Fprintln(u.out, "no GitHub Release published yet; using main channel (build latest main from source, needs Go)")
+			return u.updateFromMain(ctx, opts)
+		}
 		return err
 	}
 	latest := strings.TrimSpace(rel.TagName)
@@ -397,7 +429,7 @@ func (u *updater) fetchRelease(ctx context.Context, version string) (*ghRelease,
 		if version != "" {
 			return nil, fmt.Errorf("update: no GitHub Release %s exists for %s (yet). See https://github.com/%s/releases — or install the local zip / build from source:\n  LIGHTLLAMA_ZIP=/path/to/lightllama-binaries.zip sh install.sh\n  git clone https://github.com/%s.git && cd lightllama && make build", version, updateRepo, updateRepo, updateRepo)
 		}
-		return nil, fmt.Errorf("update: no GitHub Release is published for %s yet, so there is nothing to update to. Routes that work today:\n  LIGHTLLAMA_ZIP=/path/to/lightllama-binaries.zip sh install.sh   (prebuilt zip, no Go)\n  git clone https://github.com/%s.git && cd lightllama && make build && ./lightllama doctor   (source, needs Go 1.23+)", updateRepo, updateRepo)
+		return nil, errNoRelease
 	case http.StatusForbidden, http.StatusTooManyRequests:
 		return nil, fmt.Errorf("update: GitHub API rate limit / forbidden (HTTP %d); wait and retry, or download manually from https://github.com/%s/releases", status, updateRepo)
 	default:
@@ -764,4 +796,145 @@ func syncDir(dir string) {
 		_ = d.Sync()
 		d.Close()
 	}
+}
+
+// updateFromMain is the no-Release bootstrap: download the main
+// branch source tarball from GitHub (HTTPS, GitHub hosts only,
+// size-capped, traversal-safe extraction), build it with the
+// local Go toolchain, magic-check and atomically replace the
+// current executable. This is what makes `lightllama update`
+// work before the first Release exists — and what an old binary
+// without the update command gets via install.sh (same route).
+func (u *updater) updateFromMain(ctx context.Context, opts updateOptions) error {
+	goBin, err := exec.LookPath("go")
+	if opts.check {
+		fmt.Fprintf(u.out, "current: %s (%s/%s)\n", u.current, u.goos, u.goarch)
+		if err != nil {
+			fmt.Fprintln(u.out, "main channel: Go toolchain not found; install Go 1.23+ or use the prebuilt zip route (install.sh with LIGHTLLAMA_ZIP)")
+			return nil
+		}
+		fmt.Fprintf(u.out, "main channel available: `lightllama update --channel main` builds latest main with %s and replaces %s (.bak kept)\n", goBin, u.exePath)
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("update: no Release published and no Go toolchain found for the main channel; install Go 1.23+ and retry, or use the prebuilt zip:\n  curl -fsSL https://raw.githubusercontent.com/%s/main/install.sh | sh", updateRepo)
+	}
+	srcURL := os.Getenv("LIGHTLLAMA_UPDATE_MAIN_URL")
+	if srcURL == "" {
+		srcURL = "https://codeload.github.com/" + updateRepo + "/tar.gz/refs/heads/main"
+	}
+	fmt.Fprintf(u.out, "downloading main source tarball ...\n")
+	data, status, err := u.get(ctx, srcURL, 64<<20)
+	if err != nil || status != http.StatusOK {
+		return fmt.Errorf("update: main source download failed (HTTP %d): %v; current binary untouched", status, err)
+	}
+	tmp, err := os.MkdirTemp("", "lightllama-main-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmp)
+	root, err := extractSourceTarGz(data, tmp)
+	if err != nil {
+		return fmt.Errorf("update: %w; current binary untouched", err)
+	}
+	out := filepath.Join(tmp, "lightllama-new")
+	if u.goos == "windows" {
+		out += ".exe"
+	}
+	buildCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(buildCtx, goBin, "build", "-trimpath", "-ldflags=-s -w", "-o", out, "./cmd/lightllama")
+	cmd.Dir = root
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOFLAGS=-mod=mod")
+	if b, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("update: building main failed: %v\n%s\ncurrent binary untouched", err, tailLines(string(b), 20))
+	}
+	binary, err := os.ReadFile(out)
+	if err != nil {
+		return err
+	}
+	if err := checkBinaryMagic(binary, u.goos); err != nil {
+		return fmt.Errorf("update: %w; current binary untouched", err)
+	}
+	return u.replaceExecutable(binary, "main")
+}
+
+func tailLines(s string, n int) string {
+	lines := strings.Split(strings.TrimRight(s, "\n"), "\n")
+	if len(lines) > n {
+		lines = lines[len(lines)-n:]
+	}
+	return strings.Join(lines, "\n")
+}
+
+// extractSourceTarGz extracts a GitHub source tarball under dest,
+// stripping the single top-level directory, refusing absolute or
+// traversing paths, links and oversized entries. Returns the
+// extracted root (the dir containing go.mod).
+func extractSourceTarGz(data []byte, dest string) (string, error) {
+	gz, err := gzip.NewReader(bytes.NewReader(data))
+	if err != nil {
+		return "", fmt.Errorf("main source is not a valid .tar.gz: %w", err)
+	}
+	tr := tar.NewReader(gz)
+	var total int64
+	root := ""
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return "", fmt.Errorf("reading main source tarball: %w", err)
+		}
+		name := filepath.ToSlash(hdr.Name)
+		parts := strings.SplitN(name, "/", 2)
+		if len(parts) < 2 || parts[1] == "" {
+			continue // top-level dir entry itself
+		}
+		rel := parts[1]
+		if filepath.IsAbs(rel) || strings.Contains(rel, "..") {
+			return "", fmt.Errorf("refusing traversing path %q in source tarball", hdr.Name)
+		}
+		target := filepath.Join(dest, filepath.FromSlash(rel))
+		if !strings.HasPrefix(target, filepath.Clean(dest)+string(os.PathSeparator)) {
+			return "", fmt.Errorf("refusing path %q outside extraction dir", hdr.Name)
+		}
+		switch hdr.Typeflag {
+		case tar.TypeDir:
+			if err := os.MkdirAll(target, 0o755); err != nil {
+				return "", err
+			}
+		case tar.TypeReg, 0:
+			if hdr.Size < 0 || hdr.Size > 64<<20 {
+				return "", fmt.Errorf("refusing oversized file %q in source tarball", hdr.Name)
+			}
+			total += hdr.Size
+			if total > 256<<20 {
+				return "", fmt.Errorf("source tarball expands beyond 256 MiB; refusing")
+			}
+			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+				return "", err
+			}
+			f, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+			if err != nil {
+				return "", err
+			}
+			if _, err := io.Copy(f, io.LimitReader(tr, hdr.Size)); err != nil {
+				f.Close()
+				return "", err
+			}
+			f.Close()
+			if rel == "go.mod" {
+				root = dest
+			}
+		default:
+			// Links and devices are never needed to build; skip.
+			continue
+		}
+	}
+	if root == "" {
+		return "", fmt.Errorf("main source tarball has no go.mod at its root; refusing")
+	}
+	return root, nil
 }
