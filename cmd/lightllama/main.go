@@ -158,6 +158,18 @@ func saveRegistry(models map[string]Model) error {
 // its CDN headers and registers it.
 func resolve(name string) (Model, error) {
 	name = strings.TrimSpace(name)
+	if entries, err := storedModelEntriesErr(); err == nil {
+		for _, e := range entries {
+			if e.Name == name || e.Spec == name {
+				m := e.Model
+				m.Name = e.Name
+				if len(e.Capabilities) > 0 {
+					m.Capabilities = e.Capabilities
+				}
+				return m, nil
+			}
+		}
+	}
 	reg := loadRegistry()
 	if m, ok := reg[name]; ok {
 		if m.Name == "" {
@@ -223,11 +235,29 @@ func requireExactArgs(usage string, args []string, n int) error {
 func removeModel(name string) error {
 	reg := loadRegistry()
 	_, inReg := reg[name]
-	_, inManifest, _ := defaultModelStore().load(name)
+	entry, inManifest, _ := defaultModelStore().load(name)
+	if !inReg && !inManifest {
+		// Canonical-spec key may be the only registry trace.
+		for k, m := range reg {
+			if m.Name == name {
+				inReg = true
+				break
+			}
+			_ = k
+		}
+	}
 	if !inReg && !inManifest {
 		return fmt.Errorf("model '%s' not found (not pulled; try: lightllama list)", name)
 	}
-	delete(reg, name)
+	// Delete typed + canonical registry keys for this installed name,
+	// otherwise storedModelEntries re-migrates the survivor and the
+	// model resurrects in list/tags/models. A cp under another name
+	// (m.Name != name) is a different installed model and stays.
+	for k, m := range reg {
+		if k == name || (inManifest && k == entry.Spec) || m.Name == name {
+			delete(reg, k)
+		}
+	}
 	if err := saveRegistry(reg); err != nil {
 		return err
 	}

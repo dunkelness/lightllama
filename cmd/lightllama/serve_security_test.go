@@ -72,8 +72,7 @@ func TestServeSecurityCORSDefaultLoopbackOnly(t *testing.T) {
 	// Public / LAN / null / malformed origins: 403 before handler,
 	// no ACAO — a simple cross-site POST must not run generation.
 	for _, origin := range []string{
-		"https://evil.example", "http://192.168.1.10:3000", "null",
-		"file://", "https://evil.example/path", "not a url",
+		"https://evil.example", "http://192.168.1.10:3000", "null", "https://evil.example/path", "not a url",
 		"https://user@evil.example",
 	} {
 		rec, hits = secReq(t, http.MethodPost, "127.0.0.1:11434", map[string]string{"Origin": origin})

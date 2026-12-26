@@ -119,11 +119,19 @@ func normalizeOrigin(raw string) (string, bool) {
 		return "null", true
 	}
 	u, err := url.Parse(raw)
-	if err != nil || u.User != nil || u.Host == "" || u.RawQuery != "" || u.Fragment != "" {
+	if err != nil || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return "", false
+	}
+	if strings.ToLower(u.Scheme) == "file" && u.Host == "" {
+		return "file://", true
+	}
+	if u.Host == "" {
 		return "", false
 	}
 	scheme := strings.ToLower(u.Scheme)
-	if scheme != "http" && scheme != "https" && scheme != "tauri" {
+	if scheme != "http" && scheme != "https" && scheme != "tauri" &&
+		scheme != "app" && scheme != "file" && scheme != "vscode-webview" &&
+		scheme != "vscode-file" && scheme != "chrome-extension" {
 		return "", false
 	}
 	if u.Path != "" && u.Path != "/" {
@@ -171,6 +179,10 @@ func serveOriginAllowed(origin string) bool {
 		return false
 	}
 	if normalized == "tauri://localhost" ||
+		strings.HasPrefix(normalized, "app://") ||
+		strings.HasPrefix(normalized, "file://") ||
+		strings.HasPrefix(normalized, "vscode-webview://") ||
+		strings.HasPrefix(normalized, "vscode-file://") ||
 		normalized != "null" && isLoopbackHostname(originHostname(normalized)) ||
 		originHostname(normalized) == "tauri.localhost" {
 		return true
@@ -178,6 +190,10 @@ func serveOriginAllowed(origin string) bool {
 	entries, _ := serveEnvList("LIGHTLLAMA_SERVE_ORIGINS", "OLLAMA_ORIGINS")
 	for _, e := range entries {
 		if e == "*" {
+			return true
+		}
+		if strings.HasSuffix(e, "://*") &&
+			strings.HasPrefix(normalized, strings.TrimSuffix(e, "*")) {
 			return true
 		}
 		if listed, ok := normalizeOrigin(e); ok && listed == normalized {

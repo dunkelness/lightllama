@@ -202,3 +202,52 @@ func TestTauriOriginAllowed(t *testing.T) {
 		}
 	}
 }
+
+func TestRemovePulledAliasDoesNotResurrect(t *testing.T) {
+	cliTestEnv(t)
+	m := aliases["qwen4:35b-a3b"]
+	saveRegistry(map[string]Model{
+		"qwen4:35b-a3b":  m,
+		canonicalSpec(m): m,
+		"copia":          func() Model { c := m; c.Name = "copia"; return c }(),
+	})
+	if _, err := defaultModelStore().upsert(newModelManifestEntry(m, canonicalSpec(m))); err != nil {
+		t.Fatal(err)
+	}
+	if err := removeModel("qwen4:35b-a3b"); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := storedModelEntriesErr()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if e.Name == "qwen4:35b-a3b" {
+			t.Fatalf("removed model resurrected: %+v", entries)
+		}
+	}
+}
+
+func TestManifestOnlyModelResolvesAndAppOrigins(t *testing.T) {
+	cliTestEnv(t)
+	m := Model{Name: "solo-manifest", Repo: "r", File: "f.gguf", SizeGB: 1, Kind: "dense", Architecture: "llama"}
+	if _, err := defaultModelStore().upsert(newModelManifestEntry(m, "solo-manifest")); err != nil {
+		t.Fatal(err)
+	}
+	got, err := resolveServeModel("solo-manifest")
+	if err != nil || got.Architecture != "llama" {
+		t.Fatalf("resolve manifest-only=%+v err=%v", got, err)
+	}
+	secEnv(t)
+	for _, origin := range []string{"app://dsh", "file://", "vscode-webview://abc"} {
+		rec, hits := secReq(t, http.MethodGet, "127.0.0.1:11434", map[string]string{"Origin": origin})
+		if rec.Code != 200 || *hits != 1 {
+			t.Fatalf("origin %s=%d hits=%d", origin, rec.Code, *hits)
+		}
+	}
+	t.Setenv("LIGHTLLAMA_SERVE_ORIGINS", "chrome-extension://*")
+	rec, hits := secReq(t, http.MethodGet, "127.0.0.1:11434", map[string]string{"Origin": "chrome-extension://abc"})
+	if rec.Code != 200 || *hits != 1 {
+		t.Fatalf("extension wildcard=%d hits=%d", rec.Code, *hits)
+	}
+}
