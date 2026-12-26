@@ -31,6 +31,7 @@ package main
 
 import (
 	"fmt"
+	"math"
 	"regexp"
 	"slices"
 	"strconv"
@@ -132,8 +133,14 @@ type shardTensor struct {
 	DataStart int64  // owning shard's data start
 }
 
-// absOffset is the tensor's byte offset inside its own shard file.
+// absOffset is the tensor's byte offset inside its own shard file,
+// or -1 when DataStart+Offset cannot be represented in int64 (a
+// corrupt/hostile header). -1 fails every downstream fetch/local
+// read instead of wrapping to a plausible wrong offset.
 func (st shardTensor) absOffset() int64 {
+	if st.DataStart < 0 || st.Tensor.Offset > uint64(math.MaxInt64-st.DataStart) {
+		return -1
+	}
 	return st.DataStart + int64(st.Tensor.Offset)
 }
 
@@ -145,6 +152,12 @@ type shardSet struct {
 	Merged  *GGUFInfo   // union metadata/tokenizer/tensor listing (see file header)
 	Tensors []shardTensor
 	byName  map[string]shardTensor
+	// index is the persistent model index attached by
+	// attachModelIndex (index_wiring.go): principal source of
+	// tensor/expert/row ranges and expert prediction. Nil =
+	// header-derived ranges/predictor (fallback, disabled, or
+	// not yet attached: analyze/inspect/prewarm paths).
+	index *indexWiring
 }
 
 func (s *shardSet) shardCount() int { return len(s.Files) }
@@ -297,7 +310,13 @@ func mergeShardInfos(m Model, infos []*GGUFInfo) (*shardSet, error) {
 		if merged.TokenizerScores, err = mergeShardSlice(merged.TokenizerScores, info.TokenizerScores, "tokenizer.ggml.scores", i); err != nil {
 			return nil, err
 		}
+		if info.DataStart < 0 {
+			return nil, fmt.Errorf("shard %d (%s): negative data start %d", i, files[i], info.DataStart)
+		}
 		for _, t := range info.Tensors {
+			if t.Offset > uint64(math.MaxInt64-info.DataStart) {
+				return nil, fmt.Errorf("shard %d (%s): tensor %s offset %d with data start %d overflows int64", i, files[i], t.Name, t.Offset, info.DataStart)
+			}
 			if prev, dup := set.byName[t.Name]; dup {
 				return nil, fmt.Errorf("tensor %s appears in both shard %d (%s) and shard %d (%s)",
 					t.Name, prev.Shard, prev.File, i, files[i])
@@ -381,18 +400,29 @@ func inspectShardModelWith(m Model, inspect func(Model) (*GGUFInfo, error)) (*sh
 }
 
 // loadTensor dequantizes a tensor from whichever shard owns it.
+// Raw bytes come through fetchTensorRaw, so the persistent index
+// (when attached) supplies the coordinates; cache keys are the
+// historical tensor keys either way.
 func (s *shardSet) loadTensor(name string) ([]float32, bool, error) {
 	st, ok := s.tensor(name)
 	if !ok {
 		return nil, false, fmt.Errorf("tensor %s not in any of %d shard(s) of %s", name, len(s.Files), s.Model.File)
 	}
-	return loadTensorRemote(s.shardModel(st.Shard), s.Shards[st.Shard], st.Tensor)
+	data, hit, err := s.fetchTensorRaw(name)
+	if err != nil {
+		return nil, hit, err
+	}
+	vals, err := dequantTensor(st.Tensor, data)
+	return vals, hit, err
 }
 
 // fetchTensorRaw pulls a tensor's raw bytes from its owning shard via
 // the SSD chunk cache. The cache key matches loadTensorRemote's, so
 // raw and dequantized loads share cached chunks.
 func (s *shardSet) fetchTensorRaw(name string) ([]byte, bool, error) {
+	if data, hit, handled, err := s.indexFetchTensorRaw(name); handled {
+		return data, hit, err
+	}
 	st, ok := s.tensor(name)
 	if !ok {
 		return nil, false, fmt.Errorf("tensor %s not in any of %d shard(s) of %s", name, len(s.Files), s.Model.File)
@@ -403,6 +433,9 @@ func (s *shardSet) fetchTensorRaw(name string) ([]byte, bool, error) {
 	}
 	sm := s.shardModel(st.Shard)
 	start := st.absOffset()
+	if start < 0 {
+		return nil, false, fmt.Errorf("%s: tensor offset %d with data start %d overflows int64", name, st.Tensor.Offset, st.DataStart)
+	}
 	key := fmt.Sprintf("%s/%s:%s:%d:%d", sm.cacheID(), sm.File, name, start, length)
 	return fetchModelChunk(sm, key, start, length)
 }
@@ -410,6 +443,9 @@ func (s *shardSet) fetchTensorRaw(name string) ([]byte, bool, error) {
 // fetchExpertSlice pulls one expert's slice from the shard owning the
 // expert tensor (gate/up/down of one layer may sit in different shards).
 func (s *shardSet) fetchExpertSlice(name string, expert int) ([]byte, bool, error) {
+	if data, hit, handled, err := s.indexFetchExpertSlice(name, expert); handled {
+		return data, hit, err
+	}
 	st, ok := s.tensor(name)
 	if !ok {
 		return nil, false, fmt.Errorf("tensor %s not in any of %d shard(s) of %s", name, len(s.Files), s.Model.File)
@@ -439,6 +475,12 @@ func (s *shardSet) expertSource() expertSource {
 				return expertFFNWeights{}, stats, fmt.Errorf("tensor %s dims %v, want [in out nExpert]", name, st.Tensor.Dims)
 			}
 			tensors[i] = st.Tensor
+			// Index is the principal geometry source when attached
+			// (validated identical to the header at attach time).
+			if e, _, ok := s.indexTensorEntry(name); ok && len(e.Dims) == 3 {
+				tensors[i].Dims = append([]uint64(nil), e.Dims...)
+				tensors[i].Type = e.Type
+			}
 		}
 		hidden, inter := int(tensors[0].Dims[0]), int(tensors[0].Dims[1])
 		if int(tensors[1].Dims[0]) != hidden || int(tensors[1].Dims[1]) != inter ||

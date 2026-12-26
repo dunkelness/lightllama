@@ -501,6 +501,10 @@ func pullModel(spec string, inspect func(Model) (*shardSet, error)) (Model, *sha
 		return Model{}, nil, fmt.Errorf("pull %s: mapping CDN headers: %w", spec, err)
 	}
 	m = enrichFromMap(m, set)
+	// Build/refresh the persistent index from the headers pull
+	// already mapped (zero extra network, best-effort: pull still
+	// succeeds if the index cannot be saved).
+	attachModelIndex(set)
 	reg := loadRegistry()
 	reg[spec] = m
 	if canon := canonicalSpec(m); canon != "" && canon != spec {
@@ -536,6 +540,7 @@ func runPullCommand(args []string, stdout io.Writer, inspect func(Model) (*shard
 		set.Merged.HeaderBytes, m.Architecture, m.Kind, m.SizeGB)
 	fmt.Fprintf(stdout, "source=%s url=%s\n", m.Source, hfURL(m))
 	fmt.Fprintf(stdout, "capabilities=%s\n", strings.Join(modelCapabilities(m), ","))
+	fmt.Fprintln(stdout, set.index.summary())
 	fmt.Fprintln(stdout, "success")
 	return nil
 }

@@ -516,8 +516,8 @@ shared/noisy, 7.8 GiB RAM, CPU only; method in `docs/benchmark.md`):
   Santos's idea): tensor/layer/expert gate-up-down ranges,
   critical/hot/cold, coalesced useful-part fetch plan; measured
   Qwen4 32,400 entries/5.7 MiB, DeepSeek 47,123/8.5 MiB, Glimmer
-  731/239.9 KiB. See `docs/model-index.md`, `docs/experiments.md`.
-- `go vet ./...` clean; `go test ./... -count=1`: **408 PASS, 3 SKIP**
+  731/239.9 KiB. The index is now wired as the primary decode/fetch/predictor source, with pre-generated signed-checksum bundles in `indices/` (696 KiB total), online ML learning, EV download admission and RAM/SSD retention; deep index and ML predictor are opt-in (`LIGHTLLAMA_DEEP_INDEX=1`, `LIGHTLLAMA_ML_PREDICTOR=1`). See `docs/model-index.md`, `docs/model-index-deep.md`, `docs/ml-predictor.md`, `docs/experiments.md`.
+- `go vet ./...` clean; `go test ./... -count=1`: **482 PASS, 3 SKIP**
   (env-gated), incl. the tool-call parser corpus. `doctor` exits 0.
 
 What still has to land: GPU kernels, per-family token-exactness vs

@@ -118,7 +118,14 @@ type fetchCacheMetrics struct {
 	PredictHits          int64 `json:"predict_hits"`   // predicted experts that actually routed
 	PredictTotal         int64 `json:"predict_total"`  // predicted experts scored
 	PredictActual        int64 `json:"predict_actual"` // routed experts in scored layers
-	PrefetchInflight     int64 `json:"prefetch_inflight_bytes"`
+	// Index-predictor retention (index_wiring.go applyRetention):
+	// probable-reuse slices promoted, improbable ones demoted to
+	// the cold end or evicted (prefetched-unused only).
+	RetentionPromoted     int64 `json:"retention_promoted"`
+	RetentionDemoted      int64 `json:"retention_demoted"`
+	RetentionEvicted      int64 `json:"retention_evicted"`
+	RetentionEvictedBytes int64 `json:"retention_evicted_bytes"`
+	PrefetchInflight      int64 `json:"prefetch_inflight_bytes"`
 	// Wire-level CDN counters (loader.go cdnFetchMetrics), filled
 	// on snapshot: requests actually issued, redirect hops avoided,
 	// priority-gate wait, measured per-request throughput.
@@ -150,7 +157,7 @@ func (m fetchCacheMetrics) HitRate() float64 {
 }
 
 func (m fetchCacheMetrics) String() string {
-	return fmt.Sprintf("fetch_cache entries=%d stored=%d budget=%d mem_entries=%d mem_stored=%d hits=%d mem_hits=%d misses=%d deduped=%d hit_rate=%.3f hit_bytes=%d served_bytes=%d cdn_bytes=%d evictions=%d evicted_bytes=%d bypassed=%d prefetch_fetches=%d prefetch_bytes=%d prefetch_hits=%d prefetch_skipped=%d prefetch_used=%d prefetch_used_bytes=%d prefetch_wasted=%d prefetch_wasted_bytes=%d local_hits=%d local_bytes=%d prefetch_local_skipped=%d predict_hits=%d/%d errors=%d cdn_requests=%d cdn_redirect_resolves=%d cdn_redirect_cache_hits=%d cdn_header_cache_hits=%d cdn_gate_wait_demand_ms=%d cdn_gate_wait_prefetch_ms=%d cdn_throughput_bps=%d",
+	return fmt.Sprintf("fetch_cache entries=%d stored=%d budget=%d mem_entries=%d mem_stored=%d hits=%d mem_hits=%d misses=%d deduped=%d hit_rate=%.3f hit_bytes=%d served_bytes=%d cdn_bytes=%d evictions=%d evicted_bytes=%d bypassed=%d prefetch_fetches=%d prefetch_bytes=%d prefetch_hits=%d prefetch_skipped=%d prefetch_used=%d prefetch_used_bytes=%d prefetch_wasted=%d prefetch_wasted_bytes=%d local_hits=%d local_bytes=%d prefetch_local_skipped=%d predict_hits=%d/%d errors=%d cdn_requests=%d cdn_redirect_resolves=%d cdn_redirect_cache_hits=%d cdn_header_cache_hits=%d cdn_gate_wait_demand_ms=%d cdn_gate_wait_prefetch_ms=%d cdn_throughput_bps=%d retention_promoted=%d retention_demoted=%d retention_evicted=%d retention_evicted_bytes=%d",
 		m.Entries, m.StoredBytes, m.BudgetBytes, m.MemEntries, m.MemStoredBytes,
 		m.Hits, m.MemHits, m.Misses, m.Deduped, m.HitRate(), m.HitBytes,
 		m.ServedBytes, m.CDNBytes, m.Evictions, m.EvictedBytes, m.Bypassed,
@@ -160,7 +167,8 @@ func (m fetchCacheMetrics) String() string {
 		m.PrefetchLocalSkipped, m.PredictHits, m.PredictTotal, m.Errors,
 		m.CDNRequests, m.CDNRedirectResolves, m.CDNRedirectCacheHits,
 		m.CDNHeaderCacheHits, m.CDNGateWaitDemandMs, m.CDNGateWaitPrefetchMs,
-		m.CDNThroughputBps)
+		m.CDNThroughputBps, m.RetentionPromoted, m.RetentionDemoted,
+		m.RetentionEvicted, m.RetentionEvictedBytes)
 }
 
 type fetchCacheEntry struct {
@@ -348,6 +356,86 @@ func (c *expertFetchCache) removeEntryLocked(e *fetchCacheEntry, deleteFile bool
 	}
 }
 
+// Retention actions returned by applyRetention.
+const (
+	retentionNone     = ""
+	retentionPromoted = "promoted"
+	retentionDemoted  = "demoted"
+	retentionEvicted  = "evicted"
+)
+
+// applyRetention prices one cached slice by predicted reuse
+// probability (index ML predictor, index_wiring.go):
+//   - probable reuse (>= 0.35): promote to the hot end of both the
+//     SSD and RAM LRU, so budget eviction takes colder slices first;
+//   - improbable reuse (< 0.12): demote to the cold end (next
+//     eviction victim), and below 0.03 evict outright — but only
+//     prefetched-and-never-demanded SSD slices and RAM copies.
+//     Demanded data is never deleted on a prediction: it is demoted
+//     and the normal budget LRU decides. Pinned/in-flight entries
+//     are untouched.
+//
+// Returns the action taken and bytes evicted (SSD+RAM).
+func (c *expertFetchCache) applyRetention(key string, want int64, reuseProb float64) (string, int64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.ensureScannedLocked()
+	action := retentionNone
+	var evictedBytes int64
+	if me, ok := c.memIndex[key]; ok && (want <= 0 || int64(len(me.data)) == want) {
+		switch {
+		case reuseProb >= 0.35:
+			c.memLRU.MoveToBack(me.elem)
+			action = retentionPromoted
+		case reuseProb < 0.03:
+			c.memLRU.Remove(me.elem)
+			delete(c.memIndex, key)
+			c.memStored -= int64(len(me.data))
+			c.metrics.MemEvictions++
+			evictedBytes += int64(len(me.data))
+			action = retentionEvicted
+		case reuseProb < 0.12:
+			c.memLRU.MoveToFront(me.elem)
+			action = retentionDemoted
+		}
+	}
+	if e := c.lookupLocked(key); e != nil && e.ready && e.pins == 0 &&
+		(want <= 0 || e.size == want) {
+		switch {
+		case reuseProb >= 0.35:
+			if e.elem != nil {
+				c.lru.MoveToBack(e.elem)
+			}
+			action = retentionPromoted
+		case reuseProb < 0.03 && e.prefetched && !e.used:
+			c.metrics.Evictions++
+			c.metrics.EvictedBytes += e.size
+			c.metrics.PrefetchWasted++
+			c.metrics.PrefetchWastedBytes += e.size
+			evictedBytes += e.size
+			c.removeEntryLocked(e, true)
+			action = retentionEvicted
+		case reuseProb < 0.12:
+			if e.elem != nil {
+				c.lru.MoveToFront(e.elem)
+			}
+			if action == retentionNone {
+				action = retentionDemoted
+			}
+		}
+	}
+	switch action {
+	case retentionPromoted:
+		c.metrics.RetentionPromoted++
+	case retentionDemoted:
+		c.metrics.RetentionDemoted++
+	case retentionEvicted:
+		c.metrics.RetentionEvicted++
+		c.metrics.RetentionEvictedBytes += evictedBytes
+	}
+	return action, evictedBytes
+}
+
 // victimLocked picks the coldest evictable entry. Unused prefetches go
 // first (they are unproven); when prefetchOnly is set they are the only
 // candidates, so prefetch can never evict demanded data.
@@ -520,6 +608,20 @@ func (c *expertFetchCache) Has(key string, want int64, promote bool) bool {
 		c.markUsedLocked(e)
 	}
 	return true
+}
+
+// hasStored is Has without the stat verification, for EV pricing on
+// the decode hot path (index_wiring.go): a stale entry only makes
+// the EV gate slightly optimistic, demand fetch still validates.
+func (c *expertFetchCache) hasStored(key string, want int64) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.ensureScannedLocked()
+	if e, ok := c.memIndex[key]; ok && (want <= 0 || int64(len(e.data)) == want) {
+		return true
+	}
+	e := c.lookupLocked(key)
+	return e != nil && e.ready && (want <= 0 || e.size == want)
 }
 
 // Prefetch warms key without demand semantics: no promotion, no RAM
@@ -1167,10 +1269,33 @@ func (c *expertFetchCache) PrefetchNextLayer(m Model, info *GGUFInfo, layer int,
 func (s *shardSet) prefetchNextLayer(layer int, choices []ExpertChoice) int {
 	c := defaultExpertFetchCache()
 	c.RecordChoices(layer, choices)
+	// Persistent index learners record every routing even when
+	// prefetch is off: learning is cheap, speculative bytes are
+	// the gated part. This is the single prediction route (see
+	// index_wiring.go header): one ML learner (index ML, or the
+	// opt-in mlPredictor replacing it), usage/learned/deep-count
+	// evidence, one EV gate, one retention pass. The
+	// mlpredictor_plan/deep plan EV+retention adapters are
+	// experimental and deliberately not called here.
+	s.recordIndexChoices(layer, choices)
 	if !prefetchEnabled() {
 		return 0
 	}
-	predicted := c.predictExpertsRanked(layer+1, choices, len(choices)+prefetchExtraExperts())
+	limit := len(choices) + prefetchExtraExperts()
+	global := c.predictExpertsRanked(layer+1, choices, limit)
+	predicted := global
+	if s.index != nil {
+		// Index is the principal predictor: the one ML learner +
+		// usage stats + learned layer (+ opt-in deep dense counts),
+		// blended with the global ranking, then EV-gated on exact
+		// index byte costs and retention-priced.
+		if preds := s.predictNextExperts(layer, choices, limit, global); preds != nil {
+			s.applyIndexRetention(layer+1, preds)
+			predicted = s.evFilterExperts(layer+1, preds, len(choices))
+		} else {
+			predicted = nil // no evidence anywhere: cold suppression
+		}
+	}
 	c.predictor.notePrediction(layer+1, predicted)
 	// Ranked experts outer, matrices inner (see PrefetchLayer):
 	// budget truncation drops whole speculative experts first, and
@@ -1200,7 +1325,12 @@ func (s *shardSet) prefetchNextLayer(layer int, choices []ExpertChoice) int {
 			if !ok {
 				continue
 			}
+			// Index coordinates first; header geometry fallback.
 			start, slice, err := expertSliceGeometry(s.Shards[ref.shard], ref.t, expert)
+			if ism, it, istart, islice, iok := s.indexExpertSliceRange(
+				fmt.Sprintf("blk.%d.ffn_%s_exps.weight", layer+1, part), expert); iok {
+				ref.sm, ref.t, start, slice, err = ism, it, istart, islice, nil
+			}
 			if err != nil {
 				continue
 			}

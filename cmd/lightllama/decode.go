@@ -94,6 +94,7 @@ type nativeSession struct {
 	describe string // architecture summary for stderr diagnostics
 	arch     *archModel
 	encoder  *encoderModel // bert/nomic-bert embedding sessions (arch nil)
+	index    *indexWiring  // persistent index: ranges + predictor (nil = fallback)
 	rng      *rand.Rand
 	generate func(ids []int, maxNew int, cfg SamplerConfig, eos []int, rng *rand.Rand, onToken func(int) error) ([]int, fetchStats, bool, error)
 }
@@ -109,6 +110,12 @@ func openNativeSession(m Model) (*nativeSession, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Persistent index as principal range/predictor source
+	// (index_wiring.go): loaded+validated if present, built from
+	// these same headers if missing/stale, zero extra network.
+	// Headers still supply metadata/tokenizer (not in the index).
+	idxW := attachModelIndex(set)
+	fmt.Fprintf(os.Stderr, "native-decode: %s\n", idxW.summary())
 	info := set.Merged
 	if err := detectModelCapabilities(info).unsupportedError(); err != nil {
 		return nil, err
@@ -117,7 +124,7 @@ func openNativeSession(m Model) (*nativeSession, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &nativeSession{m: m, info: info, tok: tok}
+	s := &nativeSession{m: m, info: info, tok: tok, index: idxW}
 	// Stop on EOS and, when declared, EOT (Glimmer chat ends turns with
 	// eot_token_id 200008, eos is 200001).
 	s.stop = []int{tok.EOS}
@@ -171,7 +178,7 @@ func openNativeSession(m Model) (*nativeSession, error) {
 			arch.prefetchNext = func(layer int, choices []ExpertChoice) {
 				set.prefetchNextLayer(layer, choices)
 			}
-			arch.recordChoices = defaultExpertFetchCache().RecordChoices
+			arch.recordChoices = set.recordChoices
 		}
 		s.arch = arch
 		s.describe = fmt.Sprintf("%s", arch.Cfg)
@@ -229,6 +236,10 @@ func (s *nativeSession) generateText(messages []ChatMessage, maxNew int, plan Co
 		return "", err
 	}
 	start := time.Now()
+	// Topic/conversation context for the single prediction route;
+	// also lazily builds the opt-ins (LIGHTLLAMA_ML_PREDICTOR /
+	// LIGHTLLAMA_DEEP_INDEX) on first generation. See index_wiring.go.
+	s.index.beginGeneration(messages)
 	ids, err := s.encodeMessages(messages)
 	if err != nil {
 		return "", fmt.Errorf("native decode: encode prompt: %w", err)
@@ -294,6 +305,12 @@ func (s *nativeSession) generateText(messages []ChatMessage, maxNew int, plan Co
 	fmt.Fprintf(os.Stderr, "native-decode: %s prompt_tokens=%d gen_tok_s=%.3f\n",
 		expertFetchCacheMetrics(), len(ids),
 		float64(len(out))/max(elapsed, 1e-9))
+	if s.index != nil {
+		// Persist learning (index learned layer + usage + ML) and
+		// report prediction accuracy/waste for this run.
+		s.index.flush()
+		fmt.Fprintf(os.Stderr, "native-decode: %s\n", s.index.metricsString())
+	}
 	text := strings.TrimSpace(full.String())
 	if decErr != nil {
 		return text, fmt.Errorf("native decode: decode generated token: %w", decErr)

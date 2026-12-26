@@ -1,0 +1,135 @@
+{
+  "format": "lightllama-index-bundle",
+  "version": 1,
+  "generated_unix": 1798281935,
+  "source_repo": "https://github.com/dunkelness/lightllama",
+  "entries": [
+    {
+      "model": "deepseek-v4.1:flash",
+      "repo": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+      "file": "UD-IQ1_S/DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00001-of-00005.gguf",
+      "revision": "main",
+      "architecture": "deepseek41",
+      "index_file": "deepseek-v4.1-flash.index.json.gz",
+      "index_sha256": "b0b38df5ae4dbb95ba6d1e1bf7a623097a13295fdcb40cd8384e2e80c56f263d",
+      "index_bytes": 397500,
+      "raw_sha256": "5d00ca13c7513044ec0e2658ca1e78d87832e4b7623a49ceb36d4294752a6138",
+      "raw_bytes": 8941538,
+      "index_version": 1,
+      "entries": 47123,
+      "tensors": 1043,
+      "header_bytes": 22559581,
+      "shards": [
+        {
+          "file": "UD-IQ1_S/DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00001-of-00005.gguf",
+          "url": "https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/resolve/main/UD-IQ1_S/DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00001-of-00005.gguf?download=true",
+          "etag": "\"cb384946fd222a4e6c7e91aab996b5684f9cbb8cba046fde502d0b0a7e013f80\"",
+          "content_length": 5782365,
+          "header_bytes": 5782365,
+          "data_start": 5782368,
+          "tensors": 0
+        },
+        {
+          "file": "UD-IQ1_S/DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00002-of-00005.gguf",
+          "url": "https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/resolve/main/UD-IQ1_S/DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00002-of-00005.gguf?download=true",
+          "etag": "\"49435779dc0c55bf708c77a9aeb210b6600912f96217411b5779a7e5a869d71f\"",
+          "content_length": 49120285760,
+          "header_bytes": 4194304,
+          "data_start": 29504,
+          "tensors": 464
+        },
+        {
+          "file": "UD-IQ1_S/DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00003-of-00005.gguf",
+          "url": "https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/resolve/main/UD-IQ1_S/DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00003-of-00005.gguf?download=true",
+          "etag": "\"8cc6649b5232f923c31218cccd9ae6e13c59bac5843ba32b689b1fa6add4e7e5\"",
+          "content_length": 48899707968,
+          "header_bytes": 4194304,
+          "data_start": 25664,
+          "tensors": 391
+        },
+        {
+          "file": "UD-IQ1_S/DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00004-of-00005.gguf",
+          "url": "https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/resolve/main/UD-IQ1_S/DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00004-of-00005.gguf?download=true",
+          "etag": "\"e256ef85021f835d18fbb1cd638fd3d6ed6b7bca3e882701da354d4082063acf\"",
+          "content_length": 24358546240,
+          "header_bytes": 4194304,
+          "data_start": 13376,
+          "tensors": 187
+        },
+        {
+          "file": "UD-IQ1_S/DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00005-of-00005.gguf",
+          "url": "https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/resolve/main/UD-IQ1_S/DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00005-of-00005.gguf?download=true",
+          "etag": "\"70f01822e164a0b58d22279b5285e4ff472de313f0459b8fa88b41366246c044\"",
+          "content_length": 110595290592,
+          "header_bytes": 4194304,
+          "data_start": 192,
+          "tensors": 1
+        }
+      ]
+    },
+    {
+      "model": "muse-glimmer:30b",
+      "repo": "unsloth/Muse-Glimmer-1.5-30B-GGUF",
+      "file": "Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf",
+      "revision": "main",
+      "architecture": "muse-glimmer",
+      "index_file": "muse-glimmer-30b.index.json.gz",
+      "index_sha256": "d45396d20851948a0efdb310fd9ad901f13d346b0f87e0af9d551e40e9448a7d",
+      "index_bytes": 10416,
+      "raw_sha256": "b920e5bf970e26c7c78aef8ab3c318b486d2fb95eb05bca1401868357ab1064f",
+      "raw_bytes": 245682,
+      "index_version": 1,
+      "entries": 731,
+      "tensors": 731,
+      "header_bytes": 16777216,
+      "shards": [
+        {
+          "file": "Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf",
+          "url": "https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF/resolve/main/Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf?download=true",
+          "etag": "\"e7b3334519b1cf7b7a60ce8304f0f569cbca485a784924ebeb483411390bce04\"",
+          "content_length": 10740580128,
+          "header_bytes": 16777216,
+          "data_start": 13138208,
+          "tensors": 731
+        }
+      ]
+    },
+    {
+      "model": "qwen4:35b-a3b",
+      "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+      "file": "UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf",
+      "revision": "main",
+      "architecture": "qwen4exp",
+      "index_file": "qwen4-35b-a3b.index.json.gz",
+      "index_sha256": "fa745b2f171ccb01208aa4cafe7d1e0e87c8538032fa139bc2bda4f856d91805",
+      "index_bytes": 279499,
+      "raw_sha256": "6a6f65538832c9cf923518101c46ee0ca2cadc0a31e5f2db005515183fd340db",
+      "raw_bytes": 6023943,
+      "index_version": 1,
+      "entries": 32400,
+      "tensors": 912,
+      "header_bytes": 16777216,
+      "shards": [
+        {
+          "file": "UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf",
+          "url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf?download=true",
+          "etag": "\"fa044d4bcf639e48711a706a742d03b1b6cea05f262b92975ddb5d1e56429c0f\"",
+          "content_length": 9752076384,
+          "header_bytes": 12582912,
+          "data_start": 11006560,
+          "tensors": 911
+        },
+        {
+          "file": "UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00002-of-00002.gguf",
+          "url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00002-of-00002.gguf?download=true",
+          "etag": "\"9d2e275bfd591de4bf51adaa908c8c90977877d1fa88918c3b2ebcb648e9aae5\"",
+          "content_length": 11520258240,
+          "header_bytes": 4194304,
+          "data_start": 192,
+          "tensors": 1
+        }
+      ]
+    }
+  ],
+  "checksum": "sha256:dd41d3967d0744375aad9dfcce181660252042a1fb630daa7afb29cc3f48c186"
+}

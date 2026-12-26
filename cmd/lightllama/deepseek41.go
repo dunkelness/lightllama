@@ -1217,7 +1217,8 @@ type ds41Model struct {
 	cfg      *ds41Config
 	src      ds41Source
 	experts  expertSource
-	expCache *ds41ExpertCache // nil when experts are not RAM-cached (tests)
+	expCache *ds41ExpertCache                        // nil when experts are not RAM-cached (tests)
+	onRoute  func(layer int, choices []ExpertChoice) // index learning/prefetch hook (index_wiring.go)
 	// Small vectors are resident; matrices stream per layer per token.
 	vecs         []ds41LayerWeights
 	finalNorm    []float32
@@ -1316,6 +1317,9 @@ func loadDS41ModelShards(set *shardSet) (*ds41Model, error) {
 		return nil, err
 	}
 	m.expCache = expCache
+	m.onRoute = func(layer int, choices []ExpertChoice) {
+		set.prefetchNextLayer(layer, choices)
+	}
 	return m, nil
 }
 
@@ -1634,6 +1638,11 @@ func (m *ds41Model) moe(layer int, x []float32) ([]float32, []ExpertChoice, fetc
 		Bias: m.vecs[layer].routerBias, RenormEps: 1e-20, Clamp: cfg.ClampExp[layer],
 	}, cfg.TopK)
 	recordExpertTrace(layer, choices)
+	if m.onRoute != nil {
+		// Persistent index: record routing into ML/usage learners,
+		// EV-gated next-layer SSD prefetch + retention pricing.
+		m.onRoute(layer, choices)
+	}
 	if m.expCache != nil {
 		m.expCache.record(layer, choices)
 		// Schedule next layer's predicted experts now, at route

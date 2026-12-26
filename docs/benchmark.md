@@ -309,3 +309,33 @@ token is CDN-bound and can take minutes; what it proves is generation +
 peak RSS + bytes fetched, all measured at run time. Record wall, RSS,
 cache `du`, exact output, machine/OS, link and cold-vs-prewarmed state
 here after the first real 16 GB run — until then, no demo figure exists.
+
+## Index-in-use VM run, 2026-12-26
+
+Warm-as-found, raw prompt `hello`, max_new=1, n=1 each (not publishable
+medians), index wired as primary range/predictor source:
+
+| Model | TTFT incl. load | Peak RSS | CDN | Cache hit |
+|---|---:|---:|---:|---:|
+| qwen2.5:0.5b | 2.561 s | 442.8 MiB | 0 MB | 100% |
+| qwen4:35b-a3b | 37.166 s | 884.8 MiB | 0 MB | 100% |
+| deepseek-v4.1:flash | 627.669 s | 1944.8 MiB | 1149.89 MB | 76.7% |
+| muse-glimmer:30b | 194.284 s | 1018.6 MiB | 0.0029 MB | 99.9% |
+
+DeepSeek was not fully warm for this prompt: it fetched 1.15 GB of
+experts. A/B warm Qwen4 max_new=1: index off TTFT 31.975 s/RSS
+842.1 MiB, index on 32.234 s/RSS 898.7 MiB, both CDN 0/cache 100%:
+no warm speedup claimed; the index value is cold planning, exact
+ranges, prediction/retention and avoiding useless bytes/requests.
+Small-model A/B was order/noise dominated and is not quoted as a gain.
+
+Commands for Santos:
+
+```bash
+lightllama index-bundle list
+lightllama index-bundle fetch qwen4:35b-a3b
+lightllama index qwen4:35b-a3b --plan
+LIGHTLLAMA_MAX_NEW=4 lightllama hello qwen4:35b-a3b "Hola"
+lightllama benchmark qwen4:35b-a3b --mode warm --repeat 3 --max-new 4 --timeout 1800 --markdown
+LIGHTLLAMA_DEEP_INDEX=1 LIGHTLLAMA_ML_PREDICTOR=1 lightllama run qwen4:35b-a3b
+```

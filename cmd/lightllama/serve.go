@@ -33,6 +33,13 @@ package main
 //     (LIGHTLLAMA_EMBEDDINGS=hashing|auto); X-LightLlama-Embedding
 //     names the vector space on every response
 //
+// Browser/SSRF security is secure by default with explicit
+// operator opt-ins (serve_security.go): loopback-only CORS origins,
+// no Private Network Access, loopback Host for browser requests
+// (DNS-rebinding guard), and ad-hoc model URLs must be public
+// https — LIGHTLLAMA_SERVE_ORIGINS / _ALLOW_PRIVATE_NETWORK /
+// _ALLOWED_HOSTS / _ALLOW_PRIVATE_URLS widen it deliberately.
+//
 // Errors are explicit: unsupported content (images/audio), n>1,
 // logprobs, legacy context arrays/functions and invalid option
 // values are 400s naming the problem, never silently ignored
@@ -254,7 +261,7 @@ func (s *serveMux) handler() http.Handler {
 	for _, path := range []string{"/api/generate", "/api/chat", "/v1/chat/completions", "/v1/completions"} {
 		mux.HandleFunc(path, s.generate)
 	}
-	return corsMiddleware(mux)
+	return serveSecurityMiddleware(mux)
 }
 
 // newServeMux keeps the old testable signature (fake runner).
@@ -311,33 +318,6 @@ func streamHeartbeat() time.Duration {
 		}
 	}
 	return 5 * time.Second
-}
-
-func corsMiddleware(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		origin := r.Header.Get("Origin")
-		if origin == "" {
-			origin = "*"
-		}
-		w.Header().Set("Access-Control-Allow-Origin", origin)
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
-		headers := r.Header.Get("Access-Control-Request-Headers")
-		if headers == "" {
-			headers = "Authorization, Content-Type"
-		}
-		w.Header().Set("Access-Control-Allow-Headers", headers)
-		// Chrome Private Network Access: a web UI on a public origin
-		// calling localhost:11434 preflights with this header and is
-		// blocked without the explicit allow.
-		if r.Header.Get("Access-Control-Request-Private-Network") == "true" {
-			w.Header().Set("Access-Control-Allow-Private-Network", "true")
-		}
-		if r.Method == http.MethodOptions {
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
 }
 
 // acquire marks the model busy, loading it first if needed, and
@@ -587,7 +567,7 @@ func (s *serveMux) show(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, r, http.StatusBadRequest, "invalid_request", "model required")
 		return
 	}
-	m, err := resolve(name)
+	m, err := resolveServeModel(name)
 	if err != nil {
 		writeAPIError(w, r, http.StatusNotFound, "model_not_found", err.Error())
 		return
@@ -633,7 +613,7 @@ func (s *serveMux) modelByID(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := strings.TrimPrefix(r.URL.Path, "/v1/models/")
-	m, err := resolve(id)
+	m, err := resolveServeModel(id)
 	if err != nil {
 		writeAPIError(w, r, http.StatusNotFound, "model_not_found", err.Error())
 		return
@@ -821,7 +801,7 @@ func (s *serveMux) embed(w http.ResponseWriter, r *http.Request) {
 	if payload.Model == "" {
 		payload.Model = "qwen2.5:0.5b"
 	}
-	m, err := resolve(payload.Model)
+	m, err := resolveServeModel(payload.Model)
 	if err != nil {
 		writeAPIError(w, r, http.StatusNotFound, "model_not_found", err.Error())
 		return
@@ -1385,7 +1365,7 @@ func (s *serveMux) parseGenPayload(w http.ResponseWriter, r *http.Request) (*par
 	if modelName == "" {
 		modelName = "qwen2.5:0.5b"
 	}
-	m, err := resolve(modelName)
+	m, err := resolveServeModel(modelName)
 	if err != nil {
 		writeAPIError(w, r, http.StatusNotFound, "model_not_found", err.Error())
 		return nil, false

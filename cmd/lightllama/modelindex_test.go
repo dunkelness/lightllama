@@ -266,7 +266,7 @@ func TestLoadOrBuildModelIndex(t *testing.T) {
 	modelIndexProbe = func(models []Model) map[string]shardProbe {
 		out := map[string]shardProbe{}
 		for _, sm := range models {
-			out[sm.File] = shardProbe{ETag: `"e"`, ContentLength: 12345}
+			out[sm.File] = shardProbe{ETag: `"e"`, ContentLength: 3000000}
 		}
 		return out
 	}
@@ -276,7 +276,7 @@ func TestLoadOrBuildModelIndex(t *testing.T) {
 	if err != nil || !built || inspects != 1 {
 		t.Fatalf("first: built=%v inspects=%d err=%v", built, inspects, err)
 	}
-	if idx.Shards[0].ETag != `"e"` || idx.Shards[0].ContentLength != 12345 {
+	if idx.Shards[0].ETag != `"e"` || idx.Shards[0].ContentLength != 3000000 {
 		t.Fatalf("probe not recorded: %+v", idx.Shards[0])
 	}
 	// Second call: SSD hit, zero network (no inspect, no probe).

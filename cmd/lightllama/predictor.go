@@ -459,6 +459,12 @@ func selectPrefetchEV(cands []prefetchCandidate, b prefetchEVBudget) prefetchEVP
 	congestion := clampFloat(b.Congestion, 0, 1)
 	var cum int64
 	for _, c := range ordered {
+		if math.IsNaN(c.Prob) || c.Prob < 0 || c.Prob > 1 {
+			// Impossible probability never admits, cached or not:
+			// it would poison ExpectedHits/waste accounting.
+			plan.Rejected = append(plan.Rejected, c)
+			continue
+		}
 		if c.Cached || c.Bytes <= 0 {
 			plan.Admitted = append(plan.Admitted, c)
 			plan.ExpectedHits += c.Prob
@@ -471,8 +477,8 @@ func selectPrefetchEV(cands []prefetchCandidate, b prefetchEVBudget) prefetchEVP
 			// near-random bytes never queue ahead of demand.
 			admit = false
 		}
-		if admit && b.MaxBytes > 0 && cum+c.Bytes > b.MaxBytes && cum > 0 {
-			admit = false
+		if admit && b.MaxBytes > 0 && cum+c.Bytes > b.MaxBytes {
+			admit = false // hard cap, including the first candidate
 		}
 		saved := 0.0
 		if admit && b.BandwidthBps > 0 {
@@ -659,6 +665,38 @@ func (p *expertPredictor) loadRouteProfile(path, modelKey string) (int, error) {
 	}
 	if modelKey != "" && prof.ModelKey != modelKey {
 		return 0, fmt.Errorf("route profile %s is for model %q, not %q", path, prof.ModelKey, modelKey)
+	}
+	// Persisted learned state is untrusted: reject poisoned values
+	// (negative ids, negative/huge/non-finite counts) instead of
+	// seeding the predictor with them.
+	validCount := func(v float64) bool {
+		return !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0 && v <= 1e7
+	}
+	for _, pl := range prof.Layers {
+		if pl.Layer < 0 || pl.Records < 0 || pl.StayN < 0 ||
+			!validCount(pl.FreqN) || math.IsNaN(pl.Stay) || pl.Stay < 0 || pl.Stay > 1 {
+			return 0, fmt.Errorf("route profile %s: poisoned layer %d", path, pl.Layer)
+		}
+		for id, v := range pl.EMA {
+			if id < 0 || !validCount(v) {
+				return 0, fmt.Errorf("route profile %s: poisoned ema layer %d expert %d", path, pl.Layer, id)
+			}
+		}
+		for id, v := range pl.Freq {
+			if id < 0 || !validCount(v) {
+				return 0, fmt.Errorf("route profile %s: poisoned freq layer %d expert %d", path, pl.Layer, id)
+			}
+		}
+	}
+	for _, tr := range prof.Trans {
+		if tr.FromLayer < 0 || tr.From < 0 || !validCount(tr.RowN) {
+			return 0, fmt.Errorf("route profile %s: poisoned transition %d/%d", path, tr.FromLayer, tr.From)
+		}
+		for to, v := range tr.To {
+			if to < 0 || !validCount(v) {
+				return 0, fmt.Errorf("route profile %s: poisoned transition target %d", path, to)
+			}
+		}
 	}
 	ageDays := float64(time.Now().Unix()-prof.SavedAt) / 86400
 	if ageDays < 0 {

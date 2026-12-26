@@ -259,6 +259,20 @@ func startsInThink(family, effort string) bool {
 // streaming with abort, and usage/finish reporting.
 func (s *nativeSession) generateServe(ctx context.Context, req serveGenRequest, emit func(string) error) (serveGenResult, error) {
 	start := time.Now()
+	// Topic/conversation/token context for the index ML predictor.
+	{
+		chat := make([]ChatMessage, 0, len(req.Messages)+2)
+		if req.System != "" {
+			chat = append(chat, ChatMessage{Role: "system", Content: req.System})
+		}
+		for _, msg := range req.Messages {
+			chat = append(chat, ChatMessage{Role: msg.Role, Content: msg.Content})
+		}
+		if req.Prompt != "" {
+			chat = append(chat, ChatMessage{Role: "user", Content: req.Prompt})
+		}
+		s.index.beginGeneration(chat)
+	}
 	family := s.tok.ChatFamily()
 	effort := reasoningEffortFor(family, req.Think)
 	raw := req.Raw || req.Mode == "completion"
@@ -368,6 +382,10 @@ func (s *nativeSession) generateServe(ctx context.Context, req serveGenRequest, 
 		if !filter.stopped {
 			send(filter.flush())
 		}
+	}
+	if s.index != nil {
+		s.index.flush()
+		fmt.Fprintf(os.Stderr, "serve: %s\n", s.index.metricsString())
 	}
 	res := serveGenResult{
 		Text: full.String(), PromptTokens: len(ids), CompletionTokens: len(out),

@@ -5,6 +5,7 @@ package main
 
 import (
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -396,8 +397,16 @@ func cdnProbeRedirect(raw string) (string, time.Duration, error) {
 			return raw, 30 * time.Second, nil
 		}
 		return final.String(), redirectExpiryTTL(final), nil
-	case http.StatusOK, http.StatusPartialContent:
+	case http.StatusPartialContent:
+		// The probe asked for bytes=0-0; a 206 claiming any other
+		// span proves this endpoint does not serve ranges as asked,
+		// so its "no redirect" answer must not be memoized.
+		if start, end, _, ok := parseContentRange(resp.Header.Get("Content-Range")); !ok || start != 0 || end != 0 {
+			return raw, 0, fmt.Errorf("redirect probe: Content-Range %q does not cover bytes=0-0", resp.Header.Get("Content-Range"))
+		}
 		return raw, 10 * time.Minute, nil // no redirect: memoize that too
+	case http.StatusOK:
+		return raw, 10 * time.Minute, nil // no redirect (Range ignored): memoize that too
 	default:
 		return raw, 0, fmt.Errorf("redirect probe status=%s", resp.Status)
 	}
@@ -624,6 +633,9 @@ func fetchRangeParallelInto(fetchInto func(start int64, buf []byte) (int, error)
 // explicit subrange size (chunkOverride > 0, the adaptive CDN
 // path). workers<=1 still means one connection, exactly as before.
 func fetchRangeParallelIntoChunk(fetchInto func(start int64, buf []byte) (int, error), start, length, chunkOverride int64) ([]byte, error) {
+	if start < 0 || length <= 0 || start > math.MaxInt64-length {
+		return nil, fmt.Errorf("CDN range fetch: invalid span start=%d length=%d", start, length)
+	}
 	workers := rangeParallelWorkers()
 	chunk := chunkOverride
 	if chunk <= 0 {
@@ -754,7 +766,7 @@ func fetchRangeParallelURL(url string, start, length int64) ([]byte, error) {
 // With every kill switch off it reduces to the old behaviour:
 // rangeChunkSize subranges straight into fetchRangeInto.
 func fetchRangeParallelURLPriority(rawURL string, start, length int64, prefetch bool) ([]byte, error) {
-	if length <= 0 {
+	if start < 0 || length <= 0 || start > math.MaxInt64-length {
 		return nil, fmt.Errorf("CDN range fetch: length %d at %d", length, start)
 	}
 	urls := cdnMirrorURLs(rawURL)
@@ -883,24 +895,63 @@ func fetchModelRange(m Model, start, length int64) ([]byte, error) {
 	return data, err
 }
 
+// tensorElements is the checked element count: 0 for a zero dim or
+// when the product overflows uint64. A hostile/corrupt header must
+// yield an unsizeable tensor, never a wrapped small count that later
+// offsets and fetch lengths are computed from.
 func tensorElements(t TensorInfo) uint64 {
 	n := uint64(1)
 	for _, d := range t.Dims {
+		if d == 0 || n > math.MaxUint64/d {
+			return 0
+		}
 		n *= d
 	}
 	return n
 }
 
 // tensorBytes returns the on-disk size from the ggml type geometry in
-// dequant.go, or 0 for an unknown type. Callers must treat 0 as an error,
-// never as a fetch length. Correct IQ geometry is what makes expert slice
-// offsets right: an IQ1_S expert slice is elems/256*50 bytes, not elems.
+// dequant.go, or 0 when the tensor cannot be sized exactly: unknown
+// type, zero/overflowing element count, an element count that is not
+// a whole number of ggml blocks (block alignment — a partial block
+// has no defined on-disk size, and truncating the division would
+// fetch a short slice and shift every following expert offset), or a
+// byte size that does not fit int64 (every caller casts to int64 for
+// fetch lengths and offsets, so a larger size would wrap negative).
+// Callers must treat 0 as an error, never as a fetch length. Correct
+// IQ geometry is what makes expert slice offsets right: an IQ1_S
+// expert slice is elems/256*50 bytes, not elems.
 func tensorBytes(t TensorInfo) uint64 {
 	info, ok := ggmlTypes[t.Type]
-	if !ok {
+	if !ok || info.blockElems <= 0 || info.blockBytes <= 0 {
 		return 0
 	}
-	return tensorElements(t) / uint64(info.blockElems) * uint64(info.blockBytes)
+	elems := tensorElements(t)
+	if elems == 0 || elems%uint64(info.blockElems) != 0 {
+		return 0
+	}
+	blocks := elems / uint64(info.blockElems)
+	if blocks > math.MaxInt64/uint64(info.blockBytes) {
+		return 0
+	}
+	return blocks * uint64(info.blockBytes)
+}
+
+// tensorAbsStart is DataStart+t.Offset with overflow checks: a
+// header claiming an offset past int64 must fail here, not wrap to a
+// negative (or small positive) fetch start.
+func tensorAbsStart(info *GGUFInfo, t TensorInfo) (int64, error) {
+	if info == nil || info.DataStart < 0 || t.Offset > uint64(math.MaxInt64-info.DataStart) {
+		return 0, fmt.Errorf("%s: tensor offset %d with data start %d overflows int64", t.Name, t.Offset, dataStartOf(info))
+	}
+	return info.DataStart + int64(t.Offset), nil
+}
+
+func dataStartOf(info *GGUFInfo) int64 {
+	if info == nil {
+		return -1
+	}
+	return info.DataStart
 }
 
 // dequantTensor converts raw tensor bytes to float32 via the exact
@@ -909,6 +960,9 @@ func tensorBytes(t TensorInfo) uint64 {
 // shape for large layers. Unknown/non-block-multiple tensors fail via
 // validateDequant instead of returning fabricated weights.
 func dequantTensor(t TensorInfo, data []byte) ([]float32, error) {
+	if tensorBytes(t) == 0 {
+		return nil, fmt.Errorf("tensor %s: dims %v type %d cannot be sized exactly (unknown type, block misalignment or overflow)", t.Name, t.Dims, t.Type)
+	}
 	if err := validateDequant(t); err != nil {
 		return nil, err
 	}
@@ -965,7 +1019,10 @@ func fetchTensorRawRemote(m Model, info *GGUFInfo, t TensorInfo) ([]byte, bool, 
 	if length <= 0 {
 		return nil, false, fmt.Errorf("%s: unknown GGUF tensor type %d, cannot size fetch", t.Name, t.Type)
 	}
-	start := info.DataStart + int64(t.Offset)
+	start, err := tensorAbsStart(info, t)
+	if err != nil {
+		return nil, false, err
+	}
 	key := fmt.Sprintf("%s/%s:%s:%d:%d", m.cacheID(), m.File, t.Name, start, length)
 	return fetchModelChunk(m, key, start, length)
 }
@@ -1002,7 +1059,14 @@ func fetchExpertSlice(m Model, info *GGUFInfo, t TensorInfo, expert int) ([]byte
 		return nil, false, fmt.Errorf("%s: %d bytes not divisible by %d experts", t.Name, total, experts)
 	}
 	slice := total / experts
-	start := info.DataStart + int64(t.Offset) + int64(expert)*slice
+	base, err := tensorAbsStart(info, t)
+	if err != nil {
+		return nil, false, err
+	}
+	if int64(expert) > 0 && slice > (math.MaxInt64-base)/int64(expert) {
+		return nil, false, fmt.Errorf("%s: expert %d slice start overflows int64", t.Name, expert)
+	}
+	start := base + int64(expert)*slice
 	key := expertCacheKey(m, t, expert, start, slice)
 	return fetchModelChunk(m, key, start, slice)
 }

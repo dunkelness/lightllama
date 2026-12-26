@@ -487,7 +487,7 @@ func (s *indexUseStats) save(model string) error {
 		tmp.Close()
 		return fmt.Errorf("index usage: %w", err)
 	}
-	if err := tmp.Chmod(0o644); err != nil {
+	if err := tmp.Chmod(0o600); err != nil { // usage/topics are private, like the index
 		tmp.Close()
 		return fmt.Errorf("index usage: %w", err)
 	}
@@ -815,6 +815,11 @@ func decideIndexDownloads(preds []indexExpertPrediction, sizeOf func(layer, expe
 			d.Bytes = sizeOf(p.Layer, p.Expert)
 		}
 		switch {
+		case math.IsNaN(p.Prob) || p.Prob < 0 || p.Prob > 1:
+			// Impossible probability (poisoned/contributed
+			// learned layer): expected cost goes negative and
+			// everything looks profitable. Never download.
+			d.Reason = "invalid probability"
 		case d.Bytes <= 0:
 			d.Reason = "no bytes to fetch (cached or unknown size)"
 		case p.Prob < opts.MinProb:

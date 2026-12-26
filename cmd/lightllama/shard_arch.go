@@ -34,13 +34,20 @@ func (s *shardSet) tensorRawRowFetcher(name string, hidden int) (rawRowFetcher, 
 		return nil, 0, false
 	}
 	sm := s.shardModel(st.Shard)
+	base := st.absOffset()
+	typ := st.Tensor.Type
+	// Persistent index row geometry is the principal source when
+	// attached (index_wiring.go); header geometry is the fallback.
+	if ism, istart, irowBytes, ityp, iok := s.indexRowGeometry(name, hidden); iok {
+		sm, base, rowBytes, typ = ism, istart, irowBytes, ityp
+	}
 	return func(start, count int) ([]byte, error) {
 		length := int64(count) * rowBytes
-		byteStart := st.absOffset() + int64(start)*rowBytes
+		byteStart := base + int64(start)*rowBytes
 		key := rowChunkCacheKey(sm, name, start, count, byteStart, length)
 		data, _, err := fetchModelChunk(sm, key, byteStart, length)
 		return data, err
-	}, st.Tensor.Type, true
+	}, typ, true
 }
 
 // shardTensorRowFetcher is tensorRowFetcher routed to the owning shard:
@@ -68,15 +75,20 @@ func (s *shardSet) tensorRowFetcher(name string, hidden int) (func(start, count 
 		}, nil
 	}
 	sm := s.shardModel(st.Shard)
+	base := st.absOffset()
+	typ := st.Tensor.Type
+	if ism, istart, irowBytes, ityp, iok := s.indexRowGeometry(name, hidden); iok {
+		sm, base, rowBytes, typ = ism, istart, irowBytes, ityp
+	}
 	return func(start, count int) ([]float32, error) {
 		length := int64(count) * rowBytes
-		byteStart := st.absOffset() + int64(start)*rowBytes
+		byteStart := base + int64(start)*rowBytes
 		key := rowChunkCacheKey(sm, name, start, count, byteStart, length)
 		data, _, err := fetchModelChunk(sm, key, byteStart, length)
 		if err != nil {
 			return nil, err
 		}
-		slice := TensorInfo{Name: name, Dims: []uint64{uint64(hidden), uint64(count)}, Type: st.Tensor.Type}
+		slice := TensorInfo{Name: name, Dims: []uint64{uint64(hidden), uint64(count)}, Type: typ}
 		return dequantTensor(slice, data)
 	}, nil
 }

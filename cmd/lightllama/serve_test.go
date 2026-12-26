@@ -438,9 +438,16 @@ func TestServeVersionModelByIDCORS(t *testing.T) {
 	if rec := serveReq(mux, http.MethodGet, "/v1/models/no-existe", ""); rec.Code != 404 {
 		t.Fatalf("unknown model by id: %d", rec.Code)
 	}
-	if rec := serveReq(mux, http.MethodOptions, "/v1/chat/completions", ""); rec.Code != 204 ||
-		rec.Header().Get("Access-Control-Allow-Origin") == "" {
-		t.Fatalf("CORS preflight: %d", rec.Code)
+	// Browser preflight from a loopback web UI: allowed, reflected.
+	// (Full origin/host/PNA/SSRF policy: serve_security_test.go.)
+	req := httptest.NewRequest(http.MethodOptions, "/v1/chat/completions", nil)
+	req.Host = "127.0.0.1:11434"
+	req.Header.Set("Origin", "http://localhost:3000")
+	req.Header.Set("Access-Control-Request-Method", "POST")
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != 204 || rec.Header().Get("Access-Control-Allow-Origin") != "http://localhost:3000" {
+		t.Fatalf("CORS preflight: %d %q", rec.Code, rec.Header().Get("Access-Control-Allow-Origin"))
 	}
 }
 

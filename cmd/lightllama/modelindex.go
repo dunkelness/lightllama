@@ -65,6 +65,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -471,7 +472,17 @@ func loadModelIndex(m Model) (*modelIndex, error) {
 	return loadModelIndexAt(modelIndexPath(m), m)
 }
 
+// maxModelIndexFileBytes caps the persisted index size before
+// allocation: a real index is single-digit MB (30k expert entries);
+// anything past this is corrupt/hostile, never read whole into RAM.
+const maxModelIndexFileBytes = 64 << 20
+
 func loadModelIndexAt(path string, m Model) (*modelIndex, error) {
+	if st, err := os.Stat(path); err != nil {
+		return nil, err
+	} else if st.Size() > maxModelIndexFileBytes {
+		return nil, fmt.Errorf("model index %s: %d bytes exceeds %d byte cap", path, st.Size(), maxModelIndexFileBytes)
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
@@ -503,10 +514,108 @@ func (idx *modelIndex) validateFor(m Model) error {
 	if len(idx.Shards) == 0 {
 		return fmt.Errorf("no shards")
 	}
+	// A persisted/contributed index is untrusted input: identity
+	// match alone must not make its ranges fetchable. Shard/entry
+	// URLs must be the canonical ones derived locally from the
+	// model identity (never attacker-chosen), every range must lie
+	// inside its shard past the header, and the learned layer must
+	// be in range.
+	shardFiles := map[string]bool{}
+	for i, sh := range idx.Shards {
+		if sh.File == "" || shardFiles[sh.File] {
+			return fmt.Errorf("shard %d: empty or duplicate file %q", i, sh.File)
+		}
+		shardFiles[sh.File] = true
+		sm := m
+		sm.File = sh.File
+		if sh.URL != hfURL(sm) {
+			return fmt.Errorf("shard %d (%s): non-canonical URL %q", i, sh.File, sh.URL)
+		}
+		if sh.DataStart < 0 || sh.HeaderBytes < 0 || sh.ContentLength < 0 || sh.TensorCount < 0 {
+			return fmt.Errorf("shard %d (%s): negative geometry", i, sh.File)
+		}
+		// Note: DataStart may legitimately sit past EOF on a
+		// header-only shard (DeepSeek shard 1/5: aligned data
+		// start 5782368, file 5782365 bytes, no tensors). Entry
+		// ranges below are the fetchable surface and stay bounded
+		// by ContentLength.
+	}
+	seenTensor := map[string]bool{}
+	seenExpert := map[indexExpertRef]bool{}
 	for i, e := range idx.Entries {
 		if e.Shard < 0 || e.Shard >= len(idx.Shards) {
 			return fmt.Errorf("entry %d (%s): shard %d out of range [0,%d)",
 				i, e.Name, e.Shard, len(idx.Shards))
+		}
+		sh := idx.Shards[e.Shard]
+		if e.Name == "" || e.Class == "" || e.Layer < -1 || e.Expert < -1 {
+			return fmt.Errorf("entry %d (%s): invalid name/class/layer/expert", i, e.Name)
+		}
+		if e.Heat != indexHeatCritical && e.Heat != indexHeatHot && e.Heat != indexHeatCold {
+			return fmt.Errorf("entry %d (%s): invalid heat %q", i, e.Name, e.Heat)
+		}
+		if e.Start < 0 || e.Length < 0 || e.RowBytes < 0 || e.Rows < 0 ||
+			e.UseCount < 0 || e.LastUsedUnix < 0 {
+			return fmt.Errorf("entry %d (%s): negative geometry/history", i, e.Name)
+		}
+		if math.IsNaN(e.Prob) || e.Prob < 0 || e.Prob > 1 {
+			return fmt.Errorf("entry %d (%s): prob %v out of [0,1]", i, e.Name, e.Prob)
+		}
+		if len(e.Coactive) != len(e.CoCounts) || len(e.Coactive) > maxModelIndexCoactive {
+			return fmt.Errorf("entry %d (%s): coactive shape mismatch", i, e.Name)
+		}
+		for j, peer := range e.Coactive {
+			if peer < 0 || e.CoCounts[j] < 0 {
+				return fmt.Errorf("entry %d (%s): negative coactivation", i, e.Name)
+			}
+		}
+		if len(e.Dims) > 8 {
+			return fmt.Errorf("entry %d (%s): %d dims", i, e.Name, len(e.Dims))
+		}
+		for _, d := range e.Dims {
+			if d == 0 {
+				return fmt.Errorf("entry %d (%s): zero dim", i, e.Name)
+			}
+		}
+		if e.Length > 0 {
+			if e.Start < sh.DataStart {
+				return fmt.Errorf("entry %d (%s): start %d before shard data start %d",
+					i, e.Name, e.Start, sh.DataStart)
+			}
+			if e.Start > math.MaxInt64-e.Length {
+				return fmt.Errorf("entry %d (%s): range overflow", i, e.Name)
+			}
+			if sh.ContentLength > 0 && e.Start+e.Length > sh.ContentLength {
+				return fmt.Errorf("entry %d (%s): range [%d,%d) past shard content length %d",
+					i, e.Name, e.Start, e.Start+e.Length, sh.ContentLength)
+			}
+		}
+		if e.Rows > 0 && (e.RowBytes <= 0 || e.Rows > math.MaxInt64/e.RowBytes ||
+			e.Rows*e.RowBytes != e.Length) {
+			return fmt.Errorf("entry %d (%s): row geometry does not tile length", i, e.Name)
+		}
+		if e.File != "" {
+			// Tensor-level entry: file/URL canonical, unique name,
+			// expert id only for routed per-expert tensors.
+			if e.File != sh.File || e.URL != sh.URL {
+				return fmt.Errorf("entry %d (%s): non-canonical file/URL", i, e.Name)
+			}
+			if seenTensor[e.Name] {
+				return fmt.Errorf("entry %d (%s): duplicate tensor entry", i, e.Name)
+			}
+			seenTensor[e.Name] = true
+			if e.Expert >= 0 && e.Class != tensorClassExpertRoute {
+				return fmt.Errorf("entry %d (%s): expert %d on non-routed tensor", i, e.Name, e.Expert)
+			}
+		} else {
+			if e.Expert < 0 || e.Class != tensorClassExpertRoute {
+				return fmt.Errorf("entry %d (%s): sub-entry without routed expert", i, e.Name)
+			}
+			ref := indexExpertRef{e.Name, e.Expert}
+			if seenExpert[ref] {
+				return fmt.Errorf("entry %d (%s): duplicate expert entry %d", i, e.Name, e.Expert)
+			}
+			seenExpert[ref] = true
 		}
 	}
 	return nil
@@ -529,7 +638,20 @@ var (
 func loadOrBuildModelIndex(m Model, refresh bool) (idx *modelIndex, built bool, err error) {
 	if !refresh {
 		if cached, lerr := loadModelIndex(m); lerr == nil {
-			return cached, false, nil
+			// Mutable revisions (main / direct URL) can repoint
+			// to new bytes behind the same URL: revalidate the
+			// recorded shard ETags/ContentLengths with one
+			// bounded probe per shard. A probe that cannot
+			// answer (offline) keeps the cached index; a probe
+			// that answers differently rebuilds. Indexes built
+			// without probe data skip revalidation (nothing to
+			// compare against; header validation at decode
+			// attach still guards geometry).
+			if indexHasProbeData(cached) && indexProbeStale(m, cached) {
+				// fall through to rebuild
+			} else {
+				return cached, false, nil
+			}
 		}
 	}
 	set, err := modelIndexInspect(m)
@@ -544,8 +666,63 @@ func loadOrBuildModelIndex(m Model, refresh bool) (idx *modelIndex, built bool, 
 	if idx == nil {
 		return nil, false, fmt.Errorf("model index: empty shard set for %s (%s)", m.Name, m.File)
 	}
+	sanitizeIndexProbeData(idx)
 	_ = saveModelIndexAt(modelIndexPath(m), idx) // best-effort, see above
 	return idx, true, nil
+}
+
+func indexHasProbeData(idx *modelIndex) bool {
+	for _, sh := range idx.Shards {
+		if sh.ETag != "" || sh.ContentLength > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// indexProbeStale reports whether a fresh probe contradicts the
+// recorded shard identity. Unanswered probes (offline, CDN without
+// ETag) are not stale: the cached index stays usable offline.
+func indexProbeStale(m Model, cached *modelIndex) bool {
+	models, err := shardModels(m)
+	if err != nil {
+		return false
+	}
+	probes := modelIndexProbe(models)
+	for _, sh := range cached.Shards {
+		p, ok := probes[sh.File]
+		if !ok {
+			continue
+		}
+		if sh.ETag != "" && p.ETag != "" && sh.ETag != p.ETag {
+			return true
+		}
+		if sh.ContentLength > 0 && p.ContentLength > 0 && sh.ContentLength != p.ContentLength {
+			return true
+		}
+	}
+	return false
+}
+
+// sanitizeIndexProbeData drops a probed ContentLength that cannot
+// contain the mapped tensor ranges (lying/truncated probe): the
+// header geometry is authoritative, and recording the bad length
+// would make validateFor reject the index we just built.
+func sanitizeIndexProbeData(idx *modelIndex) {
+	for i := range idx.Shards {
+		if idx.Shards[i].ContentLength <= 0 {
+			continue
+		}
+		var need int64
+		for _, e := range idx.Entries {
+			if e.Shard == i && e.Length > 0 && e.Start+e.Length > need {
+				need = e.Start + e.Length
+			}
+		}
+		if idx.Shards[i].ContentLength < need {
+			idx.Shards[i].ContentLength = 0
+		}
+	}
 }
 
 // probeShardETags learns ETag/Last-Modified/ContentLength per shard

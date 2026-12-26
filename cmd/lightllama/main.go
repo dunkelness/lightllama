@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -24,6 +25,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -332,12 +334,16 @@ func parseNonNegIntArg(usage, what, s string) (int, error) {
 // parseContentRange parses a 206 Content-Range header
 // ("bytes <start>-<end>/<total>", total may be "*"). ok=false when the
 // header is absent or malformed; total=-1 when the server hides it.
+// Strict on purpose: digits only, no sign, no inner whitespace, no
+// trailing junk. This header is the only proof the body is the span
+// that was asked for, so a lax parse ("bytes +0 - 9 / 100") must not
+// turn a misrouted or corrupted response into accepted weights.
 func parseContentRange(h string) (start, end, total int64, ok bool) {
-	rest, found := strings.CutPrefix(strings.TrimSpace(h), "bytes ")
-	if !found {
+	h = strings.TrimSpace(h)
+	if len(h) < len("bytes ") || !strings.EqualFold(h[:len("bytes ")], "bytes ") {
 		return 0, 0, 0, false
 	}
-	span, totalStr, found := strings.Cut(rest, "/")
+	span, totalStr, found := strings.Cut(h[len("bytes "):], "/")
 	if !found {
 		return 0, 0, 0, false
 	}
@@ -345,23 +351,118 @@ func parseContentRange(h string) (start, end, total int64, ok bool) {
 	if !found {
 		return 0, 0, 0, false
 	}
-	var err error
-	if start, err = strconv.ParseInt(strings.TrimSpace(startStr), 10, 64); err != nil {
+	digits := func(s string) (int64, bool) {
+		if s == "" {
+			return 0, false
+		}
+		for i := 0; i < len(s); i++ {
+			if s[i] < '0' || s[i] > '9' {
+				return 0, false
+			}
+		}
+		n, err := strconv.ParseInt(s, 10, 64)
+		return n, err == nil
+	}
+	if start, ok = digits(startStr); !ok {
 		return 0, 0, 0, false
 	}
-	if end, err = strconv.ParseInt(strings.TrimSpace(endStr), 10, 64); err != nil {
+	if end, ok = digits(endStr); !ok {
 		return 0, 0, 0, false
 	}
 	total = -1
-	if totalStr = strings.TrimSpace(totalStr); totalStr != "*" {
-		if total, err = strconv.ParseInt(totalStr, 10, 64); err != nil {
+	if totalStr != "*" {
+		if total, ok = digits(totalStr); !ok {
 			return 0, 0, 0, false
 		}
 	}
-	if start < 0 || end < start || (total >= 0 && end >= total) {
+	if end < start || (total >= 0 && end >= total) {
 		return 0, 0, 0, false
 	}
 	return start, end, total, true
+}
+
+// parseUnsatisfiedContentRange parses a 416 Content-Range
+// ("bytes */<total>"), the one form parseContentRange rejects.
+func parseUnsatisfiedContentRange(h string) (total int64, ok bool) {
+	rest, found := strings.CutPrefix(strings.TrimSpace(h), "bytes */")
+	if !found || rest == "" {
+		return 0, false
+	}
+	for i := 0; i < len(rest); i++ {
+		if rest[i] < '0' || rest[i] > '9' {
+			return 0, false
+		}
+	}
+	total, err := strconv.ParseInt(rest, 10, 64)
+	return total, err == nil
+}
+
+// rangeValidator is what one URL's representation identified itself
+// as: a strong ETag and/or a Last-Modified date. It is sent back as
+// If-Range on later Range requests to the same URL, so a file that
+// changed behind a mutable URL (HF "main", a re-uploaded direct URL)
+// between header mapping and weight fetch — or between subranges of
+// one tensor — answers 200 instead of silently mixing two versions'
+// bytes at offsets computed from the first. Weak ETags are never
+// used: If-Range comparison is strong, a weak tag never matches and
+// would turn every fetch into a 200.
+type rangeValidator struct{ etag, lastModified string }
+
+func (v rangeValidator) ifRange() string {
+	if v.etag != "" {
+		return v.etag
+	}
+	return v.lastModified
+}
+
+func responseValidator(h http.Header) rangeValidator {
+	var v rangeValidator
+	if e := strings.TrimSpace(h.Get("ETag")); e != "" && !strings.HasPrefix(e, "W/") {
+		v.etag = e
+	}
+	v.lastModified = strings.TrimSpace(h.Get("Last-Modified"))
+	return v
+}
+
+var rangeValidators = struct {
+	sync.Mutex
+	byURL map[string]rangeValidator
+}{byURL: map[string]rangeValidator{}}
+
+func rangeValidatorFor(rawURL string) rangeValidator {
+	rangeValidators.Lock()
+	defer rangeValidators.Unlock()
+	return rangeValidators.byURL[rawURL]
+}
+
+// learnRangeValidator merges v into the validator known for rawURL.
+// It reports false when v contradicts what was already known (same
+// field, different value): those bytes belong to another version of
+// the file than the offsets were computed from, and must not be
+// returned as weights. Fields only one side carries merge silently
+// (a CDN may send ETag on one hop and only Last-Modified on another).
+func learnRangeValidator(rawURL string, v rangeValidator) bool {
+	if v.etag == "" && v.lastModified == "" {
+		return true
+	}
+	rangeValidators.Lock()
+	defer rangeValidators.Unlock()
+	old, known := rangeValidators.byURL[rawURL]
+	if known && ((old.etag != "" && v.etag != "" && old.etag != v.etag) ||
+		(old.lastModified != "" && v.lastModified != "" && old.lastModified != v.lastModified)) {
+		return false
+	}
+	if v.etag != "" {
+		old.etag = v.etag
+	}
+	if v.lastModified != "" {
+		old.lastModified = v.lastModified
+	}
+	if !known && len(rangeValidators.byURL) >= 1024 {
+		clear(rangeValidators.byURL) // bound growth; relearned on next fetch
+	}
+	rangeValidators.byURL[rawURL] = old
+	return true
 }
 
 // fetchRange pulls one HTTP Range slice from the CDN. Expert/router fetch
@@ -398,7 +499,7 @@ var cdnClient = &http.Client{
 }
 
 func fetchRange(rawURL string, start, length int64) ([]byte, error) {
-	if length <= 0 {
+	if start < 0 || length <= 0 {
 		return nil, fmt.Errorf("CDN range fetch: length %d at %d", length, start)
 	}
 	buf := make([]byte, length)
@@ -418,6 +519,9 @@ func fetchRange(rawURL string, start, length int64) ([]byte, error) {
 // prefetch, prewarm — issued them; backoff sleeps hold no slot.
 func fetchRangeInto(rawURL string, start int64, buf []byte) (int, error) {
 	length := int64(len(buf))
+	if start < 0 || length == 0 || start > math.MaxInt64-(length-1) {
+		return 0, fmt.Errorf("CDN range fetch: invalid span start=%d length=%d", start, length)
+	}
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
 		if attempt > 0 {
@@ -429,6 +533,13 @@ func fetchRangeInto(rawURL string, start int64, buf []byte) (int, error) {
 		}
 		req.Header.Set("User-Agent", "LightLlama/"+buildVersion())
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, start+length-1))
+		// If-Range with the validator this URL identified itself by
+		// earlier in the process (see rangeValidator): a changed file
+		// answers 200, handled below as a hard error, instead of
+		// serving new-version bytes at old-version offsets.
+		if v := rangeValidatorFor(rawURL).ifRange(); v != "" {
+			req.Header.Set("If-Range", v)
+		}
 		rangeFetchSem <- struct{}{}
 		resp, err := cdnClient.Do(req)
 		if err != nil {
@@ -452,29 +563,72 @@ func fetchRangeInto(rawURL string, start int64, buf []byte) (int, error) {
 			continue
 		}
 		if resp.StatusCode != http.StatusPartialContent {
+			status := resp.Status
+			changed := resp.StatusCode == http.StatusOK && req.Header.Get("If-Range") != ""
 			resp.Body.Close()
 			<-rangeFetchSem
-			return 0, fmt.Errorf("CDN did not honor HTTP Range; status=%s", resp.Status)
+			if changed {
+				return 0, fmt.Errorf("CDN did not honor HTTP Range; status=%s (If-Range validator mismatch: file changed behind %s, refusing to mix versions)", status, rawURL)
+			}
+			return 0, fmt.Errorf("CDN did not honor HTTP Range; status=%s", status)
 		}
+		// Exactness gate, checked before the body is trusted: the
+		// 206 must carry a Content-Range starting exactly where we
+		// asked and spanning either the whole request or a proven
+		// EOF tail (span ends at total-1). A full-length body under
+		// a wrong Content-Range is another span's bytes, not the
+		// requested weights; a longer span must not be silently
+		// truncated into buf. Content-Length, when sent, must
+		// agree with the span. The response validator must not
+		// contradict the version earlier fetches saw.
 		contentRange := resp.Header.Get("Content-Range")
-		n, rerr := io.ReadFull(resp.Body, buf)
-		resp.Body.Close()
-		<-rangeFetchSem
-		if int64(n) == length {
-			return n, nil
+		crStart, crEnd, crTotal, crOK := parseContentRange(contentRange)
+		span := int64(-1)
+		if crOK && crStart == start && crEnd-crStart < length {
+			span = crEnd - crStart + 1
 		}
-		if rerr != nil && rerr != io.ErrUnexpectedEOF && rerr != io.EOF {
-			lastErr = rerr
+		exact := span > 0 && (span == length || (crTotal > 0 && crEnd == crTotal-1)) &&
+			(resp.ContentLength < 0 || resp.ContentLength == span)
+		if exact && !learnRangeValidator(rawURL, responseValidator(resp.Header)) {
+			exact = false
+			lastErr = fmt.Errorf("CDN range fetch: validator changed behind %s (ETag/Last-Modified mismatch at bytes=%d-%d, refusing to mix versions)", rawURL, start, start+length-1)
+		}
+		if !exact {
+			if lastErr == nil || !strings.Contains(lastErr.Error(), "validator changed") {
+				lastErr = fmt.Errorf("CDN range fetch short read: Content-Range %q (Content-Length %d) does not exactly cover bytes=%d-%d", contentRange, resp.ContentLength, start, start+length-1)
+			}
+			resp.Body.Close()
+			<-rangeFetchSem
 			continue
 		}
-		// Short read: accept only a proven EOF — Content-Range starts
-		// where we asked, the body matches the span exactly, and the
-		// span ends at the file's last byte. Anything else is a
-		// truncated transfer and is retried, never returned.
-		if crStart, crEnd, crTotal, ok := parseContentRange(contentRange); ok &&
-			crStart == start && crTotal > 0 && crEnd == crTotal-1 &&
-			int64(n) == crEnd-crStart+1 && int64(n) < length {
+		n, rerr := io.ReadFull(resp.Body, buf[:span])
+		if int64(n) == span && resp.ContentLength < 0 {
+			// No Content-Length to delimit the message: one extra
+			// byte would prove the body is longer than the span it
+			// claims. (With a Content-Length equal to the span the
+			// transport already guarantees this.)
+			var extra [1]byte
+			for tries := 0; tries < 3; tries++ {
+				m, err := resp.Body.Read(extra[:])
+				if m > 0 {
+					rerr = fmt.Errorf("body longer than Content-Range %q", contentRange)
+					n = 0
+					break
+				}
+				if err != nil {
+					break // EOF: message ended exactly at the span
+				}
+			}
+		}
+		resp.Body.Close()
+		<-rangeFetchSem
+		if int64(n) == span {
 			return n, nil
+		}
+		if rerr != nil && rerr != io.ErrUnexpectedEOF && rerr != io.EOF &&
+			!strings.Contains(rerr.Error(), "longer than Content-Range") {
+			lastErr = rerr
+			continue
 		}
 		lastErr = fmt.Errorf("CDN range fetch short read: %d of %d bytes at %d (Content-Range %q)", n, length, start, contentRange)
 		continue
@@ -504,7 +658,22 @@ func remoteHeader(m Model) (int, string, error) {
 	return total, magic, nil
 }
 
+// download fetches rawURL to dest, resuming a leftover .part with a
+// Range request. Resume is version-checked: the validator (strong
+// ETag, else Last-Modified) the partial bytes came from is kept in a
+// .part.validator sidecar and sent as If-Range, so a file changed
+// since the partial download answers 200 and is rewritten whole
+// instead of appending new-version bytes to an old-version prefix.
+// A 206 resume must carry a Content-Range starting exactly at the
+// resume offset; anything else discards the partial and restarts
+// once, rather than appending at a wrong offset. A .part left by a
+// version without the sidecar resumes on the exact Content-Range
+// check alone (no validator was recorded for it).
 func download(rawURL, dest string) error {
+	return downloadAttempt(rawURL, dest, true)
+}
+
+func downloadAttempt(rawURL, dest string, mayRestart bool) error {
 	if st, err := os.Stat(dest); err == nil && st.Size() > 4 {
 		if !strings.HasSuffix(strings.ToLower(dest), ".gguf") {
 			// Non-GGUF payload (llama.cpp release archive): an
@@ -527,14 +696,23 @@ func download(rawURL, dest string) error {
 	}
 	_ = os.MkdirAll(filepath.Dir(dest), 0o700)
 	tmp := dest + ".part"
+	validatorPath := tmp + ".validator"
 	var offset int64
 	if st, err := os.Stat(tmp); err == nil {
 		offset = st.Size()
 	}
-	req, _ := http.NewRequest("GET", rawURL, nil)
+	req, err := http.NewRequest("GET", rawURL, nil)
+	if err != nil {
+		return err
+	}
 	req.Header.Set("User-Agent", "LightLlama/"+buildVersion())
 	if offset > 0 {
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
+		if v, err := os.ReadFile(validatorPath); err == nil {
+			if v = []byte(strings.TrimSpace(string(v))); len(v) > 0 {
+				req.Header.Set("If-Range", string(v))
+			}
+		}
 	}
 	client := &http.Client{Timeout: 0}
 	resp, err := client.Do(req)
@@ -542,11 +720,53 @@ func download(rawURL, dest string) error {
 		return err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode >= 300 {
+	restart := func(why string) error {
+		resp.Body.Close()
+		_ = os.Remove(tmp)
+		_ = os.Remove(validatorPath)
+		if !mayRestart {
+			return fmt.Errorf("download %s: %s", rawURL, why)
+		}
+		return downloadAttempt(rawURL, dest, false)
+	}
+	if offset > 0 && resp.StatusCode == http.StatusRequestedRangeNotSatisfiable {
+		// The partial is already the whole file (crash between copy
+		// and rename), or it is longer than the current file and
+		// cannot be a prefix of it.
+		if total, ok := parseUnsatisfiedContentRange(resp.Header.Get("Content-Range")); ok && total == offset {
+			resp.Body.Close()
+			_ = os.Remove(validatorPath)
+			return os.Rename(tmp, dest)
+		}
+		return restart(fmt.Sprintf("resume offset %d not satisfiable (%s)", offset, resp.Header.Get("Content-Range")))
+	}
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
 		return fmt.Errorf("download failed: %s", resp.Status)
 	}
+	appendResume := false
+	want := resp.ContentLength // -1 when the server does not say
+	if resp.StatusCode == http.StatusPartialContent {
+		crStart, crEnd, _, ok := parseContentRange(resp.Header.Get("Content-Range"))
+		span := int64(-1)
+		if ok {
+			span = crEnd - crStart + 1
+		}
+		if !ok || crStart != offset || span <= 0 || (want >= 0 && want != span) {
+			return restart(fmt.Sprintf("Content-Range %q does not start at resume offset %d", resp.Header.Get("Content-Range"), offset))
+		}
+		want = span
+		appendResume = offset > 0
+	}
+	// Record the validator these bytes belong to before copying, so
+	// an interrupted copy can resume version-checked. Best effort:
+	// without it the exact Content-Range check above still applies.
+	if v := responseValidator(resp.Header).ifRange(); v != "" {
+		_ = os.WriteFile(validatorPath, []byte(v+"\n"), 0o600)
+	} else {
+		_ = os.Remove(validatorPath)
+	}
 	flags := os.O_CREATE | os.O_WRONLY
-	if offset > 0 && resp.StatusCode == http.StatusPartialContent {
+	if appendResume {
 		flags |= os.O_APPEND
 	} else {
 		flags |= os.O_TRUNC
@@ -555,12 +775,19 @@ func download(rawURL, dest string) error {
 	if err != nil {
 		return err
 	}
-	_, err = io.Copy(out, resp.Body)
+	copied, err := io.Copy(out, resp.Body)
 	_ = out.Close()
 	if err != nil {
+		return err // .part + validator stay for a checked resume
+	}
+	if want >= 0 && copied != want {
+		return fmt.Errorf("download %s: short read %d of %d bytes (partial kept for resume)", rawURL, copied, want)
+	}
+	if err := os.Rename(tmp, dest); err != nil {
 		return err
 	}
-	return os.Rename(tmp, dest)
+	_ = os.Remove(validatorPath)
+	return nil
 }
 
 func ensureLlamaCLI() (string, error) {
@@ -684,6 +911,10 @@ func runModel(m Model, prompt string) (string, error) {
 			dir = filepath.Join(home(), "models")
 		}
 	}
+	// Persistent index, best-effort and offline-safe: reuse the
+	// saved index, or build it from local files only. Never adds
+	// network to the fallback path (index_wiring.go).
+	ensureIndexBestEffort(m)
 	for _, file := range files {
 		shard := m
 		shard.File = file
@@ -697,6 +928,10 @@ func runModel(m Model, prompt string) (string, error) {
 			return "", err
 		}
 	}
+	// Files are local now (reused or just downloaded): build the
+	// index from their headers if it was missing, still zero
+	// extra network, so the next native run/serve starts indexed.
+	ensureIndexBestEffort(m)
 	modelPath := filepath.Join(dir, filepath.Base(files[0]))
 	cli, err := ensureLlamaCLI()
 	if err != nil {
@@ -803,7 +1038,7 @@ func usage() { usageTo(os.Stdout) }
 
 func usageTo(w io.Writer) {
 	fmt.Fprintln(w, "Usage: lightllama [command]")
-	fmt.Fprintln(w, "Commands: run list pull show rm cp create serve ps stop search analyze fit capabilities fetch-experts engine inspect index cache prewarm plan bench selftest context load-test fetch-decode memory compact search-memory native index-project project-search context-auto agent write-file doctor arch-map native-run hello hello-compare tokenize metrics validate benchmark mlx version")
+	fmt.Fprintln(w, "Commands: run list pull show rm cp create serve ps stop search analyze fit capabilities fetch-experts engine inspect index index-bundle cache prewarm plan bench selftest context load-test fetch-decode memory compact search-memory native index-project project-search context-auto agent write-file doctor arch-map native-run hello hello-compare tokenize metrics validate benchmark mlx version")
 }
 
 func main() {
@@ -827,7 +1062,7 @@ func main() {
 	// `prewarm --help` has its own detailed help; every other
 	// command's leading --help/-h shows the general usage.
 	if len(args) > 0 && (args[0] == "--help" || args[0] == "-h") &&
-		cmd != "prewarm" && cmd != "warm-cache" && cmd != "benchmark" && cmd != "metrics" && cmd != "index" {
+		cmd != "prewarm" && cmd != "warm-cache" && cmd != "benchmark" && cmd != "metrics" && cmd != "index" && cmd != "index-bundle" {
 		usage()
 		return
 	}
@@ -913,6 +1148,11 @@ func main() {
 		// slices by heat class, optional coalesced fetch plan for
 		// the critical+hot part; see index_cli.go / `index --help`.
 		must(runIndexCommand(args, os.Stdout))
+	case "index-bundle":
+		// Pre-generated indexes shipped in indices/ (index_bundle.go):
+		// list/fetch/verify/export/contribute, verified against the
+		// manifest embedded in the binary.
+		must(runIndexBundleCommand(args, os.Stdout))
 	case "cache":
 		must(requireExactArgs("lightllama cache", args, 0))
 		fmt.Println(cacheStats())

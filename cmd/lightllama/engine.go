@@ -262,8 +262,18 @@ func parseGGUF(data []byte) (*GGUFInfo, error) {
 		info.Tensors = append(info.Tensors, TensorInfo{name, dims, typ, offset})
 	}
 	pos, _ := r.Seek(0, io.SeekCurrent)
+	// general.alignment decides DataStart, hence every tensor offset
+	// in the file. A present-but-invalid value (non-integer, <= 0,
+	// not a power of two, absurdly large) must fail the parse, not
+	// silently fall back to 32 and shift all weights; the cap also
+	// keeps the round-up below from overflowing int64. Absent means
+	// the GGUF default of 32.
 	align := int64(32)
-	if v, err := strconv.ParseInt(info.Metadata["general.alignment"], 10, 64); err == nil && v > 0 {
+	if raw, present := info.Metadata["general.alignment"]; present {
+		v, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+		if err != nil || v <= 0 || v > 1<<20 || v&(v-1) != 0 {
+			return info, fmt.Errorf("general.alignment %q: want a power of two in [1, %d]", raw, 1<<20)
+		}
 		align = v
 	}
 	info.DataStart = (pos + align - 1) / align * align

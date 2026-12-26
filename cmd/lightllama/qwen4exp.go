@@ -127,6 +127,9 @@ type qwen4Sources struct {
 	// warms the predicted experts of layer+1 (shard-aware SSD
 	// prefetch). Used only when no expert RAM cache is wired.
 	prefetchExperts func(layer int, choices []ExpertChoice)
+	// recordExperts, when set, records the LAST layer's routing
+	// into the persistent index learners (no next layer to warm).
+	recordExperts func(layer int, choices []ExpertChoice)
 	// warmHead, when set, starts streaming LM-head row chunks into
 	// the SSD cache in the background (once), so the head fetch
 	// overlaps trunk compute instead of serialising after it.
@@ -1533,10 +1536,18 @@ func (m *qwen4Model) afterMoE(layer int, choices []ExpertChoice) {
 		if prefetchEnabled() && layer+1 < m.Cfg.Layers {
 			m.expCache.prefetchPredicted(layer + 1)
 		}
-		return
 	}
-	if m.src.prefetchExperts != nil && layer+1 < m.Cfg.Layers {
-		m.src.prefetchExperts(layer, choices)
+	// Always record into the persistent index learners and warm the
+	// EV-gated predicted slices on SSD (index_wiring.go). Demand
+	// joins these prefetches through the chunk-cache singleflight,
+	// so the RAM expert cache above does not double-pull CDN bytes.
+	// Last layer has no next layer to warm: record only.
+	if layer+1 < m.Cfg.Layers {
+		if m.src.prefetchExperts != nil {
+			m.src.prefetchExperts(layer, choices)
+		}
+	} else if m.src.recordExperts != nil {
+		m.src.recordExperts(layer, choices)
 	}
 }
 
@@ -2203,6 +2214,9 @@ func loadQwen4ModelShards(set *shardSet) (*qwen4Model, error) {
 		embedRow: func(token int) ([]float32, error) { return embedRows(token, 1) },
 		prefetchExperts: func(layer int, choices []ExpertChoice) {
 			set.prefetchNextLayer(layer, choices)
+		},
+		recordExperts: func(layer int, choices []ExpertChoice) {
+			set.recordChoices(layer, choices)
 		},
 	}
 	if headRaw, headType, aligned := set.tensorRawRowFetcher("output.weight", cfg.Hidden); aligned {
