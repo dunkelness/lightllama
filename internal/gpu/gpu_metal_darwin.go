@@ -42,7 +42,38 @@ typedef struct {
     NSMutableDictionary *pipelines;       // +1; name -> pipeline
     NSMutableDictionary *buffers;         // +1; NSNumber id -> MTLBuffer
     unsigned long long next_id;
+    // Reusable per-launch scratch (x in, out): grow-only, released
+    // in ll_metal_destroy. Launches are serialised by the Go
+    // nativeBackend mutex, so one pair serves every launch; decode
+    // previously allocated two MTLBuffers per matvec.
+    id<MTLBuffer> scratch_b;              // +1, owned, may be nil
+    id<MTLBuffer> scratch_out;            // +1, owned, may be nil
+    size_t scratch_b_cap;                 // bytes
+    size_t scratch_out_cap;               // bytes
+    // Last-kernel pipeline cache: avoids an NSString alloc +
+    // dictionary hash per launch (decode repeats a handful of
+    // kernel names). Borrowed from the pipelines dictionary.
+    char last_kernel[64];
+    id<MTLComputePipelineState> last_pipe; // borrowed, may be nil
 } ll_metal_handle;
+
+// Grow-only scratch acquisition: returns a buffer of at least
+// `bytes`, reusing the cached one when it fits. On allocation
+// failure the old buffer is kept and nil is returned.
+static id<MTLBuffer> ll_metal_scratch(ll_metal_handle *h,
+                                      id<MTLBuffer> *slot, size_t *cap,
+                                      size_t bytes) {
+    if (*slot && *cap >= bytes) return *slot;
+    size_t want = *cap ? *cap : 4096;
+    while (want < bytes) want *= 2;
+    id<MTLBuffer> buf = [h->device newBufferWithLength:want
+        options:MTLResourceStorageModeShared]; // +1
+    if (!buf) return nil;
+    [*slot release];
+    *slot = buf;
+    *cap = want;
+    return buf;
+}
 
 static void ll_metal_set_err(char *err, int cap, NSString *msg) {
     if (err && cap > 0)
@@ -136,7 +167,10 @@ static void *ll_metal_create(const char *source, const char *names_csv,
 }
 
 // Common launch: buf_a is borrowed (resident) or owned by the caller
-// (one-shot upload); buf_b/buf_out are created and released here.
+// (one-shot upload); buf_b/buf_out are the handle's reusable scratch
+// (grow-only). The launch is synchronous (waitUntilCompleted), so
+// reusing scratch across launches cannot race a running kernel, and
+// the Go side serialises launches on one mutex.
 static int ll_metal_run_common(ll_metal_handle *h, const char *kernel,
                                id<MTLBuffer> buf_a,
                                const float *b, size_t b_count,
@@ -145,8 +179,17 @@ static int ll_metal_run_common(ll_metal_handle *h, const char *kernel,
                                unsigned int grid_x, unsigned int grid_y,
                                char *err, int cap) {
     @autoreleasepool {
-        id<MTLComputePipelineState> pipe =
-            [h->pipelines objectForKey:[NSString stringWithUTF8String:kernel]];
+        id<MTLComputePipelineState> pipe = nil;
+        if (h->last_pipe && strcmp(h->last_kernel, kernel) == 0) {
+            pipe = h->last_pipe;
+        } else {
+            pipe = [h->pipelines
+                objectForKey:[NSString stringWithUTF8String:kernel]];
+            if (pipe && strlen(kernel) < sizeof(h->last_kernel)) {
+                strcpy(h->last_kernel, kernel);
+                h->last_pipe = pipe; // borrowed; dict owns it
+            }
+        }
         if (!pipe) {
             ll_metal_set_err(err, cap, @"unknown kernel");
             return 0;
@@ -155,18 +198,15 @@ static int ll_metal_run_common(ll_metal_handle *h, const char *kernel,
             ll_metal_set_err(err, cap, @"resident buffer id not found (already freed?)");
             return 0;
         }
-        id<MTLBuffer> buf_b = [h->device
-            newBufferWithBytes:b length:b_count * sizeof(float)
-                       options:MTLResourceStorageModeShared]; // +1
-        id<MTLBuffer> buf_out = [h->device
-            newBufferWithLength:out_count * sizeof(float)
-                        options:MTLResourceStorageModeShared]; // +1
+        id<MTLBuffer> buf_b = ll_metal_scratch(h, &h->scratch_b,
+            &h->scratch_b_cap, b_count * sizeof(float));
+        id<MTLBuffer> buf_out = ll_metal_scratch(h, &h->scratch_out,
+            &h->scratch_out_cap, out_count * sizeof(float));
         if (!buf_b || !buf_out) {
             ll_metal_set_err(err, cap, @"MTLBuffer allocation failed");
-            [buf_b release];
-            [buf_out release];
             return 0;
         }
+        memcpy([buf_b contents], b, b_count * sizeof(float));
         id<MTLCommandBuffer> cmd = [h->queue commandBuffer]; // +0
         id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder]; // +0
         [enc setComputePipelineState:pipe];
@@ -188,8 +228,7 @@ static int ll_metal_run_common(ll_metal_handle *h, const char *kernel,
         } else {
             memcpy(out, [buf_out contents], out_count * sizeof(float));
         }
-        [buf_b release];
-        [buf_out release];
+        // buf_b/buf_out are handle scratch: kept for the next launch.
         return ok;
     }
 }
@@ -272,6 +311,8 @@ static void ll_metal_destroy(void *vh) {
     ll_metal_handle *h = vh;
     if (!h) return;
     @autoreleasepool {
+        [h->scratch_b release];
+        [h->scratch_out release];
         [h->buffers release];
         [h->pipelines release];
         [h->queue release];

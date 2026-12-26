@@ -343,30 +343,89 @@ func truncateAgentResult(s string) string {
 	return s[:agentMaxResultChars] + fmt.Sprintf("\n... [truncated, %d chars total]", len(s))
 }
 
-func (w *agentWorkspace) execute(call toolcall.Call) (string, error) {
+// activityForCall builds the shared current-activity record for a
+// tool call (activity.go): Spanish verb + tool + file path (or the
+// exact shell command) + cwd, so the status line and `top` name
+// precisely what is being read/written/searched/executed.
+func (w *agentWorkspace) activityForCall(call toolcall.Call, state string) activityRecord {
 	var args agentToolArgs
-	if err := json.Unmarshal(call.Arguments, &args); err != nil {
-		return "", fmt.Errorf("invalid arguments: %w", err)
+	_ = json.Unmarshal(call.Arguments, &args)
+	rec := activityRecord{tool: call.Name, cwd: w.root, state: state}
+	displayPath := func(p string) string {
+		if resolved, err := w.resolve(p); err == nil {
+			return resolved
+		}
+		if filepath.IsAbs(p) {
+			return filepath.Clean(p)
+		}
+		return filepath.Join(w.root, filepath.Clean(p))
 	}
 	switch call.Name {
 	case "list_files":
-		return w.toolList(args)
+		rec.kind, rec.path = "listando", displayPath(orDot(args.Path))
 	case "read_file":
-		return w.toolRead(args)
+		rec.kind, rec.path = "leyendo", displayPath(args.Path)
 	case "search_files":
-		return w.toolSearch(args)
+		rec.kind, rec.path, rec.detail = "buscando", displayPath(orDot(args.Path)), args.Query
 	case "write_file":
-		return w.toolWrite(args)
+		rec.kind, rec.path = "escribiendo", displayPath(args.Path)
+		rec.detail = fmt.Sprintf("%d bytes", len(args.Content))
 	case "edit_file":
-		return w.toolEdit(args)
+		rec.kind, rec.path = "escribiendo", displayPath(args.Path)
 	case "shell":
-		return w.toolShell(args)
+		rec.kind, rec.command = "ejecutando", args.Command
 	default:
-		return "", fmt.Errorf("unknown tool %q", call.Name)
+		rec.kind = "ejecutando"
 	}
+	return rec
 }
 
-func (w *agentWorkspace) toolList(args agentToolArgs) (string, error) {
+func (w *agentWorkspace) execute(call toolcall.Call) (string, error) {
+	return w.executeActivity(call, 0)
+}
+
+// executeActivity runs one tool under the shared activity record
+// id (0 = begin a fresh one; agentTurn passes the waiting record
+// it opened for confirmation, so elapsed covers wait + run). The
+// finished record stays visible with state/exit for `top`.
+func (w *agentWorkspace) executeActivity(call toolcall.Call, id uint64) (string, error) {
+	if id == 0 {
+		id = beginCurrentActivity(w.activityForCall(call, "running"))
+	} else {
+		updateCurrentActivity(id, func(r *activityRecord) { r.state = "running" })
+	}
+	var args agentToolArgs
+	if err := json.Unmarshal(call.Arguments, &args); err != nil {
+		finishCurrentActivity(id, "failed")
+		return "", fmt.Errorf("invalid arguments: %w", err)
+	}
+	var out string
+	var err error
+	switch call.Name {
+	case "list_files":
+		out, err = w.toolList(args, id)
+	case "read_file":
+		out, err = w.toolRead(args)
+	case "search_files":
+		out, err = w.toolSearch(args, id)
+	case "write_file":
+		out, err = w.toolWrite(args)
+	case "edit_file":
+		out, err = w.toolEdit(args)
+	case "shell":
+		out, err = w.toolShell(args, id)
+	default:
+		err = fmt.Errorf("unknown tool %q", call.Name)
+	}
+	if err != nil {
+		finishCurrentActivity(id, "failed")
+	} else {
+		finishCurrentActivity(id, "done")
+	}
+	return out, err
+}
+
+func (w *agentWorkspace) toolList(args agentToolArgs, activityID uint64) (string, error) {
 	dir, err := w.resolve(args.Path)
 	if err != nil {
 		return "", err
@@ -379,9 +438,14 @@ func (w *agentWorkspace) toolList(args agentToolArgs) (string, error) {
 		max = 2000
 	}
 	var entries []string
+	lastAct := time.Time{}
 	err = filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
 			return nil
+		}
+		if time.Since(lastAct) > 20*time.Millisecond {
+			lastAct = time.Now()
+			updateCurrentActivity(activityID, func(r *activityRecord) { r.path = path })
 		}
 		if path == dir {
 			return nil
@@ -462,7 +526,7 @@ func (w *agentWorkspace) toolRead(args agentToolArgs) (string, error) {
 	return truncateAgentResult(out), nil
 }
 
-func (w *agentWorkspace) toolSearch(args agentToolArgs) (string, error) {
+func (w *agentWorkspace) toolSearch(args agentToolArgs, activityID uint64) (string, error) {
 	if args.Query == "" {
 		return "", fmt.Errorf("search_files: empty query")
 	}
@@ -478,6 +542,7 @@ func (w *agentWorkspace) toolSearch(args agentToolArgs) (string, error) {
 		max = 500
 	}
 	var matches []string
+	lastAct := time.Time{}
 	_ = filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
 		if err != nil || len(matches) >= max {
 			if len(matches) >= max {
@@ -497,6 +562,11 @@ func (w *agentWorkspace) toolSearch(args agentToolArgs) (string, error) {
 		info, err := d.Info()
 		if err != nil || info.Size() > 2<<20 {
 			return nil
+		}
+		// Name the file being searched right now (throttled).
+		if time.Since(lastAct) > 20*time.Millisecond {
+			lastAct = time.Now()
+			updateCurrentActivity(activityID, func(r *activityRecord) { r.path = path })
 		}
 		data, err := os.ReadFile(path)
 		if err != nil || !utf8.Valid(data) || bytes.IndexByte(data, 0) >= 0 {
@@ -635,7 +705,7 @@ func (c *cappedBuffer) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func (w *agentWorkspace) toolShell(args agentToolArgs) (string, error) {
+func (w *agentWorkspace) toolShell(args agentToolArgs, activityID uint64) (string, error) {
 	if strings.TrimSpace(args.Command) == "" {
 		return "", fmt.Errorf("shell: empty command")
 	}
@@ -665,7 +735,13 @@ func (w *agentWorkspace) toolShell(args agentToolArgs) (string, error) {
 	cmd.Stderr = out
 	cmd.WaitDelay = 2 * time.Second
 	start := time.Now()
-	err := cmd.Run()
+	err := cmd.Start()
+	pid := 0
+	if err == nil {
+		pid = cmd.Process.Pid
+		updateCurrentActivity(activityID, func(r *activityRecord) { r.childPID = pid })
+		err = cmd.Wait()
+	}
 	elapsed := time.Since(start)
 	exit := 0
 	if err != nil {
@@ -675,8 +751,12 @@ func (w *agentWorkspace) toolShell(args agentToolArgs) (string, error) {
 			exit = -1
 		}
 	}
-	w.logEvent("shell", map[string]any{"command": args.Command, "exit": exit, "ms": elapsed.Milliseconds()})
-	result := fmt.Sprintf("$ %s\n(exit=%d, %s, cwd=%s)\n%s", args.Command, exit, elapsed.Round(time.Millisecond), w.root, out.buf.String())
+	updateCurrentActivity(activityID, func(r *activityRecord) {
+		r.childPID = pid
+		r.exitCode = &exit
+	})
+	w.logEvent("shell", map[string]any{"command": args.Command, "exit": exit, "pid": pid, "ms": elapsed.Milliseconds()})
+	result := fmt.Sprintf("$ %s\n(exit=%d, pid=%d, %s, cwd=%s)\n%s", args.Command, exit, pid, elapsed.Round(time.Millisecond), w.root, out.buf.String())
 	if ctx.Err() == context.DeadlineExceeded {
 		result += fmt.Sprintf("\n[killed: timeout %ds]", timeout)
 	} else if ctx.Err() != nil {
@@ -755,15 +835,6 @@ func agentMaxSteps() int {
 	return 20
 }
 
-func agentHeartbeatInterval() time.Duration {
-	if v := os.Getenv("LIGHTLLAMA_AGENT_HEARTBEAT"); v != "" {
-		if d, err := time.ParseDuration(v); err == nil && d > 0 {
-			return d
-		}
-	}
-	return 5 * time.Second
-}
-
 // enableAgent grants root to the session and installs/refreshes the
 // agent system prompt.
 func (s *chatSession) enableAgent(root string, perm agentPermission) error {
@@ -827,9 +898,16 @@ func (s *chatSession) confirm(what string) bool {
 }
 
 // agentTurn runs the model<->tool loop for the newest user message
-// already appended to history. Progress is always visible on stderr
-// (step, heartbeat with elapsed + TTFT, tool lines) so a slow giant
-// model never looks like a silent hang.
+// already appended to history. Progress is always visible on stderr:
+// one permanent step line, then ONE live status line redrawn in
+// place (phase/bar/layer/experts/chunk/cache/CDN/elapsed/ETA/tok/s
+// while generating; leyendo/escribiendo/buscando fichero+ruta or
+// ejecutando comando exacto with tool/cwd/elapsed/PID while a tool
+// runs — same shared activity telemetry `top` publishes, see
+// activity.go/progress_ux.go — no repeated "waiting" lines), TTFT,
+// and one permanent line per tool with its final activity summary
+// (path/command, cwd, elapsed, PID/exit), so a slow giant model or
+// a long command never looks like a silent hang.
 func (s *chatSession) agentTurn() error {
 	if s.agentWS == nil {
 		return s.turn()
@@ -837,30 +915,12 @@ func (s *chatSession) agentTurn() error {
 	s.refreshAgentSystem()
 	maxSteps := agentMaxSteps()
 	for step := 1; step <= maxSteps; step++ {
-		fmt.Fprintf(s.errOut, "[agent] step %d/%d model=%s engine=%s thinking... (Ctrl-C cancels)\n",
+		fmt.Fprintf(s.errOut, "[agent] step %d/%d model=%s engine=%s (Ctrl-C cancels)\n",
 			step, maxSteps, s.opts.model.Name, s.plannedEngine())
 		s.agentFirstChunk.Store(false)
-		start := time.Now()
-		done := make(chan struct{})
-		go func() {
-			ticker := time.NewTicker(agentHeartbeatInterval())
-			defer ticker.Stop()
-			for {
-				select {
-				case <-done:
-					return
-				case <-ticker.C:
-					phase := "waiting first token"
-					if s.agentFirstChunk.Load() {
-						phase = "generating"
-					}
-					fmt.Fprintf(s.errOut, "[agent] %s, elapsed %s (step %d/%d)\n",
-						phase, time.Since(start).Round(time.Second), step, maxSteps)
-				}
-			}
-		}()
+		s.statusPrefix = fmt.Sprintf("[agent] step %d/%d", step, maxSteps)
 		err := s.turn()
-		close(done)
+		s.statusPrefix = ""
 		if err != nil {
 			return err
 		}
@@ -892,7 +952,12 @@ func (s *chatSession) agentTurn() error {
 		var results []string
 		for _, call := range res.Calls {
 			what := s.agentWS.previewCall(call)
+			// Shared activity from the moment the tool is proposed:
+			// `top` shows esperando (confirmation) then the verb
+			// itself; elapsed covers wait + execution.
+			activityID := beginCurrentActivity(s.agentWS.activityForCall(call, "waiting"))
 			if needsConfirm(s.agentPerm, call.Name) && !s.confirm(what) {
+				finishCurrentActivity(activityID, "denied")
 				fmt.Fprintf(s.errOut, "[agent] denied: %s\n", what)
 				s.agentWS.logEvent("denied", map[string]any{"tool": call.Name, "what": what})
 				results = append(results, fmt.Sprintf("Tool result (%s): DENIED by user (permission=%s). Do not retry this call; adapt or explain.", call.Name, s.agentPerm))
@@ -900,13 +965,33 @@ func (s *chatSession) agentTurn() error {
 			}
 			fmt.Fprintf(s.errOut, "[agent] tool %s\n", what)
 			t0 := time.Now()
-			out, terr := s.agentWS.execute(call)
+			// One live status line while the tool runs (terminal
+			// only; debug keeps its logs): current activity +
+			// chunk/CDN from the shared telemetry.
+			var live *liveStatus
+			if !s.debug && os.Getenv("LIGHTLLAMA_PROGRESS") == "" {
+				prefix := fmt.Sprintf("[agent] step %d/%d", step, maxSteps)
+				live = startLiveStatus(s.errOut, 200*time.Millisecond, func(tick int) string {
+					cur, chunk, _, _ := sharedActivitySnapshot(time.Now())
+					line := prefix + " " + spinner(tick) + " " + formatCurrentActivity(cur)
+					if chunk != nil && chunk.State == "running" {
+						line += " " + formatChunkActivity(chunk)
+					}
+					return line
+				})
+			}
+			out, terr := s.agentWS.executeActivity(call, activityID)
+			if live != nil {
+				live.Stop()
+			}
+			cur, _, _, _ := sharedActivitySnapshot(time.Now())
+			summary := formatCurrentActivity(cur)
 			if terr != nil {
-				fmt.Fprintf(s.errOut, "[agent] tool %s failed: %v\n", call.Name, terr)
+				fmt.Fprintf(s.errOut, "[agent] tool %s failed: %v (%s)\n", call.Name, terr, summary)
 				results = append(results, fmt.Sprintf("Tool result (%s): ERROR: %v", call.Name, terr))
 				continue
 			}
-			fmt.Fprintf(s.errOut, "[agent] tool %s done in %s (%d chars)\n", call.Name, time.Since(t0).Round(time.Millisecond), len(out))
+			fmt.Fprintf(s.errOut, "[agent] tool %s done in %s (%d chars) %s\n", call.Name, time.Since(t0).Round(time.Millisecond), len(out), summary)
 			results = append(results, fmt.Sprintf("Tool result (%s):\n%s", call.Name, out))
 		}
 		s.history = append(s.history, ChatMessage{Role: "user",

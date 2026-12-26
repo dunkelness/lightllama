@@ -20,9 +20,13 @@ package main
 //     one object per refresh.
 //
 // Safety: the snapshot never contains prompt text, generated text,
-// token ids, URLs (a pulled URL may carry a signed query string)
-// or filesystem paths — only the model name, phase/layer/token
-// counters and measured resource numbers. Unknown values are
+// token ids or URLs (a pulled URL may carry a signed query string).
+// It does carry the current activity (activity.go): the agent tool
+// in flight with its file path / exact shell command (control-
+// escaped, safely truncated), cwd, child PID/exit, and the weight
+// chunk/experts being fetched — the operator's own work, shown to
+// the operator, in a 0600 file. Everything else is counters and
+// measured resource numbers. Unknown values are
 // null in JSON and "n/d" in the TUI, never invented: e.g. RSS and
 // system CPU/swap are measured from /proc on Linux, process CPU
 // time from getrusage on Unix; on macOS/Windows the fields that
@@ -96,8 +100,11 @@ systems, or if raw mode fails, the key then Enter):
 Publishers write ~/.lightllama/telemetry/<pid>.json once a second
 (LIGHTLLAMA_HOME honoured; LIGHTLLAMA_TOP=0 disables publishing,
 LIGHTLLAMA_TOP_INTERVAL_MS=250..10000 tunes the period). Snapshots
-contain counters only: never prompt/generated text, token ids,
-URLs or paths. Fields that cannot be measured on this OS are n/d.`
+never contain prompt/generated text, token ids or URLs; they do
+show the current activity (agent tool + file path / exact shell
+command safely truncated, cwd, elapsed, child PID/exit, and the
+chunk/expert/CDN being fetched). Fields that cannot be measured
+on this OS are n/d.`
 )
 
 // ---- snapshot schema ---------------------------------------------------
@@ -129,6 +136,13 @@ type telemetryActivity struct {
 	ProgressDone      int64    `json:"progress_done,omitempty"` // prewarm/pull work units
 	ProgressTotal     int64    `json:"progress_total,omitempty"`
 	ProgressUnit      string   `json:"progress_unit,omitempty"` // e.g. "bytes"
+	// Current activity (activity.go, shared with the run/agent
+	// status line): agent tool in flight or last finished, chunk
+	// being fetched/read or last completed, last routed experts.
+	Current     *telemetryCurrentActivity `json:"current,omitempty"`
+	Chunk       *telemetryChunkActivity   `json:"chunk,omitempty"`
+	ExpertLayer *int                      `json:"expert_layer,omitempty"` // 0-based
+	Experts     []int                     `json:"experts,omitempty"`
 }
 
 type telemetryCDN struct {
@@ -689,6 +703,7 @@ func (p *telemetryPublisher) snapshot(now time.Time) telemetrySnapshot {
 	if eta, ok := st.etaLocked(now); ok {
 		act.ETAS = &eta
 	}
+	act.Current, act.Chunk, act.ExpertLayer, act.Experts = sharedActivitySnapshot(now)
 	snap.Activity = act
 
 	// Fetch cache + CDN counters. Only an already-built cache is
@@ -1142,6 +1157,46 @@ func sanitizeSnapshot(s *telemetrySnapshot) {
 	s.Model.Engine = clean(s.Model.Engine)
 	s.Activity.Phase = clean(s.Activity.Phase)
 	s.Activity.ProgressUnit = clean(s.Activity.ProgressUnit)
+	cleanN := func(v string, max int) string {
+		v = terminalSafe(v)
+		if r := []rune(v); len(r) > max {
+			v = string(r[:max])
+		}
+		return v
+	}
+	if c := s.Activity.Current; c != nil {
+		c.Kind = clean(c.Kind)
+		c.Tool = clean(c.Tool)
+		c.State = clean(c.State)
+		c.Path = cleanN(c.Path, activityPathMaxRunes)
+		c.CWD = cleanN(c.CWD, activityPathMaxRunes)
+		c.Detail = cleanN(c.Detail, activityDetailMaxRunes)
+		// Command arrives control-escaped + truncated by the
+		// publisher; cap again so a hostile file cannot flood.
+		c.Command = cleanN(c.Command, activityCommandMaxRunes+64)
+		if c.ChildPID < 0 {
+			c.ChildPID = 0
+		}
+		if c.ElapsedS < 0 || math.IsNaN(c.ElapsedS) {
+			c.ElapsedS = 0
+		}
+	}
+	if c := s.Activity.Chunk; c != nil {
+		c.Label = cleanN(c.Label, activityChunkMaxRunes+32)
+		c.Tensor = cleanN(c.Tensor, activityChunkMaxRunes)
+		c.Source = clean(c.Source)
+		c.Mode = clean(c.Mode)
+		c.State = clean(c.State)
+		if c.InFlight < 0 {
+			c.InFlight = 0
+		}
+		if c.ElapsedS < 0 || math.IsNaN(c.ElapsedS) {
+			c.ElapsedS = 0
+		}
+	}
+	if len(s.Activity.Experts) > 64 {
+		s.Activity.Experts = s.Activity.Experts[:64]
+	}
 	s.Index.Status = clean(s.Index.Status)
 	clampPct := func(p *float64) {
 		if p != nil && (math.IsNaN(*p) || *p < 0) {
@@ -1445,12 +1500,24 @@ func renderTopFrameOpts(snaps []telemetrySnapshot, now time.Time, o topRenderOpt
 		if i == selected {
 			marker = ">"
 		}
-		add("%s pid=%d cmd=%s model=%s phase=%s layer=%s token=%d/%d active=%d cpu=%s rss=%s cdn=%s%s",
+		actLabel := ""
+		if c := s.Activity.Current; c != nil {
+			actLabel = " act=" + c.Kind
+			if c.Tool != "" {
+				actLabel += "/" + c.Tool
+			}
+			if c.State != "" && c.State != "running" {
+				actLabel += "(" + c.State + ")"
+			}
+		} else if c := s.Activity.Chunk; c != nil && c.State == "running" {
+			actLabel = " act=chunk/" + c.Source
+		}
+		add("%s pid=%d cmd=%s model=%s phase=%s layer=%s token=%d/%d active=%d cpu=%s rss=%s cdn=%s%s%s",
 			marker, s.PID, s.Command, orDash(s.Model.Name), s.Activity.Phase,
 			layerLabel(s.Activity), s.Activity.GeneratedTokens, s.Activity.MaxNew,
 			s.Activity.ActiveRequests,
 			fmtPct(s.Process.CPUPercent), fmtBytesOrND(s.Process.RSSBytes),
-			fmtRate(s.CDN.RateBps), stale)
+			fmtRate(s.CDN.RateBps), actLabel, stale)
 	}
 	s := snaps[selected]
 	a := s.Activity
@@ -1503,6 +1570,24 @@ func renderTopFrameOpts(snaps []telemetrySnapshot, now time.Time, o topRenderOpt
 		etaLine += " eta_at " + now.Add(time.Duration(*a.ETAS*float64(time.Second))).Format("15:04:05")
 	}
 	lines = append(lines, etaLine)
+
+	// Current activity: exactly what it is doing now (shared
+	// telemetry with the run/agent status line, activity.go).
+	if c := a.Current; c != nil {
+		add("actividad actual: %s", formatCurrentActivity(c))
+	} else {
+		lines = append(lines, "actividad actual: n/d (sin herramienta de agente en curso)")
+	}
+	if c := a.Chunk; c != nil {
+		add("  %s cdn_inflight=%d/%d cdn=%s cdn_bytes=%s",
+			formatChunkActivity(c), s.CDN.InFlight, s.CDN.GateCapacity,
+			fmtRate(s.CDN.RateBps), formatBytes(s.CDN.Bytes))
+	} else {
+		lines = append(lines, "  chunk n/d (ningún chunk en curso ni completado en este turno)")
+	}
+	if exp := formatExperts(a.ExpertLayer, a.Experts); exp != "" {
+		add("  últimos %s", exp)
+	}
 
 	// CDN + its admission queue.
 	queueBar := ""

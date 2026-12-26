@@ -17,13 +17,11 @@ struct LLParams {
 };
 
 static float ll_f16(device const uchar *p) {
-    uint h = uint(p[0]) | (uint(p[1]) << 8);
-    float sign = (h & 0x8000u) ? -1.0f : 1.0f;
-    uint exp = (h >> 10) & 0x1fu;
-    float frac = float(h & 0x3ffu);
-    if (exp == 0u) return sign * frac * (1.0f / 16777216.0f);
-    if (exp == 31u) return frac == 0.0f ? sign * INFINITY : NAN;
-    return sign * (1.0f + frac / 1024.0f) * exp2(float(int(exp) - 15));
+    // Exact IEEE half->float conversion (subnormals, Inf, NaN
+    // included). The previous form paid an exp2() per call, and the
+    // matvec kernels called it per element.
+    ushort h = ushort(uint(p[0]) | (uint(p[1]) << 8));
+    return float(as_type<half>(h));
 }
 
 static void ll_scale_min_k4(uint j, device const uchar *scales,
@@ -37,26 +35,26 @@ static void ll_scale_min_k4(uint j, device const uchar *scales,
     }
 }
 
-// Value i (0..255) of a Q4_K block (144 bytes).
-static float ll_value_q4_k(device const uchar *blk, uint i) {
-    float d = ll_f16(blk);
-    float dmin = ll_f16(blk + 2);
-    device const uchar *scales = blk + 4;
+// Value i (0..255) of a Q4_K block (144 bytes), with the block's
+// d/dmin and per-subgroup scale/min precomputed once per threadgroup
+// (ll_matvec_q4_k) instead of per element.
+static float ll_value_q4_k(device const uchar *blk, uint i,
+                           float d, float dmin,
+                           threadgroup const uint *sc,
+                           threadgroup const uint *mn) {
     device const uchar *qs = blk + 16;
     uint g = i / 64u, w = i % 64u, sub, nib;
     if (w < 32u) { sub = 2u * g;      nib = uint(qs[g * 32u + w]) & 0x0fu; }
     else         { sub = 2u * g + 1u; nib = uint(qs[g * 32u + w - 32u]) >> 4; }
-    uint sc, mn;
-    ll_scale_min_k4(sub, scales, sc, mn);
-    return d * float(sc) * float(nib) - dmin * float(mn);
+    return d * float(sc[sub]) * float(nib) - dmin * float(mn[sub]);
 }
 
-// Value i (0..255) of a Q6_K block (210 bytes).
-static float ll_value_q6_k(device const uchar *blk, uint i) {
+// Value i (0..255) of a Q6_K block (210 bytes), ds[k] = d*scale[k]
+// precomputed once per threadgroup (ll_matvec_q6_k).
+static float ll_value_q6_k(device const uchar *blk, uint i,
+                           threadgroup const float *ds) {
     device const uchar *ql = blk;
     device const uchar *qh = blk + 128;
-    device const uchar *scales = blk + 192;
-    float d = ll_f16(blk + 208);
     uint half = i / 128u, rem = i % 128u, quad = rem / 32u, l = rem % 32u;
     uint ql_idx = half * 64u + (quad % 2u) * 32u + l;
     uint qh_byte = uint(qh[half * 32u + l]);
@@ -65,8 +63,7 @@ static float ll_value_q6_k(device const uchar *blk, uint i) {
     else if (quad == 1u) q = (uint(ql[ql_idx]) & 0x0fu) | (((qh_byte >> 2) & 0x03u) << 4);
     else if (quad == 2u) q = (uint(ql[ql_idx]) >> 4)    | (((qh_byte >> 4) & 0x03u) << 4);
     else                 q = (uint(ql[ql_idx]) >> 4)    | (((qh_byte >> 6) & 0x03u) << 4);
-    int scale = int(char(scales[half * 8u + l / 16u + quad * 2u]));
-    return d * float(scale) * float(int(q) - 32);
+    return ds[half * 8u + l / 16u + quad * 2u] * float(int(q) - 32);
 }
 
 static float ll_reduce_sum(threadgroup float *red, uint tid, float v) {
@@ -95,7 +92,20 @@ kernel void ll_matvec_f32(LL_MATVEC_ARGS) {
     if (row >= p.rows) return;
     device const float *w = reinterpret_cast<device const float *>(a) + ulong(row) * p.cols;
     float acc = 0.0f;
-    for (uint c = tid; c < p.cols; c += 256u) acc += w[c] * b[c];
+    if ((p.cols & 3u) == 0u) {
+        // float4 loads (row start 16B-aligned iff cols%4==0, b is a
+        // fresh MTLBuffer): 4x fewer load instructions, same f32
+        // accumulation order per thread as the scalar strided loop
+        // would give for its four interleaved columns summed in
+        // lane order -- within the GPU tolerance contract either way.
+        device const float4 *w4 = reinterpret_cast<device const float4 *>(w);
+        device const float4 *b4 = reinterpret_cast<device const float4 *>(b);
+        float4 acc4 = float4(0.0f);
+        for (uint c = tid; c < p.cols / 4u; c += 256u) acc4 += w4[c] * b4[c];
+        acc = (acc4.x + acc4.y) + (acc4.z + acc4.w);
+    } else {
+        for (uint c = tid; c < p.cols; c += 256u) acc += w[c] * b[c];
+    }
     threadgroup float red[256];
     float total = ll_reduce_sum(red, tid, acc);
     if (tid == 0u) out[row] = total;
@@ -106,10 +116,27 @@ kernel void ll_matvec_q8_0(LL_MATVEC_ARGS) {
     if (row >= p.rows) return;
     device const uchar *rowp = a + ulong(row) * p.row_stride_bytes;
     float acc = 0.0f;
-    for (uint c = tid; c < p.cols; c += 256u) {
-        device const uchar *blk = rowp + (c / 32u) * 34u;
-        float v = ll_f16(blk) * float(int(char(blk[2u + (c % 32u)])));
-        acc += v * b[c];
+    // 8 blocks x 32 values per threadgroup pass; the 8 block scales
+    // are decoded once into threadgroup memory (was: ll_f16 per
+    // element). Threads stay coalesced: consecutive tid = consecutive
+    // column within a block.
+    threadgroup float scales[8];
+    uint blk_of_thread = tid / 32u, i = tid % 32u;
+    for (uint bg = 0u; bg < p.blocks_per_row; bg += 8u) {
+        if (tid < 8u) {
+            uint blk = bg + tid;
+            scales[tid] = blk < p.blocks_per_row
+                ? ll_f16(rowp + ulong(blk) * 34u) : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint blk = bg + blk_of_thread;
+        uint c = blk * 32u + i;
+        if (blk < p.blocks_per_row && c < p.cols) {
+            device const uchar *blkp = rowp + ulong(blk) * 34u;
+            acc += scales[blk_of_thread] *
+                   float(int(char(blkp[2u + i]))) * b[c];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     threadgroup float red[256];
     float total = ll_reduce_sum(red, tid, acc);
@@ -121,8 +148,25 @@ kernel void ll_matvec_q4_k(LL_MATVEC_ARGS) {
     if (row >= p.rows) return;
     device const uchar *rowp = a + ulong(row) * p.row_stride_bytes;
     float acc = 0.0f;
-    for (uint c = tid; c < p.cols; c += 256u) {
-        acc += ll_value_q4_k(rowp + (c / 256u) * 144u, c % 256u) * b[c];
+    // One superblock per pass, one value per thread: d/dmin and the
+    // 8 subgroup scale/min pairs are decoded once per threadgroup
+    // (was: two ll_f16 + scale/min unpack per element).
+    threadgroup uint sc[8];
+    threadgroup uint mn[8];
+    threadgroup float dd[2];
+    for (uint blk = 0u; blk < p.blocks_per_row; blk++) {
+        device const uchar *blkp = rowp + ulong(blk) * 144u;
+        if (tid < 8u) {
+            uint s, m;
+            ll_scale_min_k4(tid, blkp + 4, s, m);
+            sc[tid] = s; mn[tid] = m;
+        }
+        if (tid == 0u) { dd[0] = ll_f16(blkp); dd[1] = ll_f16(blkp + 2); }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint c = blk * 256u + tid;
+        if (c < p.cols)
+            acc += ll_value_q4_k(blkp, tid, dd[0], dd[1], sc, mn) * b[c];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     threadgroup float red[256];
     float total = ll_reduce_sum(red, tid, acc);
@@ -134,8 +178,19 @@ kernel void ll_matvec_q6_k(LL_MATVEC_ARGS) {
     if (row >= p.rows) return;
     device const uchar *rowp = a + ulong(row) * p.row_stride_bytes;
     float acc = 0.0f;
-    for (uint c = tid; c < p.cols; c += 256u) {
-        acc += ll_value_q6_k(rowp + (c / 256u) * 210u, c % 256u) * b[c];
+    // One superblock per pass; ds[16] = d*scale[k] decoded once per
+    // threadgroup (was: ll_f16 + scale fetch per element). Note
+    // ds*(q-32) associates as (d*scale)*(q-32) vs the reference
+    // d*scale*(q-32): within the GPU tolerance contract.
+    threadgroup float ds[16];
+    for (uint blk = 0u; blk < p.blocks_per_row; blk++) {
+        device const uchar *blkp = rowp + ulong(blk) * 210u;
+        if (tid < 16u)
+            ds[tid] = ll_f16(blkp + 208) * float(int(char(blkp[192u + tid])));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint c = blk * 256u + tid;
+        if (c < p.cols) acc += ll_value_q6_k(blkp, tid, ds) * b[c];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     threadgroup float red[256];
     float total = ll_reduce_sum(red, tid, acc);

@@ -266,6 +266,239 @@ func (q *quantMatrix) scalarRowDot(row int, x, scratch []float32) float32 {
 	return a.sum()
 }
 
+// fusedQuantType reports whether fusedBlockDot covers typ. These
+// are the types whose scalar dequantizer is exactly
+// w = d*float32(q+off)-m per 32-value group (Q4_0/Q4_1/Q5_0/Q5_1/
+// Q8_0/Q8_1/Q4_K/Q5_K/Q6_K/Q8_K — the Q4_K_M and Qwen4-trunk mix),
+// or an IQ grid row (IQ1_S/IQ1_M/IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/
+// IQ3_S — the Qwen4 routed-expert mix) via dot32GridArch.
+// IQ4_NL/IQ4_XS/Q2_K/Q3_K keep dequant-to-scratch.
+func fusedQuantType(typ uint32) bool {
+	switch typ {
+	case 2, 3, 6, 7, 8, 9, 12, 13, 14, 15, 16, 17, 18, 19, 21, 22, 29:
+		return true
+	}
+	return false
+}
+
+// fusedBlockDot dots one quantized block with x (len == blockElems)
+// without materialising dequantized weights: the arch kernel
+// computes each w = d*float32(q+off)-m in registers with the scalar
+// dequantizer's exact expression (including association: d1 =
+// d*float32(sc), m1 = dmin*float32(mn) are formed here in Go, as in
+// dequantQ4_KInto), rounds w*x to float32 and accumulates float64
+// in dotAcc lane order. Result is bit-identical to
+// decode-then-dotAcc.add (pinned in fused_quant_test.go), not an
+// approximation. ok=false = type not covered; caller falls back.
+// Caller gates on simdEnabled && fusedQuantAvailable().
+func fusedBlockDot(typ uint32, block []byte, x []float32, a dotAcc) (dotAcc, bool) {
+	f16 := func(off int) float32 {
+		return f16ToF32(binary.LittleEndian.Uint16(block[off:]))
+	}
+	switch typ {
+	case 2: // Q4_0: scale*(q-8)
+		return dot32PackedNibArch(a, block[2:18], 0, f16(0), 0, -8, x), true
+	case 3: // Q4_1: scale*q+min
+		return dot32PackedNibArch(a, block[4:20], 0, f16(0), -f16(2), 0, x), true
+	case 6: // Q5_0: scale*(q+16*hi-16)
+		qh := binary.LittleEndian.Uint32(block[2:6])
+		return dot32PackedNibArch(a, block[6:22], qh, f16(0), 0, -16, x), true
+	case 7: // Q5_1: scale*(q+16*hi)+min
+		qh := binary.LittleEndian.Uint32(block[4:8])
+		return dot32PackedNibArch(a, block[8:24], qh, f16(0), -f16(2), 0, x), true
+	case 8: // Q8_0: scale*int8
+		return dot32I8Arch(a, block[2:34], f16(0), 0, 0, x), true
+	case 9: // Q8_1: scale*int8
+		return dot32I8Arch(a, block[4:36], f16(0), 0, 0, x), true
+	case 12: // Q4_K
+		d, dmin := f16(0), f16(2)
+		scales := block[4:16]
+		for g := 0; g < 4; g++ {
+			sc, mn := getScaleMinK4(2*g, scales)
+			d1, m1 := d*float32(sc), dmin*float32(mn)
+			sc, mn = getScaleMinK4(2*g+1, scales)
+			d2, m2 := d*float32(sc), dmin*float32(mn)
+			qs := block[16+32*g:]
+			a = dot32NibArch(a, qs, 0, d1, m1, 0, x[64*g:64*g+32])
+			a = dot32NibArch(a, qs, 4, d2, m2, 0, x[64*g+32:64*g+64])
+		}
+		return a, true
+	case 13: // Q5_K
+		d, dmin := f16(0), f16(2)
+		scales, qh := block[4:16], block[16:48]
+		for g := 0; g < 4; g++ {
+			sc, mn := getScaleMinK4(2*g, scales)
+			d1, m1 := d*float32(sc), dmin*float32(mn)
+			sc, mn = getScaleMinK4(2*g+1, scales)
+			d2, m2 := d*float32(sc), dmin*float32(mn)
+			qs := block[48+32*g:]
+			a = dot32NibHiArch(a, qs, qh, 0, int32(2*g), 1, d1, d1, m1, m1, 0, x[64*g:64*g+32])
+			a = dot32NibHiArch(a, qs, qh, 4, int32(2*g+1), 1, d2, d2, m2, m2, 0, x[64*g+32:64*g+64])
+		}
+		return a, true
+	case 14: // Q6_K: ds*(q-32), ds splits every 16 values
+		d := f16(208)
+		for h := 0; h < 2; h++ {
+			ql := block[64*h:]
+			qh := block[128+32*h:]
+			scales := block[192+8*h:]
+			var ds [8]float32
+			for k := range ds {
+				ds[k] = d * float32(int8(scales[k]))
+			}
+			base := 128 * h
+			a = dot32NibHiArch(a, ql[0:32], qh, 0, 0, 3, ds[0], ds[1], 0, 0, -32, x[base:base+32])
+			a = dot32NibHiArch(a, ql[32:64], qh, 0, 2, 3, ds[2], ds[3], 0, 0, -32, x[base+32:base+64])
+			a = dot32NibHiArch(a, ql[0:32], qh, 4, 4, 3, ds[4], ds[5], 0, 0, -32, x[base+64:base+96])
+			a = dot32NibHiArch(a, ql[32:64], qh, 4, 6, 3, ds[6], ds[7], 0, 0, -32, x[base+96:base+128])
+		}
+		return a, true
+	case 15: // Q8_K: f32 scale * int8[256]
+		scale := math.Float32frombits(binary.LittleEndian.Uint32(block[:4]))
+		for k := 0; k < 8; k++ {
+			a = dot32I8Arch(a, block[4+32*k:], scale, 0, 0, x[32*k:32*k+32])
+		}
+		return a, true
+
+	case 16: // IQ2_XXS
+		d := f16(0)
+		for g := 0; g < 8; g++ {
+			aux := binary.LittleEndian.Uint32(block[6+8*g:])
+			db := d * (0.5 + float32(aux>>28)) * 0.25
+			var grids [4]uint64
+			var signs uint32
+			for lane := 0; lane < 4; lane++ {
+				grids[lane] = iq2xxsGrid[block[2+8*g+lane]]
+				signs |= uint32(ksignsIQ2XS[(aux>>(7*uint(lane)))&0x7f]) << (8 * uint(lane))
+			}
+			a = dot32GridArch(a, grids, signs,
+				[4]float32{db, db, db, db}, [4]float32{}, 0, x[32*g:32*g+32])
+		}
+		return a, true
+	case 17: // IQ2_XS
+		d := f16(0)
+		for g := 0; g < 8; g++ {
+			var grids [4]uint64
+			var signs uint32
+			var scales [4]float32
+			for lane := 0; lane < 4; lane++ {
+				i := 4*g + lane
+				word := binary.LittleEndian.Uint16(block[2+2*i:])
+				local := (block[66+g] >> (4 * uint(lane/2))) & 0x0f
+				scales[lane] = d * (0.5 + float32(local)) * 0.25
+				grids[lane] = iq2xsGrid[word&0x1ff]
+				signs |= uint32(ksignsIQ2XS[word>>9]) << (8 * uint(lane))
+			}
+			a = dot32GridArch(a, grids, signs, scales, [4]float32{}, 0, x[32*g:32*g+32])
+		}
+		return a, true
+	case 18: // IQ3_XXS
+		d := f16(0)
+		for g := 0; g < 8; g++ {
+			aux := binary.LittleEndian.Uint32(block[66+4*g:])
+			db := d * (0.5 + float32(aux>>28)) * 0.5
+			var grids [4]uint64
+			var signs uint32
+			for lane := 0; lane < 4; lane++ {
+				i := 4*g + lane
+				grids[lane] = uint64(iq3xxsGrid[block[2+2*i]]) |
+					uint64(iq3xxsGrid[block[3+2*i]])<<32
+				signs |= uint32(ksignsIQ2XS[(aux>>(7*uint(lane)))&0x7f]) << (8 * uint(lane))
+			}
+			a = dot32GridArch(a, grids, signs,
+				[4]float32{db, db, db, db}, [4]float32{}, 0, x[32*g:32*g+32])
+		}
+		return a, true
+	case 19: // IQ1_S
+		d := f16(0)
+		for g := 0; g < 8; g++ {
+			high := binary.LittleEndian.Uint16(block[34+2*g:])
+			scale := d * float32(2*int((high>>12)&0x07)+1)
+			delta := float32(0.125)
+			if high&0x8000 != 0 {
+				delta = -0.125
+			}
+			var grids [4]uint64
+			for lane := 0; lane < 4; lane++ {
+				i := 4*g + lane
+				index := int(block[2+i]) | int((high>>(3*uint(lane)))&0x07)<<8
+				grids[lane] = iq1sGrid[index]
+			}
+			a = dot32GridArch(a, grids, 0,
+				[4]float32{scale, scale, scale, scale},
+				[4]float32{delta, delta, delta, delta}, 1, x[32*g:32*g+32])
+		}
+		return a, true
+	case 21: // IQ3_S
+		d := f16(0)
+		for g := 0; g < 8; g++ {
+			local := (block[106+g/2] >> (4 * uint(g%2))) & 0x0f
+			db := d * float32(1+2*int(local))
+			var grids [4]uint64
+			var signs uint32
+			for lane := 0; lane < 4; lane++ {
+				i := 4*g + lane
+				var rows [2]uint32
+				for row := 0; row < 2; row++ {
+					index := int(block[2+2*i+row]) |
+						int((block[66+g]>>(2*uint(lane)+uint(row)))&0x01)<<8
+					rows[row] = iq3sGrid[index]
+				}
+				grids[lane] = uint64(rows[0]) | uint64(rows[1])<<32
+				signs |= uint32(block[74+i]) << (8 * uint(lane))
+			}
+			a = dot32GridArch(a, grids, signs,
+				[4]float32{db, db, db, db}, [4]float32{}, 0, x[32*g:32*g+32])
+		}
+		return a, true
+	case 22: // IQ2_S
+		d := f16(0)
+		for g := 0; g < 8; g++ {
+			var grids [4]uint64
+			var signs uint32
+			var scales [4]float32
+			for lane := 0; lane < 4; lane++ {
+				i := 4*g + lane
+				index := int(block[2+i]) |
+					int((block[66+g]>>(2*uint(lane)))&0x03)<<8
+				local := (block[74+g] >> (4 * uint(lane/2))) & 0x0f
+				scales[lane] = d * (0.5 + float32(local)) * 0.25
+				grids[lane] = iq2sGrid[index]
+				signs |= uint32(block[34+i]) << (8 * uint(lane))
+			}
+			a = dot32GridArch(a, grids, signs, scales, [4]float32{}, 0, x[32*g:32*g+32])
+		}
+		return a, true
+	case 29: // IQ1_M
+		var words [4]uint16
+		var dBits uint16
+		for k := 0; k < 4; k++ {
+			words[k] = binary.LittleEndian.Uint16(block[48+2*k:])
+			dBits |= (words[k] >> 12) << (4 * uint(k))
+		}
+		d := f16ToF32(dBits)
+		for g := 0; g < 8; g++ {
+			var grids [4]uint64
+			var scales, deltas [4]float32
+			for lane := 0; lane < 4; lane++ {
+				i := 4*g + lane
+				high := block[32+i/2] >> (4 * uint(i%2))
+				index := int(block[i]) | int(high&0x07)<<8
+				local := (words[g/2] >> (6*uint(g%2) + 3*uint(lane/2))) & 0x07
+				scales[lane] = d * float32(2*int(local)+1)
+				deltas[lane] = 0.125
+				if high&0x08 != 0 {
+					deltas[lane] = -0.125
+				}
+				grids[lane] = iq1sGrid[index]
+			}
+			a = dot32GridArch(a, grids, 0, scales, deltas, 1, x[32*g:32*g+32])
+		}
+		return a, true
+	}
+	return a, false
+}
+
 // rowDot computes sum_c W[row,c]*x[c] streaming block by block.
 // scratch (len >= blockElems) is reused across blocks and rows.
 func (q *quantMatrix) rowDot(row int, x, scratch []float32) float32 {
@@ -276,6 +509,15 @@ func (q *quantMatrix) rowDot(row int, x, scratch []float32) float32 {
 	blocksPerRow := q.cols / info.blockElems
 	rowBytes := blocksPerRow * info.blockBytes
 	data := q.data[row*rowBytes : (row+1)*rowBytes]
+	if simdEnabled && fusedQuantAvailable() && fusedQuantType(q.typ) {
+		var a dotAcc
+		for b := 0; b < blocksPerRow; b++ {
+			a, _ = fusedBlockDot(q.typ,
+				data[b*info.blockBytes:(b+1)*info.blockBytes],
+				x[b*info.blockElems:(b+1)*info.blockElems], a)
+		}
+		return a.sum()
+	}
 	scratch = scratch[:info.blockElems]
 	var a dotAcc
 	for b := 0; b < blocksPerRow; b++ {
@@ -325,6 +567,15 @@ func (q *quantMatrix) rowPairDot(r0, r1 int, x []float32, scratch0, scratch1 []f
 	rowBytes := blocksPerRow * info.blockBytes
 	d0 := q.data[r0*rowBytes : (r0+1)*rowBytes]
 	d1 := q.data[r1*rowBytes : (r1+1)*rowBytes]
+	if simdEnabled && fusedQuantAvailable() && fusedQuantType(q.typ) {
+		var a0, a1 dotAcc
+		for b := 0; b < blocksPerRow; b++ {
+			xs := x[b*info.blockElems : (b+1)*info.blockElems]
+			a0, _ = fusedBlockDot(q.typ, d0[b*info.blockBytes:(b+1)*info.blockBytes], xs, a0)
+			a1, _ = fusedBlockDot(q.typ, d1[b*info.blockBytes:(b+1)*info.blockBytes], xs, a1)
+		}
+		return a0.sum(), a1.sum()
+	}
 	s0 := scratch0[:info.blockElems]
 	s1 := scratch1[:info.blockElems]
 	var a0, a1 dotAcc
@@ -643,7 +894,17 @@ func (q *quantMatrix) matmatW(xs [][]float32, maxWorkers int) ([][]float32, erro
 	// matvec on Qwen4 shapes in the VM. Repeated matvec re-decodes
 	// each block n times but dots with SIMD; it wins for n<4 and is
 	// bit-identical by the matmat contract.
-	if len(xs) < 4 {
+	// With the fused AVX2 quant dot the crossover moves up: matmat
+	// has a ~60ms floor on 2048x2048 (one axpy call per weight
+	// column per row) while fused matvec is ~4ms/position, so
+	// repeated matvec wins to n=14 and matmat from n=16 (VM,
+	// Q4_K/Q5_0/Q8_0; IQ types without fused keep the n<4 rule —
+	// their matmat already wins at n=8).
+	matvecBelow := 4
+	if simdEnabled && fusedQuantAvailable() && fusedQuantType(q.typ) {
+		matvecBelow = 16
+	}
+	if len(xs) < matvecBelow {
 		out := make([][]float32, len(xs))
 		for i, x := range xs {
 			v, err := q.matvecW(x, maxWorkers)

@@ -206,8 +206,10 @@ func TestUpdateCheckWritesNothing(t *testing.T) {
 	if err := u.run(context.Background(), updateOptions{check: true}); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), "update available") {
-		t.Errorf("check output missing 'update available':\n%s", out.String())
+	for _, want := range []string{"LightLlama update", "current:", "available:", "↑ update available"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("check output missing %q:\n%s", want, out.String())
+		}
 	}
 	if got, _ := os.ReadFile(exe); !bytes.Equal(got, old) {
 		t.Errorf("--check modified the executable")
@@ -245,8 +247,14 @@ func TestUpdateInstallsVerifiedArchiveWithBackup(t *testing.T) {
 			t.Errorf("temp file left behind: %s", name)
 		}
 	}
-	if !strings.Contains(out.String(), "checksum OK") || !strings.Contains(out.String(), "updated: 1.9.0 -> v2.0.0") {
-		t.Errorf("unexpected output:\n%s", out.String())
+	for _, want := range []string{"current:", "available: v2.0.0", "✓ downloaded", "100%",
+		"✓ checksum OK", "✓ updated: 1.9.0 -> v2.0.0", "new version: v2.0.0"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("update output missing %q:\n%s", want, out.String())
+		}
+	}
+	if strings.Contains(out.String(), "\r") {
+		t.Errorf("update to a pipe must not contain CR status spam:\n%q", out.String())
 	}
 }
 
@@ -345,8 +353,10 @@ func TestUpdateAlreadyCurrentDownloadsNothing(t *testing.T) {
 	if err := u.run(context.Background(), updateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), "already up to date") {
-		t.Errorf("output:\n%s", out.String())
+	for _, want := range []string{"current:", "available:", "✓ already up to date"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("output missing %q:\n%s", want, out.String())
+		}
 	}
 	if rel.dlCount.Load() != 0 {
 		t.Errorf("downloaded %d assets while already current", rel.dlCount.Load())

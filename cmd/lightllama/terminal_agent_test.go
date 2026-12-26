@@ -54,6 +54,11 @@ func TestTerminalAgentLoopWriteAndShell(t *testing.T) {
 			t.Fatalf("stderr missing %q:\n%s", want, errOut.String())
 		}
 	}
+	// No repeated waiting heartbeat, no CR status spam on a pipe:
+	// progress is one live line on a terminal only (progress_ux.go).
+	if strings.Contains(errOut.String(), "waiting") || strings.Contains(errOut.String(), "\r") {
+		t.Fatalf("stderr has waiting/CR spam:\n%q", errOut.String())
+	}
 	if _, err := os.Stat(filepath.Join(root, ".lightllama-agent", "log.jsonl")); err != nil {
 		t.Fatalf("log missing: %v", err)
 	}

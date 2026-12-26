@@ -325,9 +325,14 @@ type chatSession struct {
 	agentWS         *agentWorkspace
 	agentPerm       agentPermission
 	agentFirstChunk atomic.Bool
-	in              io.Reader
-	scanner         *bufio.Scanner
-	interactive     bool
+	// Live one-line progress (progress_ux.go): statusPrefix is set
+	// by agentTurn ("[agent] step 2/20"); live is the current
+	// turn's renderer, nil between turns.
+	statusPrefix string
+	live         *liveStatus
+	in           io.Reader
+	scanner      *bufio.Scanner
+	interactive  bool
 }
 
 // plannedEngine names the engine the next turn will use, honestly:
@@ -368,6 +373,16 @@ func (s *chatSession) plan() ContextPlan {
 	return autoContextPlan(s.opts.model, transcriptPrompt(s.history), 0)
 }
 
+// errPrintf prints a permanent stderr line, above the live status
+// line when one is running (progress_ux.go).
+func (s *chatSession) errPrintf(format string, args ...any) {
+	if s.live != nil {
+		s.live.Printf(format, args...)
+		return
+	}
+	fmt.Fprintf(s.errOut, format, args...)
+}
+
 // turn sends the current history (last message = new user turn),
 // streams the reply to out, and appends the assistant reply to
 // history. On error with no partial text the user turn is rolled
@@ -401,6 +416,23 @@ func (s *chatSession) turn() error {
 	ioTracker := startIOWaitTracking()
 	rss := startRSSSampler(20 * time.Millisecond)
 	turnStart := time.Now()
+	// One live status line on stderr (phase/bar/layer/experts/
+	// chunk/cache/CDN/elapsed/ETA/tok/s, redrawn in place) instead of
+	// silence until the first token. Terminal only; debug mode
+	// keeps its per-token logs, and an explicit LIGHTLLAMA_PROGRESS
+	// keeps the legacy per-token lines — never both on stderr.
+	telemetryResetActivity()
+	if !s.debug && os.Getenv("LIGHTLLAMA_PROGRESS") == "" {
+		gen := &genStatusTracker{
+			prefix: s.statusPrefix, model: s.opts.model.Name,
+			start: turnStart, cacheBefore: cacheBefore,
+		}
+		s.live = startLiveStatus(s.errOut, 200*time.Millisecond, gen.frame)
+		defer func() {
+			s.live.Stop()
+			s.live = nil
+		}()
+	}
 	var firstChunkAt time.Duration
 	streamed := 0
 	lastStreamed := byte(0)
@@ -412,7 +444,15 @@ func (s *chatSession) turn() error {
 				firstChunkAt = time.Since(turnStart)
 				if s.agentWS != nil {
 					s.agentFirstChunk.Store(true)
-					fmt.Fprintf(s.errOut, "[agent] first token after %s (TTFT), streaming...\n", firstChunkAt.Round(time.Millisecond))
+					// Permanent TTFT line above the live line;
+					// decode progress keeps updating below it
+					// (agent replies are buffered, not streamed).
+					s.errPrintf("[agent] first token after %s (TTFT), streaming...\n", firstChunkAt.Round(time.Millisecond))
+				} else if s.live != nil {
+					// The reply itself is now the progress:
+					// erase the status line before it streams
+					// so the two never fight over the terminal.
+					s.live.Stop()
 				}
 			}
 			if s.agentWS == nil {
@@ -451,7 +491,7 @@ func (s *chatSession) turn() error {
 			// native engine — which needs no download when the GGUF
 			// is already local — is the answer, not a dead end.
 			// Explicit LIGHTLLAMA_ENGINE=llama stays strict.
-			fmt.Fprintf(s.errOut, "run: llama.cpp backend failed (%v); falling back to LightLlama native engine for %s\n", err, s.opts.model.Name)
+			s.errPrintf("run: llama.cpp backend failed (%v); falling back to LightLlama native engine for %s\n", err, s.opts.model.Name)
 			engine = "LightLlama native (fallback from llama.cpp auto)"
 			text, err = s.deps.native(s.history, maxNew, plan, onText)
 			if err != nil {
@@ -461,7 +501,7 @@ func (s *chatSession) turn() error {
 	} else {
 		text, err = s.deps.native(s.history, maxNew, plan, onText)
 		if err != nil && streamed == 0 && strings.TrimSpace(text) == "" && s.deps.fallback != nil {
-			fmt.Fprintf(s.errOut, "run: native engine failed (%v); falling back to llama.cpp backend for %s (LIGHTLLAMA_FALLBACK=none disables this)\n", err, s.opts.model.Name)
+			s.errPrintf("run: native engine failed (%v); falling back to llama.cpp backend for %s (LIGHTLLAMA_FALLBACK=none disables this)\n", err, s.opts.model.Name)
 			s.nativeOK = false
 			engine = "llama.cpp (fallback)"
 			text, err = s.deps.fallback(s.history, maxNew, plan, onText)
@@ -471,6 +511,9 @@ func (s *chatSession) turn() error {
 		}
 	}
 	stop()
+	if s.live != nil {
+		s.live.Stop() // erase before reply/stats print
+	}
 	if s.agentWS != nil {
 		// Agent replies are buffered: raw tool calls / echoed tool
 		// instructions never pollute stdout. agentTurn prints only
@@ -478,7 +521,7 @@ func (s *chatSession) turn() error {
 		text = cleanAgentReply(text)
 	}
 	if interrupted.Load() {
-		fmt.Fprintln(s.errOut, "\nrun: generation interrupted (Ctrl-C); partial reply kept")
+		s.errPrintf("\nrun: generation interrupted (Ctrl-C); partial reply kept\n")
 	}
 	if s.agentWS == nil {
 		if streamed == 0 && strings.TrimSpace(text) != "" {
@@ -491,7 +534,7 @@ func (s *chatSession) turn() error {
 		}
 	}
 	if strings.TrimSpace(text) == "" && err == nil {
-		fmt.Fprintln(s.errOut, "run: model produced no output (immediate EOS?)")
+		s.errPrintf("run: model produced no output (immediate EOS?)\n")
 	}
 	s.recordTurnStats(engine, plan, promptEst, text, err, turnStart, firstChunkAt, streamed > 0, cacheBefore, tracker, ioTracker, rss)
 	if err != nil && strings.TrimSpace(text) == "" {

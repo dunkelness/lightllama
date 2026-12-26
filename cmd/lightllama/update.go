@@ -227,23 +227,28 @@ func (u *updater) run(ctx context.Context, opts updateOptions) error {
 		return err
 	}
 	decision, reason := updateDecision(u.current, latest, rel.TargetCommitish, opts.force)
-	fmt.Fprintf(u.out, "current: %s (%s/%s)\n", u.current, u.goos, u.goarch)
-	fmt.Fprintf(u.out, "latest:  %s", latest)
+	fmt.Fprintln(u.out, "LightLlama update")
+	fmt.Fprintf(u.out, "  current:   %s (%s/%s)\n", u.current, u.goos, u.goarch)
+	fmt.Fprintf(u.out, "  available: %s", latest)
 	if isCommitSHA(rel.TargetCommitish) {
 		fmt.Fprintf(u.out, " (commit %s)", shortSHA(rel.TargetCommitish))
 	}
 	fmt.Fprintln(u.out)
-	fmt.Fprintf(u.out, "asset:   %s\n", asset.Name)
+	fmt.Fprintf(u.out, "  asset:     %s", asset.Name)
+	if asset.Size > 0 {
+		fmt.Fprintf(u.out, " (%s)", formatBytes(asset.Size))
+	}
+	fmt.Fprintln(u.out)
 	if opts.check {
 		if decision {
-			fmt.Fprintf(u.out, "update available: %s -> %s. Run `lightllama update` to install it.\n", u.current, latest)
+			fmt.Fprintf(u.out, "↑ update available: %s -> %s. Run `lightllama update` to install it.\n", u.current, latest)
 		} else {
-			fmt.Fprintf(u.out, "no update: %s\n", reason)
+			fmt.Fprintf(u.out, "✓ no update: %s\n", reason)
 		}
 		return nil // --check writes nothing, by construction.
 	}
 	if !decision {
-		fmt.Fprintf(u.out, "already up to date: %s (use --force to reinstall)\n", reason)
+		fmt.Fprintf(u.out, "✓ already up to date: %s (use --force to reinstall)\n", reason)
 		return nil
 	}
 	if reason != "" {
@@ -449,6 +454,13 @@ func (u *updater) fetchRelease(ctx context.Context, version string) (*ghRelease,
 
 // get fetches url with redirect + host validation and a size cap.
 func (u *updater) get(ctx context.Context, rawURL string, maxBytes int64) ([]byte, int, error) {
+	return u.getWithProgress(ctx, rawURL, maxBytes, nil)
+}
+
+// getWithProgress is get plus a byte-progress callback
+// (done, total; total = ContentLength, <=0 when the server does
+// not declare one) for the download bar. Same validation and cap.
+func (u *updater) getWithProgress(ctx context.Context, rawURL string, maxBytes int64, onProgress func(done, total int64)) ([]byte, int, error) {
 	if err := u.validateURL(rawURL); err != nil {
 		return nil, 0, err
 	}
@@ -470,7 +482,31 @@ func (u *updater) get(ctx context.Context, rawURL string, maxBytes int64) ([]byt
 		return nil, 0, err
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	var body []byte
+	if onProgress == nil {
+		body, err = io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	} else {
+		var buf bytes.Buffer
+		var done int64
+		chunk := make([]byte, 64<<10)
+		limited := io.LimitReader(resp.Body, maxBytes+1)
+		for {
+			n, rerr := limited.Read(chunk)
+			if n > 0 {
+				buf.Write(chunk[:n])
+				done += int64(n)
+				onProgress(done, resp.ContentLength)
+			}
+			if rerr == io.EOF {
+				break
+			}
+			if rerr != nil {
+				err = rerr
+				break
+			}
+		}
+		body = buf.Bytes()
+	}
 	if err != nil {
 		return nil, resp.StatusCode, err
 	}
@@ -569,15 +605,18 @@ func (u *updater) install(ctx context.Context, rel *ghRelease, asset ghAsset, ki
 		return fmt.Errorf("update: GitHub asset digest %s disagrees with checksums.txt entry %s for %s; refusing", asset.Digest, want, asset.Name)
 	}
 	fmt.Fprintf(u.out, "downloading %s ...\n", asset.Name)
-	data, status, err := u.get(ctx, asset.BrowserDownloadURL, updateMaxAssetBytes)
+	prog := startDownloadProgress(u.out, "downloading "+asset.Name)
+	data, status, err := u.getWithProgress(ctx, asset.BrowserDownloadURL, updateMaxAssetBytes, prog.report)
+	prog.Stop()
 	if err != nil || status != http.StatusOK {
 		return fmt.Errorf("update: download of %s failed (HTTP %d): %v; current binary untouched", asset.Name, status, err)
 	}
+	fmt.Fprintf(u.out, "✓ downloaded %s (%s) %s 100%%\n", asset.Name, formatBytes(int64(len(data))), progressBar(1, 20, 0))
 	got := sha256Hex(data)
 	if !strings.EqualFold(got, want) {
 		return fmt.Errorf("update: SHA-256 mismatch for %s (checksums.txt: %s, downloaded: %s); refusing to install, current binary untouched", asset.Name, want, got)
 	}
-	fmt.Fprintf(u.out, "checksum OK: %s\n", asset.Name)
+	fmt.Fprintf(u.out, "✓ checksum OK: %s (SHA-256 verified)\n", asset.Name)
 
 	binary, err := extractUpdateBinary(data, kind, u.goos, u.goarch)
 	if err != nil {
@@ -811,7 +850,8 @@ func (u *updater) replaceExecutable(binary []byte, tag string) error {
 		return fmt.Errorf("update: install rename failed (%w); previous binary restored", err)
 	}
 	syncDir(dir)
-	fmt.Fprintf(u.out, "updated: %s -> %s (%s)\n", u.current, tag, u.exePath)
+	fmt.Fprintf(u.out, "✓ updated: %s -> %s (%s)\n", u.current, tag, u.exePath)
+	fmt.Fprintf(u.out, "new version: %s (takes effect on next run)\n", tag)
 	if hadOld {
 		fmt.Fprintf(u.out, "previous binary kept at %s (rollback: mv %s %s)\n", backup, backup, u.exePath)
 	}
@@ -853,11 +893,15 @@ func (u *updater) updateFromMain(ctx context.Context, opts updateOptions) error 
 	if srcURL == "" {
 		srcURL = updateMainTarballURL
 	}
+	fmt.Fprintf(u.out, "current: %s (%s/%s)\n", u.current, u.goos, u.goarch)
 	fmt.Fprintf(u.out, "downloading main source tarball ...\n")
-	data, status, err := u.get(ctx, srcURL, 64<<20)
+	prog := startDownloadProgress(u.out, "downloading main source")
+	data, status, err := u.getWithProgress(ctx, srcURL, 64<<20, prog.report)
+	prog.Stop()
 	if err != nil || status != http.StatusOK {
 		return fmt.Errorf("update: main source download failed (HTTP %d): %v; current binary untouched", status, err)
 	}
+	fmt.Fprintf(u.out, "✓ downloaded main source (%s)\n", formatBytes(int64(len(data))))
 	tmp, err := os.MkdirTemp("", "lightllama-main-*")
 	if err != nil {
 		return err
@@ -876,7 +920,14 @@ func (u *updater) updateFromMain(ctx context.Context, opts updateOptions) error 
 	cmd := exec.CommandContext(buildCtx, goBin, "build", "-trimpath", "-ldflags=-s -w", "-o", out, "./cmd/lightllama")
 	cmd.Dir = root
 	cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOFLAGS=-mod=mod")
-	if b, err := cmd.CombinedOutput(); err != nil {
+	buildStart := time.Now()
+	buildLive := startLiveStatus(u.out, 200*time.Millisecond, func(tick int) string {
+		return fmt.Sprintf("%s building main %s elapsed %s", spinner(tick), progressBar(-1, 20, tick), formatElapsed(time.Since(buildStart)))
+	})
+	b, buildErr := cmd.CombinedOutput()
+	buildLive.Stop()
+	if buildErr != nil {
+		err := buildErr
 		return fmt.Errorf("update: building main failed: %v\n%s\ncurrent binary untouched", err, tailLines(string(b), 20))
 	}
 	binary, err := os.ReadFile(out)

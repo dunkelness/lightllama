@@ -45,11 +45,25 @@ Non-interactive runs deny anything that would need confirmation.
 
 ## Progress (no silent deep-diving)
 
-Agent turns always report on stderr: step `n/max`, heartbeat every
-5s while waiting (`waiting first token` / `generating`, elapsed),
-TTFT when the first token streams, and one line per tool with its
-duration. `LIGHTLLAMA_AGENT_HEARTBEAT=2s` changes the interval;
+Agent turns always report on stderr: one permanent step `n/max`
+line, then ONE live status line redrawn in place (never repeated
+"waiting" lines) with phase (`loading`/`prefill`/`decode`, plus
+`/CDN` or `/cache` for weight IO), a progress bar, layer `x/total`,
+the experts the router just picked, the chunk being fetched
+(tensor/expert/source/inflight), token count, cache hit rate,
+CDN bytes/rate, elapsed, ETA and tok/s; while a tool runs the same
+line shows the current activity — `leyendo`/`escribiendo`/
+`buscando` + tool + file path, or `ejecutando shell` + child PID +
+elapsed + cwd + the exact command (control-escaped, safely
+truncated) — TTFT when the first token streams, and one permanent
+line per tool with duration and final summary (path/command, cwd,
+elapsed, PID/exit). The same live
+line shows in plain `run` until the reply starts streaming (then
+the reply itself is the progress). It only exists on a terminal:
+pipes/logs get the permanent lines only, no `\r` spam.
+`LIGHTLLAMA_STATUS=0` disables it, `=1` forces it; `--debug`
+keeps the per-token technical logs instead.
 `LIGHTLLAMA_AGENT_MAX_STEPS` (default 20, max 100) caps the loop.
 With a giant MoE the first token can still take minutes cold — the
-heartbeat plus `lightllama top` in another terminal show exactly
+live line plus `lightllama top` in another terminal show exactly
 what it is doing (CDN/cache/CPU) instead of a silent spinner.

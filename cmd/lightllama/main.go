@@ -1104,8 +1104,8 @@ func usage() { usageTo(os.Stdout) }
 func usageTo(w io.Writer) {
 	fmt.Fprintln(w, "Usage: lightllama [command]")
 	fmt.Fprintln(w, "Commands: run list pull show rm cp create serve ps stop top search analyze fit capabilities fetch-experts engine inspect index index-bundle cache prewarm plan bench selftest context load-test fetch-decode memory compact search-memory native index-project project-search context-auto agent write-file doctor gpu-selftest arch-map native-run hello hello-compare tokenize metrics validate benchmark mlx update version")
-	fmt.Fprintln(w, "Chat: lightllama run [--verbose|--debug] <model> [prompt...]  (clean replies; in the REPL /debug toggles technical logs + per-reply stats, /stats shows TTFT, tok/s, tokens, RAM, network/SSD/compute split, CDN/cache, experts, engine, context/KV; LIGHTLLAMA_ENGINE=native|llama|mlx)")
-	fmt.Fprintln(w, "Top: lightllama top [--once] [--json] [--interval 1s] [--pid N] [--width N] [--no-color]  (htop-like live view from another terminal: per-core CPU bars (Linux), RAM/swap/disk/CDN/SSD bars, sessions, model/phase/layer/token/experts, queues, predictor, index, ETA; keys q/r/p/?/+/-/n/N; LIGHTLLAMA_TOP=0 disables publishing)")
+	fmt.Fprintln(w, "Chat: lightllama run [--verbose|--debug] <model> [prompt...]  (clean replies + one live status line on stderr: phase/bar/layer/experts/chunk/cache/CDN/elapsed/ETA/tok/s; agent tools show leyendo/escribiendo/buscando fichero+ruta or ejecutando comando exacto (truncado seguro) with tool/cwd/elapsed/PID/exit, LIGHTLLAMA_STATUS=0 disables; in the REPL /debug toggles technical logs + per-reply stats, /stats shows TTFT, tok/s, tokens, RAM, network/SSD/compute split, CDN/cache, experts, engine, context/KV; LIGHTLLAMA_ENGINE=native|llama|mlx)")
+	fmt.Fprintln(w, "Top: lightllama top [--once] [--json] [--interval 1s] [--pid N] [--width N] [--no-color]  (htop-like live view from another terminal: per-core CPU bars (Linux), RAM/swap/disk/CDN/SSD bars, sessions, model/phase/layer/token/experts, current activity (agent tool file/command/cwd/elapsed/PID/exit, chunk/expert/CDN), queues, predictor, index, ETA; keys q/r/p/?/+/-/n/N; LIGHTLLAMA_TOP=0 disables publishing)")
 	fmt.Fprintln(w, "Agent: lightllama agent <model> [--files <dir>] [--permission ask|auto|full] [prompt...]  (terminal agent, no DSH: model tools list/read/search/write/edit/shell over the granted dir; in run REPL /files:<dir> [task], /permission, /agent; progress+TTFT on stderr)")
 	fmt.Fprintln(w, "Cache: lightllama cache | lightllama cache prune [--free 5GB] [--yes] | lightllama cache clean [--yes]  (prune/clean are dry-run without --yes; cache budget folds in free disk + reserve)")
 }
@@ -1137,8 +1137,9 @@ func main() {
 		return
 	}
 	// Live telemetry for `lightllama top` in another terminal
-	// (top.go): long-running commands publish a counters-only
-	// snapshot once a second; short commands never do.
+	// (top.go/activity.go): long-running commands publish a
+	// snapshot (counters + current activity) once a second;
+	// short commands never do.
 	defer startTelemetryPublisher(cmd)()
 	defer gpuStatsOnExit()
 	switch cmd {

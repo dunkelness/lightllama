@@ -540,16 +540,31 @@ func runPullCommand(args []string, stdout io.Writer, inspect func(Model) (*shard
 	}
 	fmt.Fprintf(stdout, "pulling manifest for %s\n", spec)
 	fmt.Fprintln(stdout, "LightLlama does not download the whole model. Mapping CDN headers only...")
+	// One live line while headers map (terminal only; pipes keep
+	// the plain lines above/below, no \r spam).
+	cdnBefore := cdnFetchMetricsSnapshot()
+	pullStart := time.Now()
+	live := startLiveStatus(stdout, 200*time.Millisecond, func(tick int) string {
+		cdn := cdnFetchMetricsSnapshot()
+		return fmt.Sprintf("%s pull %s mapping CDN headers %s elapsed %s cdn_requests=%d header_bytes=%s",
+			spinner(tick), spec, progressBar(-1, 16, tick), formatElapsed(time.Since(pullStart)),
+			max64(cdn.Requests-cdnBefore.Requests, 0),
+			formatBytes(max64(cdn.RequestBytes-cdnBefore.RequestBytes, 0)))
+	})
 	m, set, err := pullModel(spec, inspect)
+	live.Stop()
 	if err != nil {
 		return err
 	}
+	fmt.Fprintf(stdout, "✓ pulled %s %s 100%% in %s\n", m.Name, progressBar(1, 16, 0), formatElapsed(time.Since(pullStart)))
 	fmt.Fprintf(stdout, "mapped %s: shards=%d tensors=%d expert_tensors=%d header_bytes=%d architecture=%s kind=%s size≈%.3fGB\n",
 		m.Name, set.shardCount(), len(set.Tensors), set.Merged.ExpertTensors,
 		set.Merged.HeaderBytes, m.Architecture, m.Kind, m.SizeGB)
 	fmt.Fprintf(stdout, "source=%s url=%s\n", m.Source, hfURL(m))
 	fmt.Fprintf(stdout, "capabilities=%s\n", strings.Join(modelCapabilities(m), ","))
 	fmt.Fprintln(stdout, set.index.summary())
+	fmt.Fprintf(stdout, "weights downloaded: no (headers only; experts stream from CDN/SSD cache on demand)\n")
+	fmt.Fprintf(stdout, "next: lightllama run %s\n", m.Name)
 	fmt.Fprintln(stdout, "success")
 	return nil
 }

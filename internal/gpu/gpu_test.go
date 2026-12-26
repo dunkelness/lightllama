@@ -255,3 +255,25 @@ func TestCompiledProbeHonest(t *testing.T) {
 		_ = b.Close()
 	}
 }
+
+// The Metal matvec kernels must not regress to per-element f16
+// decoding: exact half conversion, block scales hoisted into
+// threadgroup memory, one superblock per pass. (Source-level pin;
+// execution is the M1 gate, docs/metal-m1.md.)
+func TestMetalShaderHoistsBlockScales(t *testing.T) {
+	src, ok := Source(KindMetal)
+	if !ok {
+		t.Fatal("no metal source")
+	}
+	for _, want := range []string{
+		"as_type<half>", "threadgroup float scales[8]",
+		"threadgroup uint sc[8]", "threadgroup float ds[16]",
+	} {
+		if !strings.Contains(src, want) {
+			t.Fatalf("metal source missing %q", want)
+		}
+	}
+	if strings.Contains(src, "exp2(float") {
+		t.Fatal("metal source regressed to exp2-based f16 decode")
+	}
+}

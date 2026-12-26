@@ -105,7 +105,18 @@ Ctrl-C stops generation), piped stdin read as a single prompt. Replies
 stream token by token; the model session stays loaded across turns and the
 full history is re-encoded with the model's chat template each turn.
 Normal mode is clean (reply only; errors and important fallbacks still
-speak). In the REPL, `/debug` toggles technical logs plus a stats block
+speak) — except one live status line on stderr while a reply is being
+produced, redrawn in place (no repeated "waiting" lines): phase
+(`loading`/`prefill`/`decode`, plus `/CDN` or `/cache` weight IO),
+progress bar, layer `x/total`, routed experts, token count, cache hit
+rate, CDN bytes/rate, elapsed, ETA and tok/s. In `run` it clears when
+the reply starts streaming; in agent mode it stays through decode.
+Terminal only (pipes/logs get no `\r` spam); `LIGHTLLAMA_STATUS=0`
+disables it, `=1` forces it. `pull` shows the same kind of live line
+while mapping CDN headers plus a `✓ pulled … 100%` summary, and
+`update` prints current/available versions with a real download bar
+(bytes, rate, ETA), checksum and `✓ updated: old -> new` (or
+`✓ already up to date`). In the REPL, `/debug` toggles technical logs plus a stats block
 after each reply, and `/stats` shows last-response + session statistics
 anytime: real engine (LightLlama native vs llama.cpp auto/fallback vs MLX
 via `LIGHTLLAMA_ENGINE=mlx` on Apple Silicon), model/context/KV, TTFT,
@@ -145,13 +156,16 @@ empties the chunk cache; models/indexes are never touched).
 `lightllama top` is an htop-style live view for a second terminal
 while `run`/`serve`/`native-run`/`prewarm` works: model, phase
 (loading/prefill/decode/idle), current layer, prompt/generated
-tokens, tok/s and ETA, CDN MB/s + bytes/requests/queue, cache
-hit rate (RAM/SSD/local), prefetch used/wasted, predictor
-precision/recall, index size/RAM, process RSS/heap/swap, system
-CPU/RAM/swap, and disk free/cache/needed-upper-bound. Publishers
-write a counters-only JSON snapshot once a second to
-`~/.lightllama/telemetry/<pid>.json` (0600; never prompt/generated
-text, token ids, URLs or paths; `LIGHTLLAMA_TOP=0` disables,
+tokens, tok/s and ETA, the current activity (agent tool:
+leyendo/escribiendo/buscando fichero+ruta, or ejecutando the exact
+shell command safely truncated, with tool/cwd/elapsed/child
+PID/exit; plus the chunk/expert being fetched), CDN MB/s +
+bytes/requests/queue, cache hit rate (RAM/SSD/local), prefetch
+used/wasted, predictor precision/recall, index size/RAM, process
+RSS/heap/swap, system CPU/RAM/swap, and disk
+free/cache/needed-upper-bound. Publishers write a JSON snapshot
+once a second to `~/.lightllama/telemetry/<pid>.json` (0600; never
+prompt/generated text, token ids or URLs; `LIGHTLLAMA_TOP=0` disables,
 `LIGHTLLAMA_TOP_INTERVAL_MS` tunes). `top --once` prints one frame,
 `top --once --json` one JSON object for scripts, `top --json`
 streams NDJSON, `--interval 500ms` and `--pid N` filter/refresh.

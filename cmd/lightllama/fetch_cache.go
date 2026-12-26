@@ -493,8 +493,25 @@ func (c *expertFetchCache) applyRetention(key string, want int64, reuseProb floa
 // first (they are unproven); when prefetchOnly is set they are the only
 // candidates, so prefetch can never evict demanded data.
 func (c *expertFetchCache) victimLocked(prefetchOnly bool) *fetchCacheEntry {
-	if prefetchOnly && c.unusedPrefetchBytes == 0 {
-		return nil // nothing evictable; do not scan the whole LRU
+	if c.unusedPrefetchBytes == 0 {
+		// No unused prefetch exists, so the scan below could only
+		// return the coldest ready unpinned entry (or nil for
+		// prefetchOnly). Return it directly instead of walking the
+		// whole LRU under the cache lock on every demand eviction —
+		// with thousands of resident chunks that was O(n) per
+		// evicted slice, O(n*k) to free k slices. Same victim the
+		// full scan chose: unusedPrefetchBytes is exact (see
+		// adjustPrefetchContribLocked), so no prefetched-unused
+		// ready unpinned entry can hide later in the list.
+		if prefetchOnly {
+			return nil
+		}
+		for el := c.lru.Front(); el != nil; el = el.Next() {
+			if e := el.Value.(*fetchCacheEntry); e.ready && e.pins == 0 {
+				return e
+			}
+		}
+		return nil
 	}
 	var firstUsed *fetchCacheEntry
 	for el := c.lru.Front(); el != nil; el = el.Next() {
@@ -975,7 +992,9 @@ func (c *expertFetchCache) get(key string, want int64, fetch func() ([]byte, boo
 			path, size, mtime := e.path, e.size, e.mtime
 			c.mu.Unlock()
 			endWait := ioWaitBegin()
+			chunkAct := beginChunkActivity(key, size, false, "ssd")
 			data, err := os.ReadFile(path)
+			finishChunkActivity(chunkAct, "ssd", err)
 			endWait(ioSSD)
 			c.mu.Lock()
 			before = prefetchContrib(e)
@@ -1016,6 +1035,10 @@ func (c *expertFetchCache) get(key string, want int64, fetch func() ([]byte, boo
 		call := &fetchCall{done: make(chan struct{}), prefetch: prefetch}
 		c.inflight[key] = call
 		c.mu.Unlock()
+		// Shared activity (activity.go): this chunk is what top /
+		// the status line name while it is fetched. Source is
+		// "fetch" until the bytes land, then cdn vs local is real.
+		chunkAct := beginChunkActivity(key, want, prefetch, "fetch")
 
 		endFetchWait := func(ioCategory) {}
 		if !prefetch {
@@ -1134,6 +1157,11 @@ func (c *expertFetchCache) get(key string, want int64, fetch func() ([]byte, boo
 		call.data, call.err, call.local = data, err, local
 		close(call.done)
 		c.mu.Unlock()
+		chunkSource := "cdn"
+		if local {
+			chunkSource = "local"
+		}
+		finishChunkActivity(chunkAct, chunkSource, err)
 
 		if err != nil {
 			return nil, false, err
@@ -1187,7 +1215,10 @@ func (c *expertFetchCache) storeAsync(entry *fetchCacheEntry, data []byte, retai
 	go func() {
 		defer c.storeWG.Done()
 		defer func() { <-c.storeSem }()
-		c.finishStore(entry, c.storeChunk(c.cfg.Dir, entry.path, data))
+		chunkAct := beginChunkActivity(entry.key, entry.size, entry.prefetched, "ssd-write")
+		werr := c.storeChunk(c.cfg.Dir, entry.path, data)
+		finishChunkActivity(chunkAct, "ssd-write", werr)
+		c.finishStore(entry, werr)
 	}()
 	return true
 }

@@ -411,6 +411,10 @@ type expertTracker struct {
 	mu     sync.Mutex
 	set    map[[2]int]bool
 	routed int64
+	// Last routed layer + expert ids, for the live status line
+	// (progress_ux.go): which experts the router just picked.
+	lastLayer   int
+	lastExperts []int
 }
 
 var activeExpertTracker atomic.Pointer[expertTracker]
@@ -428,8 +432,19 @@ func (tr *expertTracker) stop() {
 // noteRoutedExperts is called from expertFetchCache.RecordChoices,
 // the single route-recording point for generic/Qwen4/DeepSeek MoE.
 func noteRoutedExperts(layer int, choices []ExpertChoice) {
+	if len(choices) == 0 {
+		return
+	}
+	// Shared activity telemetry (activity.go): top + status line
+	// see the routed experts even with no chat tracker installed
+	// (serve / native-run).
+	ids := make([]int, len(choices))
+	for i, c := range choices {
+		ids[i] = c.Expert
+	}
+	setSharedExperts(layer, ids)
 	tr := activeExpertTracker.Load()
-	if tr == nil || len(choices) == 0 {
+	if tr == nil {
 		return
 	}
 	tr.mu.Lock()
@@ -437,7 +452,19 @@ func noteRoutedExperts(layer int, choices []ExpertChoice) {
 		tr.set[[2]int{layer, c.Expert}] = true
 		tr.routed++
 	}
+	tr.lastLayer = layer
+	tr.lastExperts = tr.lastExperts[:0]
+	for _, c := range choices {
+		tr.lastExperts = append(tr.lastExperts, c.Expert)
+	}
 	tr.mu.Unlock()
+}
+
+// lastRouted returns a copy of the most recent router choice.
+func (tr *expertTracker) lastRouted() (int, []int) {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	return tr.lastLayer, append([]int(nil), tr.lastExperts...)
 }
 
 // ---- backend timing-footer parsers -----------------------------------
