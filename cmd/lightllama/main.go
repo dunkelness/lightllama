@@ -83,6 +83,26 @@ func loadRegistry() map[string]Model {
 	return out
 }
 
+func loadRegistryErr() (map[string]Model, error) {
+	data, err := os.ReadFile(registryPath())
+	if os.IsNotExist(err) {
+		return map[string]Model{}, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("registry: %w", err)
+	}
+	var wrap struct {
+		Models map[string]Model `json:"models"`
+	}
+	if err := json.Unmarshal(data, &wrap); err != nil {
+		return nil, fmt.Errorf("registry: %s is corrupt JSON: %w", registryPath(), err)
+	}
+	if wrap.Models == nil {
+		return map[string]Model{}, nil
+	}
+	return wrap.Models, nil
+}
+
 // saveRegistry persists the registry atomically (temp + rename, so
 // a crash or a concurrent CLI/serve write never leaves torn JSON)
 // and reports failures: cp/create/pull/rm used to claim success
@@ -1101,12 +1121,16 @@ func main() {
 			must(fmt.Errorf("usage: lightllama list [--remote]"))
 		}
 		remote := len(args) > 0 && args[0] == "--remote"
-		entries := storedModelEntries()
+		entries, err := storedModelEntriesErr()
+		must(err)
 		installed := map[string]bool{}
 		fmt.Printf("%-28s %10s %-14s %s\n", "NAME", "SIZE", "KIND", "MODIFIED")
 		for _, e := range entries {
 			installed[e.Name] = true
 			fmt.Printf("%-28s %7.3f GB %-14s %s\n", e.Name, float64(e.Size)/1e9, e.Model.Kind, e.ModifiedAt.Format("2006-01-02 15:04"))
+		}
+		if len(entries) == 0 && !remote {
+			fmt.Fprintln(os.Stderr, "No models pulled yet; DSH will see an empty list. Run: lightllama pull qwen2.5:0.5b")
 		}
 		if remote {
 			names := []string{}
@@ -1393,16 +1417,9 @@ func main() {
 	case "analyze", "fit":
 		must(runAnalyzeCommand(args, os.Stdout))
 	case "ps":
-		// Real: lists models resident on the running serve
-		// instance (ps_stop.go); no server is an error, not a
-		// fake empty table.
-		must(requireExactArgs("lightllama ps", args, 0))
-		must(runPSCommand(os.Stdout))
+		must(runPSArgsCommand(args, os.Stdout))
 	case "stop":
-		// Real: unloads the model on the serve instance and
-		// verifies it left /api/ps before claiming "stopped".
-		must(requireExactArgs("lightllama stop <model>", args, 1))
-		must(runStopCommand(os.Stdout, args[0]))
+		must(runStopArgsCommand(args, os.Stdout))
 	case "run":
 		// Ollama-style chat on the native engine (dense + MoE,
 		// streaming, history, /bye); see chat.go for fallback rules.
@@ -1433,7 +1450,7 @@ func must(err error) {
 // so API validation is testable without downloading a model.
 type serveRunner func(m Model, prompt string) (string, error)
 
-const serveUsage = "lightllama serve [--host HOST] [--port PORT]"
+const serveUsage = serveUsageFull
 
 // splitHostPortArg parses a HOST[:PORT] value (env or --host). A bare
 // host (including a bare IPv6 literal) keeps the current port; a
@@ -1474,69 +1491,52 @@ func splitHostPortArg(value, host, port string) (string, string, error) {
 // arguments, missing values and out-of-range ports fail here, before
 // anything is printed or listened on.
 func parseServeArgs(args []string, getenv func(string) string) (host, port string, err error) {
-	host, port = "127.0.0.1", "11434"
-	if v := getenv("LIGHTLLAMA_HOST"); v != "" {
-		if host, port, err = splitHostPortArg(v, host, port); err != nil {
-			return "", "", err
-		}
-	} else if v := getenv("OLLAMA_HOST"); v != "" {
-		if host, port, err = splitHostPortArg(v, host, port); err != nil {
-			return "", "", err
-		}
-	}
-	for i := 0; i < len(args); i++ {
-		flag, inlineVal, hasInline := args[i], "", false
-		if name, val, ok := strings.Cut(args[i], "="); ok && strings.HasPrefix(args[i], "--") {
-			flag, inlineVal, hasInline = name, val, true
-		}
-		next := func() (string, error) {
-			if hasInline {
-				return inlineVal, nil
-			}
-			if i+1 >= len(args) {
-				return "", fmt.Errorf("serve: %s needs a value (usage: %s)", flag, serveUsage)
-			}
-			i++
-			return args[i], nil
-		}
-		var v string
-		switch flag {
-		case "--host":
-			if v, err = next(); err != nil {
-				return "", "", err
-			}
-			if host, port, err = splitHostPortArg(v, host, port); err != nil {
-				return "", "", err
-			}
-		case "--port":
-			if v, err = next(); err != nil {
-				return "", "", err
-			}
-			port = v
-		default:
-			return "", "", fmt.Errorf("serve: unknown argument %q (usage: %s)", args[i], serveUsage)
-		}
-	}
-	n, err := strconv.Atoi(port)
-	if err != nil || n < 0 || n > 65535 {
-		return "", "", fmt.Errorf("serve: port %q, want an integer 0-65535 (usage: %s)", port, serveUsage)
-	}
-	return host, port, nil
+	opts, err := parseServeOptions(args, getenv)
+	return opts.Host, opts.Port, err
 }
 
 func serve(args []string) error {
-	host, port, err := parseServeArgs(args, os.Getenv)
+	opts, err := parseServeOptions(args, os.Getenv)
 	if err != nil {
 		return err
 	}
 	// Listen before announcing: a busy/invalid address must not print
 	// "serving" first, and --port 0 reports the real ephemeral port.
-	ln, err := net.Listen("tcp", net.JoinHostPort(host, port))
+	// A busy implicit 11434 (Ollama/another daemon) falls back to
+	// 11435+ with the exact DSH URL; an explicit port is respected.
+	res, err := listenServe(opts)
 	if err != nil {
-		return fmt.Errorf("serve: listen %s: %w", net.JoinHostPort(host, port), err)
+		return err
+	}
+	if res.AlreadyRunning {
+		base := clientBaseURL(res.Host, strconv.Itoa(res.Port))
+		fmt.Printf("LightLlama is already running at %s (%s); not starting a duplicate.\n", base, res.Occupant.String())
+		fmt.Print(dshConfigLines(base))
+		if len(res.Probe.Models) > 0 {
+			fmt.Printf("Models in DSH (/api/tags): %s\n", strings.Join(res.Probe.Models, ", "))
+		}
+		return nil
+	}
+	ln := res.Listener
+	defer ln.Close()
+	if res.Warning != "" {
+		fmt.Fprintln(os.Stderr, res.Warning)
+	}
+	statePath, stateErr := writeServeState(res.Host, res.Port)
+	if stateErr != nil {
+		fmt.Fprintf(os.Stderr, "warning: could not record serve state (%v); ps/doctor discovery may miss this daemon\n", stateErr)
+	} else {
+		defer os.Remove(statePath)
 	}
 	addr := ln.Addr().String()
-	fmt.Printf("LightLlama serving on http://%s\nOpenAI-compatible base URL: http://%s/v1\nOllama-compatible API: http://%s/api\n", addr, addr, addr)
+	base := clientBaseURL(res.Host, strconv.Itoa(res.Port))
+	fmt.Printf("LightLlama serving on %s (bound %s)\n", base, addr)
+	fmt.Print(dshConfigLines(base))
+	if names := installedModelNames(); len(names) > 0 {
+		fmt.Printf("Models in DSH (/api/tags, /v1/models): %s\n", strings.Join(names, ", "))
+	} else {
+		fmt.Println("Models in DSH: none pulled yet (lightllama pull <model>)")
+	}
 	srv := &http.Server{
 		Handler:           newServeMuxBackend(newNativeServeBackend()),
 		ReadHeaderTimeout: 10 * time.Second,

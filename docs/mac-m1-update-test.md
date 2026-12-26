@@ -109,3 +109,22 @@ weights. On first contact both also build/verify their index and fetch
 trunk chunks, so they look "stuck creating indices" while Qwen4, already
 warm, is already answering. That is fetch+prefill cost, not a hang:
 `/debug on` shows index, fetch and cache counters while it works.
+
+
+## DSH no ve los modelos / puerto ocupado
+
+```bash
+lightllama doctor
+lightllama list
+lightllama serve
+# otra terminal
+lightllama ps
+curl -s http://127.0.0.1:11434/
+lsof -nP -iTCP:11434 -sTCP:LISTEN
+```
+
+Si `/` dice `Ollama is running`, 11434 es de Ollama y DSH ve sus
+modelos. `lightllama serve` caerá a 11435+ e imprimirá la URL DSH
+exacta (Ollama `http://127.0.0.1:11435`, OpenAI
+`http://127.0.0.1:11435/v1`); configura DSH con esa URL o cierra
+Ollama tú mismo y usa 11434. Detalle: `docs/dsh.md`.

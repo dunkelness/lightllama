@@ -509,7 +509,12 @@ func (s *serveMux) tags(w http.ResponseWriter, r *http.Request) {
 	if !requireMethod(w, r, http.MethodGet, http.MethodHead) {
 		return
 	}
-	writeJSON(w, ollamaTags(storedModelEntries()))
+	entries, err := storedModelEntriesErr()
+	if err != nil {
+		writeAPIError(w, r, http.StatusInternalServerError, "model_store_error", err.Error())
+		return
+	}
+	writeJSON(w, ollamaTags(entries))
 }
 
 func (s *serveMux) version(w http.ResponseWriter, r *http.Request) {
@@ -594,8 +599,13 @@ func (s *serveMux) models(w http.ResponseWriter, r *http.Request) {
 	if !requireMethod(w, r, http.MethodGet, http.MethodHead) {
 		return
 	}
+	entries, err := storedModelEntriesErr()
+	if err != nil {
+		writeAPIError(w, r, http.StatusInternalServerError, "model_store_error", err.Error())
+		return
+	}
 	data := []map[string]any{}
-	for _, e := range storedModelEntries() {
+	for _, e := range entries {
 		data = append(data, map[string]any{"id": e.Name, "object": "model", "created": e.CreatedAt.Unix(), "owned_by": "lightllama"})
 	}
 	writeJSON(w, map[string]any{"object": "list", "data": data})

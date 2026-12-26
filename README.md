@@ -36,6 +36,10 @@ Mac mini M1 update + three-model test/evaluation guide:
 Agent config: OpenAI base URL `http://127.0.0.1:11434/v1`, any dummy API
 key, model e.g. `qwen4:35b-a3b`; or Ollama provider at
 `http://127.0.0.1:11434`. Use streaming and long timeouts for cold MoE.
+If Ollama/another daemon already owns 11434, `serve` identifies the
+occupant (never kills it), falls back to 11435+ and prints the exact
+DSH URL to configure; `doctor`/`ps` diagnose the same conflict.
+See `docs/dsh.md`.
 
 ---
 
@@ -376,13 +380,13 @@ zip / source routes above — they never fake success.
 Ollama-shaped CLI subset today: `run`, `list`, `pull`, `show`, `rm`, `cp`,
 `create`, `serve`, `ps`, `stop`, `version` — plus LightLlama-native commands
 (`native-run`, `hello`, `prewarm`, `inspect`, `doctor`, `context-auto`, …).
-`ps` and `stop` are real client commands against the running `serve`
-instance (`LIGHTLLAMA_HOST`/`OLLAMA_HOST`, default `127.0.0.1:11434`):
-`ps` lists models resident on the server, `stop <model>` unloads it there
-and verifies it left `/api/ps` before printing `stopped`. With no server
-running, a model that is not loaded, or a busy model whose unload is only
-pending, both fail with a clear error and non-zero exit — never a fake
-empty table or a fake confirmation.
+`ps` and `stop` are real client commands against the verified
+LightLlama `serve` instance (state discovery incl. fallback ports,
+`--host`/`--port` flags, `LIGHTLLAMA_HOST`/`OLLAMA_HOST`, default
+`127.0.0.1:11434`): `ps` shows the daemon, resident models and
+installed models (`lightllama list`), `stop <model>` unloads it there
+and verifies it left `/api/ps` before printing `stopped`. An Ollama
+endpoint on 11434 is named as such, never mistaken for LightLlama.
 
 API in `serve` on port 11434 by default (`LIGHTLLAMA_HOST`/`OLLAMA_HOST`,
 `--host`/`--port`), for OpenCode, DSH and other agents:

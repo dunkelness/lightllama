@@ -154,5 +154,6 @@ func doctor() string {
 	for _, w := range st.warnings() {
 		out += w + "\n"
 	}
+	out += dshDoctorReport()
 	return out
 }

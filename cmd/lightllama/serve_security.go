@@ -123,7 +123,7 @@ func normalizeOrigin(raw string) (string, bool) {
 		return "", false
 	}
 	scheme := strings.ToLower(u.Scheme)
-	if scheme != "http" && scheme != "https" {
+	if scheme != "http" && scheme != "https" && scheme != "tauri" {
 		return "", false
 	}
 	if u.Path != "" && u.Path != "/" {
@@ -170,7 +170,9 @@ func serveOriginAllowed(origin string) bool {
 	if !ok {
 		return false
 	}
-	if normalized != "null" && isLoopbackHostname(originHostname(normalized)) {
+	if normalized == "tauri://localhost" ||
+		normalized != "null" && isLoopbackHostname(originHostname(normalized)) ||
+		originHostname(normalized) == "tauri.localhost" {
 		return true
 	}
 	entries, _ := serveEnvList("LIGHTLLAMA_SERVE_ORIGINS", "OLLAMA_ORIGINS")
@@ -261,6 +263,9 @@ func corsMiddleware(next http.Handler) http.Handler {
 
 func serveSecurityMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Identity for ps/doctor/DSH diagnosis: distinguishes this
+		// daemon from Ollama on the same port. Not a credential.
+		w.Header().Set("X-LightLlama-Version", buildVersion())
 		origins := r.Header.Values("Origin")
 		origin := ""
 		if len(origins) == 1 {

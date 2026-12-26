@@ -33,7 +33,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"os"
 	"strings"
 	"time"
 	"unicode"
@@ -212,18 +211,130 @@ func runStop(out io.Writer, client *http.Client, base, name string) error {
 func psClient() *http.Client   { return &http.Client{Timeout: 5 * time.Second} }
 func stopClient() *http.Client { return &http.Client{Timeout: 60 * time.Second} }
 
-func runPSCommand(out io.Writer) error {
-	base, err := serveBaseURL(os.Getenv)
-	if err != nil {
-		return err
+func runPSCommand(out io.Writer) error { return runPSCommandBase(out, "") }
+
+func runPSCommandBase(out io.Writer, overrideBase string) error {
+	client := psClient()
+	found, state, probes := discoverLightLlamaBase(client, overrideBase)
+	entries, entriesErr := storedModelEntriesErr()
+	if entriesErr != nil {
+		fmt.Fprintf(out, "MODEL STORE ERROR %s\n", terminalSafe(entriesErr.Error()))
 	}
-	return runPS(out, psClient(), base)
+	if found.Kind == "lightllama" {
+		if state != nil {
+			fmt.Fprintf(out, "SERVER %s pid=%d version=%s since=%s\n", found.Base, state.PID, terminalSafe(state.Version), state.StartedAt.Format("2006-01-02 15:04:05"))
+		} else {
+			fmt.Fprintf(out, "SERVER %s version=%s\n", found.Base, terminalSafe(found.Version))
+		}
+		models, err := fetchPS(client, found.Base)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintln(out, "LOADED (resident; Ollama ps semantics)")
+		fmt.Fprintf(out, "%-28s %10s %-12s %s\n", "NAME", "SIZE", "PROCESSOR", "UNTIL")
+		if len(models) == 0 {
+			fmt.Fprintln(out, "(no model loaded yet; installed models below are available in DSH and load on first request)")
+		}
+		for _, m := range models {
+			processor := "100% CPU"
+			if m.SizeVRAM > 0 {
+				processor = "GPU/CPU"
+			}
+			until := m.ExpiresAt
+			if until == "" {
+				until = "Forever"
+			}
+			fmt.Fprintf(out, "%-28s %10s %-12s %s\n", terminalSafe(m.displayName()), humanBytes(m.Size), processor, terminalSafe(until))
+		}
+	} else {
+		fmt.Fprintln(out, "SERVER not running (no verified LightLlama daemon found)")
+		for _, p := range probes {
+			if p.Kind != "unreachable" {
+				fmt.Fprintf(out, "ENDPOINT %s kind=%s version=%s tags=[%s] (not LightLlama; DSH there sees that daemon's models)\n", p.Base, p.Kind, terminalSafe(p.Version), strings.Join(p.Models, ", "))
+			}
+		}
+		fmt.Fprintln(out, "Start: lightllama serve  # falls back to 11435+ if 11434 is taken and prints the DSH URL")
+	}
+	fmt.Fprintln(out, "INSTALLED (lightllama list; /api/tags and /v1/models when serve runs)")
+	fmt.Fprintf(out, "%-28s %10s %-14s %s\n", "NAME", "SIZE", "KIND", "MODIFIED")
+	if len(entries) == 0 {
+		fmt.Fprintln(out, "(none pulled yet: lightllama pull <model>)")
+	}
+	for _, e := range entries {
+		fmt.Fprintf(out, "%-28s %7.3f GB %-14s %s\n", terminalSafe(e.Name), float64(e.Size)/1e9, terminalSafe(e.Model.Kind), e.ModifiedAt.Format("2006-01-02 15:04"))
+	}
+	return nil
 }
 
-func runStopCommand(out io.Writer, name string) error {
-	base, err := serveBaseURL(os.Getenv)
+func runStopCommand(out io.Writer, name string) error { return runStopCommandBase(out, name, "") }
+
+func runStopCommandBase(out io.Writer, name, overrideBase string) error {
+	found, _, probes := discoverLightLlamaBase(stopClient(), overrideBase)
+	if found.Kind != "lightllama" {
+		for _, p := range probes {
+			if p.Kind != "unreachable" {
+				return fmt.Errorf("no LightLlama daemon found; %s is %s, not LightLlama (start `lightllama serve`, it falls back if 11434 is taken)", p.Base, p.Kind)
+			}
+		}
+		return fmt.Errorf("no LightLlama daemon found (start `lightllama serve`)")
+	}
+	return runStop(out, stopClient(), found.Base, name)
+}
+
+// parsePSStopArgs accepts [--host HOST] [--port PORT] anywhere;
+// remaining positionals are returned. Flags beat env/default and
+// state discovery, so `lightllama ps --port 11435` checks fallback.
+func parsePSStopArgs(args []string) (base string, rest []string, err error) {
+	var serveArgs []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--host" || a == "--port" || strings.HasPrefix(a, "--host=") || strings.HasPrefix(a, "--port=") {
+			serveArgs = append(serveArgs, a)
+			if !strings.Contains(a, "=") {
+				if i+1 >= len(args) {
+					return "", nil, fmt.Errorf("%s needs a value", a)
+				}
+				i++
+				serveArgs = append(serveArgs, args[i])
+			}
+			continue
+		}
+		if strings.HasPrefix(a, "--") {
+			return "", nil, fmt.Errorf("unknown argument %q (usage: lightllama ps [--host HOST] [--port PORT])", a)
+		}
+		rest = append(rest, a)
+	}
+	if len(serveArgs) == 0 {
+		return "", rest, nil
+	}
+	host, port, err := parseServeArgs(serveArgs, func(string) string { return "" })
+	if err != nil {
+		return "", nil, err
+	}
+	if port == "0" {
+		return "", nil, fmt.Errorf("port 0 is not an address to connect to")
+	}
+	return clientBaseURL(host, port), rest, nil
+}
+
+func runPSArgsCommand(args []string, out io.Writer) error {
+	base, rest, err := parsePSStopArgs(args)
 	if err != nil {
 		return err
 	}
-	return runStop(out, stopClient(), base, name)
+	if len(rest) != 0 {
+		return fmt.Errorf("usage: lightllama ps [--host HOST] [--port PORT]")
+	}
+	return runPSCommandBase(out, base)
+}
+
+func runStopArgsCommand(args []string, out io.Writer) error {
+	base, rest, err := parsePSStopArgs(args)
+	if err != nil {
+		return err
+	}
+	if len(rest) != 1 {
+		return fmt.Errorf("usage: lightllama stop [--host HOST] [--port PORT] <model>")
+	}
+	return runStopCommandBase(out, rest[0], base)
 }

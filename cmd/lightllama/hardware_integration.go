@@ -105,10 +105,18 @@ func modelIdentityKey(m Model) string {
 // pulls are migrated into the manifest (index/cache refs included)
 // without touching the network or rebuilding an existing index.
 func storedModelEntries() []modelManifestEntry {
+	entries, _ := storedModelEntriesErr()
+	return entries
+}
+
+func storedModelEntriesErr() ([]modelManifestEntry, error) {
 	store := defaultModelStore()
 	entries, err := store.list()
 	if err != nil {
-		entries = nil
+		return nil, err
+	}
+	if _, err := loadRegistryErr(); err != nil {
+		return nil, err
 	}
 	seen := map[string]bool{}
 	out := make([]modelManifestEntry, 0, len(entries))
@@ -171,7 +179,7 @@ func storedModelEntries() []modelManifestEntry {
 		out = append(out, e)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
-	return out
+	return out, nil
 }
 
 func storedModels() []Model {

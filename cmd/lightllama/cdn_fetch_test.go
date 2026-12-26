@@ -391,6 +391,7 @@ func TestCDNHeaderRangeCache(t *testing.T) {
 	if m := cdnFetchMetricsSnapshot(); m.HeaderCacheHits < 2 {
 		t.Fatalf("header_cache_hits=%d, want >=2", m.HeaderCacheHits)
 	}
+	defaultExpertFetchCache().FlushStores() // async SSD writes vs TempDir cleanup
 }
 
 // Cold/warm A/B on one synthetic layer shape (12 x 1MiB slices,
