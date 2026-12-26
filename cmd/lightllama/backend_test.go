@@ -27,7 +27,7 @@ func fakeProbe(goos, goarch string, paths map[string]string, files map[string]bo
 
 func TestBackendDetectMetal(t *testing.T) {
 	devs := detectGPUs(fakeProbe("darwin", "arm64", nil, nil, nil))
-	if len(devs) != 1 || devs[0].Kind != "metal" || !devs[0].Detected {
+	if len(devs) != 2 || devs[0].Kind != "metal" || !devs[0].Detected || devs[1].Kind != "mlx" {
 		t.Fatalf("darwin/arm64 devices=%+v", devs)
 	}
 	route, note, err := backendRoute("metal", devs)
@@ -73,7 +73,7 @@ func TestBackendDetectCUDAVulkan(t *testing.T) {
 
 func TestBackendRouteFallbackHonest(t *testing.T) {
 	none := detectGPUs(fakeProbe("linux", "amd64", nil, nil, nil))
-	for _, req := range []string{"", "auto", "cpu", "cuda", "metal", "vulkan"} {
+	for _, req := range []string{"", "auto", "cpu", "cuda", "metal", "mlx", "vulkan"} {
 		route, note, err := backendRoute(req, none)
 		if err != nil || route != "cpu" || note == "" {
 			t.Fatalf("req=%q route=%q note=%q err=%v", req, route, note, err)

@@ -1,10 +1,27 @@
-# GPU backend design (Metal / CUDA) — not implemented yet
+# GPU backend design (Metal / MLX / CUDA / Vulkan)
 
-Status: detection + honest CPU-SIMD fallback only
-(`LIGHTLLAMA_BACKEND=metal|cuda|vulkan` detects and falls back with an
-explicit note; `doctor` reports the route). No native GPU kernels
-exist today; `doctor` must keep saying so until an end-to-end GPU
-generation test passes. This doc is the plan, not a claim.
+Status: detection + honest CPU-SIMD fallback for native GGUF, plus a
+real MLX adaptor on Apple Silicon. `LIGHTLLAMA_BACKEND=metal|cuda|vulkan`
+detects and falls back with an explicit note; `doctor` reports the
+route. No native GPU kernels exist today; `doctor` must keep saying
+so until an end-to-end native GPU generation test passes.
+
+## MLX adaptor (implemented, Apple Silicon)
+
+`lightllama mlx <model> [prompt...]` delegates to Apple's mlx-lm
+(`mlx_lm.generate`, `pip install mlx-lm`, venv via
+`LIGHTLLAMA_MLX_BIN`), so Metal execution is real on a Mac today.
+Verified alias: `qwen2.5:0.5b` ->
+`mlx-community/Qwen2.5-0.5B-Instruct-4bit`; other models must be an
+explicit MLX HF repo id or local folder (no guessed mappings).
+Limits, plainly: MLX uses safetensors MLX repos, not GGUF and not
+CDN expert streaming; mlx-lm downloads the whole MLX model on first
+use. Command construction/detection are unit-tested on Linux;
+end-to-end Metal generation is NOT yet proven — it needs the M1
+16 GB test: `lightllama mlx qwen2.5:0.5b "Hola en una frase"` with
+TTFT/tok-s/RAM recorded here before any speed claim.
+`LIGHTLLAMA_BACKEND=mlx` routes doctor reporting to this adaptor;
+the native GGUF engine remains CPU SIMD.
 
 ## Principles
 

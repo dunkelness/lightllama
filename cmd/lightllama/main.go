@@ -674,7 +674,7 @@ func usage() { usageTo(os.Stdout) }
 
 func usageTo(w io.Writer) {
 	fmt.Fprintln(w, "Usage: lightllama [command]")
-	fmt.Fprintln(w, "Commands: run list pull show rm cp create serve ps stop search analyze fit capabilities fetch-experts engine inspect cache prewarm plan bench selftest context load-test fetch-decode memory compact search-memory native index-project project-search context-auto agent write-file doctor arch-map native-run hello hello-compare tokenize metrics validate version")
+	fmt.Fprintln(w, "Commands: run list pull show rm cp create serve ps stop search analyze fit capabilities fetch-experts engine inspect cache prewarm plan bench selftest context load-test fetch-decode memory compact search-memory native index-project project-search context-auto agent write-file doctor arch-map native-run hello hello-compare tokenize metrics validate mlx version")
 }
 
 func main() {
@@ -952,6 +952,8 @@ func main() {
 			break
 		}
 		must(runMetricsCommand(args, os.Stdout))
+	case "mlx":
+		must(runMLX(args))
 	case "hello-compare":
 		must(requireExactArgs("lightllama hello-compare", args, 0))
 		for _, name := range []string{"qwen4:35b-a3b", "deepseek-v4.1:flash", "muse-glimmer:30b"} {

@@ -104,7 +104,7 @@ sampling are controlled by env
 `LIGHTLLAMA_RAW_PROMPT`, `LIGHTLLAMA_PROGRESS`, `LIGHTLLAMA_FETCH_PARALLEL`,
 `LIGHTLLAMA_CACHE_BUDGET_MB`, `LIGHTLLAMA_PREFETCH=0`, `LIGHTLLAMA_SIMD=0`
 (scalar dot/axpy instead of AVX/SSE2/NEON), `LIGHTLLAMA_BACKEND`
-(auto|cpu|metal|cuda|vulkan; native GPU kernels do not exist yet, GPU
+(auto|cpu|metal|mlx|cuda|vulkan; native GPU kernels do not exist yet, GPU
 requests fall back to CPU SIMD with an explicit note — see `doctor`),
 `LIGHTLLAMA_PREFILL_BATCH=0`, `LIGHTLLAMA_MEM_LIMIT_MB`).
 
@@ -430,7 +430,10 @@ on a small VM**: the bottleneck is CDN fetch of the deterministic
 trunk + first routed experts, which is what `prewarm` and the
 persistent SSD cache are for. No native GPU kernels exist yet
 (Metal/CUDA/Vulkan are detected and fall back to CPU SIMD explicitly;
-design in `docs/gpu-design.md`).
+design in `docs/gpu-design.md`). On Apple Silicon, `lightllama mlx
+qwen2.5:0.5b "Hola"` delegates to Apple's mlx-lm for real Metal
+generation (MLX safetensors repos, whole-model download by mlx-lm,
+not GGUF/CDN streaming; M1 end-to-end proof still pending).
 
 Measured 2026-12-26 on the test VM (Linux x86_64, ~1.5 CPU quota
 shared/noisy, 7.8 GiB RAM, CPU only; method in `docs/benchmark.md`):

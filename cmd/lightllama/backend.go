@@ -11,7 +11,7 @@ package main
 // noting that the llama.cpp fallback (when present and built with
 // GPU support) is the only route that can use the GPU today.
 //
-// LIGHTLLAMA_BACKEND=auto|cpu|metal|cuda|vulkan selects the
+// LIGHTLLAMA_BACKEND=auto|cpu|metal|mlx|cuda|vulkan selects the
 // requested backend. Requesting a GPU backend does not fake GPU
 // execution: routing falls back to CPU SIMD with an explicit note.
 // An unknown value is an error at resolve time, not a silent guess.
@@ -67,6 +67,7 @@ func detectGPUs(p gpuProbe) []gpuDevice {
 			detail = "Apple Silicon darwin/arm64 (Metal GPU, unified memory)"
 		}
 		out = append(out, gpuDevice{"metal", true, detail})
+		out = append(out, detectMLX(p))
 	}
 	// CUDA: nvidia-smi on PATH is the portable signal (Linux and
 	// Windows); /dev/nvidia0 covers Linux installs without the
@@ -118,16 +119,22 @@ func backendRoute(requested string, devices []gpuDevice) (route, note string, er
 	switch req {
 	case "", "auto", "cpu":
 		// fall through
-	case "metal", "cuda", "vulkan":
+	case "metal", "mlx", "cuda", "vulkan":
 		// handled below
 	default:
-		return "", "", fmt.Errorf("LIGHTLLAMA_BACKEND=%q, want auto, cpu, metal, cuda or vulkan", requested)
+		return "", "", fmt.Errorf("LIGHTLLAMA_BACKEND=%q, want auto, cpu, metal, mlx, cuda or vulkan", requested)
 	}
 	detected := map[string]gpuDevice{}
 	for _, d := range devices {
 		if d.Detected {
 			detected[d.Kind] = d
 		}
+	}
+	if req == "mlx" {
+		if d, ok := detected["mlx"]; ok {
+			return "mlx", fmt.Sprintf("mlx requested and detected (%s); Metal generation via external mlx-lm adaptor (lightllama mlx <model>), native GGUF engine still CPU SIMD", d.Detail), nil
+		}
+		return "cpu", "mlx requested but not available (needs Apple Silicon + pip install mlx-lm); executing on CPU SIMD", nil
 	}
 	if req == "metal" || req == "cuda" || req == "vulkan" {
 		if d, ok := detected[req]; ok {
@@ -140,7 +147,7 @@ func backendRoute(requested string, devices []gpuDevice) (route, note string, er
 		return "cpu", "no GPU stack detected; executing on CPU SIMD", nil
 	}
 	kinds := make([]string, 0, len(detected))
-	for _, kind := range []string{"metal", "cuda", "vulkan"} {
+	for _, kind := range []string{"metal", "mlx", "cuda", "vulkan"} {
 		if _, ok := detected[kind]; ok {
 			kinds = append(kinds, kind)
 		}
