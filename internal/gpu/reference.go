@@ -176,3 +176,40 @@ func (r *Reference) SiLUMul(_ context.Context, gate, up, out []float32) error {
 	}
 	return nil
 }
+
+// ResidentSupported: the reference keeps an owned copy of the weights
+// (upload semantics identical to a device buffer: the caller may
+// reuse its slice). It is still CPU execution, never reported as GPU.
+func (r *Reference) ResidentSupported() bool { return true }
+
+func (r *Reference) UploadMatVecQ(typ uint32, weights []byte, rows, cols int) (ResidentMatrix, error) {
+	if _, err := MatVecShape(typ, len(weights), rows, cols, cols, rows); err != nil {
+		return nil, err
+	}
+	cp := make([]byte, len(weights))
+	copy(cp, weights)
+	return &referenceResident{typ: typ, weights: cp, rows: rows, cols: cols}, nil
+}
+
+type referenceResident struct {
+	typ     uint32
+	weights []byte
+	rows    int
+	cols    int
+	closed  bool
+}
+
+func (m *referenceResident) Bytes() int { return len(m.weights) }
+
+func (m *referenceResident) MatVecQ(ctx context.Context, x, out []float32) error {
+	if m.closed {
+		return fmt.Errorf("gpu: resident matrix already closed")
+	}
+	return NewReference().MatVecQ(ctx, m.typ, m.weights, m.rows, m.cols, x, out)
+}
+
+func (m *referenceResident) Close() error {
+	m.closed = true
+	m.weights = nil
+	return nil
+}

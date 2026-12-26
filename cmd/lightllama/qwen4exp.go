@@ -2465,7 +2465,7 @@ func assembleQwen4(info *GGUFInfo, src qwen4Sources) (*qwen4Model, error) {
 // shard (the PLE table lives alone in shard 2 of the real model).
 // Assembly performs no weight I/O beyond dequantizability checks.
 func loadQwen4ModelShards(set *shardSet) (*qwen4Model, error) {
-	if limit := applyAppleMemoryDefaults(); limit > 0 {
+	if limit := applyMemoryLimitDefaults(); limit > 0 {
 		techLogf("qwen4exp: resident RAM caches (trunk=%dMiB expert=%dMiB fetch=%dMiB defaults) + Go soft memory limit %d MiB\n",
 			defaultRAMCaches().TrunkMB, defaultRAMCaches().ExpertMB, defaultRAMCaches().FetchMB, limit>>20)
 	}

@@ -10,6 +10,7 @@ package main
 //	                            GPU requests fall back to CPU SIMD
 //	                            with an explicit note (backend.go)
 //	LIGHTLLAMA_PREFETCH=0       no next-layer expert prefetch
+//	LIGHTLLAMA_ASYNC_STORE=0    SSD chunk writes inline on demand path
 //	LIGHTLLAMA_PREFILL_BATCH=0  token-by-token prefill (old path)
 //	LIGHTLLAMA_CACHE_BUDGET_MB  SSD chunk budget cap (fetch_cache.go;
 //	                            effective budget also folds in free
@@ -112,14 +113,16 @@ func computeWorkers() int {
 // almost every token re-read ~1.5 GB from the SSD chunk cache via
 // os.ReadFile — an allocation + copy per slice, every token — even
 // on a 16 GB M1 with most of RAM free. Defaults now scale with
-// physical RAM on darwin/arm64 (the unified-memory target): the
+// physical RAM wherever it can be probed (darwin sysctl, linux
+// /proc/meminfo capped by the cgroup limit — a container's
+// MemTotal is the host's, and sizing caches from it OOMs): the
 // trunk and head become resident, hot experts stay in RAM, and the
 // fetch RAM tier budget exceeds one token's scan so LRU does not
 // thrash cyclically. Budgets overlap on shared []byte slices (the
 // same backing array is referenced by trunk/expert/fetch caches),
 // so distinct live bytes are well under the sum of budgets.
-// Every budget stays env-overridable; 0 disables. Non-Apple or
-// unknown-RAM hosts keep the conservative historical defaults.
+// Every budget stays env-overridable; 0 disables. Unknown-RAM
+// hosts (windows: no probe) keep the conservative defaults.
 type ramCacheDefaults struct {
 	TrunkMB  int64 // LIGHTLLAMA_QWEN4_CACHE_MB default
 	ExpertMB int64 // LIGHTLLAMA_QWEN4_EXPERT_CACHE_MB default
@@ -127,7 +130,14 @@ type ramCacheDefaults struct {
 }
 
 func ramCacheDefaultsMB(goos, goarch string, memBytes int64) ramCacheDefaults {
-	if goos != "darwin" || goarch != "arm64" || memBytes <= 0 {
+	// Only hosts hostProfile can actually probe get scaled tiers;
+	// memBytes is already cgroup-capped on linux.
+	switch goos {
+	case "darwin", "linux":
+	default:
+		return ramCacheDefaults{TrunkMB: 128, ExpertMB: 128, FetchMB: 0}
+	}
+	if memBytes <= 0 {
 		return ramCacheDefaults{TrunkMB: 128, ExpertMB: 128, FetchMB: 0}
 	}
 	switch {
@@ -146,12 +156,54 @@ var hostProfileOnce sync.Once
 var hostMemBytes int64
 var hostPerfCores int
 
+// parseCgroupMemLimit parses a cgroup memory limit file body
+// (v2 memory.max: bytes or "max"; v1 memory.limit_in_bytes: bytes,
+// huge sentinel when unlimited). Returns 0 = no usable limit.
+func parseCgroupMemLimit(body string) int64 {
+	v := strings.TrimSpace(body)
+	if v == "" || v == "max" {
+		return 0
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil || n <= 0 || n >= 1<<62 {
+		return 0 // v1 unlimited sentinel is ~9.2 EiB
+	}
+	return n
+}
+
+// linuxMemBytes is MemTotal capped by the cgroup limit when one is
+// set: inside a container MemTotal reports the host, and cache
+// tiers sized from it would OOM against the real limit.
+func linuxMemBytes() int64 {
+	mem := totalRAMBytes() // /proc/meminfo (sampler_kv.go)
+	if mem <= 0 {
+		return 0
+	}
+	for _, path := range []string{
+		"/sys/fs/cgroup/memory.max",
+		"/sys/fs/cgroup/memory/memory.limit_in_bytes",
+	} {
+		if data, err := os.ReadFile(path); err == nil {
+			if limit := parseCgroupMemLimit(string(data)); limit > 0 && limit < mem {
+				return limit
+			}
+			break // v2 file exists: it is the authority
+		}
+	}
+	return mem
+}
+
 // hostProfile probes physical RAM (and Apple P-core count) once.
 // Pure Go has no portable total-RAM API; on darwin sysctl is the
-// reliable source and one exec at first use is negligible. Any
-// failure leaves zeros = conservative defaults, never an error.
+// reliable source and one exec at first use is negligible, on
+// linux /proc/meminfo + cgroup cap. Any failure leaves zeros =
+// conservative defaults, never an error.
 func hostProfile() (memBytes int64, perfCores int) {
 	hostProfileOnce.Do(func() {
+		if runtime.GOOS == "linux" {
+			hostMemBytes = linuxMemBytes()
+			return
+		}
 		if runtime.GOOS != "darwin" {
 			return
 		}
@@ -179,18 +231,18 @@ func defaultRAMCaches() ramCacheDefaults {
 	return ramCacheDefaultsMB(runtime.GOOS, runtime.GOARCH, mem)
 }
 
-// applyAppleMemoryDefaults pairs the larger resident caches with a
-// Go soft memory limit on darwin/arm64 so the GC does not double a
-// multi-GB live heap into swap (default GOGC=100 targets 2x live).
-// An explicit GOMEMLIMIT or LIGHTLLAMA_MEM_LIMIT_MB always wins
-// (decode.go applyNativeMemoryLimit handles the latter first).
-// Returns the limit applied, 0 = none. Idempotent.
+// applyMemoryLimitDefaults pairs the larger resident caches with a
+// Go soft memory limit so the GC does not double a multi-GB live
+// heap into swap (default GOGC=100 targets 2x live). An explicit
+// GOMEMLIMIT or LIGHTLLAMA_MEM_LIMIT_MB always wins (decode.go
+// applyNativeMemoryLimit handles the latter first). Returns the
+// limit applied, 0 = none. Idempotent.
 var appleMemLimitOnce sync.Once
 var appleMemLimitApplied int64
 
-func applyAppleMemoryDefaults() int64 {
+func applyMemoryLimitDefaults() int64 {
 	appleMemLimitOnce.Do(func() {
-		if runtime.GOOS != "darwin" || runtime.GOARCH != "arm64" {
+		if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
 			return
 		}
 		if os.Getenv("GOMEMLIMIT") != "" || os.Getenv("LIGHTLLAMA_MEM_LIMIT_MB") != "" {

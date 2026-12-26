@@ -42,18 +42,27 @@ func sampleSnapshot(now time.Time) telemetrySnapshot {
 			PhaseElapsedS: 8, GenerationElapsed: 40, TokPerS: &tok, ETAS: &eta},
 		CDN: telemetryCDN{Bytes: 300 << 20, Requests: 900, RequestBytes: 310 << 20,
 			RateBps: 2.5e6, EWMAbps: 2_000_000, InFlight: 16,
-			WaitingDemand: 3, GateCapacity: 32},
+			InFlightDemand: 10, InFlightPrefetch: 6,
+			WaitingDemand: 3, GateCapacity: 32, GateWaitPrefetchMs: 40},
 		Cache: telemetryCache{Known: true, Hits: 800, MemHits: 100,
 			SSDHits: 650, LocalHits: 50, Misses: 200, Deduped: 10,
 			HitRate: 0.802, Entries: 5000, StoredBytes: 5 << 30,
 			BudgetBytes: 32 << 30, MemStored: 1 << 30, MemBudget: 2 << 30,
-			ServedBytes: 6 << 30},
-		Prefetch:  telemetryPrefetch{Fetches: 300, Bytes: 1 << 30, Used: 240, Wasted: 40, InFlightBytes: 64 << 20, Queued: 5, InFlightCalls: 20},
-		Predictor: telemetryPredictor{Hits: 240, Total: 300, Actual: 320, Precision: 0.8, Recall: 0.75},
-		Index:     telemetryIndex{Known: true, Status: "loaded", Entries: 60000, FileBytes: 40 << 20, RAMBytesEst: 90 << 20, DeepBytes: 70 << 20},
-		Process:   telemetryProcess{RSSBytes: 3 << 30, PeakRSSBytes: 4 << 30, HeapAlloc: 2 << 30, HeapSys: 3 << 30, Goroutines: 80, CPUSeconds: 120, CPUPercent: &cpu},
-		System:    telemetrySystem{CPUs: 8, CPUPercent: &sysCPU, MemTotal: 16 << 30, MemAvailable: 6 << 30, SwapTotal: 4 << 30, SwapUsed: 1 << 30},
-		Disk:      telemetryDisk{Known: true, FreeBytes: 50 << 30, TotalBytes: 250 << 30, ReserveBytes: 1 << 30, CacheStored: 5 << 30, NeededUpperBound: 16 << 30},
+			ServedBytes: 6 << 30, HitBytes: 5 << 30, MemEntries: 700},
+		Prefetch: telemetryPrefetch{Fetches: 300, Bytes: 1 << 30, Used: 240, Wasted: 40,
+			InFlightBytes: 64 << 20, InFlightBudget: 256 << 20, Queued: 5,
+			InFlightCalls: 20, AlreadyCached: 12, Skipped: 3},
+		Predictor: telemetryPredictor{Hits: 240, Total: 300, Actual: 320, Precision: 0.8, Recall: 0.75,
+			RetentionPromoted: 50, RetentionDemoted: 20, RetentionEvicted: 5},
+		Index:   telemetryIndex{Known: true, Status: "loaded", Entries: 60000, FileBytes: 40 << 20, RAMBytesEst: 90 << 20, DeepBytes: 70 << 20},
+		Process: telemetryProcess{RSSBytes: 3 << 30, PeakRSSBytes: 4 << 30, HeapAlloc: 2 << 30, HeapSys: 3 << 30, Goroutines: 80, Threads: 42, CPUSeconds: 120, CPUPercent: &cpu},
+		System: telemetrySystem{CPUs: 8, CPUPercent: &sysCPU,
+			CPUCoresPercent: []float64{10, 20, 30, 40, 95, 60, 70, 80},
+			Load1:           ptrFloat(2.5), Load5: ptrFloat(2.0), Load15: ptrFloat(1.5),
+			UptimeS: 90061, MemTotal: 16 << 30, MemAvailable: 6 << 30,
+			MemFree: 2 << 30, MemCached: 3 << 30, MemBuffers: 512 << 20,
+			SwapTotal: 4 << 30, SwapUsed: 1 << 30},
+		Disk: telemetryDisk{Known: true, FreeBytes: 50 << 30, TotalBytes: 250 << 30, ReserveBytes: 1 << 30, CacheStored: 5 << 30, NeededUpperBound: 16 << 30},
 	}
 }
 
@@ -336,5 +345,254 @@ func TestParseProcSystem(t *testing.T) {
 	if memTotal != 16384000<<10 || memAvail != 8192000<<10 ||
 		swapTotal != 4194304<<10 || swapUsed != (4194304-3145728)<<10 {
 		t.Fatalf("meminfo: %d %d %d %d", memTotal, memAvail, swapTotal, swapUsed)
+	}
+}
+
+func TestParseProcStatCoresAndPercent(t *testing.T) {
+	data := []byte("cpu  300 0 150 2400 150 0 0 0 0 0\n" +
+		"cpu1 200 0 100 800 100 0 0 0 0 0\n" + // out of order on purpose
+		"cpu0 100 0 50 1600 50 0 0 0 0 0\n" +
+		"intr 12345\n")
+	cores := parseProcStatCores(data)
+	if len(cores) != 2 || cores[0].total != 1800 || cores[0].idle != 1650 ||
+		cores[1].total != 1200 || cores[1].idle != 900 {
+		t.Fatalf("cores=%+v", cores)
+	}
+	// cpu0: +200 total, +50 idle => 75% busy. cpu1: +100/+100 => 0%.
+	cur := []procCPU{{total: 2000, idle: 1700}, {total: 1300, idle: 1000}}
+	pct := cpuCoresPercent(cores, cur)
+	if len(pct) != 2 || pct[0] != 75 || pct[1] != 0 {
+		t.Fatalf("pct=%v", pct)
+	}
+	// Mismatched counts / no time advance / gaps: n/d, never guessed.
+	if cpuCoresPercent(cores, cur[:1]) != nil ||
+		cpuCoresPercent(cores, cores) != nil ||
+		cpuCoresPercent(nil, cur) != nil {
+		t.Fatal("cpuCoresPercent should be nil when it cannot diff")
+	}
+	if got := parseProcStatCores([]byte("cpu1 1 0 1 8 0 0 0 0 0 0\n")); got != nil {
+		t.Fatalf("gap in cpu numbering should give nil, got %+v", got)
+	}
+	l1, l5, l15, ok := parseProcLoadavg([]byte("2.50 2.00 1.50 3/456 789\n"))
+	if !ok || l1 != 2.5 || l5 != 2.0 || l15 != 1.5 {
+		t.Fatalf("loadavg %v %v %v %v", l1, l5, l15, ok)
+	}
+	if _, _, _, ok := parseProcLoadavg([]byte("junk\n")); ok {
+		t.Fatal("junk loadavg should not parse")
+	}
+	free, cached, buffers := parseProcMeminfoExtra([]byte(
+		"MemFree: 2048 kB\nCached: 4096 kB\nBuffers: 1024 kB\nSwapCached: 99 kB\n"))
+	if free != 2048<<10 || cached != 4096<<10 || buffers != 1024<<10 {
+		t.Fatalf("meminfo extra %d %d %d", free, cached, buffers)
+	}
+}
+
+func TestTopKeysStateMachine(t *testing.T) {
+	st := topViewState{interval: time.Second}
+	if applyTopKey(&st, 'p', 3) != topKeyRedraw || !st.paused {
+		t.Fatalf("p should pause: %+v", st)
+	}
+	if applyTopKey(&st, ' ', 3) != topKeyRedraw || st.paused {
+		t.Fatalf("space should resume: %+v", st)
+	}
+	if applyTopKey(&st, '?', 3) != topKeyRedraw || !st.help {
+		t.Fatalf("? should show help: %+v", st)
+	}
+	if applyTopKey(&st, 'h', 3) != topKeyRedraw || st.help {
+		t.Fatalf("h should hide help: %+v", st)
+	}
+	if applyTopKey(&st, '+', 3) != topKeyRedraw || st.interval != 2*time.Second {
+		t.Fatalf("+ should lengthen interval: %+v", st)
+	}
+	if applyTopKey(&st, '-', 3) != topKeyRedraw || st.interval != time.Second {
+		t.Fatalf("- should shorten interval: %+v", st)
+	}
+	for i := 0; i < 20; i++ {
+		applyTopKey(&st, '-', 3)
+	}
+	if st.interval != 100*time.Millisecond {
+		t.Fatalf("interval floor: %v", st.interval)
+	}
+	for i := 0; i < 20; i++ {
+		applyTopKey(&st, '+', 3)
+	}
+	if st.interval != 60*time.Second {
+		t.Fatalf("interval ceiling: %v", st.interval)
+	}
+	if applyTopKey(&st, 'n', 3) != topKeyRedraw || st.selected != 1 ||
+		applyTopKey(&st, '\t', 3) != topKeyRedraw || st.selected != 2 ||
+		applyTopKey(&st, 'n', 3) != topKeyRedraw || st.selected != 0 ||
+		applyTopKey(&st, 'N', 3) != topKeyRedraw || st.selected != 2 {
+		t.Fatalf("selection cycling: %+v", st)
+	}
+	if applyTopKey(&st, 'r', 3) != topKeyRefresh ||
+		applyTopKey(&st, 'x', 3) != topKeyNone ||
+		applyTopKey(&st, '\n', 3) != topKeyNone ||
+		applyTopKey(&st, 'q', 3) != topKeyQuit ||
+		applyTopKey(&st, 3, 3) != topKeyQuit {
+		t.Fatalf("r/x/Enter/q/Ctrl-C actions wrong: %+v", st)
+	}
+	// No processes: selection keys are harmless.
+	st.selected = 0
+	applyTopKey(&st, 'n', 0)
+	if st.selected != 0 {
+		t.Fatalf("selected with no processes: %+v", st)
+	}
+}
+
+func TestRenderTopResponsiveColorAndSelection(t *testing.T) {
+	now := time.Now()
+	first := sampleSnapshot(now)
+	second := sampleSnapshot(now)
+	second.PID, second.Command, second.Model.Name = 4243, "serve", "other:1b"
+	second.Activity.ActiveRequests = 3
+	snaps := []telemetrySnapshot{first, second}
+
+	plain := renderTopFrameOpts(snaps, now, topRenderOptions{
+		width: 50, selected: 1, paused: true, help: true,
+		interval: 2 * time.Second, showKeys: true,
+	})
+	if strings.Contains(plain, "\x1b") {
+		t.Fatalf("plain frame contains ANSI:\n%q", plain)
+	}
+	for _, line := range strings.Split(strings.TrimRight(plain, "\n"), "\n") {
+		if visibleLen(line) > 50 {
+			t.Fatalf("line wider than 50 (%d): %q\n%s", visibleLen(line), line, plain)
+		}
+	}
+	for _, want := range []string{
+		"processes=2", "active_requests=4", "totals rss=", "[PAUSED]",
+		"keys:", "cpu0", "cpu7", "95%", "load=2.50/2.00/1.50",
+		"mem [", "swap [", "disk free=", "queue [", "demand=10",
+		"prefetch_queue", "experts routed=320", "precision [",
+		"index loaded", "threads=42", "eta_at", "model other:1b",
+		"keys q quit", "now 2s", "PAUSED",
+	} {
+		if !strings.Contains(plain, want) {
+			t.Fatalf("frame missing %q:\n%s", want, plain)
+		}
+	}
+	// Detail follows the selection, not always snaps[0].
+	if strings.Contains(plain, "model qwen4:35b-a3b kind=") {
+		t.Fatalf("detail should describe selected process:\n%s", plain)
+	}
+
+	colored := renderTopFrameOpts(snaps, now, topRenderOptions{
+		width: 60, color: true, showKeys: true, interval: time.Second,
+	})
+	if !strings.Contains(colored, "\x1b[32m") || !strings.Contains(colored, "\x1b[31m") {
+		t.Fatalf("coloured frame missing green/red bars:\n%q", colored)
+	}
+	for _, line := range strings.Split(strings.TrimRight(colored, "\n"), "\n") {
+		if visibleLen(line) > 60 {
+			t.Fatalf("coloured line wider than 60 visible (%d): %q", visibleLen(line), line)
+		}
+	}
+
+	// Old publisher (no per-core fields): honest n/d, aggregate kept.
+	old := sampleSnapshot(now)
+	old.System.CPUCoresPercent = nil
+	old.System.Load1, old.System.Load5, old.System.Load15 = nil, nil, nil
+	frame := renderTopFrame([]telemetrySnapshot{old}, now)
+	if !strings.Contains(frame, "cpu cores n/d") || !strings.Contains(frame, "cpu=42%") {
+		t.Fatalf("old snapshot frame:\n%s", frame)
+	}
+}
+
+func TestTopWidthNoColorArgsAndJSONCompat(t *testing.T) {
+	opts, err := parseTopArgs([]string{"--width=80", "--no-color"})
+	if err != nil || opts.width != 80 || !opts.noColor {
+		t.Fatalf("opts=%+v err=%v", opts, err)
+	}
+	for _, bad := range [][]string{{"--width", "39"}, {"--width", "301"}, {"--width", "wide"}} {
+		if _, err := parseTopArgs(bad); err == nil {
+			t.Fatalf("parseTopArgs(%v) should fail", bad)
+		}
+	}
+	if v, set := os.LookupEnv("NO_COLOR"); set {
+		os.Unsetenv("NO_COLOR")
+		defer os.Setenv("NO_COLOR", v)
+	}
+	if topColorEnabled(topOptions{}, true) != true ||
+		topColorEnabled(topOptions{once: true}, true) ||
+		topColorEnabled(topOptions{json: true}, true) ||
+		topColorEnabled(topOptions{noColor: true}, true) ||
+		topColorEnabled(topOptions{}, false) {
+		t.Fatal("topColorEnabled matrix wrong (NO_COLOR/TERM aside)")
+	}
+	t.Setenv("NO_COLOR", "1")
+	if topColorEnabled(topOptions{}, true) {
+		t.Fatal("NO_COLOR must disable colour")
+	}
+
+	// --once --json carries the additive fields; an old snapshot
+	// file without them still loads and renders.
+	dir := t.TempDir()
+	now := time.Now()
+	writeSnapshotFile(t, dir, sampleSnapshot(now))
+	var out bytes.Buffer
+	if err := runTop(topOptions{once: true, json: true, interval: time.Second},
+		&out, nil, false, dir); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"cpu_cores_percent":[10,20,30,40,95,60,70,80]`,
+		`"load1":2.5`, `"threads":42`, `"inflight_demand":10`} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("json missing %s:\n%s", want, out.String())
+		}
+	}
+	oldJSON := `{"schema":1,"pid":777,"command":"run","started_at":"` +
+		now.Format(time.RFC3339) + `","updated_at":"` + now.Format(time.RFC3339) +
+		`","publish_interval_ms":1000,"model":{"name":"m"},"activity":{"phase":"idle","layer":-1,"generated_tokens":0,"active_requests":0,"phase_elapsed_s":1,"tok_per_s":null,"eta_s":null},"cdn":{"bytes":0,"requests":0,"request_bytes":0,"rate_bps":0,"ewma_bps":0,"inflight":0,"waiting_demand":0,"gate_capacity":0,"errors":0,"gate_wait_demand_ms":0},"cache":{"known":false,"hits":0,"mem_hits":0,"ssd_hits":0,"local_hits":0,"misses":0,"deduped":0,"hit_rate":0,"entries":0,"stored_bytes":0,"budget_bytes":0,"mem_stored_bytes":0,"mem_budget_bytes":0,"served_bytes":0,"evictions":0},"prefetch":{"fetches":0,"bytes":0,"used":0,"used_bytes":0,"wasted":0,"wasted_bytes":0,"inflight_bytes":0,"queued":0,"inflight_calls":0},"predictor":{"predict_hits":0,"predict_total":0,"predict_actual":0,"precision":0,"recall":0},"index":{"known":false},"process":{"heap_alloc_bytes":1,"heap_sys_bytes":2,"goroutines":3,"cpu_percent":null},"system":{"cpus":4,"cpu_percent":null},"disk":{"known":false,"cache_stored_bytes":0}}`
+	if err := os.WriteFile(filepath.Join(dir, "777.json"), []byte(oldJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	snaps := readTelemetrySnapshots(dir, now)
+	if len(snaps) != 2 {
+		t.Fatalf("old+new snapshots: %d", len(snaps))
+	}
+}
+
+func TestTopTUIKeysPauseHelpRefreshQuit(t *testing.T) {
+	dir := t.TempDir()
+	writeSnapshotFile(t, dir, sampleSnapshot(time.Now()))
+	var out bytes.Buffer
+	// help on, pause, longer interval, refresh while paused, quit.
+	// A minute-long interval keeps ticks out of the assertion.
+	err := runTop(topOptions{interval: time.Minute, width: 80},
+		&out, strings.NewReader("?p+rq"), true, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := out.String()
+	for _, want := range []string{"keys:", "[PAUSED]", "now 60s", "keys q quit"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("tui keys output missing %q:\n%s", want, got)
+		}
+	}
+	if n := strings.Count(got, "LightLlama top"); n < 5 {
+		t.Fatalf("want a frame per key action, got %d frames:\n%s", n, got)
+	}
+	for _, line := range strings.Split(got, "\n") {
+		line = strings.TrimPrefix(line, "\x1b[H\x1b[2J")
+		if visibleLen(line) > 80 {
+			t.Fatalf("tui line wider than --width 80 (%d): %q", visibleLen(line), line)
+		}
+	}
+}
+
+func TestSanitizeCoresClamped(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now()
+	snap := sampleSnapshot(now)
+	snap.System.CPUCoresPercent = []float64{-5, 250, 50}
+	writeSnapshotFile(t, dir, snap)
+	snaps := readTelemetrySnapshots(dir, now)
+	if len(snaps) != 1 {
+		t.Fatalf("snaps=%d", len(snaps))
+	}
+	got := snaps[0].System.CPUCoresPercent
+	if len(got) != 3 || got[0] != 0 || got[1] != 100 || got[2] != 50 {
+		t.Fatalf("cores not clamped: %v", got)
 	}
 }

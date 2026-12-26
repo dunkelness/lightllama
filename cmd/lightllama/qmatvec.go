@@ -477,6 +477,12 @@ func (q *quantMatrix) matvecW(x []float32, maxWorkers int) ([]float32, error) {
 	}
 	start := time.Now()
 	defer func() { recordCompute(time.Since(start), int64(q.rows)*int64(q.cols)) }()
+	// Opt-in GPU dispatch (explicit LIGHTLLAMA_BACKEND=metal|cuda|
+	// vulkan, resident buffers; gpu_dispatch.go). False = CPU below,
+	// which recomputes in full, so fallback is always exact CPU math.
+	if gpuTryMatVec(q, x, out) {
+		return out, nil
+	}
 	workers := workersFor(q.rows, q.rows*q.cols, maxWorkers)
 	scratchLen := max(q.info.blockElems, scalarChunkElems)
 	// Scratch comes from a pool: decode issues ~800 matvecs/token

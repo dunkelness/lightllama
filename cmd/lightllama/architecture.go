@@ -745,6 +745,24 @@ type archModel struct {
 	// so concurrent forwards on one model were never safe).
 	pendingLayer0 chan error
 
+	// Prompt-KV cache (generic counterpart of qwen4exp's prompt
+	// cache): the KV after cachedIDs were fed, plus the step that
+	// state produced. Chat re-encodes the full history every turn,
+	// so the new prompt usually extends cachedIDs; reusing the KV
+	// and prefilling only the suffix is bit-identical to a full
+	// re-prefill (generic arch state is KV only — SSM/hybrid layers
+	// are rejected in parseArchConfig) and removes most of TTFT on
+	// multi-turn chat. Valid only under the KVQuant/KVMax it was
+	// built with (the context plan can change per turn). Guarded by
+	// promptMu TryLock: a concurrent generation runs uncached.
+	// LIGHTLLAMA_PROMPT_CACHE=0 disables (shared with qwen4exp).
+	promptMu      sync.Mutex
+	cachedKV      []*KVCache
+	cachedIDs     []int
+	cachedStep    archStep
+	cachedKVQuant string
+	cachedKVMax   int
+
 	// keepResident: small dense model whose whole quantized tensor
 	// set fits the resident budget (keepDenseResident). Layers (and
 	// the lm-head, wired by the loaders) stay in RAM across tokens
@@ -1636,6 +1654,14 @@ const archPrefillChunk = 32
 // chunk's projection buffers. On error the KV is partially filled:
 // discard it, as with Forward.
 func (m *archModel) prefillBatch(prompt []int, kv []*KVCache, progress bool, genStart time.Time) (archStep, error) {
+	return m.prefillBatchAt(prompt, kv, 0, progress, genStart)
+}
+
+// prefillBatchAt is prefillBatch for a prompt suffix whose first
+// token sits at absolute position pos0, with kv already holding
+// positions [0,pos0) (prompt-KV reuse in GenerateStream). RoPE and
+// attention see absolute positions exactly as a full prefill would.
+func (m *archModel) prefillBatchAt(prompt []int, kv []*KVCache, pos0 int, progress bool, genStart time.Time) (archStep, error) {
 	var step archStep
 	if len(kv) != len(m.Layers) {
 		return step, fmt.Errorf("architecture %s: KV cache has %d layers, want %d (use NewKV)", m.Cfg.Arch, len(kv), len(m.Layers))
@@ -1710,7 +1736,7 @@ func (m *archModel) prefillBatch(prompt []int, kv []*KVCache, progress bool, gen
 			states[pos] = x
 		}
 	}
-	telemetrySetPrefill(0, len(prompt))
+	telemetrySetPrefill(pos0, len(prompt))
 	step.Choices = make([][]ExpertChoice, len(m.Layers))
 	for i, l := range m.Layers {
 		telemetrySetLayer(i, len(m.Layers))
@@ -1728,7 +1754,7 @@ func (m *archModel) prefillBatch(prompt []int, kv []*KVCache, progress bool, gen
 			if end > len(prompt) {
 				end = len(prompt)
 			}
-			choicesAll, stats, err := m.layerForwardBatch(states[start:end], l, i, kv[i], start)
+			choicesAll, stats, err := m.layerForwardBatch(states[start:end], l, i, kv[i], pos0+start)
 			step.Stats.add(stats)
 			if err != nil {
 				if prefetch != nil {
@@ -1737,7 +1763,7 @@ func (m *archModel) prefillBatch(prompt []int, kv []*KVCache, progress bool, gen
 				if m.shouldUnloadLayers() {
 					l.unload()
 				}
-				return step, fmt.Errorf("prefill pos %d layer %d: %w", start, i, err)
+				return step, fmt.Errorf("prefill pos %d layer %d: %w", pos0+start, i, err)
 			}
 			if end == len(prompt) && len(choicesAll) > 0 {
 				choices := choicesAll[len(choicesAll)-1]
@@ -2187,31 +2213,70 @@ func (m *archModel) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig, 
 			isEOS[id] = true
 		}
 	}
+	// Prompt-KV reuse: only when this generation can hold the
+	// cached KV exclusively; a concurrent generation runs uncached.
+	// Reuse requires the exact fed prefix and the same KVQuant/KVMax
+	// the cache was built under — anything else is a full prefill.
+	cacheOn := promptCacheEnabled() && m.promptMu.TryLock()
+	if cacheOn {
+		defer m.promptMu.Unlock()
+	}
 	kv := m.NewKV()
 	history := append([]int(nil), prompt...)
 	var step archStep
 	var err error
+	reused := 0
+	prefill := prompt
+	if cacheOn && m.cachedKV != nil && len(m.cachedIDs) > 0 &&
+		m.cachedKVQuant == m.KVQuant && m.cachedKVMax == m.KVMax &&
+		hasPrefixIDs(prompt, m.cachedIDs) {
+		kv = m.cachedKV
+		reused = len(m.cachedIDs)
+		prefill = prompt[reused:]
+		step = m.cachedStep
+		recordPromptCache(reused)
+	}
+	// fedIDs/step always describe kv exactly (for the cache
+	// write-back); stateOK=false after any mid-forward error, when
+	// kv may hold a partial token and must be discarded.
+	fedIDs := append([]int(nil), prompt[:reused]...)
+	stateOK := true
+	if cacheOn {
+		defer func() {
+			if stateOK && len(fedIDs) > 0 && len(fedIDs) <= promptCacheMaxTokens() {
+				m.cachedKV, m.cachedIDs, m.cachedStep = kv, append([]int(nil), fedIDs...), step
+				m.cachedKVQuant, m.cachedKVMax = m.KVQuant, m.KVMax
+			} else {
+				m.cachedKV, m.cachedIDs, m.cachedStep = nil, nil, archStep{}
+			}
+		}()
+	}
 	// LIGHTLLAMA_PROGRESS=1: per-token stderr progress. A 30B dense
 	// prefill on a small VM is minutes per token; without this the run
 	// is indistinguishable from a hang/OOM.
 	progress := progressEnabled()
 	genStart := time.Now()
-	if len(prompt) > 1 && prefillBatchEnabled() {
-		step, err = m.prefillBatch(prompt, kv, progress, genStart)
+	if len(prefill) > 1 && prefillBatchEnabled() {
+		step, err = m.prefillBatchAt(prefill, kv, reused, progress, genStart)
 		stats.add(step.Stats)
 		if err != nil {
+			stateOK = false
 			return nil, stats, hitEOS, err
 		}
+		fedIDs = append(fedIDs, prefill...)
 	} else {
-		for pos, token := range prompt {
+		for i, token := range prefill {
+			pos := reused + i
 			telemetrySetPrefill(pos, 1)
 			// Logits only at the last prompt position: earlier
 			// positions never sample, so their lm-head is waste.
 			step, err = m.forward(token, pos, kv, pos == len(prompt)-1)
 			stats.add(step.Stats)
 			if err != nil {
+				stateOK = false
 				return nil, stats, hitEOS, fmt.Errorf("prefill pos %d: %w", pos, err)
 			}
+			fedIDs = append(fedIDs, token)
 			if progress {
 				fmt.Fprintf(os.Stderr, "generate: prefill %d/%d elapsed=%.1fs\n", pos+1, len(prompt), time.Since(genStart).Seconds())
 			}
@@ -2241,8 +2306,10 @@ func (m *archModel) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig, 
 		step, err = m.Forward(next, pos, kv)
 		stats.add(step.Stats)
 		if err != nil {
+			stateOK = false
 			return generated, stats, hitEOS, fmt.Errorf("decode pos %d: %w", pos, err)
 		}
+		fedIDs = append(fedIDs, next)
 		if progress {
 			fmt.Fprintf(os.Stderr, "generate: decode token=%d generated=%d elapsed=%.1fs\n", next, len(generated), time.Since(genStart).Seconds())
 		}

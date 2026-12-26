@@ -1,0 +1,101 @@
+# Metal en el Mac mini M1: protocolo exacto de validación
+
+Estado honesto a 2026-12-26 (VM Linux, sin Mac): el dispatch Metal está
+**implementado y armado solo como opt-in**, pero **ninguna ejecución GPU
+está probada**. Lo verificado en la VM: tests de la referencia CPU y de
+la política de dispatch (fake residente), cross-compile darwin/arm64
+(default y con `-tags lightllama_metal` sin cgo = stub que se declara no
+disponible), `go vet` darwin/arm64, y syntax-check del shim ObjC contra
+headers mock (`scripts/metal-syntax-check.sh`; cazó un bug real: un
+parámetro llamado `id` sombreaba el tipo ObjC). No verificado: compilación
+contra el SDK de macOS, compilación MSL en el driver, ejecución de
+kernels, identidad de tokens, velocidad.
+
+## Qué despacha hoy (y qué no)
+
+Con `LIGHTLLAMA_BACKEND=metal` en un binario construido con
+`CGO_ENABLED=1 -tags lightllama_metal` en el M1:
+
+- Solo matvec de un vector (decode) de matrices cuantizadas residentes
+  de tipos F32/Q8_0/Q4_K/Q6_K, con `rows*cols >= LIGHTLLAMA_GPU_MIN_ELEMS`
+  (defecto 262144).
+- Pesos subidos una vez a `MTLBuffer` compartidos (memoria unificada),
+  caché LRU con presupuesto `LIGHTLLAMA_GPU_BUDGET_MB` (defecto 2048 MiB;
+  la copia en GPU duplica esos bytes junto a la copia Go fijada).
+- Todo lo demás (tipos IQ/Q5_K/…, formas pequeñas, prefill matmat,
+  atención, normas, sampler) sigue en CPU SIMD, contado por motivo.
+- Cualquier error GPU desactiva el dispatch en el proceso, lo dice una
+  vez por stderr y recalcula en CPU. `auto` nunca despacha: sigue CPU
+  hasta que este protocolo pase entero.
+- Numérica: kernels acumulan f32 con reducción en árbol; CPU acumula
+  f64 (`dotAcc`). Coinciden con tolerancia, no bit a bit.
+
+## Protocolo (en el M1, desde el repo)
+
+Automatizado: `sh scripts/metal-m1.sh --run` hace los pasos 1–6 y
+falla en el primero que no cumpla. Manual equivalente:
+
+```bash
+# 0. Requisitos: darwin/arm64, Go 1.23+, Command Line Tools (cgo+frameworks)
+uname -m            # arm64
+go version
+xcode-select -p     # si falta: xcode-select --install
+
+# 1. Build Metal (binario aparte; el release sigue CGO_ENABLED=0)
+CGO_ENABLED=1 go build -tags lightllama_metal -o lightllama-metal ./cmd/lightllama
+
+# 2. Doctor debe armar la ruta opt-in
+LIGHTLLAMA_BACKEND=metal ./lightllama-metal doctor | grep '^gpu='
+#    Esperado: route=metal, compiled=[metal], dispatch=[metal dispatched=0 ...]
+#    Si route=cpu, la nota dice el motivo exacto (no compilado / probe / sin residente).
+
+# 3. Gate por op contra la referencia CPU (matvec F32/Q8_0/Q4_K/Q6_K,
+#    residente subir/reusar/cerrar, RMSNorm, Softmax, SiLU-mul, timing)
+./lightllama-metal gpu-selftest metal
+#    Esperado: cada op ok con max_err <= tol y
+#    "gpu-selftest: PASS (metal ops matched CPU reference ...)"
+#    Cualquier MISMATCH o FAIL = parar y pegar la salida completa.
+
+# 4. Mismo gate como test de Go
+CGO_ENABLED=1 go test -tags lightllama_metal ./internal/gpu/ \
+  -run TestNativeOpsVsReferenceHardwareGate -v
+#    Esperado: PASS (no SKIP) con "metal executing on hardware".
+
+# 5. Identidad de tokens greedy, modelo denso pequeño (Q4_K_M: cobertura
+#    alta de tipos despachables). Primera vez descarga el modelo.
+./lightllama-metal pull qwen2.5:0.5b
+export LIGHTLLAMA_TEMP=0 LIGHTLLAMA_SEED=1 LIGHTLLAMA_MAX_NEW=32 LIGHTLLAMA_GPU_STATS=1
+LIGHTLLAMA_BACKEND=cpu   ./lightllama-metal run qwen2.5:0.5b "Escribe hello world en Python. Solo el código." > /tmp/cpu.txt
+LIGHTLLAMA_BACKEND=metal ./lightllama-metal run qwen2.5:0.5b "Escribe hello world en Python. Solo el código." > /tmp/metal.txt
+diff /tmp/cpu.txt /tmp/metal.txt
+#    Esperado: sin diferencias y, en stderr de la pasada metal,
+#    gpu-dispatch: metal dispatched=>0 ... fallback[...] disabled=false
+#    Si diff difiere: es el gate de tolerancia numérica, no un crash;
+#    pegar ambos textos + stats antes de tocar umbrales.
+
+# 6. Velocidad/RAM comparables (warm, mismo prompt; registrar en
+#    docs/benchmark.md con máquina/macOS antes de cualquier claim)
+/usr/bin/time -l env LIGHTLLAMA_BACKEND=cpu   ./lightllama-metal benchmark qwen2.5:0.5b --mode warm --repeat 3 --max-new 32 --markdown
+/usr/bin/time -l env LIGHTLLAMA_BACKEND=metal ./lightllama-metal benchmark qwen2.5:0.5b --mode warm --repeat 3 --max-new 32 --markdown
+```
+
+## Criterio para cambiar el defecto
+
+Solo cuando 3+4+5 pasen en el M1 (y 6 no sea más lento que CPU en
+decode) se plantea que `auto` despache en Apple Silicon. Hasta
+entonces: `doctor` con `auto` dice CPU, y cualquier texto que afirme
+ejecución Metal sin la salida de `gpu-selftest metal` es falso.
+
+## Límites conocidos tras el gate
+
+- Lanzamiento síncrono por matvec (`waitUntilCompleted`) y buffers
+  x/out nuevos por lanzamiento: correcto, no óptimo. Siguiente paso si
+  el gate pasa: reutilizar buffers x/out y/o encadenar command buffers
+  por capa, midiendo antes/después con el paso 6.
+- Expertos MoE que llegan como slices nuevos por token no aciertan la
+  caché residente (clave = puntero de datos): subirán y expulsarán por
+  LRU dentro del presupuesto; los contadores `uploads/evictions` lo
+  muestran. IQ1_S/IQ2_XXS (Qwen4/Glimmer/DeepSeek) no tienen kernel
+  todavía: esos modelos seguirán en CPU aunque el gate pase.
+- CUDA/Vulkan no tienen ruta residente: `LIGHTLLAMA_BACKEND=cuda|vulkan`
+  se declara sin residente y ejecuta en CPU.

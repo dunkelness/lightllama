@@ -104,6 +104,8 @@ type cacheDelta struct {
 	PrefetchUsedBytes           int64
 	PrefetchWasted              int64
 	PrefetchWastedBytes         int64
+	PrefetchRAMAdmitted         int64
+	PrefetchRAMBytes            int64
 	PredictHits                 int64
 	PredictTotal                int64
 	PredictActual               int64
@@ -127,6 +129,8 @@ func diffCache(before, after fetchCacheMetrics) cacheDelta {
 		PrefetchUsedBytes:   after.PrefetchUsedBytes - before.PrefetchUsedBytes,
 		PrefetchWasted:      after.PrefetchWasted - before.PrefetchWasted,
 		PrefetchWastedBytes: after.PrefetchWastedBytes - before.PrefetchWastedBytes,
+		PrefetchRAMAdmitted: after.PrefetchRAMAdmitted - before.PrefetchRAMAdmitted,
+		PrefetchRAMBytes:    after.PrefetchRAMBytes - before.PrefetchRAMBytes,
 		PredictHits:         after.PredictHits - before.PredictHits,
 		PredictTotal:        after.PredictTotal - before.PredictTotal,
 		PredictActual:       after.PredictActual - before.PredictActual,
@@ -281,6 +285,8 @@ func (s *sessionStats) add(t *turnStats) {
 		c.PrefetchUsedBytes += d.PrefetchUsedBytes
 		c.PrefetchWasted += d.PrefetchWasted
 		c.PrefetchWastedBytes += d.PrefetchWastedBytes
+		c.PrefetchRAMAdmitted += d.PrefetchRAMAdmitted
+		c.PrefetchRAMBytes += d.PrefetchRAMBytes
 		c.PredictHits += d.PredictHits
 		c.PredictTotal += d.PredictTotal
 		c.PredictActual += d.PredictActual
@@ -591,7 +597,7 @@ func formatTurnStats(t *turnStats) string {
 	if t.BackendPeakBytes > 0 {
 		fmt.Fprintf(&b, "  backend peak_memory=%s (reported by mlx-lm)\n", fmtBytes(t.BackendPeakBytes))
 	}
-	b.WriteString(formatCacheLine(t.Cache, t.CacheKnown))
+	b.WriteString(formatCacheLine(t.Cache, t.CacheKnown, t.GeneratedTokens))
 	if t.ExpertsKnown {
 		fmt.Fprintf(&b, "  experts: unique=%d routed_recorded=%d\n", t.ExpertsUnique, t.ExpertsRouted)
 	} else {
@@ -606,7 +612,7 @@ func formatTurnStats(t *turnStats) string {
 	return b.String()
 }
 
-func formatCacheLine(d cacheDelta, known bool) string {
+func formatCacheLine(d cacheDelta, known bool, generatedTokens int) string {
 	if !known {
 		return "  cache/cdn: n/d (weights not served by the LightLlama fetch cache)\n"
 	}
@@ -616,20 +622,27 @@ func formatCacheLine(d cacheDelta, known bool) string {
 	}
 	prefetch := "n/d"
 	if d.PrefetchFetches+d.PrefetchUsed+d.PrefetchWasted > 0 {
-		prefetch = fmt.Sprintf("fetches=%d bytes=%s used=%d (%s) wasted=%d (%s)",
+		prefetch = fmt.Sprintf("fetches=%d bytes=%s used=%d (%s) wasted=%d (%s) ram_admitted=%d (%s)",
 			d.PrefetchFetches, fmtBytes(d.PrefetchBytes),
 			d.PrefetchUsed, fmtBytes(d.PrefetchUsedBytes),
-			d.PrefetchWasted, fmtBytes(d.PrefetchWastedBytes))
+			d.PrefetchWasted, fmtBytes(d.PrefetchWastedBytes),
+			d.PrefetchRAMAdmitted, fmtBytes(d.PrefetchRAMBytes))
+	}
+	// CDN cost per generated token: the cold/warm discriminator
+	// (warm turns trend to 0; cold MoE decode is MBs per token).
+	cdnPerToken := "n/d"
+	if generatedTokens > 0 {
+		cdnPerToken = fmt.Sprintf("%.3f MB/token", float64(d.CDNBytes)/1e6/float64(generatedTokens))
 	}
 	predict := "n/d"
 	if d.PredictTotal > 0 {
 		predict = fmt.Sprintf("%d/%d predicted routed", d.PredictHits, d.PredictTotal)
 	}
 	return fmt.Sprintf("  cache: hit=%d (ram=%d ssd=%d local=%d) miss=%d deduped=%d hit_rate=%s served=%s\n"+
-		"  cdn: bytes=%s fetches=%d requests=%d errors=%d\n"+
+		"  cdn: bytes=%s fetches=%d requests=%d errors=%d %s\n"+
 		"  prefetch: %s\n  predictor: %s\n",
 		d.Hits, d.MemHits, d.SSDHits, d.LocalHits, d.Misses, d.Deduped, rate, fmtBytes(d.ServedBytes),
-		fmtBytes(d.CDNBytes), d.CDNFetches, d.CDNRequests, d.Errors,
+		fmtBytes(d.CDNBytes), d.CDNFetches, d.CDNRequests, d.Errors, cdnPerToken,
 		prefetch, predict)
 }
 
@@ -668,7 +681,7 @@ func formatSessionStats(s *sessionStats) string {
 	fmt.Fprintf(&b, "  tokens: prompt=%d generated=%d%s\n",
 		s.PromptTokens, s.GeneratedTokens, estMark(s.AnyEstimated))
 	b.WriteString(formatTimeSplit(s.Total, s.IOKnown, s.IOWall, s.NetworkWait, s.SSDWait, s.LocalWait, s.GateWait))
-	b.WriteString(formatCacheLine(s.Cache, s.CacheKnown))
+	b.WriteString(formatCacheLine(s.Cache, s.CacheKnown, s.GeneratedTokens))
 	if len(s.expertSet) > 0 {
 		fmt.Fprintf(&b, "  experts: unique=%d routed_recorded=%d\n", len(s.expertSet), s.ExpertsRouted)
 	} else {

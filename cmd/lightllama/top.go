@@ -29,6 +29,13 @@ package main
 // cannot be measured without extra dependencies stay n/d (Go
 // heap is always shown, labelled as heap).
 //
+// The schema is additive-only within schema 1: new fields are
+// omitempty, so an older publisher's snapshot still renders (the
+// missing fields show as n/d) and an older reader ignores fields
+// it does not know. Per-core CPU, load average and detailed
+// meminfo come from /proc on Linux; elsewhere those fields stay
+// absent rather than being estimated from the aggregate.
+//
 // Concurrency honesty: serve can generate concurrently, but the
 // snapshot carries one "current activity" (the most recent
 // generation to start/update wins the model/phase/layer fields)
@@ -49,6 +56,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -59,7 +67,7 @@ const (
 	// it so the directory does not accumulate corpses. A suspended
 	// process that resumes simply recreates its file.
 	telemetryCorpseAge = time.Hour
-	topUsage           = "lightllama top [--once] [--json] [--interval 1s] [--pid N]"
+	topUsage           = "lightllama top [--once] [--json] [--interval 1s] [--pid N] [--width N] [--no-color]"
 	topHelp            = `Usage: ` + topUsage + `
 
 Live htop-style view of running LightLlama processes (run / serve /
@@ -74,8 +82,17 @@ native-run / prewarm / ...), meant for a second terminal:
   --interval DUR   refresh period (default 1s, min 100ms, max 60s;
                    accepts 500ms, 2s, or a plain number of seconds)
   --pid N          only show process N
+  --width N        render width in columns (40..300; default: the
+                   terminal width, else $COLUMNS, else 100 in the
+                   TUI and unbounded for --once text)
+  --no-color       disable ANSI colour (also honoured: $NO_COLOR,
+                   TERM=dumb; --once/--json are never coloured)
 
-Keys in the TUI: q then Enter, or Ctrl-C, quits.
+Keys in the TUI (single keypress on Linux/macOS/Windows; on other
+systems, or if raw mode fails, the key then Enter):
+  q / Ctrl-C  quit        r  refresh now     p / space  pause/resume
+  ? / h       help        +  longer interval -  shorter interval
+  n / Tab     next process detail            N  previous process
 Publishers write ~/.lightllama/telemetry/<pid>.json once a second
 (LIGHTLLAMA_HOME honoured; LIGHTLLAMA_TOP=0 disables publishing,
 LIGHTLLAMA_TOP_INTERVAL_MS=250..10000 tunes the period). Snapshots
@@ -115,54 +132,67 @@ type telemetryActivity struct {
 }
 
 type telemetryCDN struct {
-	Bytes            int64   `json:"bytes"`         // chunk-cache CDN bytes (demand+prefetch)
-	Requests         int64   `json:"requests"`      // wire HTTP requests issued
-	RequestBytes     int64   `json:"request_bytes"` // wire bytes requested
-	RateBps          float64 `json:"rate_bps"`      // measured over the last publish interval
-	EWMAbps          int64   `json:"ewma_bps"`      // per-request throughput EWMA (loader.go)
-	InFlight         int     `json:"inflight"`      // CDN subranges admitted (demand+prefetch)
-	WaitingDemand    int     `json:"waiting_demand"`
-	GateCapacity     int     `json:"gate_capacity"`
-	Errors           int64   `json:"errors"`
-	GateWaitDemandMs int64   `json:"gate_wait_demand_ms"`
+	Bytes              int64   `json:"bytes"`         // chunk-cache CDN bytes (demand+prefetch)
+	Requests           int64   `json:"requests"`      // wire HTTP requests issued
+	RequestBytes       int64   `json:"request_bytes"` // wire bytes requested
+	RateBps            float64 `json:"rate_bps"`      // measured over the last publish interval
+	EWMAbps            int64   `json:"ewma_bps"`      // per-request throughput EWMA (loader.go)
+	InFlight           int     `json:"inflight"`      // CDN subranges admitted (demand+prefetch)
+	InFlightDemand     int     `json:"inflight_demand,omitempty"`
+	InFlightPrefetch   int     `json:"inflight_prefetch,omitempty"`
+	WaitingDemand      int     `json:"waiting_demand"`
+	GateCapacity       int     `json:"gate_capacity"`
+	Errors             int64   `json:"errors"`
+	GateWaitDemandMs   int64   `json:"gate_wait_demand_ms"`
+	GateWaitPrefetchMs int64   `json:"gate_wait_prefetch_ms,omitempty"`
 }
 
 type telemetryCache struct {
-	Known       bool    `json:"known"` // false until the fetch cache exists in-process
-	Hits        int64   `json:"hits"`
-	MemHits     int64   `json:"mem_hits"`
-	SSDHits     int64   `json:"ssd_hits"`
-	LocalHits   int64   `json:"local_hits"`
-	Misses      int64   `json:"misses"`
-	Deduped     int64   `json:"deduped"`
-	HitRate     float64 `json:"hit_rate"` // 0 when no demand yet; check hits+misses
-	Entries     int     `json:"entries"`
-	StoredBytes int64   `json:"stored_bytes"`
-	BudgetBytes int64   `json:"budget_bytes"` // <0 = unlimited apart from disk reserve
-	MemStored   int64   `json:"mem_stored_bytes"`
-	MemBudget   int64   `json:"mem_budget_bytes"`
-	ServedBytes int64   `json:"served_bytes"`
-	Evictions   int64   `json:"evictions"`
+	Known        bool    `json:"known"` // false until the fetch cache exists in-process
+	Hits         int64   `json:"hits"`
+	MemHits      int64   `json:"mem_hits"`
+	SSDHits      int64   `json:"ssd_hits"`
+	LocalHits    int64   `json:"local_hits"`
+	Misses       int64   `json:"misses"`
+	Deduped      int64   `json:"deduped"`
+	HitRate      float64 `json:"hit_rate"` // 0 when no demand yet; check hits+misses
+	Entries      int     `json:"entries"`
+	StoredBytes  int64   `json:"stored_bytes"`
+	BudgetBytes  int64   `json:"budget_bytes"` // <0 = unlimited apart from disk reserve
+	MemStored    int64   `json:"mem_stored_bytes"`
+	MemBudget    int64   `json:"mem_budget_bytes"`
+	ServedBytes  int64   `json:"served_bytes"`
+	HitBytes     int64   `json:"hit_bytes,omitempty"`
+	Evictions    int64   `json:"evictions"`
+	EvictedBytes int64   `json:"evicted_bytes,omitempty"`
+	Bypassed     int64   `json:"bypassed,omitempty"`
+	MemEntries   int     `json:"mem_entries,omitempty"`
 }
 
 type telemetryPrefetch struct {
-	Fetches       int64 `json:"fetches"`
-	Bytes         int64 `json:"bytes"`
-	Used          int64 `json:"used"`
-	UsedBytes     int64 `json:"used_bytes"`
-	Wasted        int64 `json:"wasted"`
-	WastedBytes   int64 `json:"wasted_bytes"`
-	InFlightBytes int64 `json:"inflight_bytes"` // queued+fetching, reserved
-	Queued        int   `json:"queued"`         // slices waiting for a prefetch slot
-	InFlightCalls int   `json:"inflight_calls"` // demand+prefetch leaders in flight
+	Fetches        int64 `json:"fetches"`
+	Bytes          int64 `json:"bytes"`
+	Used           int64 `json:"used"`
+	UsedBytes      int64 `json:"used_bytes"`
+	Wasted         int64 `json:"wasted"`
+	WastedBytes    int64 `json:"wasted_bytes"`
+	InFlightBytes  int64 `json:"inflight_bytes"`                  // queued+fetching, reserved
+	InFlightBudget int64 `json:"inflight_budget_bytes,omitempty"` // reservation cap, 0 = n/d
+	Queued         int   `json:"queued"`                          // slices waiting for a prefetch slot
+	InFlightCalls  int   `json:"inflight_calls"`                  // demand+prefetch leaders in flight
+	AlreadyCached  int64 `json:"already_cached,omitempty"`        // prefetches that cost no I/O
+	Skipped        int64 `json:"skipped,omitempty"`               // admission refused, zero CDN
 }
 
 type telemetryPredictor struct {
-	Hits      int64   `json:"predict_hits"`
-	Total     int64   `json:"predict_total"`
-	Actual    int64   `json:"predict_actual"`
-	Precision float64 `json:"precision"` // hits/total, 0 when total=0
-	Recall    float64 `json:"recall"`    // hits/actual, 0 when actual=0
+	Hits              int64   `json:"predict_hits"`
+	Total             int64   `json:"predict_total"`
+	Actual            int64   `json:"predict_actual"`
+	Precision         float64 `json:"precision"` // hits/total, 0 when total=0
+	Recall            float64 `json:"recall"`    // hits/actual, 0 when actual=0
+	RetentionPromoted int64   `json:"retention_promoted,omitempty"`
+	RetentionDemoted  int64   `json:"retention_demoted,omitempty"`
+	RetentionEvicted  int64   `json:"retention_evicted,omitempty"`
 }
 
 type telemetryIndex struct {
@@ -180,18 +210,30 @@ type telemetryProcess struct {
 	HeapAlloc    uint64   `json:"heap_alloc_bytes"`
 	HeapSys      uint64   `json:"heap_sys_bytes"`
 	Goroutines   int      `json:"goroutines"`
+	Threads      int      `json:"threads,omitempty"`     // Linux /proc/self/status; 0 = n/d
 	CPUSeconds   float64  `json:"cpu_seconds,omitempty"` // user+sys, Unix getrusage
 	CPUPercent   *float64 `json:"cpu_percent"`           // % of one core; can exceed 100
 	SwapBytes    int64    `json:"swap_bytes,omitempty"`  // Linux VmSwap; 0 = none or n/d
 }
 
 type telemetrySystem struct {
-	CPUs         int      `json:"cpus"`
-	CPUPercent   *float64 `json:"cpu_percent"` // whole machine, Linux /proc/stat
-	MemTotal     int64    `json:"mem_total_bytes,omitempty"`
-	MemAvailable int64    `json:"mem_available_bytes,omitempty"` // Linux only
-	SwapTotal    int64    `json:"swap_total_bytes,omitempty"`    // Linux only
-	SwapUsed     int64    `json:"swap_used_bytes,omitempty"`     // Linux only
+	CPUs       int      `json:"cpus"`
+	CPUPercent *float64 `json:"cpu_percent"` // whole machine, Linux /proc/stat
+	// CPUCoresPercent is per-logical-CPU busy %, Linux /proc/stat
+	// cpuN lines; absent (not zeros) where it cannot be measured
+	// or on the publisher's first sample.
+	CPUCoresPercent []float64 `json:"cpu_cores_percent,omitempty"`
+	Load1           *float64  `json:"load1,omitempty"` // Linux /proc/loadavg
+	Load5           *float64  `json:"load5,omitempty"`
+	Load15          *float64  `json:"load15,omitempty"`
+	UptimeS         float64   `json:"uptime_s,omitempty"` // Linux /proc/uptime
+	MemTotal        int64     `json:"mem_total_bytes,omitempty"`
+	MemAvailable    int64     `json:"mem_available_bytes,omitempty"` // Linux only
+	MemFree         int64     `json:"mem_free_bytes,omitempty"`      // Linux only
+	MemCached       int64     `json:"mem_cached_bytes,omitempty"`    // Linux only (Cached)
+	MemBuffers      int64     `json:"mem_buffers_bytes,omitempty"`   // Linux only
+	SwapTotal       int64     `json:"swap_total_bytes,omitempty"`    // Linux only
+	SwapUsed        int64     `json:"swap_used_bytes,omitempty"`     // Linux only
 }
 
 type telemetryDisk struct {
@@ -511,6 +553,7 @@ type telemetryPublisher struct {
 	prevCPU      float64
 	prevSysTotal uint64
 	prevSysIdle  uint64
+	prevCores    []procCPU
 	havePrev     bool
 }
 
@@ -660,7 +703,9 @@ func (p *telemetryPublisher) snapshot(now time.Time) telemetrySnapshot {
 			HitRate: m.HitRate(), StoredBytes: c.stored,
 			BudgetBytes: c.cfg.BudgetBytes, MemStored: c.memStored,
 			MemBudget: c.cfg.MemBudgetBytes, ServedBytes: m.ServedBytes,
-			Evictions: m.Evictions,
+			HitBytes: m.HitBytes, Evictions: m.Evictions,
+			EvictedBytes: m.EvictedBytes, Bypassed: m.Bypassed,
+			MemEntries: len(c.memIndex),
 		}
 		if c.scanned {
 			for _, e := range c.index {
@@ -673,12 +718,18 @@ func (p *telemetryPublisher) snapshot(now time.Time) telemetrySnapshot {
 			Fetches: m.PrefetchFetches, Bytes: m.PrefetchBytes,
 			Used: m.PrefetchUsed, UsedBytes: m.PrefetchUsedBytes,
 			Wasted: m.PrefetchWasted, WastedBytes: m.PrefetchWastedBytes,
-			InFlightBytes: c.prefetchInflight,
-			Queued:        len(c.prefetchQueued),
-			InFlightCalls: len(c.inflight),
+			InFlightBytes:  c.prefetchInflight,
+			InFlightBudget: c.cfg.PrefetchInflightBytes,
+			Queued:         len(c.prefetchQueued),
+			InFlightCalls:  len(c.inflight),
+			AlreadyCached:  m.PrefetchHits,
+			Skipped:        m.PrefetchSkipped,
 		}
 		snap.Predictor = telemetryPredictor{
 			Hits: m.PredictHits, Total: m.PredictTotal, Actual: m.PredictActual,
+			RetentionPromoted: m.RetentionPromoted,
+			RetentionDemoted:  m.RetentionDemoted,
+			RetentionEvicted:  m.RetentionEvicted,
 		}
 		c.mu.Unlock()
 		snap.CDN.Bytes = m.CDNBytes
@@ -695,15 +746,23 @@ func (p *telemetryPublisher) snapshot(now time.Time) telemetrySnapshot {
 	snap.CDN.RequestBytes = cdn.RequestBytes
 	snap.CDN.EWMAbps = cdn.ThroughputBps
 	snap.CDN.GateWaitDemandMs = cdn.GateWaitDemandMs
+	snap.CDN.GateWaitPrefetchMs = cdn.GateWaitPrefetchMs
 	if gate := globalCDNGate.Load(); gate != nil {
-		snap.CDN.InFlight, snap.CDN.WaitingDemand = gate.load()
+		// Same package: read the demand/prefetch split under the
+		// gate's own lock instead of only the aggregate load().
+		gate.mu.Lock()
+		snap.CDN.InFlightDemand = gate.inDemand
+		snap.CDN.InFlightPrefetch = gate.inPrefetch
+		snap.CDN.InFlight = gate.inDemand + gate.inPrefetch
+		snap.CDN.WaitingDemand = gate.waitDemand
 		snap.CDN.GateCapacity = gate.capacity
+		gate.mu.Unlock()
 	}
 
 	// Process memory/CPU.
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
-	rss, hwm, swap := procSelfStatus()
+	rss, hwm, swap, threads := procSelfStatus()
 	cpuSec, peakRSS := processCPUSeconds()
 	if hwm > peakRSS {
 		peakRSS = hwm
@@ -711,7 +770,7 @@ func (p *telemetryPublisher) snapshot(now time.Time) telemetrySnapshot {
 	snap.Process = telemetryProcess{
 		RSSBytes: rss, PeakRSSBytes: peakRSS,
 		HeapAlloc: ms.HeapAlloc, HeapSys: ms.HeapSys,
-		Goroutines: runtime.NumGoroutine(),
+		Goroutines: runtime.NumGoroutine(), Threads: threads,
 		CPUSeconds: cpuSec, SwapBytes: swap,
 	}
 
@@ -721,8 +780,14 @@ func (p *telemetryPublisher) snapshot(now time.Time) telemetrySnapshot {
 	sys := readProcSystem()
 	snap.System = telemetrySystem{
 		CPUs: runtime.NumCPU(), MemTotal: telemetryRAMBytes,
-		MemAvailable: sys.memAvailable, SwapTotal: sys.swapTotal,
-		SwapUsed: sys.swapUsed,
+		MemAvailable: sys.memAvailable, MemFree: sys.memFree,
+		MemCached: sys.memCached, MemBuffers: sys.memBuffers,
+		SwapTotal: sys.swapTotal, SwapUsed: sys.swapUsed,
+		UptimeS: sys.uptimeS,
+	}
+	if sys.haveLoad {
+		l1, l5, l15 := sys.load1, sys.load5, sys.load15
+		snap.System.Load1, snap.System.Load5, snap.System.Load15 = &l1, &l5, &l15
 	}
 	if sys.memTotal > 0 {
 		snap.System.MemTotal = sys.memTotal
@@ -746,10 +811,12 @@ func (p *telemetryPublisher) snapshot(now time.Time) telemetrySnapshot {
 					snap.System.CPUPercent = &pct
 				}
 			}
+			snap.System.CPUCoresPercent = cpuCoresPercent(p.prevCores, sys.cores)
 		}
 	}
 	p.prevAt, p.prevCDNBytes, p.prevCPU = now, snap.CDN.Bytes, cpuSec
 	p.prevSysTotal, p.prevSysIdle = sys.total, sys.idle
+	p.prevCores = sys.cores
 	p.havePrev = true
 
 	// Disk: free/total on the home volume, reserve, cache stored,
@@ -772,33 +839,167 @@ func (p *telemetryPublisher) snapshot(now time.Time) telemetrySnapshot {
 	return snap
 }
 
-// procSelfStatus reads VmRSS/VmHWM/VmSwap from /proc/self/status
-// (Linux). Zeros elsewhere: n/d, never heap dressed as RSS.
-func procSelfStatus() (rss, hwm, swap int64) {
+// procSelfStatus reads VmRSS/VmHWM/VmSwap/Threads from
+// /proc/self/status (Linux). Zeros elsewhere: n/d, never heap
+// dressed as RSS.
+func procSelfStatus() (rss, hwm, swap int64, threads int) {
 	data, err := os.ReadFile("/proc/self/status")
 	if err != nil {
-		return 0, 0, 0
+		return 0, 0, 0, 0
 	}
 	return parseProcStatusKB(data, "VmRSS:"),
 		parseProcStatusKB(data, "VmHWM:"),
-		parseProcStatusKB(data, "VmSwap:")
+		parseProcStatusKB(data, "VmSwap:"),
+		int(parseProcStatusKB(data, "Threads:") >> 10)
 }
+
+// procCPU is one /proc/stat cpu/cpuN line reduced to total and
+// idle+iowait jiffies.
+type procCPU struct{ total, idle uint64 }
 
 type procSystem struct {
 	total, idle            uint64 // /proc/stat aggregate jiffies
+	cores                  []procCPU
 	memTotal, memAvailable int64
+	memFree, memCached     int64
+	memBuffers             int64
 	swapTotal, swapUsed    int64
+	load1, load5, load15   float64
+	haveLoad               bool
+	uptimeS                float64
 }
 
 func readProcSystem() procSystem {
 	var sys procSystem
 	if data, err := os.ReadFile("/proc/stat"); err == nil {
 		sys.total, sys.idle = parseProcStatCPU(data)
+		sys.cores = parseProcStatCores(data)
 	}
 	if data, err := os.ReadFile("/proc/meminfo"); err == nil {
 		sys.memTotal, sys.memAvailable, sys.swapTotal, sys.swapUsed = parseProcMeminfo(data)
+		sys.memFree, sys.memCached, sys.memBuffers = parseProcMeminfoExtra(data)
+	}
+	if data, err := os.ReadFile("/proc/loadavg"); err == nil {
+		sys.load1, sys.load5, sys.load15, sys.haveLoad = parseProcLoadavg(data)
+	}
+	if data, err := os.ReadFile("/proc/uptime"); err == nil {
+		if fields := strings.Fields(string(data)); len(fields) > 0 {
+			sys.uptimeS, _ = strconv.ParseFloat(fields[0], 64)
+		}
 	}
 	return sys
+}
+
+// parseProcStatCores returns the per-CPU cpuN lines of /proc/stat
+// in CPU-number order. A gap or a malformed line stops the list:
+// a partial, misaligned core list would attribute one core's
+// load to another, which is worse than n/d.
+func parseProcStatCores(data []byte) []procCPU {
+	byIndex := map[int]procCPU{}
+	for _, line := range strings.Split(string(data), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 5 || !strings.HasPrefix(fields[0], "cpu") || fields[0] == "cpu" {
+			continue
+		}
+		idx, err := strconv.Atoi(fields[0][3:])
+		if err != nil || idx < 0 || idx >= 1024 {
+			continue
+		}
+		var c procCPU
+		for i, f := range fields[1:] {
+			n, err := strconv.ParseUint(f, 10, 64)
+			if err != nil {
+				continue
+			}
+			c.total += n
+			if i == 3 || i == 4 { // idle, iowait
+				c.idle += n
+			}
+		}
+		byIndex[idx] = c
+	}
+	if len(byIndex) == 0 {
+		return nil
+	}
+	out := make([]procCPU, 0, len(byIndex))
+	for i := 0; i < len(byIndex); i++ {
+		c, ok := byIndex[i]
+		if !ok {
+			return nil
+		}
+		out = append(out, c)
+	}
+	return out
+}
+
+// cpuCoresPercent diffs two per-core samples into busy %. It
+// returns nil (n/d) unless both samples cover the same cores and
+// time actually advanced on every core.
+func cpuCoresPercent(prev, cur []procCPU) []float64 {
+	if len(prev) == 0 || len(prev) != len(cur) {
+		return nil
+	}
+	out := make([]float64, len(cur))
+	for i := range cur {
+		if cur[i].total <= prev[i].total || cur[i].idle < prev[i].idle {
+			return nil
+		}
+		total := float64(cur[i].total - prev[i].total)
+		idle := float64(cur[i].idle - prev[i].idle)
+		pct := (1 - idle/total) * 100
+		if pct < 0 {
+			pct = 0
+		}
+		if pct > 100 {
+			pct = 100
+		}
+		out[i] = pct
+	}
+	return out
+}
+
+func parseProcLoadavg(data []byte) (l1, l5, l15 float64, ok bool) {
+	fields := strings.Fields(string(data))
+	if len(fields) < 3 {
+		return 0, 0, 0, false
+	}
+	var err error
+	if l1, err = strconv.ParseFloat(fields[0], 64); err != nil {
+		return 0, 0, 0, false
+	}
+	if l5, err = strconv.ParseFloat(fields[1], 64); err != nil {
+		return 0, 0, 0, false
+	}
+	if l15, err = strconv.ParseFloat(fields[2], 64); err != nil {
+		return 0, 0, 0, false
+	}
+	return l1, l5, l15, true
+}
+
+func parseProcMeminfoExtra(data []byte) (memFree, memCached, memBuffers int64) {
+	for _, line := range strings.Split(string(data), "\n") {
+		key, rest, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		fields := strings.Fields(rest)
+		if len(fields) == 0 {
+			continue
+		}
+		kb, err := strconv.ParseInt(fields[0], 10, 64)
+		if err != nil {
+			continue
+		}
+		switch key {
+		case "MemFree":
+			memFree = kb << 10
+		case "Cached":
+			memCached = kb << 10
+		case "Buffers":
+			memBuffers = kb << 10
+		}
+	}
+	return memFree, memCached, memBuffers
 }
 
 // parseProcStatCPU sums the aggregate "cpu" line of /proc/stat;
@@ -954,6 +1155,22 @@ func sanitizeSnapshot(s *telemetrySnapshot) {
 	if s.CDN.RateBps < 0 || math.IsNaN(s.CDN.RateBps) {
 		s.CDN.RateBps = 0
 	}
+	if len(s.System.CPUCoresPercent) > 256 {
+		s.System.CPUCoresPercent = s.System.CPUCoresPercent[:256]
+	}
+	for i, pct := range s.System.CPUCoresPercent {
+		if math.IsNaN(pct) || pct < 0 {
+			s.System.CPUCoresPercent[i] = 0
+		} else if pct > 100 {
+			s.System.CPUCoresPercent[i] = 100
+		}
+	}
+	for _, p := range []*float64{s.System.Load1, s.System.Load5, s.System.Load15} {
+		clampPct(p)
+	}
+	if s.System.UptimeS < 0 || math.IsNaN(s.System.UptimeS) {
+		s.System.UptimeS = 0
+	}
 }
 
 // ---- rendering ----------------------------------------------------------
@@ -1014,145 +1231,480 @@ func fmtBytesOrND(n int64) string {
 	return formatBytes(n)
 }
 
-// renderTopFrame renders one frame (no ANSI; the TUI adds clear/
-// home around it). snaps[0] gets the detail block; every process
-// gets a summary line.
-func renderTopFrame(snaps []telemetrySnapshot, now time.Time) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "LightLlama top  %s  processes=%d  (q+Enter or Ctrl-C quits)\n",
-		now.Format("15:04:05"), len(snaps))
-	if len(snaps) == 0 {
-		b.WriteString("no LightLlama process is publishing telemetry yet.\n" +
-			"Start one in another terminal, e.g.:\n" +
-			"  lightllama run qwen4:35b-a3b \"Hola\"\n" +
-			"  lightllama serve\n" +
-			"(publishing is on by default; LIGHTLLAMA_TOP=0 disables it)\n")
-		return b.String()
+// topRenderOptions controls one frame. Width 0 = unbounded
+// (--once text compatibility); a positive width wraps every line
+// to fit, counting only visible runes. Color is only ever set
+// for a real TTY frame: publisher strings are sanitized on read,
+// and the only escapes emitted are the fixed codes below.
+type topRenderOptions struct {
+	width    int
+	color    bool
+	selected int // index into snaps for the detail block
+	paused   bool
+	help     bool
+	interval time.Duration
+	showKeys bool // TUI footer; never for --once/--json
+}
+
+const topKeysHelp = `keys:
+  q / Ctrl-C  quit
+  r           refresh now (also while paused)
+  p / space   pause / resume auto-refresh
+  ? / h       toggle this help
+  + / -       longer / shorter refresh interval (100ms..60s)
+  n / Tab     detail: next process
+  N           detail: previous process
+On Linux/macOS/Windows keys act on a single keypress (raw mode);
+elsewhere, or if raw mode is unavailable, press the key then Enter.`
+
+func (o topRenderOptions) paint(code, s string) string {
+	if !o.color {
+		return s
 	}
+	return "\x1b[" + code + "m" + s + "\x1b[0m"
+}
+
+// bar paints a [###---] bar, green/yellow/red by fill when colour
+// is on. The plain text is identical either way.
+func (o topRenderOptions) bar(frac float64, width int) string {
+	b := topBar(frac, width)
+	if !o.color {
+		return b
+	}
+	code := "32"
+	if frac >= 0.9 {
+		code = "31"
+	} else if frac >= 0.7 {
+		code = "33"
+	}
+	return o.paint(code, b)
+}
+
+func (o topRenderOptions) barWidth(def int) int {
+	switch {
+	case o.width <= 0:
+		return def
+	case o.width < 60:
+		return 12
+	case o.width < 90:
+		if def > 20 {
+			return 20
+		}
+		return def
+	default:
+		return def
+	}
+}
+
+// visibleLen counts runes outside ANSI escape sequences.
+func visibleLen(s string) int {
+	n := 0
+	for i := 0; i < len(s); {
+		if s[i] == 0x1b {
+			for i < len(s) && s[i] != 'm' {
+				i++
+			}
+			i++ // the 'm' (or past the end)
+			continue
+		}
+		_, size := utf8.DecodeRuneInString(s[i:])
+		i += size
+		n++
+	}
+	return n
+}
+
+// wrapTopLine word-wraps one logical line to width visible
+// columns (width<=0: unchanged). Continuation lines are indented
+// two spaces. A single word longer than the width is hard-broken
+// unless it carries ANSI codes, in which case it is left whole
+// rather than splitting an escape sequence.
+func wrapTopLine(line string, width int) []string {
+	if width <= 0 || visibleLen(line) <= width {
+		return []string{line}
+	}
+	var out []string
+	cur := ""
+	for _, word := range strings.Fields(line) {
+		for visibleLen(word) > width && !strings.Contains(word, "\x1b") {
+			if cur != "" {
+				out = append(out, cur)
+				cur = "  "
+			}
+			r := []rune(word)
+			take := width - visibleLen(cur)
+			if take < 1 {
+				take = 1
+			}
+			if take > len(r) {
+				take = len(r)
+			}
+			out = append(out, cur+string(r[:take]))
+			word = string(r[take:])
+			cur = "  "
+		}
+		switch {
+		case cur == "" || cur == "  ":
+			cur += word
+		case visibleLen(cur)+1+visibleLen(word) <= width:
+			cur += " " + word
+		default:
+			out = append(out, cur)
+			cur = "  " + word
+		}
+	}
+	if strings.TrimSpace(cur) != "" {
+		out = append(out, cur)
+	}
+	if len(out) == 0 {
+		return []string{""}
+	}
+	return out
+}
+
+func fracOf(part, total int64) (float64, bool) {
+	if total <= 0 || part < 0 {
+		return 0, false
+	}
+	return float64(part) / float64(total), true
+}
+
+// renderTopFrame renders one plain, unbounded frame (the --once
+// text form). snaps[0] gets the detail block.
+func renderTopFrame(snaps []telemetrySnapshot, now time.Time) string {
+	return renderTopFrameOpts(snaps, now, topRenderOptions{})
+}
+
+// renderTopFrameOpts renders one frame; every process gets a
+// summary line and the selected one gets the detail block.
+func renderTopFrameOpts(snaps []telemetrySnapshot, now time.Time, o topRenderOptions) string {
+	var lines []string
+	add := func(format string, args ...any) {
+		lines = append(lines, fmt.Sprintf(format, args...))
+	}
+	activeTotal, rssKnown := 0, 0
+	var rssTotal int64
+	cpuTotal, cdnTotal := 0.0, 0.0
+	cpuKnown := false
 	for _, s := range snaps {
+		activeTotal += s.Activity.ActiveRequests
+		if s.Process.RSSBytes > 0 {
+			rssTotal += s.Process.RSSBytes
+			rssKnown++
+		}
+		if s.Process.CPUPercent != nil {
+			cpuTotal += *s.Process.CPUPercent
+			cpuKnown = true
+		}
+		cdnTotal += s.CDN.RateBps
+	}
+	header := fmt.Sprintf("LightLlama top  %s  processes=%d active_requests=%d",
+		now.Format("15:04:05"), len(snaps), activeTotal)
+	if o.paused {
+		header += "  [PAUSED]"
+	}
+	lines = append(lines, o.paint("1", header))
+	if len(snaps) == 0 {
+		lines = append(lines,
+			"no LightLlama process is publishing telemetry yet.",
+			"Start one in another terminal, e.g.:",
+			"  lightllama run qwen4:35b-a3b \"Hola\"",
+			"  lightllama serve",
+			"(publishing is on by default; LIGHTLLAMA_TOP=0 disables it)")
+	} else {
+		cpuLabel := "n/d"
+		if cpuKnown {
+			cpuLabel = fmt.Sprintf("%.0f%%", cpuTotal)
+		}
+		rssLabel := "n/d"
+		if rssKnown > 0 {
+			rssLabel = formatBytes(rssTotal)
+			if rssKnown < len(snaps) {
+				rssLabel += fmt.Sprintf(" (%d/%d measured)", rssKnown, len(snaps))
+			}
+		}
+		add("totals rss=%s cpu=%s cdn=%s", rssLabel, cpuLabel, fmtRate(cdnTotal))
+	}
+	if o.help {
+		lines = append(lines, strings.Split(topKeysHelp, "\n")...)
+	}
+	if len(snaps) == 0 {
+		return finishTopFrame(lines, o)
+	}
+	selected := o.selected
+	if selected < 0 || selected >= len(snaps) {
+		selected = 0
+	}
+	for i, s := range snaps {
 		stale := ""
 		if s.Stale {
-			stale = fmt.Sprintf(" STALE(last update %s ago)", fmtETA(ptrFloat(now.Sub(s.UpdatedAt).Seconds())))
+			stale = " " + o.paint("31", fmt.Sprintf("STALE(last update %s ago)",
+				fmtETA(ptrFloat(now.Sub(s.UpdatedAt).Seconds()))))
 		}
-		model := s.Model.Name
-		if model == "" {
-			model = "-"
+		marker := " "
+		if i == selected {
+			marker = ">"
 		}
-		fmt.Fprintf(&b, "pid=%d cmd=%s model=%s phase=%s layer=%s token=%d/%d cpu=%s rss=%s cdn=%s%s\n",
-			s.PID, s.Command, model, s.Activity.Phase,
+		add("%s pid=%d cmd=%s model=%s phase=%s layer=%s token=%d/%d active=%d cpu=%s rss=%s cdn=%s%s",
+			marker, s.PID, s.Command, orDash(s.Model.Name), s.Activity.Phase,
 			layerLabel(s.Activity), s.Activity.GeneratedTokens, s.Activity.MaxNew,
+			s.Activity.ActiveRequests,
 			fmtPct(s.Process.CPUPercent), fmtBytesOrND(s.Process.RSSBytes),
 			fmtRate(s.CDN.RateBps), stale)
 	}
-	s := snaps[0]
+	s := snaps[selected]
 	a := s.Activity
-	b.WriteString(strings.Repeat("-", 72) + "\n")
-	fmt.Fprintf(&b, "model %s kind=%s arch=%s engine=%s size~%s layers=%d\n",
+	lines = append(lines, strings.Repeat("-", min(72, max(20, o.widthOr(72)))))
+	add("model %s kind=%s arch=%s engine=%s size~%s layers=%d",
 		orDash(s.Model.Name), orDash(s.Model.Kind), orDash(s.Model.Architecture),
 		orDash(s.Model.Engine), fmtBytesOrND(s.Model.SizeBytesEst), s.Model.Layers)
 	tokRate := "n/d"
 	if a.TokPerS != nil {
 		tokRate = fmt.Sprintf("%.2f tok/s", *a.TokPerS)
 	}
-	fmt.Fprintf(&b, "phase %s for %s  layer %s  prompt %d/%d  generated %d/%d  context %d  active %d\n",
+	add("phase %s for %s  layer %s  prompt %d/%d  generated %d/%d  context %d  active %d",
 		a.Phase, fmtETA(ptrFloat(a.PhaseElapsedS)), layerLabel(a),
 		a.PromptPos, a.PromptTokens, a.GeneratedTokens, a.MaxNew,
 		a.ContextTokens, a.ActiveRequests)
+	if a.Layers > 0 && a.Layer >= 0 {
+		frac := float64(a.Layer+1) / float64(a.Layers)
+		add("  layer   %s %d/%d (%.0f%%)", o.bar(frac, o.barWidth(30)),
+			a.Layer+1, a.Layers, frac*100)
+	}
 	if a.Phase == "prefill" && a.PromptTokens > 0 {
 		done := float64(a.PromptPos)
 		if a.PromptChunk > 0 && a.Layers > 0 && a.Layer >= 0 {
 			done += float64(a.PromptChunk) * float64(a.Layer) / float64(a.Layers)
 		}
-		b.WriteString("  prefill " + topBar(done/float64(a.PromptTokens), 30) + "\n")
+		frac := done / float64(a.PromptTokens)
+		add("  prefill %s %.0f%%", o.bar(frac, o.barWidth(30)), frac*100)
 	}
 	if a.MaxNew > 0 && a.GeneratedTokens > 0 {
-		b.WriteString("  decode  " + topBar(float64(a.GeneratedTokens)/float64(a.MaxNew), 30) + "\n")
+		frac := float64(a.GeneratedTokens) / float64(a.MaxNew)
+		add("  decode  %s %d/%d (%.0f%%)", o.bar(frac, o.barWidth(30)),
+			a.GeneratedTokens, a.MaxNew, frac*100)
+	}
+	if a.ContextTokens > 0 && a.PromptTokens+a.GeneratedTokens > 0 {
+		used := a.PromptTokens + a.GeneratedTokens
+		frac := float64(used) / float64(a.ContextTokens)
+		add("  context %s %d/%d (%.0f%%)", o.bar(frac, o.barWidth(30)),
+			used, a.ContextTokens, frac*100)
 	}
 	if a.ProgressTotal > 0 {
-		fmt.Fprintf(&b, "  progress %s %s/%s %s\n",
-			topBar(float64(a.ProgressDone)/float64(a.ProgressTotal), 30),
+		frac := float64(a.ProgressDone) / float64(a.ProgressTotal)
+		add("  progress %s %s/%s %s (%.0f%%)",
+			o.bar(frac, o.barWidth(30)),
 			formatBytes(a.ProgressDone), formatBytes(a.ProgressTotal),
-			orDash(a.ProgressUnit))
+			orDash(a.ProgressUnit), frac*100)
 	}
-	fmt.Fprintf(&b, "  speed %s  eta %s  generation_elapsed %s\n",
+	etaLine := fmt.Sprintf("  speed %s  eta %s  generation_elapsed %s",
 		tokRate, fmtETA(a.ETAS), fmtETA(ptrFloat(a.GenerationElapsed)))
-	fmt.Fprintf(&b, "cdn %s (ewma %s) bytes=%s requests=%d inflight=%d/%d waiting_demand=%d errors=%d gate_wait=%dms\n",
+	if a.ETAS != nil && *a.ETAS > 0 {
+		etaLine += " eta_at " + now.Add(time.Duration(*a.ETAS*float64(time.Second))).Format("15:04:05")
+	}
+	lines = append(lines, etaLine)
+
+	// CDN + its admission queue.
+	queueBar := ""
+	if frac, ok := fracOf(int64(s.CDN.InFlight), int64(s.CDN.GateCapacity)); ok {
+		queueBar = " queue " + o.bar(frac, o.barWidth(16))
+	}
+	add("cdn %s (ewma %s) bytes=%s requests=%d inflight=%d/%d (demand=%d prefetch=%d) waiting_demand=%d errors=%d gate_wait=%dms gate_wait_prefetch=%dms%s",
 		fmtRate(s.CDN.RateBps), fmtRate(float64(s.CDN.EWMAbps)),
 		formatBytes(s.CDN.Bytes), s.CDN.Requests, s.CDN.InFlight,
-		s.CDN.GateCapacity, s.CDN.WaitingDemand, s.CDN.Errors,
-		s.CDN.GateWaitDemandMs)
+		s.CDN.GateCapacity, s.CDN.InFlightDemand, s.CDN.InFlightPrefetch,
+		s.CDN.WaitingDemand, s.CDN.Errors,
+		s.CDN.GateWaitDemandMs, s.CDN.GateWaitPrefetchMs, queueBar)
 	if s.Cache.Known {
 		hitRate := "n/d"
 		if s.Cache.Hits+s.Cache.Misses+s.Cache.Deduped > 0 {
 			hitRate = fmt.Sprintf("%.1f%%", s.Cache.HitRate*100)
 		}
-		fmt.Fprintf(&b, "cache hit=%d (ram=%d ssd=%d local=%d) miss=%d deduped=%d hit_rate=%s entries=%d stored=%s budget=%s ram_tier=%s/%s served=%s evictions=%d\n",
+		add("cache hit=%d (ram=%d ssd=%d local=%d) miss=%d deduped=%d hit_rate=%s entries=%d stored=%s budget=%s ram_tier=%s/%s mem_entries=%d served=%s hit_bytes=%s evictions=%d evicted=%s bypassed=%d",
 			s.Cache.Hits, s.Cache.MemHits, s.Cache.SSDHits, s.Cache.LocalHits,
 			s.Cache.Misses, s.Cache.Deduped, hitRate, s.Cache.Entries,
 			formatBytes(s.Cache.StoredBytes), budgetLabel(s.Cache.BudgetBytes),
 			formatBytes(s.Cache.MemStored), budgetLabel(s.Cache.MemBudget),
-			formatBytes(s.Cache.ServedBytes), s.Cache.Evictions)
+			s.Cache.MemEntries,
+			formatBytes(s.Cache.ServedBytes), formatBytes(s.Cache.HitBytes),
+			s.Cache.Evictions, formatBytes(s.Cache.EvictedBytes), s.Cache.Bypassed)
+		if frac, ok := fracOf(s.Cache.StoredBytes, s.Cache.BudgetBytes); ok {
+			add("  ssd_cache %s %s/%s (%.0f%%)", o.bar(frac, o.barWidth(20)),
+				formatBytes(s.Cache.StoredBytes), formatBytes(s.Cache.BudgetBytes), frac*100)
+		}
+		if frac, ok := fracOf(s.Cache.MemStored, s.Cache.MemBudget); ok {
+			add("  ram_cache %s %s/%s (%.0f%%)", o.bar(frac, o.barWidth(20)),
+				formatBytes(s.Cache.MemStored), formatBytes(s.Cache.MemBudget), frac*100)
+		}
 	} else {
-		b.WriteString("cache n/d (fetch cache not built yet in that process)\n")
+		lines = append(lines, "cache n/d (fetch cache not built yet in that process)")
 	}
-	fmt.Fprintf(&b, "prefetch fetches=%d bytes=%s used=%d (%s) wasted=%d (%s) inflight=%s queued=%d calls=%d\n",
+	prefetchLine := fmt.Sprintf("prefetch fetches=%d bytes=%s used=%d (%s) wasted=%d (%s) inflight=%s queued=%d calls=%d already_cached=%d skipped=%d",
 		s.Prefetch.Fetches, formatBytes(s.Prefetch.Bytes),
 		s.Prefetch.Used, formatBytes(s.Prefetch.UsedBytes),
 		s.Prefetch.Wasted, formatBytes(s.Prefetch.WastedBytes),
 		formatBytes(s.Prefetch.InFlightBytes), s.Prefetch.Queued,
-		s.Prefetch.InFlightCalls)
+		s.Prefetch.InFlightCalls, s.Prefetch.AlreadyCached, s.Prefetch.Skipped)
+	if denom := s.Prefetch.Used + s.Prefetch.Wasted; denom > 0 {
+		prefetchLine += fmt.Sprintf(" used_rate=%.0f%%", float64(s.Prefetch.Used)/float64(denom)*100)
+	}
+	lines = append(lines, prefetchLine)
+	if frac, ok := fracOf(s.Prefetch.InFlightBytes, s.Prefetch.InFlightBudget); ok {
+		add("  prefetch_queue %s %s/%s reserved (%.0f%%) queued=%d",
+			o.bar(frac, o.barWidth(20)), formatBytes(s.Prefetch.InFlightBytes),
+			formatBytes(s.Prefetch.InFlightBudget), frac*100, s.Prefetch.Queued)
+	}
 	if s.Predictor.Total > 0 || s.Predictor.Actual > 0 {
-		fmt.Fprintf(&b, "predictor hits=%d/%d predicted, %d routed  precision=%.1f%% recall=%.1f%%\n",
-			s.Predictor.Hits, s.Predictor.Total, s.Predictor.Actual,
-			s.Predictor.Precision*100, s.Predictor.Recall*100)
+		add("predictor experts routed=%d predicted=%d hits=%d precision=%.1f%% recall=%.1f%% retention promoted=%d demoted=%d evicted=%d",
+			s.Predictor.Actual, s.Predictor.Total, s.Predictor.Hits,
+			s.Predictor.Precision*100, s.Predictor.Recall*100,
+			s.Predictor.RetentionPromoted, s.Predictor.RetentionDemoted,
+			s.Predictor.RetentionEvicted)
+		add("  precision %s %.0f%%  recall %s %.0f%%",
+			o.bar(s.Predictor.Precision, o.barWidth(16)), s.Predictor.Precision*100,
+			o.bar(s.Predictor.Recall, o.barWidth(16)), s.Predictor.Recall*100)
 	} else {
-		b.WriteString("predictor n/d (no scored predictions yet)\n")
+		lines = append(lines, "predictor n/d (no scored expert predictions yet)")
 	}
 	if s.Index.Known {
-		fmt.Fprintf(&b, "index %s entries=%d file=%s ram~%s deep=%s\n",
+		add("index %s entries=%d file=%s ram~%s deep=%s",
 			orDash(s.Index.Status), s.Index.Entries,
 			fmtBytesOrND(s.Index.FileBytes), fmtBytesOrND(s.Index.RAMBytesEst),
 			fmtBytesOrND(s.Index.DeepBytes))
 	} else {
-		b.WriteString("index n/d (no model index attached yet)\n")
+		lines = append(lines, "index n/d (no model index attached yet)")
 	}
-	fmt.Fprintf(&b, "process cpu=%s (of 1 core, %d cpus) cpu_time=%.0fs rss=%s peak=%s heap=%s/%s swap=%s goroutines=%d\n",
+	threads := "n/d"
+	if s.Process.Threads > 0 {
+		threads = strconv.Itoa(s.Process.Threads)
+	}
+	add("process cpu=%s (of 1 core, %d cpus) cpu_time=%.0fs rss=%s peak=%s heap=%s/%s swap=%s goroutines=%d threads=%s",
 		fmtPct(s.Process.CPUPercent), s.System.CPUs, s.Process.CPUSeconds,
 		fmtBytesOrND(s.Process.RSSBytes), fmtBytesOrND(s.Process.PeakRSSBytes),
 		formatBytes(int64(s.Process.HeapAlloc)), formatBytes(int64(s.Process.HeapSys)),
-		formatBytes(s.Process.SwapBytes), s.Process.Goroutines)
-	memLine := "system cpu=" + fmtPct(s.System.CPUPercent)
+		formatBytes(s.Process.SwapBytes), s.Process.Goroutines, threads)
+	if s.Process.CPUPercent != nil && s.System.CPUs > 0 {
+		frac := *s.Process.CPUPercent / 100 / float64(s.System.CPUs)
+		add("  process_cpu %s %.0f%% of 1 core (%.0f%% of machine)",
+			o.bar(frac, o.barWidth(20)), *s.Process.CPUPercent, frac*100)
+	}
+	if frac, ok := fracOf(int64(s.Process.HeapAlloc), int64(s.Process.HeapSys)); ok {
+		add("  heap %s %s/%s (%.0f%%)", o.bar(frac, o.barWidth(20)),
+			formatBytes(int64(s.Process.HeapAlloc)),
+			formatBytes(int64(s.Process.HeapSys)), frac*100)
+	}
+
+	// System: per-core bars first (htop's signature), then RAM/swap.
+	if len(s.System.CPUCoresPercent) > 0 {
+		barW := 10
+		if o.width > 0 && o.width < 70 {
+			barW = 6
+		}
+		cells := make([]string, len(s.System.CPUCoresPercent))
+		cellW := 0
+		for i, pct := range s.System.CPUCoresPercent {
+			cells[i] = fmt.Sprintf("cpu%-2d %s %3.0f%%", i, o.bar(pct/100, barW), pct)
+			if w := visibleLen(cells[i]); w > cellW {
+				cellW = w
+			}
+		}
+		perRow := 4
+		if o.width > 0 {
+			perRow = max(1, (o.width+2)/(cellW+2))
+		}
+		for i := 0; i < len(cells); i += perRow {
+			end := min(i+perRow, len(cells))
+			lines = append(lines, strings.Join(cells[i:end], "  "))
+		}
+	} else {
+		add("cpu cores n/d (per-core %s; aggregate cpu=%s)",
+			"unavailable on this OS/publisher", fmtPct(s.System.CPUPercent))
+	}
+	sysLine := "system cpu=" + fmtPct(s.System.CPUPercent)
+	if s.System.Load1 != nil && s.System.Load5 != nil && s.System.Load15 != nil {
+		sysLine += fmt.Sprintf(" load=%.2f/%.2f/%.2f", *s.System.Load1, *s.System.Load5, *s.System.Load15)
+	}
+	if s.System.UptimeS > 0 {
+		sysLine += " uptime=" + fmtETA(ptrFloat(s.System.UptimeS))
+	}
+	lines = append(lines, sysLine)
 	if s.System.MemTotal > 0 && s.System.MemAvailable > 0 {
 		used := s.System.MemTotal - s.System.MemAvailable
-		memLine += fmt.Sprintf(" mem %s %s/%s avail=%s",
-			topBar(float64(used)/float64(s.System.MemTotal), 20),
-			formatBytes(used), formatBytes(s.System.MemTotal),
+		frac := float64(used) / float64(s.System.MemTotal)
+		memLine := fmt.Sprintf("mem %s %s/%s (%.0f%%) avail=%s",
+			o.bar(frac, o.barWidth(20)),
+			formatBytes(used), formatBytes(s.System.MemTotal), frac*100,
 			formatBytes(s.System.MemAvailable))
+		if s.System.MemFree > 0 || s.System.MemCached > 0 || s.System.MemBuffers > 0 {
+			memLine += fmt.Sprintf(" free=%s cached=%s buffers=%s",
+				formatBytes(s.System.MemFree), formatBytes(s.System.MemCached),
+				formatBytes(s.System.MemBuffers))
+		}
+		lines = append(lines, memLine)
 	} else if s.System.MemTotal > 0 {
-		memLine += " mem_total=" + formatBytes(s.System.MemTotal) + " avail=n/d"
+		lines = append(lines, "mem_total="+formatBytes(s.System.MemTotal)+" avail=n/d")
 	} else {
-		memLine += " mem=n/d"
+		lines = append(lines, "mem n/d")
 	}
 	if s.System.SwapTotal > 0 {
-		memLine += fmt.Sprintf(" swap %s %s/%s",
-			topBar(float64(s.System.SwapUsed)/float64(s.System.SwapTotal), 10),
-			formatBytes(s.System.SwapUsed), formatBytes(s.System.SwapTotal))
+		frac := float64(s.System.SwapUsed) / float64(s.System.SwapTotal)
+		add("swap %s %s/%s (%.0f%%)", o.bar(frac, o.barWidth(20)),
+			formatBytes(s.System.SwapUsed), formatBytes(s.System.SwapTotal), frac*100)
 	} else {
-		memLine += " swap=n/d-or-none"
+		lines = append(lines, "swap n/d-or-none")
 	}
-	b.WriteString(memLine + "\n")
 	if s.Disk.Known {
 		diskLine := fmt.Sprintf("disk free=%s total=%s reserve=%s cache_stored=%s needed<=%s",
 			formatBytes(s.Disk.FreeBytes), formatBytes(s.Disk.TotalBytes),
 			formatBytes(s.Disk.ReserveBytes), formatBytes(s.Disk.CacheStored),
 			fmtBytesOrND(s.Disk.NeededUpperBound))
-		if s.Disk.TotalBytes > 0 {
-			used := s.Disk.TotalBytes - s.Disk.FreeBytes
-			diskLine += " used " + topBar(float64(used)/float64(s.Disk.TotalBytes), 20)
+		if frac, ok := fracOf(s.Disk.TotalBytes-s.Disk.FreeBytes, s.Disk.TotalBytes); ok {
+			diskLine += fmt.Sprintf(" used %s %.0f%%", o.bar(frac, o.barWidth(20)), frac*100)
 		}
-		b.WriteString(diskLine + "\n")
+		lines = append(lines, diskLine)
 	} else {
-		b.WriteString("disk n/d (free space not measurable on this platform)\n")
+		lines = append(lines, "disk n/d (free space not measurable on this platform)")
+	}
+	return finishTopFrame(lines, o)
+}
+
+func (o topRenderOptions) widthOr(def int) int {
+	if o.width > 0 {
+		return o.width
+	}
+	return def
+}
+
+// formatTopInterval prints a refresh period compactly (500ms, 1s,
+// 60s) instead of time.Duration's 1m0s.
+func formatTopInterval(d time.Duration) string {
+	if d < time.Second {
+		return fmt.Sprintf("%dms", d.Milliseconds())
+	}
+	v := fmt.Sprintf("%.2f", d.Seconds())
+	v = strings.TrimSuffix(strings.TrimSuffix(v, "0"), "0")
+	v = strings.TrimSuffix(v, ".")
+	return v + "s"
+}
+
+func finishTopFrame(lines []string, o topRenderOptions) string {
+	if o.showKeys {
+		footer := "keys q quit | r refresh | p pause/resume | ? help | +/- interval"
+		if o.interval > 0 {
+			footer += " (now " + formatTopInterval(o.interval) + ")"
+		}
+		footer += " | n/N process"
+		if o.paused {
+			footer += " | PAUSED"
+		}
+		lines = append(lines, footer)
+	}
+	var b strings.Builder
+	for _, line := range lines {
+		for _, wrapped := range wrapTopLine(line, o.width) {
+			b.WriteString(wrapped)
+			b.WriteByte('\n')
+		}
 	}
 	return b.String()
 }
@@ -1183,6 +1735,8 @@ type topOptions struct {
 	json     bool
 	interval time.Duration
 	pid      int
+	width    int // 0 = auto (terminal/$COLUMNS; unbounded for --once text)
+	noColor  bool
 }
 
 func parseTopArgs(args []string) (topOptions, error) {
@@ -1220,6 +1774,18 @@ func parseTopArgs(args []string) (topOptions, error) {
 				return opts, err
 			}
 			opts.interval = d
+		case "--width":
+			v, err := next()
+			if err != nil {
+				return opts, err
+			}
+			n, err := strconv.Atoi(v)
+			if err != nil || n < 40 || n > 300 {
+				return opts, fmt.Errorf("usage: %s (--width %q, want 40..300)", topUsage, v)
+			}
+			opts.width = n
+		case "--no-color":
+			opts.noColor = true
 		case "--pid", "-p":
 			v, err := next()
 			if err != nil {
@@ -1302,6 +1868,122 @@ func runTopCommand(args []string, out io.Writer, in io.Reader) error {
 	return runTop(opts, out, in, isTTY, telemetryDir())
 }
 
+// topViewState is the TUI's mutable view state, driven one key
+// byte at a time by applyTopKey (pure, so it is unit-testable
+// without a terminal).
+type topViewState struct {
+	interval time.Duration
+	paused   bool
+	help     bool
+	selected int
+}
+
+type topKeyAction int
+
+const (
+	topKeyNone    topKeyAction = iota
+	topKeyQuit                 // q / Ctrl-C
+	topKeyRefresh              // r: re-read now (even while paused)
+	topKeyRedraw               // state changed; redraw without re-reading
+)
+
+// applyTopKey folds one key byte into the view state. processCount
+// bounds n/N selection; it may be 0 (selection stays 0).
+func applyTopKey(st *topViewState, key byte, processCount int) topKeyAction {
+	switch key {
+	case 'q', 'Q', 3: // q or Ctrl-C byte
+		return topKeyQuit
+	case 'r', 'R':
+		return topKeyRefresh
+	case 'p', 'P', ' ':
+		st.paused = !st.paused
+		return topKeyRedraw
+	case '?', 'h', 'H':
+		st.help = !st.help
+		return topKeyRedraw
+	case '+':
+		st.interval = stepTopInterval(st.interval, true)
+		return topKeyRedraw
+	case '-':
+		st.interval = stepTopInterval(st.interval, false)
+		return topKeyRedraw
+	case 'n', '\t':
+		if processCount > 0 {
+			st.selected = (st.selected + 1) % processCount
+		}
+		return topKeyRedraw
+	case 'N':
+		if processCount > 0 {
+			st.selected = (st.selected - 1 + processCount) % processCount
+		}
+		return topKeyRedraw
+	}
+	return topKeyNone
+}
+
+// stepTopInterval moves the refresh period along a fixed ladder
+// (longer=true for '+'), clamped to the --interval range.
+func stepTopInterval(d time.Duration, longer bool) time.Duration {
+	ladder := []time.Duration{
+		100 * time.Millisecond, 250 * time.Millisecond,
+		500 * time.Millisecond, time.Second, 2 * time.Second,
+		5 * time.Second, 10 * time.Second, 30 * time.Second,
+		60 * time.Second,
+	}
+	if longer {
+		for _, step := range ladder {
+			if step > d {
+				return step
+			}
+		}
+		return ladder[len(ladder)-1]
+	}
+	for i := len(ladder) - 1; i >= 0; i-- {
+		if ladder[i] < d {
+			return ladder[i]
+		}
+	}
+	return ladder[0]
+}
+
+// topColorEnabled: colour only on a real TTY, never for
+// --once/--json, and $NO_COLOR / TERM=dumb / --no-color win.
+func topColorEnabled(opts topOptions, isTTY bool) bool {
+	if !isTTY || opts.once || opts.json || opts.noColor {
+		return false
+	}
+	if _, set := os.LookupEnv("NO_COLOR"); set {
+		return false
+	}
+	return os.Getenv("TERM") != "dumb"
+}
+
+// topRenderWidth resolves the frame width: explicit --width wins;
+// the TUI then asks the terminal, then $COLUMNS, then 100.
+// --once text stays unbounded unless --width was given, so
+// scripts see the same lines as before.
+func topRenderWidth(opts topOptions, out io.Writer, isTTY bool) int {
+	if opts.width > 0 {
+		return opts.width
+	}
+	if opts.once || opts.json {
+		return 0
+	}
+	if isTTY {
+		if f, ok := out.(*os.File); ok {
+			if w := terminalWidth(f); w >= 40 {
+				return min(w, 300)
+			}
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("COLUMNS")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 40 {
+			return min(n, 300)
+		}
+	}
+	return 100
+}
+
 func runTop(opts topOptions, out io.Writer, in io.Reader, isTTY bool, dir string) error {
 	now := time.Now()
 	snaps := filterTopPID(readTelemetrySnapshots(dir, now), opts.pid)
@@ -1309,26 +1991,39 @@ func runTop(opts topOptions, out io.Writer, in io.Reader, isTTY bool, dir string
 		if opts.json {
 			return writeTopJSON(out, snaps, now)
 		}
-		fmt.Fprint(out, renderTopFrame(snaps, now))
+		fmt.Fprint(out, renderTopFrameOpts(snaps, now, topRenderOptions{
+			width: topRenderWidth(opts, out, isTTY),
+		}))
 		if len(snaps) == 0 {
 			return fmt.Errorf("top: no LightLlama process is publishing telemetry (start `lightllama run ...` or `lightllama serve` in another terminal; LIGHTLLAMA_TOP=0 disables publishing)")
 		}
 		return nil
 	}
 
-	// Refresh loop (TUI or NDJSON). Quit on q+Enter / Ctrl-C.
-	quit := make(chan struct{})
-	var quitOnce sync.Once
-	closeQuit := func() { quitOnce.Do(func() { close(quit) }) }
+	// Refresh loop (TUI or NDJSON). Keys arrive on a channel so
+	// the loop can react between ticks; q/Ctrl-C quits, r
+	// refreshes now, p pauses, ? toggles help, +/- steps the
+	// interval, n/N moves the detail selection. In NDJSON mode
+	// the same keys apply except help/selection (no frame to
+	// draw them on); nothing but JSON is ever written there.
+	keys := make(chan byte, 16)
 	if in != nil {
+		// Raw mode (single-keypress) only when stdin is a real
+		// terminal; a pipe keeps line/byte semantics as before.
+		// Failure is not fatal: keys then need Enter.
+		if f, ok := in.(*os.File); ok && isTTY {
+			if restore, err := makeTerminalRaw(f); err == nil {
+				defer restore()
+			}
+		}
 		go func() {
 			buf := make([]byte, 64)
 			for {
 				n, err := in.Read(buf)
 				for _, c := range buf[:n] {
-					if c == 'q' || c == 'Q' || c == 3 { // q or Ctrl-C byte
-						closeQuit()
-						return
+					select {
+					case keys <- c:
+					default: // drop key spam rather than block
 					}
 				}
 				if err != nil {
@@ -1340,32 +2035,70 @@ func runTop(opts topOptions, out io.Writer, in io.Reader, isTTY bool, dir string
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, os.Interrupt)
 	defer signal.Stop(sig)
-	go func() {
-		select {
-		case <-sig:
-			closeQuit()
-		case <-quit:
-		}
-	}()
 
+	st := topViewState{interval: opts.interval}
+	color := topColorEnabled(opts, isTTY)
 	if !opts.json {
 		fmt.Fprint(out, "\x1b[?25l") // hide cursor
 		defer fmt.Fprint(out, "\x1b[?25h\n")
 	}
-	for {
+	draw := func() error {
+		if opts.json {
+			return writeTopJSON(out, snaps, now)
+		}
+		fmt.Fprint(out, "\x1b[H\x1b[2J"+renderTopFrameOpts(snaps, now, topRenderOptions{
+			width:    topRenderWidth(opts, out, isTTY),
+			color:    color,
+			selected: st.selected,
+			paused:   st.paused,
+			help:     st.help,
+			interval: st.interval,
+			showKeys: true,
+		}))
+		return nil
+	}
+	refresh := func() error {
 		now = time.Now()
 		snaps = filterTopPID(readTelemetrySnapshots(dir, now), opts.pid)
-		if opts.json {
-			if err := writeTopJSON(out, snaps, now); err != nil {
-				return err
-			}
-		} else {
-			fmt.Fprint(out, "\x1b[H\x1b[2J"+renderTopFrame(snaps, now))
+		if st.selected >= len(snaps) {
+			st.selected = 0
+		}
+		return draw()
+	}
+	if err := draw(); err != nil {
+		return err
+	}
+	for {
+		var tick <-chan time.Time
+		if !st.paused {
+			tick = time.After(st.interval)
 		}
 		select {
-		case <-quit:
+		case <-sig:
 			return nil
-		case <-time.After(opts.interval):
+		case key := <-keys:
+			switch applyTopKey(&st, key, len(snaps)) {
+			case topKeyQuit:
+				return nil
+			case topKeyRefresh:
+				if err := refresh(); err != nil {
+					return err
+				}
+			case topKeyRedraw:
+				// Redraw the same data with the new view state
+				// (paused/help/interval/selection). In NDJSON
+				// mode a redraw would emit a duplicate object,
+				// so only the state changes there.
+				if !opts.json {
+					if err := draw(); err != nil {
+						return err
+					}
+				}
+			}
+		case <-tick:
+			if err := refresh(); err != nil {
+				return err
+			}
 		}
 	}
 }

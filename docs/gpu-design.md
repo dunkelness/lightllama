@@ -1,12 +1,18 @@
 # GPU backend design (Metal / MLX / CUDA / Vulkan)
 
 Status: detection + honest CPU-SIMD fallback for native GGUF, a real
-MLX adaptor on Apple Silicon, and now native kernel sources + host
-bindings in `internal/gpu` (below). `LIGHTLLAMA_BACKEND=metal|cuda|vulkan`
-detects and falls back with an explicit note; `doctor` reports the
-route plus `kernels=embedded[...] compiled=[...]`. The engine does
-not dispatch to GPU yet and no GPU execution is proven; `doctor` must
-keep saying so until an end-to-end native GPU generation test passes.
+MLX adaptor on Apple Silicon, native kernel sources + host bindings
+in `internal/gpu` (below), and now opt-in engine dispatch of resident
+quantized matvec (Metal binding only) behind an explicit
+`LIGHTLLAMA_BACKEND=metal` request in a `CGO_ENABLED=1
+-tags lightllama_metal` build, with counted CPU fallback for
+unsupported types/shapes and prefill (`cmd/lightllama/gpu_dispatch.go`).
+`auto` stays CPU and no GPU execution is proven yet: `doctor` reports
+`route=` + `dispatch=[...]` counters, `lightllama gpu-selftest metal`
+is the per-op hardware gate, and docs/metal-m1.md is the exact M1
+protocol (build, doctor, selftest, Go gate test, greedy token
+identity, benchmark) that must pass before any GPU claim or any
+change to the auto default.
 
 ## Native kernels (`internal/gpu`, implemented, hardware-untested)
 
@@ -45,15 +51,26 @@ splits workgroups over grid X/Y within spec-guaranteed limits.
   (linux NVIDIA: `lightllama_cuda`, needs driver + libnvrtc at
   runtime; Vulkan: `lightllama_vulkan`, needs loader + ICD +
   libshaderc_shared at runtime).
+- Resident weights: `ResidentBackend.UploadMatVecQ` (Metal shared
+  MTLBuffer kept across launches + CPU reference copy; CUDA/Vulkan
+  return ErrUnsupported). Engine cache is LRU under
+  `LIGHTLLAMA_GPU_BUDGET_MB` (default 2048), keyed by pinned data
+  pointer+shape, min shape `LIGHTLLAMA_GPU_MIN_ELEMS` (default
+  262144); any GPU error disables dispatch for the process and
+  recomputes on CPU. Metal host MRC leaks (per-launch buffers) and a
+  softmax threadgroup-reduction race + 32-bit row-offset overflow in
+  the MSL were fixed in the same pass.
 - Verified on the Linux VM (no GPU/M1): unit tests for packing,
-  params layout, dispatch, reference math and fallback honesty;
-  cross-compile of all 5 release platforms x tag combinations with
-  `CGO_ENABLED=0`; CUDA/Vulkan cgo bindings compile and link, and
-  their probes report unavailable with reasons (no libcuda/NVRTC;
-  Vulkan loader present but no device/shaderc). NOT verified: Metal
-  binding compilation against the macOS SDK, any kernel execution,
-  engine dispatch integration. Next hardware steps are the
-  validation gates below, per-op vs the CPU reference first.
+  params layout, dispatch planning, reference math, resident
+  upload/close, dispatcher cache/budget/eviction/error-disable with
+  a fake resident backend, gpu-selftest CPU pass + explicit-metal
+  loud failure, and fallback honesty; cross-compile darwin/arm64
+  (+amd64/linux-arm64/windows) default and `-tags lightllama_metal`
+  with `CGO_ENABLED=0` (stub), darwin/arm64 vet + test compile;
+  ObjC shim syntax-checked against mock headers
+  (`scripts/metal-syntax-check.sh`). NOT verified: Metal binding
+  compilation against the macOS SDK, MSL compilation, any kernel
+  execution, token identity, speed. Next: docs/metal-m1.md on the M1.
 
 ## MLX adaptor (implemented, Apple Silicon)
 
@@ -94,13 +111,13 @@ the native GGUF engine remains CPU SIMD.
 ## Interface (Go side)
 
 Implemented in `internal/gpu`: `Backend` with `MatVecQ`, `RMSNorm`,
-`Softmax`, `SiLUMul`, `Available`, `Close`, plus `Select` fallback.
-Still planned over the resident-weight abstraction: `MatMatQ`
-(prefill), `Attention`, `RoPE`, `MoEGroupedMatVec` (experts grouped
-by id), `KVAppend/Read`, plus buffer management (`Upload`, `Evict`,
-`Sync`) with a VRAM budget and LRU for expert/trunk chunks mirroring
-the SSD cache keys (today each launch uploads its buffers; caching
-comes with engine integration). Sampler and tokenizer stay on CPU;
+`Softmax`, `SiLUMul`, `Available`, `Close`, `Select` fallback, and
+`ResidentBackend.UploadMatVecQ` (Metal + reference). Engine dispatch
+(single-vector matvec only) lives in `cmd/lightllama/gpu_dispatch.go`.
+Still planned: `MatMatQ` (prefill), `Attention`, `RoPE`,
+`MoEGroupedMatVec`, `KVAppend/Read`, IQ/Q5_K kernels, x/out buffer
+reuse and per-layer command-buffer chaining (today: synchronous
+launch, fresh x/out buffers). Sampler and tokenizer stay on CPU;
 logits return once per token.
 
 ## Metal (macOS, priority: M1 16 GB)

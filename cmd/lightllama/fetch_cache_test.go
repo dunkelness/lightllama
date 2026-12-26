@@ -651,3 +651,165 @@ func BenchmarkExpertFetchCachePrefetchAdmissionManyEntries(b *testing.B) {
 		}
 	}
 }
+
+// A correct prefetch must be a RAM hit on demand, not an SSD re-read
+// of bytes that were just fetched; and prefetch RAM admission must
+// never evict demanded RAM data (flagged entries evict first).
+func TestFetchCachePrefetchRAMTier(t *testing.T) {
+	c := testFetchCache(t, 1<<20, 300) // RAM holds 3x100B slices
+	defer c.FlushStores()
+	var calls atomic.Int64
+	mustGet(t, c, "a", 100, &calls) // demanded, RAM-resident
+	if ok, err := c.Prefetch("p", 100, countingFetch(&calls, 100, 'p')); err != nil || !ok {
+		t.Fatalf("Prefetch p ok=%v err=%v", ok, err)
+	}
+	m := c.Metrics()
+	if m.PrefetchRAMAdmitted != 1 || m.PrefetchRAMBytes != 100 || m.MemStoredBytes != 200 {
+		t.Fatalf("prefetch RAM metrics=%+v", m)
+	}
+	if !mustGet(t, c, "p", 100, &calls) {
+		t.Fatal("demand after prefetch must hit")
+	}
+	m = c.Metrics()
+	if m.MemHits != 1 || m.SSDHits != 0 {
+		t.Fatalf("demand after prefetch must be RAM hit, metrics=%+v", m)
+	}
+	// Fill RAM with demanded data (a,p,b = 300), then prefetch q:
+	// q must not displace any demanded entry, so it stays SSD-only.
+	mustGet(t, c, "b", 100, &calls)
+	if ok, err := c.Prefetch("q", 100, countingFetch(&calls, 100, 'q')); err != nil || !ok {
+		t.Fatalf("Prefetch q ok=%v err=%v", ok, err)
+	}
+	m = c.Metrics()
+	if m.PrefetchRAMAdmitted != 1 || m.MemStoredBytes != 300 {
+		t.Fatalf("prefetch displaced demanded RAM: %+v", m)
+	}
+	if !mustGet(t, c, "a", 100, &calls) {
+		t.Fatal("a must still hit")
+	}
+	if m2 := c.Metrics(); m2.MemHits != 2 {
+		t.Fatalf("a must still be RAM-resident: %+v", m2)
+	}
+	// Demand admission evicts flagged prefetches before demanded:
+	// fresh cache, RAM=200: prefetch p, demand a, demand b -> p out.
+	c2 := testFetchCache(t, 1<<20, 200)
+	defer c2.FlushStores()
+	var calls2 atomic.Int64
+	if ok, err := c2.Prefetch("p", 100, countingFetch(&calls2, 100, 'p')); err != nil || !ok {
+		t.Fatalf("Prefetch p2 ok=%v err=%v", ok, err)
+	}
+	mustGet(t, c2, "a", 100, &calls2)
+	mustGet(t, c2, "b", 100, &calls2) // evicts flagged p, keeps a
+	mustGet(t, c2, "a", 100, &calls2)
+	if m := c2.Metrics(); m.MemHits != 1 || m.SSDHits != 0 {
+		t.Fatalf("demanded a must survive flagged eviction: %+v", m)
+	}
+	mustGet(t, c2, "p", 100, &calls2) // p was evicted from RAM: SSD hit
+	if m := c2.Metrics(); m.SSDHits != 1 {
+		t.Fatalf("evicted prefetch must fall back to SSD hit: %+v", m)
+	}
+}
+
+// Demand right after a correct prefetch: RAM hit (bytes kept flagged
+// in the RAM tier), vs BenchmarkExpertFetchCacheSSDHit's re-read.
+func BenchmarkExpertFetchCachePrefetchThenDemand(b *testing.B) {
+	c := newExpertFetchCache(fetchCacheConfig{
+		Dir: b.TempDir(), BudgetBytes: 1 << 30, MemBudgetBytes: 1 << 20, TouchInterval: -1,
+	})
+	var calls atomic.Int64
+	if ok, err := c.Prefetch("slice", 64<<10, countingFetch(&calls, 64<<10, 'x')); err != nil || !ok {
+		b.Fatalf("prefetch ok=%v err=%v", ok, err)
+	}
+	b.SetBytes(64 << 10)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, hit, err := c.Get("slice", 64<<10, countingFetch(&calls, 64<<10, 'x')); err != nil || !hit {
+			b.Fatalf("hit=%v err=%v", hit, err)
+		}
+	}
+	if m := c.Metrics(); m.SSDHits != 0 || m.MemHits != int64(b.N) {
+		b.Fatalf("want all RAM hits: %+v", m)
+	}
+}
+
+// Async SSD store: a cold demand retained in RAM returns before the
+// chunk write lands; demand meanwhile hits RAM; FlushStores lands
+// the write (prewarm's SSD-completeness gate).
+func TestFetchCacheAsyncStore(t *testing.T) {
+	c := testFetchCache(t, 1<<20, 1<<20)
+	release := make(chan struct{})
+	started := make(chan struct{}, 1)
+	c.storeChunk = func(dir, path string, data []byte) error {
+		started <- struct{}{}
+		<-release
+		return writeChunkAtomic(dir, path, data)
+	}
+	var calls atomic.Int64
+	done := make(chan bool, 1)
+	go func() { done <- mustGet(t, c, "a", 300<<10, &calls) }()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("demand blocked on async SSD store")
+	}
+	<-started // write in flight, blocked
+	if !c.storePendingKey("a") {
+		t.Fatal("store not pending while write blocked")
+	}
+	if m := c.Metrics(); m.AsyncStores != 1 || m.StorePending != 1 {
+		t.Fatalf("async store metrics=%+v", m)
+	}
+	// Demand meanwhile is a RAM hit, no second fetch.
+	if !mustGet(t, c, "a", 300<<10, &calls) || calls.Load() != 1 {
+		t.Fatalf("RAM demand during pending store: calls=%d", calls.Load())
+	}
+	close(release)
+	c.FlushStores()
+	if c.storePendingKey("a") || !c.Has("a", 300<<10, false) {
+		t.Fatal("store still pending / Has false after FlushStores")
+	}
+	if m := c.Metrics(); m.StorePending != 0 || m.MemHits != 1 {
+		t.Fatalf("after flush metrics=%+v", m)
+	}
+	// Kill switch / no RAM retention: store is inline, Has true at once.
+	c2 := testFetchCache(t, 1<<20, 0) // no RAM tier
+	var calls2 atomic.Int64
+	mustGet(t, c2, "a", 100, &calls2)
+	if !c2.Has("a", 100, false) {
+		t.Fatal("inline store: Has false after Get")
+	}
+	if m := c2.Metrics(); m.AsyncStores != 0 {
+		t.Fatalf("async store without RAM retention: %+v", m)
+	}
+}
+
+// Cold-miss demand latency with instant fetch: the only cost left
+// is the SSD chunk write — inline (async off) vs queued (async on,
+// RAM-retained). FlushStores after the loop is not timed.
+func BenchmarkExpertFetchCacheColdStoreSyncVsAsync(b *testing.B) {
+	for _, async := range []bool{false, true} {
+		name := "sync-store"
+		if async {
+			name = "async-store"
+		}
+		b.Run(name, func(b *testing.B) {
+			// Bounded budgets + cycling keys: disk/RAM stay ~32MiB
+			// however large b.N grows (tmpfs TempDir is small).
+			c := newExpertFetchCache(fetchCacheConfig{
+				Dir: b.TempDir(), BudgetBytes: 32 << 20, MemBudgetBytes: 32 << 20, TouchInterval: -1,
+			})
+			c.asyncStore = async
+			var calls atomic.Int64
+			b.SetBytes(1 << 20)
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				key := fmt.Sprintf("cold-%d", i%128)
+				if _, _, err := c.Get(key, 1<<20, countingFetch(&calls, 1<<20, 'x')); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.StopTimer()
+			c.FlushStores()
+		})
+	}
+}

@@ -70,6 +70,10 @@ static float ll_value_q6_k(device const uchar *blk, uint i) {
 }
 
 static float ll_reduce_sum(threadgroup float *red, uint tid, float v) {
+    // Barrier before the write: softmax reuses `red` after reading
+    // red[0] (the max); without it a fast thread could overwrite
+    // red[0] while a slow thread has not read the max yet.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     red[tid] = v;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint s = 128u; s > 0u; s >>= 1) {
@@ -89,7 +93,7 @@ static float ll_reduce_sum(threadgroup float *red, uint tid, float v) {
 kernel void ll_matvec_f32(LL_MATVEC_ARGS) {
     uint row = tgid.y * tpg.x + tgid.x;
     if (row >= p.rows) return;
-    device const float *w = reinterpret_cast<device const float *>(a) + row * p.cols;
+    device const float *w = reinterpret_cast<device const float *>(a) + ulong(row) * p.cols;
     float acc = 0.0f;
     for (uint c = tid; c < p.cols; c += 256u) acc += w[c] * b[c];
     threadgroup float red[256];
@@ -100,7 +104,7 @@ kernel void ll_matvec_f32(LL_MATVEC_ARGS) {
 kernel void ll_matvec_q8_0(LL_MATVEC_ARGS) {
     uint row = tgid.y * tpg.x + tgid.x;
     if (row >= p.rows) return;
-    device const uchar *rowp = a + row * p.row_stride_bytes;
+    device const uchar *rowp = a + ulong(row) * p.row_stride_bytes;
     float acc = 0.0f;
     for (uint c = tid; c < p.cols; c += 256u) {
         device const uchar *blk = rowp + (c / 32u) * 34u;
@@ -115,7 +119,7 @@ kernel void ll_matvec_q8_0(LL_MATVEC_ARGS) {
 kernel void ll_matvec_q4_k(LL_MATVEC_ARGS) {
     uint row = tgid.y * tpg.x + tgid.x;
     if (row >= p.rows) return;
-    device const uchar *rowp = a + row * p.row_stride_bytes;
+    device const uchar *rowp = a + ulong(row) * p.row_stride_bytes;
     float acc = 0.0f;
     for (uint c = tid; c < p.cols; c += 256u) {
         acc += ll_value_q4_k(rowp + (c / 256u) * 144u, c % 256u) * b[c];
@@ -128,7 +132,7 @@ kernel void ll_matvec_q4_k(LL_MATVEC_ARGS) {
 kernel void ll_matvec_q6_k(LL_MATVEC_ARGS) {
     uint row = tgid.y * tpg.x + tgid.x;
     if (row >= p.rows) return;
-    device const uchar *rowp = a + row * p.row_stride_bytes;
+    device const uchar *rowp = a + ulong(row) * p.row_stride_bytes;
     float acc = 0.0f;
     for (uint c = tid; c < p.cols; c += 256u) {
         acc += ll_value_q6_k(rowp + (c / 256u) * 210u, c % 256u) * b[c];

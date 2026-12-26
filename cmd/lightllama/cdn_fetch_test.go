@@ -392,3 +392,85 @@ func TestCDNHeaderRangeCache(t *testing.T) {
 		t.Fatalf("header_cache_hits=%d, want >=2", m.HeaderCacheHits)
 	}
 }
+
+// Cold/warm A/B on one synthetic layer shape (12 x 1MiB slices,
+// resolve 20ms + CDN 10ms latency per request): cold CDN through
+// the fetch cache, then warm RAM (same instance), then warm SSD
+// (fresh instance, RAM tier off). Exact bytes and zero warm CDN
+// bytes are asserted; elapsed + CDN MB/token + gate wait logged
+// as the split. One "token" here = one layer's routed slices.
+func TestColdWarmLayerFetchAB(t *testing.T) {
+	t.Setenv("LIGHTLLAMA_DISK_RESERVE_MB", "0") // tmpfs TempDir is small
+	const slices, slice = 12, 1 << 20
+	data := cdnTestData(slices * slice)
+	srv, resolveHits, _ := cdnTestServer(t, data, 20*time.Millisecond, 10*time.Millisecond)
+	url := srv.URL + "/resolve/model.gguf"
+	resetCDNState()
+	dir := t.TempDir()
+
+	run := func(c *expertFetchCache) time.Duration {
+		start := time.Now()
+		var wg sync.WaitGroup
+		errs := make([]error, slices)
+		for i := 0; i < slices; i++ {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				key := fmt.Sprintf("slice-%d", i)
+				got, _, err := c.GetSourced(key, slice, func() ([]byte, bool, error) {
+					data, err := fetchRangeParallelURLPriority(url, int64(i*slice), slice, false)
+					return data, false, err
+				})
+				if err == nil && !bytes.Equal(got, data[i*slice:(i+1)*slice]) {
+					err = fmt.Errorf("slice %d bytes differ", i)
+				}
+				errs[i] = err
+			}(i)
+		}
+		wg.Wait()
+		for i, err := range errs {
+			if err != nil {
+				t.Fatalf("slice %d: %v", i, err)
+			}
+		}
+		return time.Since(start)
+	}
+
+	cold := newExpertFetchCache(fetchCacheConfig{Dir: dir, BudgetBytes: 1 << 30, MemBudgetBytes: 16 << 20, TouchInterval: -1})
+	wireBefore := cdnFetchMetricsSnapshot()
+	coldElapsed := run(cold)
+	mCold := cold.Metrics()
+	cold.FlushStores()
+	if mCold.CDNBytes != slices*slice || mCold.Misses != slices {
+		t.Fatalf("cold metrics=%+v", mCold)
+	}
+
+	ramElapsed := run(cold)
+	mRAM := cold.Metrics()
+	if d := mRAM.CDNBytes - mCold.CDNBytes; d != 0 {
+		t.Fatalf("warm RAM fetched %d CDN bytes", d)
+	}
+	if d := mRAM.MemHits - mCold.MemHits; d != slices {
+		t.Fatalf("warm RAM mem_hits delta=%d want %d", d, slices)
+	}
+
+	ssd := newExpertFetchCache(fetchCacheConfig{Dir: dir, BudgetBytes: 1 << 30, MemBudgetBytes: 0, TouchInterval: -1})
+	ssdElapsed := run(ssd)
+	mSSD := ssd.Metrics()
+	if mSSD.CDNBytes != 0 || mSSD.SSDHits != slices {
+		t.Fatalf("warm SSD metrics=%+v", mSSD)
+	}
+
+	cdnMBPerToken := float64(mCold.CDNBytes) / 1e6
+	t.Logf("cold CDN: %v cdn=%.1f MB/token-layer requests=%d resolve_hits=%d gate_wait_demand=%dms async_stores=%d",
+		coldElapsed, cdnMBPerToken, mCold.CDNRequests-wireBefore.Requests, resolveHits.Load(),
+		mCold.CDNGateWaitDemandMs-wireBefore.GateWaitDemandMs, mCold.AsyncStores)
+	t.Logf("warm SSD: %v cdn=0 MB/token-layer ssd_hits=%d", ssdElapsed, mSSD.SSDHits)
+	t.Logf("warm RAM: %v cdn=0 MB/token-layer mem_hits=%d", ramElapsed, slices)
+	// Timing on a shared VM (and under -race) is noisy; the
+	// deterministic wins asserted above are zero warm CDN bytes
+	// and exact hit tiers. Fail only on a gross regression.
+	if ramElapsed > coldElapsed {
+		t.Fatalf("warm RAM grossly slower than cold CDN: cold=%v ssd=%v ram=%v", coldElapsed, ssdElapsed, ramElapsed)
+	}
+}

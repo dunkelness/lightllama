@@ -17,6 +17,14 @@
 //     an NVIDIA box (CUDA + NVRTC) or a Vulkan device (+ shaderc).
 //     Available() probes the real driver/device and reports false
 //     with the reason instead of pretending.
+//   - Resident weights (UploadMatVecQ) exist for Metal (shared
+//     MTLBuffer kept across launches, so decode does not re-upload a
+//     matrix per token) and for the CPU reference; CUDA/Vulkan
+//     bindings do not implement them yet and say ErrUnsupported.
+//     The engine dispatches to a resident GPU matvec only on an
+//     explicit LIGHTLLAMA_BACKEND=metal|cuda|vulkan request (auto
+//     stays CPU until the M1 hardware gate in docs/metal-m1.md
+//     passes), with per-call CPU fallback and counters.
 package gpu
 
 import (
@@ -256,6 +264,42 @@ type Backend interface {
 	Close() error
 }
 
+// MatVecSupportedType reports whether the kernels cover a GGML type.
+func MatVecSupportedType(typ uint32) bool {
+	_, _, ok := blockGeometry(typ)
+	return ok
+}
+
+// ResidentMatrix is a weight matrix uploaded once and reused across
+// matvec launches. Close releases the device buffer; MatVecQ after
+// Close is an error, never a use-after-free. Implementations must be
+// safe for concurrent MatVecQ (the native backend serialises launches
+// on its mutex; the reference is read-only after upload).
+type ResidentMatrix interface {
+	MatVecQ(ctx context.Context, x, out []float32) error
+	// Bytes is the encoded weight size held resident.
+	Bytes() int
+	Close() error
+}
+
+// ResidentBackend is implemented by backends that can keep weights
+// resident. ResidentSupported is false for compiled bindings whose
+// host code has no resident-buffer path yet (CUDA/Vulkan today):
+// UploadMatVecQ then returns ErrUnsupported and callers fall back to
+// CPU instead of re-uploading weights on every launch.
+type ResidentBackend interface {
+	Backend
+	ResidentSupported() bool
+	UploadMatVecQ(typ uint32, weights []byte, rows, cols int) (ResidentMatrix, error)
+}
+
+// SupportsResident is the caller-side check (false for a plain
+// Backend without the resident path).
+func SupportsResident(b Backend) bool {
+	rb, ok := b.(ResidentBackend)
+	return ok && rb.ResidentSupported()
+}
+
 // --- compiled-backend registry -------------------------------------
 // Tagged binding files register themselves from init(). The default
 // build registers nothing, which is exactly what doctor reports.
@@ -263,6 +307,8 @@ type Backend interface {
 type nativeFactory struct {
 	probe  func() (bool, string)
 	create func() (runner, error)
+	// resident: the binding implements residentRunner (Metal today).
+	resident bool
 }
 
 // runner is the per-stack host binding: one kernel launch with
@@ -270,6 +316,16 @@ type nativeFactory struct {
 type runner interface {
 	run(kernel string, a []byte, b, out []float32, p Params, gridX, gridY uint32) error
 	close() error
+}
+
+// residentRunner is the optional host-binding extension for resident
+// weight buffers: upload returns an opaque handle id, runResident
+// launches with that buffer as buffer A, freeResident releases it.
+type residentRunner interface {
+	runner
+	uploadResident(a []byte) (uint64, error)
+	runResident(id uint64, kernel string, b, out []float32, p Params, gridX, gridY uint32) error
+	freeResident(id uint64) error
 }
 
 var (
@@ -382,6 +438,20 @@ func (b *nativeBackend) Available() (bool, string) {
 	return b.avail, b.detail
 }
 
+// ensureRunnerLocked creates the host binding on first use.
+// Caller holds b.mu.
+func (b *nativeBackend) ensureRunnerLocked() error {
+	if b.runner != nil {
+		return nil
+	}
+	r, err := b.factory.create()
+	if err != nil {
+		return fmt.Errorf("gpu: %s init: %w", b.kind, err)
+	}
+	b.runner = r
+	return nil
+}
+
 func (b *nativeBackend) launch(kernel string, a []byte, x, out []float32, p Params, groups uint32) error {
 	if avail, detail := b.Available(); !avail {
 		return fmt.Errorf("%w: %s: %s", ErrNotAvailable, b.kind, detail)
@@ -392,17 +462,119 @@ func (b *nativeBackend) launch(kernel string, a []byte, x, out []float32, p Para
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.runner == nil {
-		r, err := b.factory.create()
-		if err != nil {
-			return fmt.Errorf("gpu: %s init: %w", b.kind, err)
-		}
-		b.runner = r
+	if err := b.ensureRunnerLocked(); err != nil {
+		return err
 	}
 	if b.kind == KindVulkan {
 		a = PackU32LE(a)
 	}
 	return b.runner.run(kernel, a, x, out, p, gridX, gridY)
+}
+
+func (b *nativeBackend) ResidentSupported() bool { return b.factory.resident }
+
+// UploadMatVecQ copies weights into a resident device buffer once.
+// The caller may reuse/free its slice afterwards. Unsupported
+// bindings (CUDA/Vulkan today) return ErrUnsupported so the engine
+// falls back to CPU rather than uploading per launch.
+func (b *nativeBackend) UploadMatVecQ(typ uint32, weights []byte, rows, cols int) (ResidentMatrix, error) {
+	x := make([]float32, cols)
+	out := make([]float32, rows)
+	p, err := MatVecShape(typ, len(weights), rows, cols, len(x), len(out))
+	if err != nil {
+		return nil, err
+	}
+	kernel, ok := matVecKernel(typ)
+	if !ok {
+		return nil, fmt.Errorf("%w: matvec type %d", ErrUnsupported, typ)
+	}
+	if avail, detail := b.Available(); !avail {
+		return nil, fmt.Errorf("%w: %s: %s", ErrNotAvailable, b.kind, detail)
+	}
+	if !b.factory.resident {
+		return nil, fmt.Errorf("%w: %s binding has no resident-buffer path yet", ErrUnsupported, b.kind)
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if err := b.ensureRunnerLocked(); err != nil {
+		return nil, err
+	}
+	rr, ok := b.runner.(residentRunner)
+	if !ok {
+		return nil, fmt.Errorf("%w: %s runner is not resident-capable", ErrUnsupported, b.kind)
+	}
+	a := weights
+	if b.kind == KindVulkan {
+		a = PackU32LE(a)
+	}
+	id, err := rr.uploadResident(a)
+	if err != nil {
+		return nil, fmt.Errorf("gpu: %s upload %dx%d: %w", b.kind, rows, cols, err)
+	}
+	return &nativeResident{backend: b, id: id, kernel: kernel, params: p,
+		rows: rows, cols: cols, bytes: len(weights)}, nil
+}
+
+type nativeResident struct {
+	backend *nativeBackend
+	id      uint64
+	kernel  string
+	params  Params
+	rows    int
+	cols    int
+	bytes   int
+
+	mu     sync.Mutex
+	closed bool
+}
+
+func (m *nativeResident) Bytes() int { return m.bytes }
+
+func (m *nativeResident) MatVecQ(_ context.Context, x, out []float32) error {
+	if len(x) != m.cols || len(out) != m.rows {
+		return fmt.Errorf("gpu: resident matvec x=%d out=%d, want x=%d out=%d",
+			len(x), len(out), m.cols, m.rows)
+	}
+	gridX, gridY, err := PlanDispatch(m.backend.kind, uint32(m.rows))
+	if err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return fmt.Errorf("gpu: resident matrix already closed")
+	}
+	b := m.backend
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if err := b.ensureRunnerLocked(); err != nil {
+		return err
+	}
+	rr, ok := b.runner.(residentRunner)
+	if !ok {
+		return fmt.Errorf("%w: %s runner is not resident-capable", ErrUnsupported, b.kind)
+	}
+	return rr.runResident(m.id, m.kernel, x, out, m.params, gridX, gridY)
+}
+
+func (m *nativeResident) Close() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return nil
+	}
+	m.closed = true
+	b := m.backend
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.runner == nil {
+		return nil // backend already closed; device buffers died with it
+	}
+	rr, ok := b.runner.(residentRunner)
+	if !ok {
+		return nil
+	}
+	return rr.freeResident(m.id)
 }
 
 func (b *nativeBackend) MatVecQ(_ context.Context, typ uint32, weights []byte, rows, cols int, x, out []float32) error {

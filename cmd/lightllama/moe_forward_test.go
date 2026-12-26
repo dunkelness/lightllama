@@ -163,6 +163,9 @@ func TestDequantSupportedIQ(t *testing.T) {
 // rejected and not stored.
 func TestCacheChunkSizedValidation(t *testing.T) {
 	t.Setenv("LIGHTLLAMA_HOME", t.TempDir())
+	// SSD self-heal is under test; a RAM-tier copy would (correctly)
+	// serve the slice without noticing the corrupted chunk file.
+	t.Setenv("LIGHTLLAMA_EXPERT_RAM_CACHE_MB", "0")
 	calls := 0
 	fetch := func() ([]byte, error) { calls++; return []byte{1, 2, 3, 4}, nil }
 	data, hit, err := cacheChunkSized("k", 4, fetch)

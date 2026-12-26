@@ -143,6 +143,7 @@ func TestGenerateBatchVsSequentialSameTokens(t *testing.T) {
 // cross-directory index sharing).
 func TestCacheChunkSizedWiredToBudgetedCache(t *testing.T) {
 	t.Setenv("LIGHTLLAMA_HOME", t.TempDir())
+	defer func() { defaultExpertFetchCache().FlushStores() }()
 	var calls atomic.Int64
 	fetch := func() ([]byte, error) {
 		calls.Add(1)
@@ -292,6 +293,137 @@ func BenchmarkPrefillBatchVsSequential(b *testing.B) {
 					b.Fatal(err)
 				}
 			}
+		}
+	})
+}
+
+func TestParseCgroupMemLimit(t *testing.T) {
+	cases := map[string]int64{
+		"max\n":               0,
+		"":                    0,
+		"garbage":             0,
+		"6442450944\n":        6442450944,
+		"9223372036854771712": 0, // v1 unlimited sentinel
+		"0":                   0,
+		"-1":                  0,
+		" 1073741824 ":        1073741824,
+	}
+	for body, want := range cases {
+		if got := parseCgroupMemLimit(body); got != want {
+			t.Fatalf("parseCgroupMemLimit(%q)=%d want %d", body, got, want)
+		}
+	}
+}
+
+// Generic-arch prompt-KV reuse: a second generation whose prompt
+// extends the exact fed prefix must produce bit-identical output to
+// a fresh full prefill, and record the reuse. A KVQuant change (new
+// context plan) must invalidate instead of reusing stale KV.
+func TestArchPromptKVReuseExact(t *testing.T) {
+	greedy := SamplerConfig{Temperature: 0, RepeatPenalty: 1}
+	f := denseQwenFixture()
+	m, err := archModelFromTensors(f.info, f.tensors, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prompt1 := []int{1, 2, 3}
+	out1, _, err := m.Generate(prompt1, 3, greedy, []int{-1}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out1) != 3 {
+		t.Fatalf("out1=%v", out1)
+	}
+	// fed = prompt1 + out1[:2] (last generated token is never fed).
+	prompt2 := append(append(append([]int(nil), prompt1...), out1[:2]...), 4, 5)
+	before := phaseStatsSnapshot()
+	out2, _, err := m.Generate(prompt2, 3, greedy, []int{-1}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	after := phaseStatsSnapshot()
+	if d := diffPhase(before, after); d.PromptCacheHits != 1 || d.PromptCacheReusedToks != int64(len(prompt1)+2) {
+		t.Fatalf("reuse not recorded: %+v", d)
+	}
+	fresh, err := archModelFromTensors(f.info, f.tensors, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, _, err := fresh.Generate(prompt2, 3, greedy, []int{-1}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fmt.Sprint(out2) != fmt.Sprint(want) {
+		t.Fatalf("reused-KV output %v != fresh prefill %v", out2, want)
+	}
+	// KVQuant change invalidates: same extending prompt, no reuse.
+	m.KVQuant = "q8_0"
+	before = phaseStatsSnapshot()
+	if _, _, err := m.Generate(prompt2, 1, greedy, []int{-1}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if d := diffPhase(before, phaseStatsSnapshot()); d.PromptCacheHits != 0 {
+		t.Fatalf("stale KV reused after KVQuant change: %+v", d)
+	}
+	// Kill switch: no reuse recorded.
+	t.Setenv("LIGHTLLAMA_PROMPT_CACHE", "0")
+	m2, err := archModelFromTensors(f.info, f.tensors, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := m2.Generate(prompt1, 2, greedy, []int{-1}, nil); err != nil {
+		t.Fatal(err)
+	}
+	before = phaseStatsSnapshot()
+	if _, _, err := m2.Generate(prompt2, 1, greedy, []int{-1}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if d := diffPhase(before, phaseStatsSnapshot()); d.PromptCacheHits != 0 {
+		t.Fatalf("reuse despite LIGHTLLAMA_PROMPT_CACHE=0: %+v", d)
+	}
+}
+
+// TTFT shape of prompt-KV reuse: turn 2 prompt extends the fed
+// prefix by 2 tokens. "full" re-prefills all 34 positions on a fresh
+// model; "suffix" reuses the cached KV and prefills only the 2 new
+// positions (priming excluded from the timer).
+func BenchmarkArchPromptKVReuse(b *testing.B) {
+	greedy := SamplerConfig{Temperature: 0, RepeatPenalty: 1}
+	prompt := make([]int, 34)
+	for i := range prompt {
+		prompt[i] = i % 6
+	}
+	b.Run("full-prefill", func(b *testing.B) {
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			f := deepDenseFixture()
+			m, err := archModelFromTensors(f.info, f.tensors, nil)
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.StartTimer()
+			if _, _, err := m.Generate(prompt, 1, greedy, []int{-1}, nil); err != nil {
+				b.Fatal(err)
+			}
+			b.StopTimer()
+		}
+	})
+	b.Run("suffix-reuse", func(b *testing.B) {
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			f := deepDenseFixture()
+			m, err := archModelFromTensors(f.info, f.tensors, nil)
+			if err != nil {
+				b.Fatal(err)
+			}
+			if _, _, err := m.Generate(prompt[:32], 1, greedy, []int{-1}, nil); err != nil {
+				b.Fatal(err)
+			}
+			b.StartTimer()
+			if _, _, err := m.Generate(prompt, 1, greedy, []int{-1}, nil); err != nil {
+				b.Fatal(err)
+			}
+			b.StopTimer()
 		}
 	})
 }

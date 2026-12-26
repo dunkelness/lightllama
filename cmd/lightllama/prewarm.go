@@ -1085,7 +1085,9 @@ func runPrewarm(plan *prewarmPlan, cache *expertFetchCache, opts prewarmOptions,
 			record(item, "failed", err)
 		case hit:
 			record(item, "cached", nil)
-		case cache.Has(item.Key, item.Bytes, false):
+		case cache.Has(item.Key, item.Bytes, false) || cache.storePendingKey(item.Key):
+			// Async store still writing: fetched, and the final
+			// verification below (after FlushStores) is the truth.
 			record(item, "fetched", nil)
 		default:
 			record(item, "bypassed", nil)
@@ -1173,6 +1175,7 @@ func runPrewarm(plan *prewarmPlan, cache *expertFetchCache, opts prewarmOptions,
 		}()
 	}
 	wg.Wait()
+	cache.FlushStores() // async chunk writes land before verifying
 	if stop != nil && stop.Load() {
 		sum.Interrupted = true
 	}

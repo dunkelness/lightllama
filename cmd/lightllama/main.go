@@ -1039,9 +1039,9 @@ func usage() { usageTo(os.Stdout) }
 
 func usageTo(w io.Writer) {
 	fmt.Fprintln(w, "Usage: lightllama [command]")
-	fmt.Fprintln(w, "Commands: run list pull show rm cp create serve ps stop top search analyze fit capabilities fetch-experts engine inspect index index-bundle cache prewarm plan bench selftest context load-test fetch-decode memory compact search-memory native index-project project-search context-auto agent write-file doctor arch-map native-run hello hello-compare tokenize metrics validate benchmark mlx update version")
+	fmt.Fprintln(w, "Commands: run list pull show rm cp create serve ps stop top search analyze fit capabilities fetch-experts engine inspect index index-bundle cache prewarm plan bench selftest context load-test fetch-decode memory compact search-memory native index-project project-search context-auto agent write-file doctor gpu-selftest arch-map native-run hello hello-compare tokenize metrics validate benchmark mlx update version")
 	fmt.Fprintln(w, "Chat: lightllama run [--verbose|--debug] <model> [prompt...]  (clean replies; in the REPL /debug toggles technical logs + per-reply stats, /stats shows TTFT, tok/s, tokens, RAM, network/SSD/compute split, CDN/cache, experts, engine, context/KV; LIGHTLLAMA_ENGINE=native|llama|mlx)")
-	fmt.Fprintln(w, "Top: lightllama top [--once] [--json] [--interval 1s] [--pid N]  (htop-like live view of a running run/serve from another terminal: model/phase/layer/token, CDN MB/s+queue, cache hit/prefetch/predictor, index, RSS/heap/swap, disk free/cache/needed, CPU, ETA; LIGHTLLAMA_TOP=0 disables publishing)")
+	fmt.Fprintln(w, "Top: lightllama top [--once] [--json] [--interval 1s] [--pid N] [--width N] [--no-color]  (htop-like live view from another terminal: per-core CPU bars (Linux), RAM/swap/disk/CDN/SSD bars, sessions, model/phase/layer/token/experts, queues, predictor, index, ETA; keys q/r/p/?/+/-/n/N; LIGHTLLAMA_TOP=0 disables publishing)")
 	fmt.Fprintln(w, "Cache: lightllama cache | lightllama cache prune [--free 5GB] [--yes] | lightllama cache clean [--yes]  (prune/clean are dry-run without --yes; cache budget folds in free disk + reserve)")
 }
 
@@ -1075,6 +1075,7 @@ func main() {
 	// (top.go): long-running commands publish a counters-only
 	// snapshot once a second; short commands never do.
 	defer startTelemetryPublisher(cmd)()
+	defer gpuStatsOnExit()
 	switch cmd {
 	case "--version", "-v", "version":
 		must(requireExactArgs("lightllama version", args, 0))
@@ -1294,6 +1295,18 @@ func main() {
 	case "doctor":
 		must(requireExactArgs("lightllama doctor", args, 0))
 		fmt.Print(doctor())
+	case "gpu-selftest":
+		// Hardware gate: kernel ops vs CPU reference on the requested
+		// backend (default: LIGHTLLAMA_BACKEND or auto). Explicit
+		// metal/cuda/vulkan fails loudly if not executing on GPU.
+		if len(args) > 1 {
+			must(fmt.Errorf("usage: lightllama gpu-selftest [metal|cuda|vulkan|cpu|auto]"))
+		}
+		req := ""
+		if len(args) == 1 {
+			req = args[0]
+		}
+		must(runGPUSelfTest(os.Stdout, req))
 	case "arch-map":
 		must(requireExactArgs("lightllama arch-map <model>", args, 1))
 		m, err := requireModelArg("lightllama arch-map <model>", args)

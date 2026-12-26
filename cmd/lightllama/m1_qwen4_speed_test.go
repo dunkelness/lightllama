@@ -121,8 +121,12 @@ func TestRAMCacheDefaultsMB(t *testing.T) {
 		{"darwin", "arm64", 32 << 30, ramCacheDefaults{1536, 1536, 3072}},
 		{"darwin", "arm64", 8 << 30, ramCacheDefaults{512, 256, 512}},
 		{"darwin", "arm64", 0, ramCacheDefaults{128, 128, 0}},
-		{"darwin", "amd64", 16 << 30, ramCacheDefaults{128, 128, 0}},
-		{"linux", "amd64", 64 << 30, ramCacheDefaults{128, 128, 0}},
+		{"darwin", "amd64", 16 << 30, ramCacheDefaults{1408, 768, 2048}},
+		{"linux", "amd64", 64 << 30, ramCacheDefaults{1536, 1536, 3072}},
+		{"linux", "arm64", 8 << 30, ramCacheDefaults{512, 256, 512}},
+		{"linux", "amd64", 0, ramCacheDefaults{128, 128, 0}},
+		{"linux", "amd64", 4 << 30, ramCacheDefaults{128, 128, 0}},
+		{"windows", "amd64", 64 << 30, ramCacheDefaults{128, 128, 0}},
 	}
 	for _, c := range cases {
 		if got := ramCacheDefaultsMB(c.goos, c.goarch, c.mem); got != c.want {

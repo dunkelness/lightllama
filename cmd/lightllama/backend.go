@@ -2,22 +2,24 @@ package main
 
 // Compute-backend detection and routing (agent 4/6 closure).
 //
-// Honest state: the native engine executes on CPU only — AVX/SSE2/
-// NEON SIMD kernels (dot_simd.go) over the quantized-resident
-// matvec/matmat paths. Native Metal/CUDA/Vulkan kernel sources and
-// host bindings now exist in internal/gpu (embedded MSL/CUDA/GLSL,
-// CPU reference oracle, build-tagged cgo bindings), but they are NOT
-// dispatched by the engine yet and have NOT run on GPU hardware, so
-// this file must never imply GPU execution: it detects what GPU
-// stack the machine offers, reports which kernels are embedded vs
-// compiled into this binary, and routes execution to CPU SIMD. The
-// llama.cpp fallback (when present and built with GPU support) and
-// the MLX adaptor remain the only routes that can use a GPU today.
+// Honest state: the native engine executes on CPU SIMD (AVX/SSE2/
+// NEON, dot_simd.go) by default. Native Metal/CUDA/Vulkan kernel
+// sources and host bindings exist in internal/gpu (embedded
+// MSL/CUDA/GLSL, CPU reference oracle, build-tagged cgo bindings),
+// and the engine now dispatches single-vector quantized matvec to
+// resident GPU buffers — but only on an explicit
+// LIGHTLLAMA_BACKEND=metal|cuda|vulkan request, only when the
+// binding is compiled in, detected, probe-available and
+// resident-capable (Metal today), with counted CPU fallback for
+// everything else (gpu_dispatch.go). No GPU execution has been
+// proven on hardware yet, so auto stays CPU and this file must
+// never imply GPU execution beyond that opt-in route: route=metal
+// means "opt-in dispatch armed", and `lightllama gpu-selftest
+// metal` + docs/metal-m1.md are the gate that proves execution.
+// The llama.cpp fallback and the MLX adaptor remain separate routes.
 //
-// LIGHTLLAMA_BACKEND=auto|cpu|metal|mlx|cuda|vulkan selects the
-// requested backend. Requesting a GPU backend does not fake GPU
-// execution: routing falls back to CPU SIMD with an explicit note.
-// An unknown value is an error at resolve time, not a silent guess.
+// An unknown LIGHTLLAMA_BACKEND value is an error at resolve time,
+// not a silent guess.
 
 import (
 	"fmt"
@@ -124,11 +126,12 @@ func detectGPUs(p gpuProbe) []gpuDevice {
 }
 
 // backendRoute resolves LIGHTLLAMA_BACKEND against detected devices.
-// Route is always "cpu" today: internal/gpu kernels exist as embedded
-// sources (plus opt-in build-tagged bindings) but the engine does not
-// dispatch to them and no GPU run is proven yet. Note says plainly
-// when a requested/detected GPU is not being used and what could use
-// it instead.
+// Route is "cpu" except for an explicit metal|cuda|vulkan request
+// whose binding is compiled, detected, probe-available and
+// resident-capable: then route is that kind and the note states the
+// opt-in dispatch scope (supported matvec only, counted CPU
+// fallback, hardware execution unproven until gpu-selftest + the M1
+// gate). auto always routes CPU for now.
 func backendRoute(requested string, devices []gpuDevice) (route, note string, err error) {
 	req := strings.ToLower(strings.TrimSpace(requested))
 	switch req {
@@ -152,21 +155,23 @@ func backendRoute(requested string, devices []gpuDevice) (route, note string, er
 		return "cpu", "mlx requested but not available (needs Apple Silicon + pip install mlx-lm); executing on CPU SIMD", nil
 	}
 	if req == "metal" || req == "cuda" || req == "vulkan" {
-		compiled := false
-		for _, k := range gpu.CompiledKinds() {
-			if string(k) == req {
-				compiled = true
-			}
+		d, ok := detected[req]
+		if !ok {
+			return "cpu", fmt.Sprintf("%s requested but not detected on this machine; executing on CPU SIMD", req), nil
 		}
-		if d, ok := detected[req]; ok {
-			if compiled {
-				return "cpu", fmt.Sprintf("%s requested and detected (%s); native %s kernels are compiled into this build but the engine does not dispatch to GPU yet and no hardware run is proven; executing on CPU SIMD (llama.cpp fallback may use the GPU if built with %s support)",
-					req, d.Detail, req, req), nil
-			}
-			return "cpu", fmt.Sprintf("%s requested and detected (%s) but native %s kernels are not compiled into this build (embedded sources only; rebuild with CGO_ENABLED=1 -tags lightllama_%s); executing on CPU SIMD (llama.cpp fallback may use the GPU if built with %s support)",
-				req, d.Detail, req, req, req), nil
+		det := map[gpu.Kind]bool{gpu.Kind(req): true}
+		b, note, err := gpu.Select(req, det)
+		if err != nil {
+			return "cpu", err.Error() + "; executing on CPU SIMD", nil
 		}
-		return "cpu", fmt.Sprintf("%s requested but not detected on this machine; executing on CPU SIMD", req), nil
+		if b.Kind() == gpu.KindCPU {
+			return "cpu", fmt.Sprintf("%s requested and detected (%s) but %s", req, d.Detail, note), nil
+		}
+		defer b.Close()
+		if !gpu.SupportsResident(b) {
+			return "cpu", fmt.Sprintf("%s requested, detected (%s) and probe-available, but the %s binding has no resident-buffer path yet; executing on CPU SIMD (no per-launch re-upload dispatch)", req, d.Detail, req), nil
+		}
+		return req, fmt.Sprintf("%s requested and detected (%s); opt-in resident matvec dispatch armed for F32/Q8_0/Q4_K/Q6_K at/above LIGHTLLAMA_GPU_MIN_ELEMS (unsupported types, small shapes and prefill matmat fall back to CPU SIMD, counted in dispatch stats); hardware execution unproven until `lightllama gpu-selftest %s` and docs/metal-m1.md gate pass", req, d.Detail, req), nil
 	}
 	if len(detected) == 0 {
 		return "cpu", "no GPU stack detected; executing on CPU SIMD", nil
@@ -177,7 +182,7 @@ func backendRoute(requested string, devices []gpuDevice) (route, note string, er
 			kinds = append(kinds, kind)
 		}
 	}
-	return "cpu", fmt.Sprintf("GPU detected (%s) but the native engine does not dispatch to GPU yet (internal/gpu kernels embedded, hardware run unproven); executing on CPU SIMD, llama.cpp fallback may use the GPU if built with support",
+	return "cpu", fmt.Sprintf("GPU detected (%s); auto keeps CPU SIMD until the hardware gate passes (opt in with LIGHTLLAMA_BACKEND=metal in a CGO_ENABLED=1 -tags lightllama_metal build; llama.cpp fallback/MLX may use the GPU)",
 		strings.Join(kinds, "+")), nil
 }
 
@@ -197,9 +202,9 @@ func backendInfo() string {
 	if err != nil {
 		route, note = "cpu", err.Error()+"; executing on CPU SIMD"
 	}
-	return fmt.Sprintf("simd=%s%s gpu=[%s] %s route=%s note=%s",
+	return fmt.Sprintf("simd=%s%s gpu=[%s] %s route=%s dispatch=[%s] note=%s",
 		simdName(), simdEnvNote(), strings.Join(parts, "; "),
-		gpu.SourcesSummary(), route, note)
+		gpu.SourcesSummary(), route, gpuDispatchStatus(), note)
 }
 
 // gpuInfo keeps its historical name for doctor/self-test callers;

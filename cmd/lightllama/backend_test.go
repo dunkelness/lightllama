@@ -31,8 +31,27 @@ func TestBackendDetectMetal(t *testing.T) {
 		t.Fatalf("darwin/arm64 devices=%+v", devs)
 	}
 	route, note, err := backendRoute("metal", devs)
-	if err != nil || route != "cpu" || !(strings.Contains(note, "not compiled into this build") || strings.Contains(note, "does not dispatch to GPU yet")) {
+	// Default build / no Mac: cpu with the exact reason. A darwin
+	// CGO_ENABLED=1 -tags lightllama_metal build with a real device
+	// arms opt-in dispatch: route=metal, note still says hardware
+	// execution is unproven until gpu-selftest + the M1 gate.
+	switch route {
+	case "cpu":
+		if err != nil || !(strings.Contains(note, "not compiled") || strings.Contains(note, "probe failed") || strings.Contains(note, "no resident")) {
+			t.Fatalf("metal route=%q note=%q err=%v", route, note, err)
+		}
+	case "metal":
+		if err != nil || !strings.Contains(note, "opt-in resident matvec dispatch armed") ||
+			!strings.Contains(note, "unproven") {
+			t.Fatalf("metal route=%q note=%q err=%v", route, note, err)
+		}
+	default:
 		t.Fatalf("metal route=%q note=%q err=%v", route, note, err)
+	}
+	// auto never arms GPU dispatch, even where Metal is detected.
+	if route, note, err := backendRoute("auto", devs); err != nil || route != "cpu" ||
+		!strings.Contains(note, "auto keeps CPU") {
+		t.Fatalf("auto route=%q note=%q err=%v", route, note, err)
 	}
 }
 
@@ -89,7 +108,7 @@ func TestBackendRouteFallbackHonest(t *testing.T) {
 
 func TestBackendInfoShape(t *testing.T) {
 	info := backendInfo()
-	for _, want := range []string{"simd=", "gpu=[", "kernels=embedded[metal@", "compiled=[", "route=cpu"} {
+	for _, want := range []string{"simd=", "gpu=[", "kernels=embedded[metal@", "compiled=[", "route=", "dispatch=["} {
 		if !strings.Contains(info, want) {
 			t.Fatalf("backendInfo %q missing %q", info, want)
 		}

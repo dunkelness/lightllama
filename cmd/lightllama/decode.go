@@ -82,10 +82,10 @@ func applyContextPlan(arch *archModel, plan ContextPlan) {
 // deepseek41) kept open across chat turns, so `lightllama run`
 // interactive does not re-inspect shards / re-assemble the trunk per
 // message. Weights still stream from CDN/SSD cache per forward; the
-// KV/state is rebuilt per turn from the full message history (the
-// chat template is re-encoded and re-prefilled), which is correct
-// for every architecture — including SSM/QSA/compressed state that
-// cannot be resumed from a text history — at the cost of re-prefill.
+// chat template is re-encoded per turn, and architectures with a
+// prompt cache (generic KV, qwen4exp state) reuse the exact fed
+// prefix and prefill only the suffix — bit-identical to re-prefill,
+// which remains the fallback on any prefix/plan mismatch.
 type nativeSession struct {
 	m        Model
 	info     *GGUFInfo

@@ -11,8 +11,12 @@ package main
 // file names, so chunks already on SSD are reused, then governed by budget.
 //
 // Policy, cheapest first:
-//   - RAM tier (optional, off by default: RAM is for KV/context) holds only
-//     demanded slices; prefetch never pollutes it.
+//   - RAM tier (budget from defaultRAMCaches, speed.go) holds demanded
+//     slices hot; prefetched slices are admitted flagged, at no
+//     eviction cost to demanded data (they only evict other flagged
+//     entries, and are evicted first), so a correct prediction is a
+//     RAM hit instead of an SSD re-read of bytes that were just in
+//     RAM. A demand hit promotes and clears the flag.
 //   - SSD LRU with a hard byte budget. Demand hits promote; prefetch hits
 //     do not (a prediction must not look hot before it is used).
 //   - Prefetch admission: a prefetch may only evict other unused prefetches,
@@ -61,9 +65,14 @@ const (
 	// and the reserve (cache_disk.go), so a nearly full volume
 	// shrinks the cache instead of being filled by it.
 	defaultFetchCacheBudgetBytes = 32 << 30
-	defaultPrefetchConcurrent    = 4
-	defaultFetchCacheTouch       = time.Hour
-	maxHistoryExpertsPerLayer    = 64
+	// 8 concurrent slice prefetches (was 4): a layer prediction is
+	// 24+ slices and warming must finish inside one layer's compute
+	// to be a hit; the CDN priority gate still bounds wire
+	// concurrency and reserves slots for demand, and
+	// PrefetchInflightBytes bounds queued bytes.
+	defaultPrefetchConcurrent = 8
+	defaultFetchCacheTouch    = time.Hour
+	maxHistoryExpertsPerLayer = 64
 )
 
 type fetchCacheConfig struct {
@@ -76,7 +85,7 @@ type fetchCacheConfig struct {
 	budgetExplicit bool
 	// MemBudgetBytes enables the RAM tier when > 0. Default 0 (off).
 	MemBudgetBytes int64
-	// MaxPrefetchConcurrent bounds async prefetch fetches. 0 = default 4.
+	// MaxPrefetchConcurrent bounds async prefetch fetches. 0 = default 8.
 	MaxPrefetchConcurrent int
 	// PrefetchInflightBytes caps queued+fetching prefetch bytes (the
 	// network budget: prefetch is discretionary traffic). 0 = default
@@ -124,6 +133,10 @@ type fetchCacheMetrics struct {
 	LocalBytes           int64 `json:"local_bytes"`
 	PrefetchLocalSkipped int64 `json:"prefetch_local_skipped"` // already in local model file: zero CDN/disk
 	PrefetchLocalBytes   int64 `json:"prefetch_local_bytes"`
+	PrefetchRAMAdmitted  int64 `json:"prefetch_ram_admitted"` // prefetched slices kept in RAM tier
+	PrefetchRAMBytes     int64 `json:"prefetch_ram_bytes"`
+	AsyncStores          int64 `json:"async_stores"`   // SSD writes moved off the demand path
+	StorePending         int64 `json:"store_pending"`  // async writes in flight (snapshot)
 	PredictHits          int64 `json:"predict_hits"`   // predicted experts that actually routed
 	PredictTotal         int64 `json:"predict_total"`  // predicted experts scored
 	PredictActual        int64 `json:"predict_actual"` // routed experts in scored layers
@@ -166,14 +179,15 @@ func (m fetchCacheMetrics) HitRate() float64 {
 }
 
 func (m fetchCacheMetrics) String() string {
-	return fmt.Sprintf("fetch_cache entries=%d stored=%d budget=%d mem_entries=%d mem_stored=%d hits=%d mem_hits=%d misses=%d deduped=%d hit_rate=%.3f hit_bytes=%d served_bytes=%d cdn_bytes=%d evictions=%d evicted_bytes=%d bypassed=%d prefetch_fetches=%d prefetch_bytes=%d prefetch_hits=%d prefetch_skipped=%d prefetch_used=%d prefetch_used_bytes=%d prefetch_wasted=%d prefetch_wasted_bytes=%d local_hits=%d local_bytes=%d prefetch_local_skipped=%d predict_hits=%d/%d errors=%d cdn_requests=%d cdn_redirect_resolves=%d cdn_redirect_cache_hits=%d cdn_header_cache_hits=%d cdn_gate_wait_demand_ms=%d cdn_gate_wait_prefetch_ms=%d cdn_throughput_bps=%d retention_promoted=%d retention_demoted=%d retention_evicted=%d retention_evicted_bytes=%d",
+	return fmt.Sprintf("fetch_cache entries=%d stored=%d budget=%d mem_entries=%d mem_stored=%d hits=%d mem_hits=%d misses=%d deduped=%d hit_rate=%.3f hit_bytes=%d served_bytes=%d cdn_bytes=%d evictions=%d evicted_bytes=%d bypassed=%d prefetch_fetches=%d prefetch_bytes=%d prefetch_hits=%d prefetch_skipped=%d prefetch_used=%d prefetch_used_bytes=%d prefetch_wasted=%d prefetch_wasted_bytes=%d local_hits=%d local_bytes=%d prefetch_local_skipped=%d prefetch_ram_admitted=%d prefetch_ram_bytes=%d predict_hits=%d/%d errors=%d cdn_requests=%d cdn_redirect_resolves=%d cdn_redirect_cache_hits=%d cdn_header_cache_hits=%d cdn_gate_wait_demand_ms=%d cdn_gate_wait_prefetch_ms=%d cdn_throughput_bps=%d retention_promoted=%d retention_demoted=%d retention_evicted=%d retention_evicted_bytes=%d",
 		m.Entries, m.StoredBytes, m.BudgetBytes, m.MemEntries, m.MemStoredBytes,
 		m.Hits, m.MemHits, m.Misses, m.Deduped, m.HitRate(), m.HitBytes,
 		m.ServedBytes, m.CDNBytes, m.Evictions, m.EvictedBytes, m.Bypassed,
 		m.PrefetchFetches, m.PrefetchBytes, m.PrefetchHits, m.PrefetchSkipped,
 		m.PrefetchUsed, m.PrefetchUsedBytes, m.PrefetchWasted,
 		m.PrefetchWastedBytes, m.LocalHits, m.LocalBytes,
-		m.PrefetchLocalSkipped, m.PredictHits, m.PredictTotal, m.Errors,
+		m.PrefetchLocalSkipped, m.PrefetchRAMAdmitted, m.PrefetchRAMBytes,
+		m.PredictHits, m.PredictTotal, m.Errors,
 		m.CDNRequests, m.CDNRedirectResolves, m.CDNRedirectCacheHits,
 		m.CDNHeaderCacheHits, m.CDNGateWaitDemandMs, m.CDNGateWaitPrefetchMs,
 		m.CDNThroughputBps, m.RetentionPromoted, m.RetentionDemoted,
@@ -187,15 +201,21 @@ type fetchCacheEntry struct {
 	prefetched bool // admitted by prefetch, not yet proven
 	used       bool // demanded at least once since admission
 	ready      bool // file fully written (false while leader stores it)
-	pins       int  // readers in flight; eviction skips pinned entries
-	mtime      time.Time
-	elem       *list.Element
+	// storeDone closes when the chunk write settles (nil for
+	// scanned legacy entries, which are born ready). A demand
+	// that finds the entry pending with no RAM copy waits on it
+	// instead of refetching bytes already fetched once.
+	storeDone chan struct{}
+	pins      int // readers in flight; eviction skips pinned entries
+	mtime     time.Time
+	elem      *list.Element
 }
 
 type fetchMemEntry struct {
-	key  string
-	data []byte
-	elem *list.Element
+	key        string
+	data       []byte
+	prefetched bool // admitted by prefetch, not yet demanded: evict first
+	elem       *list.Element
 }
 
 type fetchCall struct {
@@ -217,7 +237,12 @@ type expertFetchCache struct {
 	memLRU    *list.List // *fetchMemEntry
 	memIndex  map[string]*fetchMemEntry
 	memStored int64
-	inflight  map[string]*fetchCall
+	// memPrefetched counts flagged RAM entries, so victim choice
+	// is O(1) when none exist (the steady state once predictions
+	// are demanded) instead of scanning the whole RAM LRU on
+	// every admission.
+	memPrefetched int
+	inflight      map[string]*fetchCall
 	// unusedPrefetchBytes is the evictable-by-prefetch total
 	// (prefetched, unused, ready, unpinned), maintained on every
 	// entry transition so admission is O(1) instead of an LRU scan
@@ -235,6 +260,17 @@ type expertFetchCache struct {
 
 	sem        chan struct{}
 	prefetchWG sync.WaitGroup
+	// Async SSD store pool: a cold miss whose bytes are retained
+	// in the RAM tier returns without waiting for the chunk write
+	// (the write overlaps compute; demand hits RAM meanwhile).
+	// Bounded: a full pool stores inline (backpressure), and a
+	// slice not retained in RAM always stores inline, so no
+	// demand can ever miss bytes that only exist in a queue.
+	// LIGHTLLAMA_ASYNC_STORE=0 disables. FlushStores waits.
+	asyncStore bool
+	storeSem   chan struct{}
+	storeWG    sync.WaitGroup
+	storeChunk func(dir, path string, data []byte) error // injectable for tests
 }
 
 func newExpertFetchCache(cfg fetchCacheConfig) *expertFetchCache {
@@ -267,6 +303,9 @@ func newExpertFetchCache(cfg fetchCacheConfig) *expertFetchCache {
 		prefetchQueued: map[string]bool{},
 		predictor:      newExpertPredictor(),
 		sem:            make(chan struct{}, cfg.MaxPrefetchConcurrent),
+		asyncStore:     speedEnvEnabled("LIGHTLLAMA_ASYNC_STORE"),
+		storeSem:       make(chan struct{}, 4),
+		storeChunk:     writeChunkAtomic,
 	}
 }
 
@@ -397,9 +436,14 @@ func (c *expertFetchCache) applyRetention(key string, want int64, reuseProb floa
 			c.memLRU.MoveToBack(me.elem)
 			action = retentionPromoted
 		case reuseProb < 0.03:
-			c.memLRU.Remove(me.elem)
-			delete(c.memIndex, key)
-			c.memStored -= int64(len(me.data))
+			if se := c.lookupLocked(key); se != nil && !se.ready && se.used {
+				// Async store pending: the RAM copy is the only
+				// copy until the write lands. Demote, never evict.
+				c.memLRU.MoveToFront(me.elem)
+				action = retentionDemoted
+				break
+			}
+			c.memRemoveLocked(me)
 			c.metrics.MemEvictions++
 			evictedBytes += int64(len(me.data))
 			action = retentionEvicted
@@ -507,29 +551,107 @@ func (c *expertFetchCache) prefetchFitsLocked(want int64) bool {
 	return c.stored-c.unusedPrefetchBytes+want <= c.cfg.BudgetBytes
 }
 
-func (c *expertFetchCache) memAdmitLocked(key string, data []byte) {
+// memRemoveLocked drops one RAM entry, keeping counters exact.
+func (c *expertFetchCache) memRemoveLocked(e *fetchMemEntry) {
+	c.memLRU.Remove(e.elem)
+	delete(c.memIndex, e.key)
+	c.memStored -= int64(len(e.data))
+	if e.prefetched {
+		c.memPrefetched--
+	}
+}
+
+// memClearPrefetchedLocked marks a RAM entry demanded/proven.
+func (c *expertFetchCache) memClearPrefetchedLocked(e *fetchMemEntry) {
+	if e.prefetched {
+		e.prefetched = false
+		c.memPrefetched--
+	}
+}
+
+// memVictimLocked picks the RAM eviction victim: the coldest
+// prefetched-not-yet-demanded entry first (a prediction must never
+// displace proven data), else — demand admission only — the coldest
+// entry overall. prefetchOnly refuses demanded victims, so a
+// prefetch that cannot fit by evicting other prefetches is simply
+// not kept in RAM (it is still on SSD).
+func (c *expertFetchCache) memVictimLocked(prefetchOnly bool) *fetchMemEntry {
+	if c.memPrefetched == 0 {
+		if prefetchOnly {
+			return nil
+		}
+		if front := c.memLRU.Front(); front != nil {
+			return front.Value.(*fetchMemEntry)
+		}
+		return nil
+	}
+	for el := c.memLRU.Front(); el != nil; el = el.Next() {
+		if e := el.Value.(*fetchMemEntry); e.prefetched {
+			return e
+		}
+	}
+	return nil // unreachable while memPrefetched is exact
+}
+
+func (c *expertFetchCache) memEvictLocked(e *fetchMemEntry) {
+	c.memRemoveLocked(e)
+	c.metrics.MemEvictions++
+}
+
+// memAdmitLocked admits a demanded slice to the RAM tier (hot end,
+// flag cleared: demand proves it). Reports whether the slice is
+// RAM-resident afterwards (the async-store gate in get).
+func (c *expertFetchCache) memAdmitLocked(key string, data []byte) bool {
 	if c.cfg.MemBudgetBytes <= 0 || int64(len(data)) > c.cfg.MemBudgetBytes {
-		return
+		return false
 	}
 	if e, ok := c.memIndex[key]; ok {
+		c.memClearPrefetchedLocked(e)
 		c.memLRU.MoveToBack(e.elem)
-		return
+		return true
 	}
 	for c.memStored+int64(len(data)) > c.cfg.MemBudgetBytes {
-		front := c.memLRU.Front()
-		if front == nil {
-			return
+		v := c.memVictimLocked(false)
+		if v == nil {
+			return false
 		}
-		old := front.Value.(*fetchMemEntry)
-		c.memLRU.Remove(front)
-		delete(c.memIndex, old.key)
-		c.memStored -= int64(len(old.data))
-		c.metrics.MemEvictions++
+		c.memEvictLocked(v)
 	}
 	e := &fetchMemEntry{key: key, data: data}
 	e.elem = c.memLRU.PushBack(e)
 	c.memIndex[key] = e
 	c.memStored += int64(len(data))
+	return true
+}
+
+// memAdmitPrefetchLocked keeps a just-fetched prefetched slice in
+// RAM, flagged: the bytes are already here, so dropping them only
+// to re-read the SSD chunk on demand is pure latency. It may evict
+// only other flagged entries; demanded RAM data is never displaced
+// by a prediction. No promotion of an existing entry. Reports
+// whether the slice is RAM-resident afterwards.
+func (c *expertFetchCache) memAdmitPrefetchLocked(key string, data []byte) bool {
+	if c.cfg.MemBudgetBytes <= 0 || int64(len(data)) > c.cfg.MemBudgetBytes {
+		return false
+	}
+	if _, ok := c.memIndex[key]; ok {
+		return true
+	}
+	for c.memStored+int64(len(data)) > c.cfg.MemBudgetBytes {
+		v := c.memVictimLocked(true)
+		if v == nil {
+			return false // RAM full of demanded data: SSD copy suffices
+		}
+		c.memEvictLocked(v)
+	}
+	e := &fetchMemEntry{key: key, data: data, prefetched: true}
+	e.elem = c.memLRU.PushBack(e)
+	c.memIndex[key] = e
+	c.memStored += int64(len(data))
+	c.memPrefetched++
+	c.metrics.PrefetchRAMAdmitted++
+	c.metrics.PrefetchRAMBytes += int64(len(data))
+	return true
 }
 
 // markUsedLocked records a demand on an entry: promote, and credit the
@@ -580,6 +702,7 @@ func (c *expertFetchCache) Has(key string, want int64, promote bool) bool {
 	c.ensureScannedLocked()
 	if e, ok := c.memIndex[key]; ok && (want <= 0 || int64(len(e.data)) == want) {
 		if promote {
+			c.memClearPrefetchedLocked(e)
 			c.memLRU.MoveToBack(e.elem)
 			if se := c.lookupLocked(key); se != nil && se.ready {
 				c.markUsedLocked(se)
@@ -633,8 +756,9 @@ func (c *expertFetchCache) hasStored(key string, want int64) bool {
 	return e != nil && e.ready && (want <= 0 || e.size == want)
 }
 
-// Prefetch warms key without demand semantics: no promotion, no RAM
-// admission, no eviction of demanded data, and no CDN traffic at all when
+// Prefetch warms key without demand semantics: no promotion, RAM
+// admission flagged evict-first, no eviction of demanded data, and
+// no CDN traffic at all when
 // admission would not fit. Returns true when the slice is cached afterwards
 // (already present or stored), false when admission refused it.
 func (c *expertFetchCache) Prefetch(key string, want int64, fetch func() ([]byte, error)) (bool, error) {
@@ -658,7 +782,9 @@ func (c *expertFetchCache) prefetchSourced(key string, want int64, fetch func() 
 	defer c.mu.Unlock()
 	c.ensureScannedLocked()
 	e := c.lookupLocked(key)
-	return e != nil && e.ready, nil
+	// Ready, or async store still landing (RAM-retained meanwhile):
+	// either way the slice is cached for the coming demand.
+	return e != nil, nil
 }
 
 // PrefetchAsync schedules Prefetch on the bounded prefetch pool. Pair with
@@ -738,6 +864,7 @@ func (c *expertFetchCache) prefetchAsyncSourced(key string, want int64, fetch fu
 // FlushPrefetch waits for scheduled prefetches and returns a metrics snapshot.
 func (c *expertFetchCache) FlushPrefetch() fetchCacheMetrics {
 	c.prefetchWG.Wait()
+	c.FlushStores() // warmed means on SSD, not just fetched
 	return c.Metrics()
 }
 
@@ -752,8 +879,9 @@ func (c *expertFetchCache) get(key string, want int64, fetch func() ([]byte, boo
 		c.mu.Lock()
 		c.ensureScannedLocked()
 
-		// RAM tier (demand-admitted only). Prefetch presence here is a hit
-		// with zero IO and no promotion.
+		// RAM tier. Prefetch presence here is a hit with zero IO and
+		// no promotion; a demand hit promotes and clears the
+		// prefetched flag (proven data, evicted last).
 		if e, ok := c.memIndex[key]; ok {
 			if want <= 0 || int64(len(e.data)) == want {
 				data := e.data
@@ -762,6 +890,7 @@ func (c *expertFetchCache) get(key string, want int64, fetch func() ([]byte, boo
 					c.mu.Unlock()
 					return nil, true, nil
 				}
+				c.memClearPrefetchedLocked(e)
 				c.memLRU.MoveToBack(e.elem)
 				if se := c.lookupLocked(key); se != nil && se.ready {
 					c.markUsedLocked(se)
@@ -774,9 +903,7 @@ func (c *expertFetchCache) get(key string, want int64, fetch func() ([]byte, boo
 				return data, true, nil
 			}
 			// Wrong size in RAM: drop it and fall through to SSD/CDN.
-			c.memLRU.Remove(e.elem)
-			delete(c.memIndex, key)
-			c.memStored -= int64(len(e.data))
+			c.memRemoveLocked(e)
 		}
 
 		// Join an in-flight fetch (demand or prefetch) instead of paying
@@ -814,6 +941,20 @@ func (c *expertFetchCache) get(key string, want int64, fetch func() ([]byte, boo
 			c.memAdmitLocked(key, call.data)
 			c.mu.Unlock()
 			return call.data, call.local, nil
+		}
+
+		// Async store pending and no RAM copy (evicted meanwhile):
+		// wait for the write instead of paying a second CDN pull.
+		if e := c.lookupLocked(key); e != nil && !e.ready && e.storeDone != nil {
+			if prefetch {
+				c.metrics.PrefetchHits++ // already fetched, store landing
+				c.mu.Unlock()
+				return nil, true, nil
+			}
+			done := e.storeDone
+			c.mu.Unlock()
+			<-done
+			continue
 		}
 
 		// SSD hit.
@@ -907,6 +1048,7 @@ func (c *expertFetchCache) get(key string, want int64, fetch func() ([]byte, boo
 		// Reserve budget and insert a pinned placeholder before writing, so
 		// concurrent readers join this call instead of reading a partial file.
 		var entry *fetchCacheEntry
+		retained := false // bytes kept in RAM tier (async-store gate)
 		c.mu.Lock()
 		if err != nil {
 			c.metrics.Errors++
@@ -960,37 +1102,31 @@ func (c *expertFetchCache) get(key string, want int64, fetch func() ([]byte, boo
 				entry = &fetchCacheEntry{
 					key: key, path: fetchCachePath(c.cfg.Dir, key), size: size,
 					prefetched: prefetch, used: !prefetch, pins: 1, mtime: time.Now(),
+					storeDone: make(chan struct{}),
 				}
 				entry.elem = c.lru.PushBack(entry)
 				c.index[key] = entry
 				c.stored += size
 			}
 			if !prefetch {
-				c.memAdmitLocked(key, data)
+				retained = c.memAdmitLocked(key, data)
+			} else {
+				// Keep the just-fetched bytes in RAM (flagged,
+				// evict-first): demand then hits RAM instead of
+				// re-reading the SSD chunk written below.
+				retained = c.memAdmitPrefetchLocked(key, data)
 			}
 		}
 		c.mu.Unlock()
 
-		if entry != nil {
+		if entry != nil && !c.storeAsync(entry, data, retained) {
 			endStoreWait := func(ioCategory) {}
 			if !prefetch {
 				endStoreWait = ioWaitBegin()
 			}
-			werr := writeChunkAtomic(c.cfg.Dir, entry.path, data)
+			werr := c.storeChunk(c.cfg.Dir, entry.path, data)
 			endStoreWait(ioSSD)
-			if werr != nil {
-				c.mu.Lock()
-				c.metrics.StoreErrors++
-				c.removeEntryLocked(entry, true)
-				c.mu.Unlock()
-				entry = nil
-			} else {
-				c.mu.Lock()
-				entry.ready = true
-				entry.pins--
-				c.unusedPrefetchBytes += prefetchContrib(entry)
-				c.mu.Unlock()
-			}
+			c.finishStore(entry, werr)
 		}
 
 		c.mu.Lock()
@@ -1008,6 +1144,68 @@ func (c *expertFetchCache) get(key string, want int64, fetch func() ([]byte, boo
 		}
 		return data, local, nil
 	}
+}
+
+// finishStore settles a chunk write: ready+unpin on success,
+// drop the placeholder on failure (a later demand refetches).
+func (c *expertFetchCache) finishStore(entry *fetchCacheEntry, werr error) {
+	if entry.storeDone != nil {
+		defer close(entry.storeDone)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if werr != nil {
+		c.metrics.StoreErrors++
+		c.removeEntryLocked(entry, true)
+		return
+	}
+	entry.ready = true
+	entry.pins--
+	c.unusedPrefetchBytes += prefetchContrib(entry)
+}
+
+// storeAsync queues the SSD write off the demand path when the
+// bytes are RAM-retained and a pool slot is free. Returns false
+// when the caller must store inline.
+// asyncStoreMinBytes: below this the write is cheaper than the
+// goroutine/queue bookkeeping (norms, biases, router vectors).
+const asyncStoreMinBytes = 256 << 10
+
+func (c *expertFetchCache) storeAsync(entry *fetchCacheEntry, data []byte, retained bool) bool {
+	if !c.asyncStore || !retained || int64(len(data)) < asyncStoreMinBytes {
+		return false
+	}
+	select {
+	case c.storeSem <- struct{}{}:
+	default:
+		return false // pool full: backpressure, store inline
+	}
+	c.mu.Lock()
+	c.metrics.AsyncStores++
+	c.mu.Unlock()
+	c.storeWG.Add(1)
+	go func() {
+		defer c.storeWG.Done()
+		defer func() { <-c.storeSem }()
+		c.finishStore(entry, c.storeChunk(c.cfg.Dir, entry.path, data))
+	}()
+	return true
+}
+
+// FlushStores waits for queued async chunk writes. Prewarm calls
+// it before verifying completeness, so its final Has/verify pass
+// judges SSD presence, not a still-landing write.
+func (c *expertFetchCache) FlushStores() {
+	c.storeWG.Wait()
+}
+
+// storePendingKey reports an async chunk write still in flight for
+// key (entry inserted, file not yet ready).
+func (c *expertFetchCache) storePendingKey(key string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e := c.lookupLocked(key)
+	return e != nil && !e.ready
 }
 
 func writeChunkAtomic(dir, path string, data []byte) error {
@@ -1047,6 +1245,7 @@ func (c *expertFetchCache) Metrics() fetchCacheMetrics {
 	m.MemBudgetBytes = c.cfg.MemBudgetBytes
 	m.MemEntries = len(c.memIndex)
 	m.PrefetchInflight = c.prefetchInflight
+	m.StorePending = int64(len(c.storeSem))
 	cdn := cdnFetchMetricsSnapshot()
 	m.CDNRequests = cdn.Requests
 	m.CDNRedirectResolves = cdn.RedirectResolves
@@ -1472,7 +1671,7 @@ func existingDefaultFetchCache(dir string) *expertFetchCache {
 // 2048 MiB on 16 GB Apple Silicon so the lm-head + hot slices stay
 // resident, 0 elsewhere; set it at or above the per-token working
 // set or LRU thrashes uselessly, 0/-1 = off),
-// LIGHTLLAMA_PREFETCH_CONCURRENT (default 4),
+// LIGHTLLAMA_PREFETCH_CONCURRENT (default 8),
 // LIGHTLLAMA_PREFETCH_INFLIGHT_MB (network budget for queued+fetching
 // prefetch, default 256; <=0 = unlimited),
 // LIGHTLLAMA_EXPERT_TRACE_PRIOR (seed the expert predictor from a

@@ -8,13 +8,25 @@ package gpu
 // framework (newLibraryWithSource), so no metallib build step and no
 // Xcode tooling are needed to build: just CGO_ENABLED=1 on a Mac.
 // Buffers use shared storage (unified memory on Apple Silicon).
+// Resident weight buffers (ll_metal_upload) are kept in the handle
+// across launches so decode does not re-upload a matrix per token;
+// the Go side owns the budget/LRU policy (cmd/lightllama
+// gpu_dispatch.go), this shim only owns the MTLBuffer lifetime.
+//
+// Memory management is manual (no ARC in cgo): every +1 object
+// (MTLCreateSystemDefaultDevice, newLibrary/newFunction/newPipeline/
+// newCommandQueue/newBuffer, alloc/init) is released exactly once.
+// The previous revision leaked the per-launch buffers, which would
+// have grown without bound over a decode loop.
 //
 // UNTESTED: written on a Linux VM with no Mac/M1 available. It has
 // not been compiled against the macOS SDK nor run on hardware; the
-// first M1 session must build it, run the package tests, and diff
-// every op against the CPU reference before any GPU claim
-// (docs/gpu-design.md validation gates). Until then doctor keeps
-// reporting the native engine route as CPU SIMD.
+// first M1 session must build it, run `lightllama gpu-selftest` and
+// the package tests, and diff every op against the CPU reference
+// before any GPU claim (docs/metal-m1.md). The ObjC below is
+// syntax-checked on Linux against mock Metal/Foundation headers
+// (scripts/metal-syntax-check.sh); that proves neither SDK
+// compilation nor execution.
 
 /*
 #cgo darwin LDFLAGS: -framework Metal -framework Foundation
@@ -24,9 +36,12 @@ package gpu
 #import <Foundation/Foundation.h>
 
 typedef struct {
-    id<MTLDevice> device;
-    id<MTLCommandQueue> queue;
-    NSMutableDictionary *pipelines; // name -> id<MTLComputePipelineState>
+    id<MTLDevice> device;                 // +1, owned
+    id<MTLCommandQueue> queue;            // +1, owned
+    id<MTLLibrary> library;               // +1, owned
+    NSMutableDictionary *pipelines;       // +1; name -> pipeline
+    NSMutableDictionary *buffers;         // +1; NSNumber id -> MTLBuffer
+    unsigned long long next_id;
 } ll_metal_handle;
 
 static void ll_metal_set_err(char *err, int cap, NSString *msg) {
@@ -36,7 +51,7 @@ static void ll_metal_set_err(char *err, int cap, NSString *msg) {
 
 static int ll_metal_probe(char *name, int name_cap, char *err, int cap) {
     @autoreleasepool {
-        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+        id<MTLDevice> device = MTLCreateSystemDefaultDevice(); // +1
         if (!device) {
             ll_metal_set_err(err, cap, @"MTLCreateSystemDefaultDevice returned nil");
             return 0;
@@ -45,6 +60,7 @@ static int ll_metal_probe(char *name, int name_cap, char *err, int cap) {
             snprintf(name, name_cap, "%s (Metal device present; execution "
                      "untested until M1 hardware run)",
                      [[device name] UTF8String]);
+        [device release];
         return 1;
     }
 }
@@ -53,37 +69,43 @@ static int ll_metal_probe(char *name, int name_cap, char *err, int cap) {
 static void *ll_metal_create(const char *source, const char *names_csv,
                              char *err, int cap) {
     @autoreleasepool {
-        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
-        if (!device) {
+        ll_metal_handle *h = calloc(1, sizeof *h);
+        if (!h) { ll_metal_set_err(err, cap, @"out of memory"); return NULL; }
+        h->next_id = 1;
+        h->device = MTLCreateSystemDefaultDevice(); // +1, owned by handle
+        if (!h->device) {
             ll_metal_set_err(err, cap, @"MTLCreateSystemDefaultDevice returned nil");
-            return NULL;
+            goto fail;
         }
         NSError *nserr = nil;
-        id<MTLLibrary> library = [device
+        h->library = [h->device
             newLibraryWithSource:[NSString stringWithUTF8String:source]
                          options:nil
-                           error:&nserr];
-        if (!library) {
+                           error:&nserr]; // +1, owned
+        if (!h->library) {
             ll_metal_set_err(err, cap,
                 [NSString stringWithFormat:@"MSL compile failed: %@",
                                            [nserr localizedDescription]]);
-            return NULL;
+            goto fail;
         }
-        ll_metal_handle *h = calloc(1, sizeof *h);
-        if (!h) { ll_metal_set_err(err, cap, @"out of memory"); return NULL; }
-        h->device = [device retain];
-        h->queue = [[device newCommandQueue] retain];
+        h->queue = [h->device newCommandQueue]; // +1, owned
         h->pipelines = [[NSMutableDictionary alloc] init];
+        h->buffers = [[NSMutableDictionary alloc] init];
+        if (!h->queue || !h->pipelines || !h->buffers) {
+            ll_metal_set_err(err, cap, @"Metal queue/dictionary allocation failed");
+            goto fail;
+        }
         NSString *names = [NSString stringWithUTF8String:names_csv];
         for (NSString *name in [names componentsSeparatedByString:@","]) {
-            id<MTLFunction> fn = [library newFunctionWithName:name];
+            id<MTLFunction> fn = [h->library newFunctionWithName:name]; // +1
             if (!fn) {
                 ll_metal_set_err(err, cap,
                     [NSString stringWithFormat:@"kernel %@ not in MSL library", name]);
                 goto fail;
             }
             id<MTLComputePipelineState> pipe =
-                [device newComputePipelineStateWithFunction:fn error:&nserr];
+                [h->device newComputePipelineStateWithFunction:fn error:&nserr]; // +1
+            [fn release];
             if (!pipe) {
                 ll_metal_set_err(err, cap,
                     [NSString stringWithFormat:@"pipeline %@ failed: %@", name,
@@ -95,28 +117,33 @@ static void *ll_metal_create(const char *source, const char *names_csv,
                     [NSString stringWithFormat:
                         @"pipeline %@ maxTotalThreadsPerThreadgroup %lu < 256",
                         name, (unsigned long)[pipe maxTotalThreadsPerThreadgroup]]);
+                [pipe release];
                 goto fail;
             }
-            [h->pipelines setObject:pipe forKey:name];
+            [h->pipelines setObject:pipe forKey:name]; // dict retains
+            [pipe release];
         }
         return h;
     fail:
+        [h->buffers release];
         [h->pipelines release];
         [h->queue release];
+        [h->library release];
         [h->device release];
         free(h);
         return NULL;
     }
 }
 
-static int ll_metal_run(void *vh, const char *kernel,
-                        const unsigned char *a, size_t a_bytes,
-                        const float *b, size_t b_count,
-                        float *out, size_t out_count,
-                        const unsigned char *params,
-                        unsigned int grid_x, unsigned int grid_y,
-                        char *err, int cap) {
-    ll_metal_handle *h = vh;
+// Common launch: buf_a is borrowed (resident) or owned by the caller
+// (one-shot upload); buf_b/buf_out are created and released here.
+static int ll_metal_run_common(ll_metal_handle *h, const char *kernel,
+                               id<MTLBuffer> buf_a,
+                               const float *b, size_t b_count,
+                               float *out, size_t out_count,
+                               const unsigned char *params, int params_bytes,
+                               unsigned int grid_x, unsigned int grid_y,
+                               char *err, int cap) {
     @autoreleasepool {
         id<MTLComputePipelineState> pipe =
             [h->pipelines objectForKey:[NSString stringWithUTF8String:kernel]];
@@ -124,50 +151,133 @@ static int ll_metal_run(void *vh, const char *kernel,
             ll_metal_set_err(err, cap, @"unknown kernel");
             return 0;
         }
-        id<MTLBuffer> buf_a = a_bytes
-            ? [h->device newBufferWithBytes:a length:a_bytes
-                                    options:MTLResourceStorageModeShared]
-            : [h->device newBufferWithLength:4
-                                     options:MTLResourceStorageModeShared];
-        id<MTLBuffer> buf_b = [h->device
-            newBufferWithBytes:b length:b_count * sizeof(float)
-                       options:MTLResourceStorageModeShared];
-        id<MTLBuffer> buf_out = [h->device
-            newBufferWithLength:out_count * sizeof(float)
-                        options:MTLResourceStorageModeShared];
-        if (!buf_a || !buf_b || !buf_out) {
-            ll_metal_set_err(err, cap, @"MTLBuffer allocation failed");
+        if (!buf_a) {
+            ll_metal_set_err(err, cap, @"resident buffer id not found (already freed?)");
             return 0;
         }
-        id<MTLCommandBuffer> cmd = [h->queue commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+        id<MTLBuffer> buf_b = [h->device
+            newBufferWithBytes:b length:b_count * sizeof(float)
+                       options:MTLResourceStorageModeShared]; // +1
+        id<MTLBuffer> buf_out = [h->device
+            newBufferWithLength:out_count * sizeof(float)
+                        options:MTLResourceStorageModeShared]; // +1
+        if (!buf_b || !buf_out) {
+            ll_metal_set_err(err, cap, @"MTLBuffer allocation failed");
+            [buf_b release];
+            [buf_out release];
+            return 0;
+        }
+        id<MTLCommandBuffer> cmd = [h->queue commandBuffer]; // +0
+        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder]; // +0
         [enc setComputePipelineState:pipe];
         [enc setBuffer:buf_a offset:0 atIndex:0];
         [enc setBuffer:buf_b offset:0 atIndex:1];
         [enc setBuffer:buf_out offset:0 atIndex:2];
-        [enc setBytes:params length:48 atIndex:3];
+        [enc setBytes:params length:(NSUInteger)params_bytes atIndex:3];
         [enc dispatchThreadgroups:MTLSizeMake(grid_x, grid_y, 1)
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         [enc endEncoding];
         [cmd commit];
         [cmd waitUntilCompleted];
+        int ok = 1;
         if ([cmd error]) {
             ll_metal_set_err(err, cap,
                 [NSString stringWithFormat:@"command buffer failed: %@",
                                            [[cmd error] localizedDescription]]);
+            ok = 0;
+        } else {
+            memcpy(out, [buf_out contents], out_count * sizeof(float));
+        }
+        [buf_b release];
+        [buf_out release];
+        return ok;
+    }
+}
+
+static int ll_metal_run(void *vh, const char *kernel,
+                        const unsigned char *a, size_t a_bytes,
+                        const float *b, size_t b_count,
+                        float *out, size_t out_count,
+                        const unsigned char *params, int params_bytes,
+                        unsigned int grid_x, unsigned int grid_y,
+                        char *err, int cap) {
+    ll_metal_handle *h = vh;
+    @autoreleasepool {
+        id<MTLBuffer> buf_a = a_bytes
+            ? [h->device newBufferWithBytes:a length:a_bytes
+                                    options:MTLResourceStorageModeShared]
+            : [h->device newBufferWithLength:4
+                                     options:MTLResourceStorageModeShared]; // +1
+        if (!buf_a) {
+            ll_metal_set_err(err, cap, @"MTLBuffer allocation failed");
             return 0;
         }
-        memcpy(out, [buf_out contents], out_count * sizeof(float));
-        return 1;
+        int ok = ll_metal_run_common(h, kernel, buf_a, b, b_count, out,
+                                     out_count, params, params_bytes,
+                                     grid_x, grid_y, err, cap);
+        [buf_a release];
+        return ok;
+    }
+}
+
+// Resident upload: copies a into a shared MTLBuffer kept in the
+// handle. Returns a nonzero id, or 0 on failure.
+static unsigned long long ll_metal_upload(void *vh,
+                                          const unsigned char *a,
+                                          size_t a_bytes,
+                                          char *err, int cap) {
+    ll_metal_handle *h = vh;
+    @autoreleasepool {
+        id<MTLBuffer> buf = [h->device
+            newBufferWithBytes:a length:a_bytes
+                       options:MTLResourceStorageModeShared]; // +1
+        if (!buf) {
+            ll_metal_set_err(err, cap, @"resident MTLBuffer allocation failed");
+            return 0;
+        }
+        unsigned long long id = h->next_id++;
+        [h->buffers setObject:buf
+                       forKey:[NSNumber numberWithUnsignedLongLong:id]];
+        [buf release]; // dictionary owns it now
+        return id;
+    }
+}
+
+static int ll_metal_run_resident(void *vh, unsigned long long buf_id,
+                                 const char *kernel,
+                                 const float *b, size_t b_count,
+                                 float *out, size_t out_count,
+                                 const unsigned char *params, int params_bytes,
+                                 unsigned int grid_x, unsigned int grid_y,
+                                 char *err, int cap) {
+    ll_metal_handle *h = vh;
+    @autoreleasepool {
+        id<MTLBuffer> buf_a = [h->buffers
+            objectForKey:[NSNumber numberWithUnsignedLongLong:buf_id]]; // borrowed
+        return ll_metal_run_common(h, kernel, buf_a, b, b_count, out,
+                                   out_count, params, params_bytes,
+                                   grid_x, grid_y, err, cap);
+    }
+}
+
+static void ll_metal_free_buffer(void *vh, unsigned long long buf_id) {
+    ll_metal_handle *h = vh;
+    @autoreleasepool {
+        [h->buffers removeObjectForKey:
+            [NSNumber numberWithUnsignedLongLong:buf_id]];
     }
 }
 
 static void ll_metal_destroy(void *vh) {
     ll_metal_handle *h = vh;
     if (!h) return;
-    [h->pipelines release];
-    [h->queue release];
-    [h->device release];
+    @autoreleasepool {
+        [h->buffers release];
+        [h->pipelines release];
+        [h->queue release];
+        [h->library release];
+        [h->device release];
+    }
     free(h);
 }
 */
@@ -181,6 +291,7 @@ import (
 
 func init() {
 	registerCompiled(KindMetal, nativeFactory{
+		resident: true,
 		probe: func() (bool, string) {
 			name := make([]byte, 256)
 			errBuf := make([]byte, 512)
@@ -211,6 +322,9 @@ func init() {
 type metalRunner struct{ h unsafe.Pointer }
 
 func (r *metalRunner) run(kernel string, a []byte, b, out []float32, p Params, gridX, gridY uint32) error {
+	if len(b) == 0 || len(out) == 0 {
+		return fmt.Errorf("gpu: metal %s: empty b/out (%d/%d)", kernel, len(b), len(out))
+	}
 	ck := C.CString(kernel)
 	defer C.free(unsafe.Pointer(ck))
 	params := p.MarshalBinary()
@@ -222,7 +336,7 @@ func (r *metalRunner) run(kernel string, a []byte, b, out []float32, p Params, g
 	ok := C.ll_metal_run(r.h, ck, aPtr, C.size_t(len(a)),
 		(*C.float)(unsafe.Pointer(&b[0])), C.size_t(len(b)),
 		(*C.float)(unsafe.Pointer(&out[0])), C.size_t(len(out)),
-		(*C.uchar)(unsafe.Pointer(&params[0])),
+		(*C.uchar)(unsafe.Pointer(&params[0])), C.int(ParamsBytes),
 		C.uint(gridX), C.uint(gridY),
 		(*C.char)(unsafe.Pointer(&errBuf[0])), C.int(len(errBuf)))
 	if ok == 0 {
@@ -231,9 +345,52 @@ func (r *metalRunner) run(kernel string, a []byte, b, out []float32, p Params, g
 	return nil
 }
 
+func (r *metalRunner) uploadResident(a []byte) (uint64, error) {
+	if len(a) == 0 {
+		return 0, fmt.Errorf("gpu: metal upload: empty weights")
+	}
+	errBuf := make([]byte, 512)
+	id := C.ll_metal_upload(r.h, (*C.uchar)(unsafe.Pointer(&a[0])),
+		C.size_t(len(a)),
+		(*C.char)(unsafe.Pointer(&errBuf[0])), C.int(len(errBuf)))
+	if id == 0 {
+		return 0, fmt.Errorf("gpu: metal upload: %s", cstrMetal(errBuf))
+	}
+	return uint64(id), nil
+}
+
+func (r *metalRunner) runResident(id uint64, kernel string, b, out []float32, p Params, gridX, gridY uint32) error {
+	if len(b) == 0 || len(out) == 0 {
+		return fmt.Errorf("gpu: metal %s: empty b/out (%d/%d)", kernel, len(b), len(out))
+	}
+	ck := C.CString(kernel)
+	defer C.free(unsafe.Pointer(ck))
+	params := p.MarshalBinary()
+	errBuf := make([]byte, 512)
+	ok := C.ll_metal_run_resident(r.h, C.ulonglong(id), ck,
+		(*C.float)(unsafe.Pointer(&b[0])), C.size_t(len(b)),
+		(*C.float)(unsafe.Pointer(&out[0])), C.size_t(len(out)),
+		(*C.uchar)(unsafe.Pointer(&params[0])), C.int(ParamsBytes),
+		C.uint(gridX), C.uint(gridY),
+		(*C.char)(unsafe.Pointer(&errBuf[0])), C.int(len(errBuf)))
+	if ok == 0 {
+		return fmt.Errorf("gpu: metal %s (resident %d): %s", kernel, id, cstrMetal(errBuf))
+	}
+	return nil
+}
+
+func (r *metalRunner) freeResident(id uint64) error {
+	if r.h != nil {
+		C.ll_metal_free_buffer(r.h, C.ulonglong(id))
+	}
+	return nil
+}
+
 func (r *metalRunner) close() error {
-	C.ll_metal_destroy(r.h)
-	r.h = nil
+	if r.h != nil {
+		C.ll_metal_destroy(r.h)
+		r.h = nil
+	}
 	return nil
 }
 
