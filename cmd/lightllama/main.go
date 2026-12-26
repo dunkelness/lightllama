@@ -803,7 +803,7 @@ func usage() { usageTo(os.Stdout) }
 
 func usageTo(w io.Writer) {
 	fmt.Fprintln(w, "Usage: lightllama [command]")
-	fmt.Fprintln(w, "Commands: run list pull show rm cp create serve ps stop search analyze fit capabilities fetch-experts engine inspect cache prewarm plan bench selftest context load-test fetch-decode memory compact search-memory native index-project project-search context-auto agent write-file doctor arch-map native-run hello hello-compare tokenize metrics validate benchmark mlx version")
+	fmt.Fprintln(w, "Commands: run list pull show rm cp create serve ps stop search analyze fit capabilities fetch-experts engine inspect index cache prewarm plan bench selftest context load-test fetch-decode memory compact search-memory native index-project project-search context-auto agent write-file doctor arch-map native-run hello hello-compare tokenize metrics validate benchmark mlx version")
 }
 
 func main() {
@@ -827,7 +827,7 @@ func main() {
 	// `prewarm --help` has its own detailed help; every other
 	// command's leading --help/-h shows the general usage.
 	if len(args) > 0 && (args[0] == "--help" || args[0] == "-h") &&
-		cmd != "prewarm" && cmd != "warm-cache" && cmd != "benchmark" && cmd != "metrics" {
+		cmd != "prewarm" && cmd != "warm-cache" && cmd != "benchmark" && cmd != "metrics" && cmd != "index" {
 		usage()
 		return
 	}
@@ -908,6 +908,11 @@ func main() {
 		}{info, set.shardCount(), set.Files, len(info.TokenizerTokens), len(info.TokenizerMerges)}
 		data, _ := json.MarshalIndent(out, "", "  ")
 		fmt.Println(string(data))
+	case "index":
+		// Persistent model index (modelindex.go): tensor/expert
+		// slices by heat class, optional coalesced fetch plan for
+		// the critical+hot part; see index_cli.go / `index --help`.
+		must(runIndexCommand(args, os.Stdout))
 	case "cache":
 		must(requireExactArgs("lightllama cache", args, 0))
 		fmt.Println(cacheStats())

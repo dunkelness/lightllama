@@ -511,8 +511,13 @@ shared/noisy, 7.8 GiB RAM, CPU only; method in `docs/benchmark.md`):
   speculation off by default, parallel LM-head fetch+dot, cold
   prewarm ordering/coalescing and a labelled TTFT estimator
   (`analyze`/`prewarm --bandwidth-mbps`). Details:
-  `docs/distribution-architecture.md`.
-- `go vet ./...` clean; `go test ./... -count=1`: **379 PASS, 3 SKIP**
+  `docs/distribution-architecture.md`. Persistent per-model SSD
+  index from headers only (`lightllama index <model> --plan`,
+  Santos's idea): tensor/layer/expert gate-up-down ranges,
+  critical/hot/cold, coalesced useful-part fetch plan; measured
+  Qwen4 32,400 entries/5.7 MiB, DeepSeek 47,123/8.5 MiB, Glimmer
+  731/239.9 KiB. See `docs/model-index.md`, `docs/experiments.md`.
+- `go vet ./...` clean; `go test ./... -count=1`: **408 PASS, 3 SKIP**
   (env-gated), incl. the tool-call parser corpus. `doctor` exits 0.
 
 What still has to land: GPU kernels, per-family token-exactness vs
