@@ -30,6 +30,9 @@ command to authorize/prewarm — never fake model text. Huge MoE
 models are not downloaded whole: RAM holds context/KV/operations, SSD/CDN
 holds weights/experts. Cold first token can be slow; `prewarm` warms SSD.
 
+Mac mini M1 update + three-model test/evaluation guide:
+`docs/mac-m1-update-test.md`.
+
 Agent config: OpenAI base URL `http://127.0.0.1:11434/v1`, any dummy API
 key, model e.g. `qwen4:35b-a3b`; or Ollama provider at
 `http://127.0.0.1:11434`. Use streaming and long timeouts for cold MoE.
