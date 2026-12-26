@@ -78,9 +78,10 @@ func newAgentWorkspace(dir string) (*agentWorkspace, error) {
 	}
 	if dir == "~" || strings.HasPrefix(dir, "~/") {
 		if h, err := os.UserHomeDir(); err == nil {
-			dir = filepath.Join(h, strings.TrimPrefix(dir, "~/"))
 			if dir == "~" {
 				dir = h
+			} else {
+				dir = filepath.Join(h, strings.TrimPrefix(dir, "~/"))
 			}
 		}
 	}
@@ -99,7 +100,14 @@ func newAgentWorkspace(dir string) (*agentWorkspace, error) {
 }
 
 func (w *agentWorkspace) inside(path string) bool {
-	return path == w.root || strings.HasPrefix(path, w.root+string(filepath.Separator))
+	if path == w.root {
+		return true
+	}
+	root := w.root
+	if !strings.HasSuffix(root, string(filepath.Separator)) {
+		root += string(filepath.Separator)
+	}
+	return strings.HasPrefix(path, root)
 }
 
 // resolve maps a model-supplied path (relative to root, or absolute
@@ -156,9 +164,24 @@ func (w *agentWorkspace) stateDir() string {
 	return filepath.Join(w.root, ".lightllama-agent")
 }
 
-func (w *agentWorkspace) logEvent(event string, fields map[string]any) {
+func (w *agentWorkspace) safeStateDir() (string, error) {
 	dir := w.stateDir()
 	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+	real, err := w.resolve(".lightllama-agent")
+	if err != nil {
+		return "", err
+	}
+	if st, err := os.Stat(real); err != nil || !st.IsDir() {
+		return "", fmt.Errorf("agent state %s is not a directory", real)
+	}
+	return real, nil
+}
+
+func (w *agentWorkspace) logEvent(event string, fields map[string]any) {
+	dir, err := w.safeStateDir()
+	if err != nil {
 		return
 	}
 	rec := map[string]any{"ts": time.Now().Format(time.RFC3339), "event": event}
@@ -181,16 +204,35 @@ func (w *agentWorkspace) logEvent(event string, fields map[string]any) {
 // .lightllama-agent/backups/<timestamp>/<relpath> and returns the
 // backup path ("" when the file did not exist).
 func (w *agentWorkspace) backup(path string) string {
-	old, err := os.ReadFile(path)
+	src, err := os.Open(path)
 	if err != nil {
 		return ""
 	}
-	stamp := time.Now().Format("20060102-150405.000")
-	dst := filepath.Join(w.stateDir(), "backups", stamp, w.rel(path))
+	defer src.Close()
+	st, err := src.Stat()
+	if err != nil || !st.Mode().IsRegular() || st.Size() > 16<<20 {
+		return ""
+	}
+	state, err := w.safeStateDir()
+	if err != nil {
+		return ""
+	}
+	stamp := time.Now().Format("20060102-150405.000000000")
+	dst := filepath.Join(state, "backups", stamp, w.rel(path))
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return ""
 	}
-	if err := os.WriteFile(dst, old, 0o644); err != nil {
+	if _, err := w.resolve(w.rel(filepath.Dir(dst))); err != nil {
+		return ""
+	}
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return ""
+	}
+	_, copyErr := io.Copy(out, io.LimitReader(src, (16<<20)+1))
+	closeErr := out.Close()
+	if copyErr != nil || closeErr != nil {
+		os.Remove(dst)
 		return ""
 	}
 	return dst
@@ -480,6 +522,9 @@ func (w *agentWorkspace) writeWithBackup(path, content string) (diff, backup str
 	if len(content) > agentMaxWriteBytes {
 		return "", "", fmt.Errorf("content %d bytes exceeds %d limit", len(content), agentMaxWriteBytes)
 	}
+	if st, err := os.Stat(path); err == nil && st.Size() > 16<<20 {
+		return "", "", fmt.Errorf("existing file %d bytes exceeds 16MiB agent edit limit", st.Size())
+	}
 	old, _ := os.ReadFile(path)
 	backup = w.backup(path)
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
@@ -495,12 +540,28 @@ func (w *agentWorkspace) writeWithBackup(path, content string) (diff, backup str
 	if st, err := os.Stat(real); err == nil {
 		mode = st.Mode().Perm()
 	}
-	tmp := real + ".lightllama-tmp"
-	if err := os.WriteFile(tmp, []byte(content), mode); err != nil {
+	tmpFile, err := os.CreateTemp(filepath.Dir(real), ".lightllama-tmp-*")
+	if err != nil {
+		return "", backup, err
+	}
+	tmp := tmpFile.Name()
+	defer os.Remove(tmp)
+	if err := tmpFile.Chmod(mode); err != nil {
+		tmpFile.Close()
+		return "", backup, err
+	}
+	if _, err := tmpFile.WriteString(content); err != nil {
+		tmpFile.Close()
+		return "", backup, err
+	}
+	if err := tmpFile.Close(); err != nil {
+		return "", backup, err
+	}
+	// Parent must still resolve inside root immediately before rename.
+	if _, err := w.resolve(w.rel(filepath.Dir(real))); err != nil {
 		return "", backup, err
 	}
 	if err := os.Rename(tmp, real); err != nil {
-		os.Remove(tmp)
 		return "", backup, err
 	}
 	return simpleDiff(string(old), content), backup, nil
@@ -523,6 +584,11 @@ func (w *agentWorkspace) toolEdit(args agentToolArgs) (string, error) {
 	path, err := w.resolve(args.Path)
 	if err != nil {
 		return "", err
+	}
+	if st, err := os.Stat(path); err != nil {
+		return "", err
+	} else if st.Size() > 16<<20 {
+		return "", fmt.Errorf("edit_file: %s exceeds 16MiB agent edit limit", args.Path)
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -593,6 +659,7 @@ func (w *agentWorkspace) toolShell(args agentToolArgs) (string, error) {
 	}
 	cmd.Dir = w.root
 	cmd.Env = os.Environ()
+	configureAgentShell(cmd)
 	out := &cappedBuffer{max: agentMaxShellOutput}
 	cmd.Stdout = out
 	cmd.Stderr = out
@@ -641,6 +708,37 @@ func orDot(s string) string {
 		return "."
 	}
 	return s
+}
+
+// previewCall adds a bounded diff to write/edit confirmations so
+// approval is informed, without executing anything.
+func (w *agentWorkspace) previewCall(call toolcall.Call) string {
+	what := describeCall(call)
+	if call.Name != "write_file" && call.Name != "edit_file" {
+		return what
+	}
+	var args agentToolArgs
+	if json.Unmarshal(call.Arguments, &args) != nil {
+		return what
+	}
+	path, err := w.resolve(args.Path)
+	if err != nil {
+		return what + " [rejected: " + err.Error() + "]"
+	}
+	oldBytes, _ := os.ReadFile(path)
+	old := string(oldBytes)
+	next := args.Content
+	if call.Name == "edit_file" {
+		if strings.Count(old, args.Old) != 1 {
+			return what + " [edit target not unique/found]"
+		}
+		next = strings.Replace(old, args.Old, args.New, 1)
+	}
+	diff := simpleDiff(old, next)
+	if len(diff) > 4000 {
+		diff = diff[:4000] + "\n... [diff truncated]"
+	}
+	return what + "\n" + diff
 }
 
 // --- agent loop on a chatSession ---
@@ -786,11 +884,14 @@ func (s *chatSession) agentTurn() error {
 			continue
 		}
 		if len(res.Calls) == 0 {
-			return nil // normal final answer, already streamed
+			if strings.TrimSpace(reply) != "" {
+				fmt.Fprintln(s.out, strings.TrimSpace(reply))
+			}
+			return nil
 		}
 		var results []string
 		for _, call := range res.Calls {
-			what := describeCall(call)
+			what := s.agentWS.previewCall(call)
 			if needsConfirm(s.agentPerm, call.Name) && !s.confirm(what) {
 				fmt.Fprintf(s.errOut, "[agent] denied: %s\n", what)
 				s.agentWS.logEvent("denied", map[string]any{"tool": call.Name, "what": what})
@@ -858,6 +959,25 @@ func parseFilesDirective(line string) (path, task string, ok bool) {
 	}
 	if rest == "" {
 		return "", "", true
+	}
+	if rest[0] == '"' || rest[0] == '\'' {
+		if unquoted, err := strconv.Unquote(rest); err == nil {
+			return unquoted, "", true
+		}
+		// Quoted path followed by a task: scan for closing quote.
+		quote := rest[0]
+		for i := 1; i < len(rest); i++ {
+			if rest[i] == quote && rest[i-1] != '\\' {
+				raw := rest[:i+1]
+				if quote == '\'' {
+					raw = strconv.Quote(rest[1:i])
+				}
+				if unquoted, err := strconv.Unquote(raw); err == nil {
+					return unquoted, strings.TrimSpace(rest[i+1:]), true
+				}
+				break
+			}
+		}
 	}
 	fields := strings.Fields(rest)
 	path = fields[0]

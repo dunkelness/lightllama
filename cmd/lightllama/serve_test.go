@@ -408,11 +408,13 @@ func TestServeOptionValidationAndPassthrough(t *testing.T) {
 
 func TestServeStreamErrorShapes(t *testing.T) {
 	cliTestEnv(t)
-	// Error before any delta: real HTTP 500 even when streaming.
+	// DSH keepalive commits headers + first empty chunk immediately,
+	// so even an early engine error is a protocol error frame.
 	fake := &scriptedBackend{err: fmt.Errorf("boom")}
 	rec := serveReq(newServeMuxBackend(fake), http.MethodPost, "/v1/chat/completions",
 		`{"model":"qwen2.5:0.5b","stream":true,"messages":[{"role":"user","content":"hola"}]}`)
-	if rec.Code != 500 || !strings.Contains(rec.Body.String(), "generation_failed") {
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"role":"assistant"`) ||
+		!strings.Contains(rec.Body.String(), "generation_failed") {
 		t.Fatalf("pre-stream error: %d %s", rec.Code, rec.Body)
 	}
 	// Error after deltas: SSE error frame, then [DONE].

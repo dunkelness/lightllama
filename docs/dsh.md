@@ -60,3 +60,20 @@ los que DSH descubre en `/api/tags` y `/v1/models`.
 CORS: DSH de escritorio (sin Origin), orígenes loopback y Tauri están
 permitidos. Un DSH web en otro origen necesita
 `LIGHTLLAMA_SERVE_ORIGINS=https://tu-origen lightllama serve`.
+
+## Keepalive (no "deep diving" silencioso)
+
+En streaming, `serve` envía headers y un primer chunk válido vacío
+(role/empty delta en OpenAI; message/response vacío en Ollama) de
+inmediato, antes de cola/prefill/CDN. Después, cada
+`LIGHTLLAMA_STREAM_KEEPALIVE_MS` (defecto 5000; `0` lo apaga):
+
+- OpenAI SSE: comentario `: lightllama keepalive phase=... elapsed=...
+  eta=...` más un delta vacío válido.
+- Ollama NDJSON: chunk `done:false` con content/thinking vacíos y
+  `lightllama.progress` (phase/elapsed/eta/layer/generated).
+
+Ningún keepalive añade texto a la respuesta final. En no-stream, tras
+el primer intervalo se flushea whitespace JSON válido antes del objeto
+final. Si DSH sigue cortando, sube su timeout: el keepalive evita
+timeouts de inactividad, no acorta un prefill frío de minutos.

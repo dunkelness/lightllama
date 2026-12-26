@@ -43,6 +43,9 @@ func TestTerminalAgentLoopWriteAndShell(t *testing.T) {
 	if err != nil || string(data) != "hola agente\n" {
 		t.Fatalf("file=%q err=%v", data, err)
 	}
+	if strings.Contains(out.String(), "<tool_call>") || strings.Contains(out.String(), "You can call tools") {
+		t.Fatalf("agent stdout polluted: %q", out.String())
+	}
 	if !strings.Contains(out.String(), "Hecho: creado") {
 		t.Fatalf("out=%q", out.String())
 	}
@@ -154,5 +157,50 @@ func TestParseAgentCommandArgsFlagsAfterModel(t *testing.T) {
 	want := "--permission full --files /tmp/x qwen2.5:0.5b haz algo"
 	if strings.Join(got, " ") != want {
 		t.Fatalf("got %q want %q", strings.Join(got, " "), want)
+	}
+}
+
+func TestTerminalAgentStateSymlinkAndQuotedFiles(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(root, ".lightllama-agent")); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	ws, err := newAgentWorkspace(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws.logEvent("write_file", map[string]any{"path": "x"})
+	if _, err := os.Stat(filepath.Join(outside, "log.jsonl")); !os.IsNotExist(err) {
+		t.Fatalf("state symlink escape wrote outside: %v", err)
+	}
+	if path, task, ok := parseFilesDirective(`/files:"/tmp/con espacios" haz algo`); !ok || path != "/tmp/con espacios" || task != "haz algo" {
+		t.Fatalf("quoted parse=%q %q %v", path, task, ok)
+	}
+	if path, _, ok := parseFilesDirective("/files:~"); !ok || path != "~" {
+		t.Fatalf("tilde parse=%q %v", path, ok)
+	}
+	homeWS, err := newAgentWorkspace("~")
+	if err != nil {
+		t.Fatal(err)
+	}
+	home, _ := os.UserHomeDir()
+	if homeWS.root != canonicalRoot(home) {
+		t.Fatalf("tilde root=%q home=%q", homeWS.root, home)
+	}
+}
+
+func TestTerminalAgentPreviewDiff(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "a.txt"), []byte("antes\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ws, err := newAgentWorkspace(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	preview := ws.previewCall(mustCall(t, "edit_file", `{"path":"a.txt","old":"antes","new":"después"}`))
+	if !strings.Contains(preview, "-antes") || !strings.Contains(preview, "+después") {
+		t.Fatalf("preview=%q", preview)
 	}
 }

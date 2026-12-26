@@ -322,6 +322,57 @@ func streamHeartbeat() time.Duration {
 	return 5 * time.Second
 }
 
+// committedResponseWriter suppresses superfluous WriteHeader calls
+// after keepalive whitespace has committed a non-stream response.
+type committedResponseWriter struct {
+	http.ResponseWriter
+	committed bool
+}
+
+func (w *committedResponseWriter) WriteHeader(status int) {
+	if w.committed {
+		return
+	}
+	w.committed = true
+	w.ResponseWriter.WriteHeader(status)
+}
+func (w *committedResponseWriter) Write(p []byte) (int, error) {
+	if !w.committed {
+		w.WriteHeader(http.StatusOK)
+	}
+	return w.ResponseWriter.Write(p)
+}
+func (w *committedResponseWriter) Flush() {
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+type serveProgress struct {
+	Phase     string   `json:"phase"`
+	ElapsedS  float64  `json:"elapsed_s"`
+	ETAS      *float64 `json:"eta_s,omitempty"`
+	Layer     int      `json:"layer,omitempty"`
+	Layers    int      `json:"layers,omitempty"`
+	Generated int      `json:"generated_tokens,omitempty"`
+}
+
+func currentServeProgress(start time.Time) serveProgress {
+	now := time.Now()
+	telState.mu.Lock()
+	defer telState.mu.Unlock()
+	phase := telState.phase
+	if phase == "" || phase == "idle" || phase == "starting" {
+		phase = "queued_or_prefill"
+	}
+	prog := serveProgress{Phase: phase, ElapsedS: now.Sub(start).Seconds(),
+		Layer: telState.layer, Layers: telState.layers, Generated: telState.generated}
+	if eta, ok := telState.etaLocked(now); ok && eta >= 0 {
+		prog.ETAS = &eta
+	}
+	return prog
+}
+
 // acquire marks the model busy, loading it first if needed, and
 // applies the keep_alive policy. Caller must call release.
 // Concurrent acquires of an unloaded model share one backend Load
@@ -1995,17 +2046,67 @@ func (s *serveMux) generate(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	if !pg.stream {
-		select {
-		case <-ctx.Done():
-			return
-		case res := <-done:
-			if res.err != nil {
-				writeGenError(w, r, res.err)
+		// JSON has no heartbeat frame. After the first keepalive
+		// interval, commit headers and flush JSON whitespace
+		// periodically; parsers ignore it and the final object is
+		// unchanged. Fast errors before that keep real HTTP status.
+		var tick <-chan time.Time
+		var ticker *time.Ticker
+		if s.heartbeat > 0 {
+			ticker = time.NewTicker(s.heartbeat)
+			tick = ticker.C
+			defer ticker.Stop()
+		}
+		committed := false
+		cw := &committedResponseWriter{ResponseWriter: w}
+		w = cw
+		flusher, _ := w.(http.Flusher)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick:
+				if !committed {
+					committed = true
+					w.Header().Set("Content-Type", "application/json")
+					w.Header().Set("Cache-Control", "no-cache")
+					w.Header().Set("X-Accel-Buffering", "no")
+					w.Header().Set("X-LightLlama-Keepalive", "json-whitespace")
+					w.WriteHeader(http.StatusOK)
+				}
+				fmt.Fprint(w, "\n")
+				if flusher != nil {
+					flusher.Flush()
+				}
+			case res := <-done:
+				if res.err != nil {
+					if committed {
+						// Status already sent; return protocol-shaped
+						// JSON error object, never a fake answer.
+						code, msg := "generation_failed", res.err.Error()
+						var se *serveError
+						if errors.As(res.err, &se) {
+							code, msg = se.code, se.msg
+						}
+						if strings.HasPrefix(r.URL.Path, "/v1/") {
+							data, _ := json.Marshal(map[string]any{"error": map[string]any{"message": msg, "type": "server_error", "param": nil, "code": code}})
+							fmt.Fprintln(w, string(data))
+						} else {
+							data, _ := json.Marshal(map[string]any{"error": msg})
+							fmt.Fprintln(w, string(data))
+						}
+						if flusher != nil {
+							flusher.Flush()
+						}
+					} else {
+						writeGenError(w, r, res.err)
+					}
+					return
+				}
+				s.writeFinalJSON(w, r, pg, res.out)
 				return
 			}
-			s.writeFinalJSON(w, r, pg, res.out)
 		}
-		return
 	}
 	s.streamGeneration(w, r, pg, deltas, done)
 }
@@ -2151,15 +2252,17 @@ func (s *serveMux) streamGeneration(w http.ResponseWriter, r *http.Request, pg *
 	if r.URL.Path == "/v1/completions" {
 		id = serveID("cmpl-")
 	}
+	started := time.Now()
 	flusher, _ := w.(http.Flusher)
 	flush := func() {
 		if flusher != nil {
 			flusher.Flush()
 		}
 	}
-	// Headers are delayed until the first delta, heartbeat or
-	// outcome: a fast failure (bad model load, engine error) is a
-	// real HTTP error, while a slow prefill commits via heartbeat.
+	// DSH/agent keepalive: headers and a first valid empty chunk are
+	// flushed immediately, before queue/prefill/CDN work can look
+	// like a hung connection. Errors after this point are protocol
+	// error frames, never fake answer tokens.
 	committed := false
 	roleSent := false
 	commit := func() {
@@ -2167,14 +2270,17 @@ func (s *serveMux) streamGeneration(w http.ResponseWriter, r *http.Request, pg *
 			return
 		}
 		committed = true
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("X-Accel-Buffering", "no")
+		w.Header().Set("Connection", "keep-alive")
+		w.Header().Set("X-LightLlama-Keepalive", "stream")
 		if isOpenAI {
 			w.Header().Set("Content-Type", "text/event-stream")
-			w.Header().Set("Cache-Control", "no-cache")
-			w.Header().Set("X-Accel-Buffering", "no")
 		} else {
 			w.Header().Set("Content-Type", "application/x-ndjson")
 		}
 		w.WriteHeader(http.StatusOK)
+		flush()
 	}
 
 	writeOpenAI := func(delta map[string]any, finish any) {
@@ -2217,6 +2323,21 @@ func (s *serveMux) streamGeneration(w http.ResponseWriter, r *http.Request, pg *
 		fmt.Fprintln(w, string(data))
 		flush()
 	}
+	writeOllamaProgress := func(prog serveProgress) {
+		chunk := map[string]any{
+			"model": pg.req.Model.Name, "created_at": time.Now().UTC().Format(time.RFC3339Nano),
+			"done": false, "lightllama": map[string]any{"keepalive": true, "progress": prog},
+		}
+		if isChat {
+			chunk["message"] = map[string]any{"role": "assistant", "content": "", "thinking": ""}
+		} else {
+			chunk["response"] = ""
+			chunk["thinking"] = ""
+		}
+		data, _ := json.Marshal(chunk)
+		fmt.Fprintln(w, string(data))
+		flush()
+	}
 	sendRole := func() {
 		if isOpenAI && isChat && !roleSent {
 			roleSent = true
@@ -2241,15 +2362,26 @@ func (s *serveMux) streamGeneration(w http.ResponseWriter, r *http.Request, pg *
 		}
 	}
 	heartbeat := func() {
+		prog := currentServeProgress(started)
 		sendRole()
 		commit()
 		if isOpenAI {
-			writeOpenAI(map[string]any{"content": ""}, nil)
+			eta := "unknown"
+			if prog.ETAS != nil {
+				eta = fmt.Sprintf("%.1fs", *prog.ETAS)
+			}
+			fmt.Fprintf(w, ": lightllama keepalive phase=%s elapsed=%.1fs eta=%s layer=%d/%d generated=%d\n\n",
+				prog.Phase, prog.ElapsedS, eta, prog.Layer, prog.Layers, prog.Generated)
 			flush()
+			// Also a valid empty delta: some clients only reset
+			// their idle timer on data events, not SSE comments.
+			writeOpenAI(map[string]any{"content": ""}, nil)
 		} else {
-			writeOllama("", "", nil)
+			writeOllamaProgress(prog)
 		}
 	}
+	// Immediate first valid chunk (role/empty), flushed now.
+	heartbeat()
 
 	var ticker *time.Ticker
 	var tick <-chan time.Time

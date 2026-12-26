@@ -415,7 +415,9 @@ func (s *chatSession) turn() error {
 					fmt.Fprintf(s.errOut, "[agent] first token after %s (TTFT), streaming...\n", firstChunkAt.Round(time.Millisecond))
 				}
 			}
-			fmt.Fprint(s.out, chunk)
+			if s.agentWS == nil {
+				fmt.Fprint(s.out, chunk)
+			}
 			streamed += len(chunk)
 			lastStreamed = chunk[len(chunk)-1]
 		}
@@ -469,19 +471,24 @@ func (s *chatSession) turn() error {
 		}
 	}
 	stop()
-	if s.agentWS != nil && streamed == 0 {
+	if s.agentWS != nil {
+		// Agent replies are buffered: raw tool calls / echoed tool
+		// instructions never pollute stdout. agentTurn prints only
+		// the final answer.
 		text = cleanAgentReply(text)
 	}
 	if interrupted.Load() {
 		fmt.Fprintln(s.errOut, "\nrun: generation interrupted (Ctrl-C); partial reply kept")
 	}
-	if streamed == 0 && strings.TrimSpace(text) != "" {
-		fmt.Fprint(s.out, text) // non-streaming backend (llama.cpp)
-	}
-	if streamed > 0 && lastStreamed != '\n' {
-		fmt.Fprintln(s.out)
-	} else if streamed == 0 && text != "" && !strings.HasSuffix(text, "\n") {
-		fmt.Fprintln(s.out)
+	if s.agentWS == nil {
+		if streamed == 0 && strings.TrimSpace(text) != "" {
+			fmt.Fprint(s.out, text) // non-streaming backend (llama.cpp)
+		}
+		if streamed > 0 && lastStreamed != '\n' {
+			fmt.Fprintln(s.out)
+		} else if streamed == 0 && text != "" && !strings.HasSuffix(text, "\n") {
+			fmt.Fprintln(s.out)
+		}
 	}
 	if strings.TrimSpace(text) == "" && err == nil {
 		fmt.Fprintln(s.errOut, "run: model produced no output (immediate EOS?)")

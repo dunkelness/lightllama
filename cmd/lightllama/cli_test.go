@@ -543,9 +543,16 @@ func TestServeModelsSortedWithRegistry(t *testing.T) {
 func TestServeRunnerErrorIs500JSON(t *testing.T) {
 	cliTestEnv(t)
 	mux := newServeMux((&fakeRunner{err: fmt.Errorf("boom")}).run)
+	// Ollama defaults to streaming: keepalive commits 200 + empty
+	// chunk immediately, then the protocol error frame.
 	rec := serveReq(mux, http.MethodPost, "/api/generate", `{"prompt":"hola"}`)
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"keepalive":true`) ||
+		!strings.Contains(rec.Body.String(), `"error":"boom"`) {
+		t.Fatalf("runner error = %d %s, want keepalive + error frame", rec.Code, rec.Body)
+	}
+	rec = serveReq(mux, http.MethodPost, "/api/generate", `{"prompt":"hola","stream":false}`)
 	if rec.Code != 500 || !strings.Contains(rec.Body.String(), `"error":"boom"`) {
-		t.Fatalf("runner error = %d %s, want 500 JSON", rec.Code, rec.Body)
+		t.Fatalf("non-stream runner error = %d %s, want 500 JSON", rec.Code, rec.Body)
 	}
 }
 

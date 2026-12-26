@@ -1171,13 +1171,14 @@ func chunkedLMHead(h []float32, vocab, hidden, chunkRows int,
 	errs := make([]error, len(ranges))
 	jobs := make(chan int)
 	var wg sync.WaitGroup
-	var failed atomic.Bool
+	var minFailed atomic.Int64
+	minFailed.Store(int64(len(ranges)))
 	for i := 0; i < workers; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for idx := range jobs {
-				if failed.Load() {
+				if int64(idx) > minFailed.Load() {
 					continue
 				}
 				r := ranges[idx]
@@ -1187,7 +1188,12 @@ func chunkedLMHead(h []float32, vocab, hidden, chunkRows int,
 				}
 				if err != nil {
 					errs[idx] = err
-					failed.Store(true)
+					for {
+						cur := minFailed.Load()
+						if int64(idx) >= cur || minFailed.CompareAndSwap(cur, int64(idx)) {
+							break
+						}
+					}
 					continue
 				}
 				copy(logits[r.start:], matvec(w, h, r.count, hidden))
@@ -1299,13 +1305,14 @@ func chunkedLMHeadQuantized(h []float32, vocab, hidden, chunkRows int, typ uint3
 	errs := make([]error, len(ranges))
 	jobs := make(chan int)
 	var wg sync.WaitGroup
-	var failed atomic.Bool
+	var minFailed atomic.Int64
+	minFailed.Store(int64(len(ranges)))
 	for i := 0; i < workers; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for idx := range jobs {
-				if failed.Load() {
+				if int64(idx) > minFailed.Load() {
 					continue
 				}
 				r := ranges[idx]
@@ -1319,7 +1326,12 @@ func chunkedLMHeadQuantized(h []float32, vocab, hidden, chunkRows int, typ uint3
 				}
 				if err != nil {
 					errs[idx] = err
-					failed.Store(true)
+					for {
+						cur := minFailed.Load()
+						if int64(idx) >= cur || minFailed.CompareAndSwap(cur, int64(idx)) {
+							break
+						}
+					}
 					continue
 				}
 				// Two rows interleaved (rowRangeDot), like every other
