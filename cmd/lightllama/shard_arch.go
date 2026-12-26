@@ -38,9 +38,7 @@ func (s *shardSet) tensorRawRowFetcher(name string, hidden int) (rawRowFetcher, 
 		length := int64(count) * rowBytes
 		byteStart := st.absOffset() + int64(start)*rowBytes
 		key := rowChunkCacheKey(sm, name, start, count, byteStart, length)
-		data, _, err := cacheChunkSized(key, length, func() ([]byte, error) {
-			return fetchModelRange(sm, byteStart, length)
-		})
+		data, _, err := fetchModelChunk(sm, key, byteStart, length)
 		return data, err
 	}, st.Tensor.Type, true
 }
@@ -74,9 +72,7 @@ func (s *shardSet) tensorRowFetcher(name string, hidden int) (func(start, count 
 		length := int64(count) * rowBytes
 		byteStart := st.absOffset() + int64(start)*rowBytes
 		key := rowChunkCacheKey(sm, name, start, count, byteStart, length)
-		data, _, err := cacheChunkSized(key, length, func() ([]byte, error) {
-			return fetchModelRange(sm, byteStart, length)
-		})
+		data, _, err := fetchModelChunk(sm, key, byteStart, length)
 		if err != nil {
 			return nil, err
 		}
@@ -145,6 +141,9 @@ func loadArchModelShards(set *shardSet) (*archModel, error) {
 		lmHead = func(h []float32) ([]float32, error) {
 			return chunkedLMHead(h, cfg.Vocab, cfg.Hidden, lmHeadChunkRows, headRows)
 		}
+	}
+	if keepDenseResident(info, cfg, true) {
+		lmHead = residentLMHead(getRaw, headName, cfg.Vocab, cfg.Hidden, lmHead)
 	}
 	var experts expertSource
 	if cfg.ExpertCount > 0 {

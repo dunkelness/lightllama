@@ -1,0 +1,1121 @@
+package main
+
+// Validation / metrics harness (`lightllama metrics ...`).
+//
+// Purpose: one generic, model-agnostic way to answer "is the native
+// engine producing the same tokens/logits as a reference (llama.cpp
+// when available), and what does a token cost?" without bespoke
+// per-architecture bench code:
+//
+//   metrics bench <model> [--prompt TEXT] [--raw] [--max-new N]
+//       [--repeat R] [--logits none|topk|full] [--topk K]
+//       [--trace-out FILE] [--ref TRACE.json | --llama-url URL] [--json]
+//   metrics compare --native TRACE.json --ref TRACE.json [--json]
+//       [--max-logit-mae X] [--min-token-agreement X]
+//
+// A trace is the interchange format for both sides (see metricsTrace):
+// prompt token ids plus, per generated step, the chosen token and
+// optionally its logprob, the top-k candidates (logit and/or logprob)
+// and the full logit vector. Native traces come from `metrics bench
+// --trace-out`; reference traces come from a running llama-server
+// (--llama-url, /completion with n_probs: probabilities -> logprobs)
+// or from any external tool that writes the same JSON.
+//
+// Metrics per run: load time, TTFT (first sampled non-EOS token,
+// prefill included), total time, decode tok/s (first->last token and
+// overall), per-token latency percentiles, peak RSS (sampled VmRSS,
+// plus VmHWM), Go heap, fetch-cache deltas (hits/misses/deduped, hit
+// rate, CDN bytes, served bytes, SSD stored-bytes delta and on-disk
+// cache-dir delta) and MiB/token for CDN / served / SSD-delta.
+// Repetitions are greedy (temperature 0, no penalties, fixed seed) and
+// compared token-for-token (and logit-for-logit when captured) for
+// determinism. Nothing here downloads a model or starts a server: a
+// bench runs exactly the native generation the user asked for, and
+// --llama-url only talks to a server the user already runs.
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"math"
+	"math/rand"
+	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// ---- trace format ----------------------------------------------------
+
+type metricsTopK struct {
+	ID      int      `json:"id"`
+	Logit   *float64 `json:"logit,omitempty"`
+	Logprob *float64 `json:"logprob,omitempty"`
+}
+
+type metricsStep struct {
+	Token   int           `json:"token"`
+	Logprob *float64      `json:"logprob,omitempty"` // of Token, when known
+	TopK    []metricsTopK `json:"topk,omitempty"`
+	Logits  []float64     `json:"logits,omitempty"` // full vocab, when captured
+}
+
+type metricsTrace struct {
+	Model        string        `json:"model,omitempty"`
+	Source       string        `json:"source,omitempty"` // native|llama.cpp|fixture|...
+	PromptTokens []int         `json:"prompt_tokens"`
+	Steps        []metricsStep `json:"steps"`
+}
+
+func (t *metricsTrace) tokens() []int {
+	out := make([]int, len(t.Steps))
+	for i, s := range t.Steps {
+		out[i] = s.Token
+	}
+	return out
+}
+
+func readMetricsTrace(path string) (*metricsTrace, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var tr metricsTrace
+	if err := json.Unmarshal(data, &tr); err != nil {
+		return nil, fmt.Errorf("metrics trace %s: %w", path, err)
+	}
+	return &tr, nil
+}
+
+func writeMetricsTrace(path string, tr *metricsTrace) error {
+	data, err := json.MarshalIndent(tr, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, append(data, '\n'), 0o644)
+}
+
+// topKFromLogits returns the k largest logits (ties: lower id first,
+// matching greedy argmax) with log-softmax logprobs.
+func topKFromLogits(logits []float32, k int) []metricsTopK {
+	if k <= 0 || len(logits) == 0 {
+		return nil
+	}
+	if k > len(logits) {
+		k = len(logits)
+	}
+	idx := make([]int, len(logits))
+	for i := range idx {
+		idx[i] = i
+	}
+	sort.Slice(idx, func(a, b int) bool {
+		if logits[idx[a]] != logits[idx[b]] {
+			return logits[idx[a]] > logits[idx[b]]
+		}
+		return idx[a] < idx[b]
+	})
+	lse := logSumExp32(logits)
+	out := make([]metricsTopK, k)
+	for i := 0; i < k; i++ {
+		id := idx[i]
+		lg := float64(logits[id])
+		lp := lg - lse
+		out[i] = metricsTopK{ID: id, Logit: &lg, Logprob: &lp}
+	}
+	return out
+}
+
+func logSumExp32(logits []float32) float64 {
+	max := math.Inf(-1)
+	for _, v := range logits {
+		if float64(v) > max {
+			max = float64(v)
+		}
+	}
+	if math.IsInf(max, -1) {
+		return max
+	}
+	sum := 0.0
+	for _, v := range logits {
+		sum += math.Exp(float64(v) - max)
+	}
+	return max + math.Log(sum)
+}
+
+// ---- trace comparison (logits/token validation) ----------------------
+
+type metricsCompare struct {
+	PromptMatch            bool     `json:"prompt_match"`
+	NativeSteps            int      `json:"native_steps"`
+	RefSteps               int      `json:"ref_steps"`
+	AlignedSteps           int      `json:"aligned_steps"`
+	TokenMatches           int      `json:"token_matches"`
+	TokenAgreement         float64  `json:"token_agreement"`  // matches / aligned
+	FirstDivergence        int      `json:"first_divergence"` // step index, -1 = none in aligned range
+	Top1Steps              int      `json:"top1_steps,omitempty"`
+	Top1Agreement          float64  `json:"top1_agreement,omitempty"`
+	TopKSteps              int      `json:"topk_steps,omitempty"`
+	TopKOverlapMean        float64  `json:"topk_overlap_mean,omitempty"` // |intersection|/k per step
+	LogprobPairs           int      `json:"logprob_pairs,omitempty"`     // common top-k ids compared
+	LogprobMAE             float64  `json:"logprob_mae,omitempty"`
+	RefLogprobOfNativeMean *float64 `json:"ref_logprob_of_native_token_mean,omitempty"`
+	LogitSteps             int      `json:"logit_steps,omitempty"` // full-logit steps compared
+	LogitMAE               float64  `json:"logit_mae,omitempty"`
+	LogitRMSE              float64  `json:"logit_rmse,omitempty"`
+	LogitMaxAbs            float64  `json:"logit_max_abs,omitempty"`
+	LogitCosineMean        float64  `json:"logit_cosine_mean,omitempty"`
+	KLRefNativeMean        float64  `json:"kl_ref_native_mean,omitempty"` // KL(softmax(ref)||softmax(native)), nats
+	// Logit/top-k metrics are computed only over steps before the
+	// first token divergence: after it the two sides condition on
+	// different histories, so per-step logits are not comparable
+	// (teacher forcing would be needed). ComparableSteps says how
+	// many aligned steps that left.
+	ComparableSteps int `json:"comparable_steps"`
+}
+
+// compareTraces validates native against ref. Both must share the
+// prompt token ids for the comparison to mean anything; a mismatch is
+// reported (PromptMatch=false), not hidden.
+func compareTraces(native, ref *metricsTrace) metricsCompare {
+	c := metricsCompare{
+		NativeSteps: len(native.Steps), RefSteps: len(ref.Steps),
+		FirstDivergence: -1,
+	}
+	c.PromptMatch = equalInts(native.PromptTokens, ref.PromptTokens)
+	c.AlignedSteps = min(len(native.Steps), len(ref.Steps))
+	for i := 0; i < c.AlignedSteps; i++ {
+		if native.Steps[i].Token == ref.Steps[i].Token {
+			c.TokenMatches++
+		} else if c.FirstDivergence < 0 {
+			c.FirstDivergence = i
+		}
+	}
+	if c.AlignedSteps > 0 {
+		c.TokenAgreement = float64(c.TokenMatches) / float64(c.AlignedSteps)
+	}
+	c.ComparableSteps = c.AlignedSteps
+	if c.FirstDivergence >= 0 {
+		c.ComparableSteps = c.FirstDivergence + 1 // the diverging step itself still shares history
+	}
+
+	var top1Hits, topKSum, lpErrSum, cosSum, klSum float64
+	var refLPOfNative []float64
+	var logitAbsSum, logitSqSum float64
+	var logitCount int64
+	for i := 0; i < c.ComparableSteps; i++ {
+		ns, rs := native.Steps[i], ref.Steps[i]
+		if len(ns.TopK) > 0 && len(rs.TopK) > 0 {
+			c.Top1Steps++
+			if ns.TopK[0].ID == rs.TopK[0].ID {
+				top1Hits++
+			}
+			k := min(len(ns.TopK), len(rs.TopK))
+			refIDs := make(map[int]metricsTopK, len(rs.TopK))
+			for _, e := range rs.TopK {
+				refIDs[e.ID] = e
+			}
+			inter := 0
+			for _, e := range ns.TopK[:k] {
+				re, ok := refIDs[e.ID]
+				if !ok {
+					continue
+				}
+				inter++
+				if e.Logprob != nil && re.Logprob != nil {
+					lpErrSum += math.Abs(*e.Logprob - *re.Logprob)
+					c.LogprobPairs++
+				}
+			}
+			c.TopKSteps++
+			topKSum += float64(inter) / float64(k)
+		}
+		// Reference logprob of the token native actually chose
+		// (only when it is inside the reference top-k).
+		for _, e := range rs.TopK {
+			if e.ID == ns.Token && e.Logprob != nil {
+				refLPOfNative = append(refLPOfNative, *e.Logprob)
+				break
+			}
+		}
+		if len(ns.Logits) > 0 && len(ns.Logits) == len(rs.Logits) {
+			c.LogitSteps++
+			var dot, na, nb float64
+			for j := range ns.Logits {
+				d := ns.Logits[j] - rs.Logits[j]
+				logitAbsSum += math.Abs(d)
+				logitSqSum += d * d
+				if math.Abs(d) > c.LogitMaxAbs {
+					c.LogitMaxAbs = math.Abs(d)
+				}
+				dot += ns.Logits[j] * rs.Logits[j]
+				na += ns.Logits[j] * ns.Logits[j]
+				nb += rs.Logits[j] * rs.Logits[j]
+			}
+			logitCount += int64(len(ns.Logits))
+			if na > 0 && nb > 0 {
+				cosSum += dot / (math.Sqrt(na) * math.Sqrt(nb))
+			}
+			klSum += klFromLogits(rs.Logits, ns.Logits)
+		}
+	}
+	if c.Top1Steps > 0 {
+		c.Top1Agreement = top1Hits / float64(c.Top1Steps)
+	}
+	if c.TopKSteps > 0 {
+		c.TopKOverlapMean = topKSum / float64(c.TopKSteps)
+	}
+	if c.LogprobPairs > 0 {
+		c.LogprobMAE = lpErrSum / float64(c.LogprobPairs)
+	}
+	if len(refLPOfNative) > 0 {
+		mean := 0.0
+		for _, v := range refLPOfNative {
+			mean += v
+		}
+		mean /= float64(len(refLPOfNative))
+		c.RefLogprobOfNativeMean = &mean
+	}
+	if logitCount > 0 {
+		c.LogitMAE = logitAbsSum / float64(logitCount)
+		c.LogitRMSE = math.Sqrt(logitSqSum / float64(logitCount))
+	}
+	if c.LogitSteps > 0 {
+		c.LogitCosineMean = cosSum / float64(c.LogitSteps)
+		c.KLRefNativeMean = klSum / float64(c.LogitSteps)
+	}
+	return c
+}
+
+func klFromLogits(ref, native []float64) float64 {
+	lseR := logSumExp64(ref)
+	lseN := logSumExp64(native)
+	kl := 0.0
+	for i := range ref {
+		lpR := ref[i] - lseR
+		pR := math.Exp(lpR)
+		if pR == 0 {
+			continue
+		}
+		kl += pR * (lpR - (native[i] - lseN))
+	}
+	return kl
+}
+
+func logSumExp64(v []float64) float64 {
+	max := math.Inf(-1)
+	for _, x := range v {
+		if x > max {
+			max = x
+		}
+	}
+	if math.IsInf(max, -1) {
+		return max
+	}
+	sum := 0.0
+	for _, x := range v {
+		sum += math.Exp(x - max)
+	}
+	return max + math.Log(sum)
+}
+
+func equalInts(a, b []int) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// firstTokenDivergence returns the first index where a and b differ,
+// or -1 when one is a prefix of the other (lengths reported by caller).
+func firstTokenDivergence(a, b []int) int {
+	for i := 0; i < min(len(a), len(b)); i++ {
+		if a[i] != b[i] {
+			return i
+		}
+	}
+	return -1
+}
+
+// ---- RSS / SSD sampling ----------------------------------------------
+
+// processRSSBytes reads VmRSS from /proc/self/status (Linux). Returns
+// 0 when unavailable (other OSes): callers fall back to Go heap stats
+// and must label them as such, never as RSS.
+func processRSSBytes() int64 {
+	data, err := os.ReadFile("/proc/self/status")
+	if err != nil {
+		return 0
+	}
+	return parseProcStatusKB(data, "VmRSS:")
+}
+
+func processHWMBytes() int64 {
+	data, err := os.ReadFile("/proc/self/status")
+	if err != nil {
+		return 0
+	}
+	return parseProcStatusKB(data, "VmHWM:")
+}
+
+func parseProcStatusKB(data []byte, key string) int64 {
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.HasPrefix(line, key) {
+			fields := strings.Fields(line)
+			if len(fields) >= 2 {
+				kb, err := strconv.ParseInt(fields[1], 10, 64)
+				if err == nil {
+					return kb << 10
+				}
+			}
+		}
+	}
+	return 0
+}
+
+type rssSampler struct {
+	mu   sync.Mutex
+	peak int64
+	stop chan struct{}
+	done chan struct{}
+}
+
+func startRSSSampler(interval time.Duration) *rssSampler {
+	s := &rssSampler{stop: make(chan struct{}), done: make(chan struct{})}
+	s.sample()
+	go func() {
+		defer close(s.done)
+		t := time.NewTicker(interval)
+		defer t.Stop()
+		for {
+			select {
+			case <-s.stop:
+				s.sample()
+				return
+			case <-t.C:
+				s.sample()
+			}
+		}
+	}()
+	return s
+}
+
+func (s *rssSampler) sample() {
+	if rss := processRSSBytes(); rss > 0 {
+		s.mu.Lock()
+		if rss > s.peak {
+			s.peak = rss
+		}
+		s.mu.Unlock()
+	}
+}
+
+func (s *rssSampler) Peak() int64 {
+	close(s.stop)
+	<-s.done
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.peak
+}
+
+// cacheDirBytes is the on-disk size of home()/cache (SSD footprint).
+// Walk errors are ignored per-file: a chunk being written concurrently
+// must not fail a bench.
+func cacheDirBytes() int64 {
+	var total int64
+	_ = filepath.Walk(filepath.Join(home(), "cache"), func(_ string, info os.FileInfo, err error) error {
+		if err == nil && !info.IsDir() {
+			total += info.Size()
+		}
+		return nil
+	})
+	return total
+}
+
+// ---- bench run --------------------------------------------------------
+
+type metricsRun struct {
+	PromptTokens      int     `json:"prompt_tokens"`
+	Generated         int     `json:"generated_tokens"`
+	HitEOS            bool    `json:"hit_eos"`
+	TTFTSeconds       float64 `json:"ttft_s,omitempty"` // 0 when no token sampled (immediate EOS)
+	TotalSeconds      float64 `json:"total_s"`
+	DecodeTokPerS     float64 `json:"decode_tok_s,omitempty"`  // (n-1)/(last-first)
+	OverallTokPerS    float64 `json:"overall_tok_s,omitempty"` // n/total
+	TokenLatencyP50Ms float64 `json:"token_latency_p50_ms,omitempty"`
+	TokenLatencyP95Ms float64 `json:"token_latency_p95_ms,omitempty"`
+	PeakRSSBytes      int64   `json:"peak_rss_bytes,omitempty"`
+	HWMBytes          int64   `json:"hwm_bytes,omitempty"`
+	HeapAllocBytes    uint64  `json:"heap_alloc_bytes"`
+	HeapSysBytes      uint64  `json:"heap_sys_bytes"`
+	CacheHits         int64   `json:"cache_hits"`
+	CacheMisses       int64   `json:"cache_misses"`
+	CacheDeduped      int64   `json:"cache_deduped"`
+	CacheHitRate      float64 `json:"cache_hit_rate"`
+	CDNBytes          int64   `json:"cdn_bytes"`
+	ServedBytes       int64   `json:"served_bytes"`
+	SSDStoredDelta    int64   `json:"ssd_stored_delta_bytes"`
+	SSDDirDelta       int64   `json:"ssd_dir_delta_bytes"`
+	CDNMiBPerToken    float64 `json:"cdn_mib_per_token,omitempty"`
+	ServedMiBPerToken float64 `json:"served_mib_per_token,omitempty"`
+	SSDMiBPerToken    float64 `json:"ssd_mib_per_token,omitempty"`
+	Tokens            []int   `json:"tokens"`
+	Text              string  `json:"text,omitempty"`
+}
+
+// summarizeRun derives rates/percentiles from raw observations. Pure:
+// unit-tested with fixtures, no model needed.
+func summarizeRun(r *metricsRun, tokenTimes []time.Duration, total time.Duration) {
+	r.TotalSeconds = total.Seconds()
+	r.Generated = len(r.Tokens)
+	if len(tokenTimes) > 0 {
+		r.TTFTSeconds = tokenTimes[0].Seconds()
+	}
+	if r.Generated > 0 && total > 0 {
+		r.OverallTokPerS = float64(r.Generated) / total.Seconds()
+	}
+	if len(tokenTimes) >= 2 {
+		span := tokenTimes[len(tokenTimes)-1] - tokenTimes[0]
+		if span > 0 {
+			r.DecodeTokPerS = float64(len(tokenTimes)-1) / span.Seconds()
+		}
+		lat := make([]float64, 0, len(tokenTimes)-1)
+		for i := 1; i < len(tokenTimes); i++ {
+			lat = append(lat, float64(tokenTimes[i]-tokenTimes[i-1])/float64(time.Millisecond))
+		}
+		sort.Float64s(lat)
+		r.TokenLatencyP50Ms = percentile(lat, 0.50)
+		r.TokenLatencyP95Ms = percentile(lat, 0.95)
+	}
+	if denom := r.CacheHits + r.CacheMisses + r.CacheDeduped; denom > 0 {
+		r.CacheHitRate = float64(r.CacheHits+r.CacheDeduped) / float64(denom)
+	}
+	if r.Generated > 0 {
+		const mib = 1024 * 1024
+		r.CDNMiBPerToken = float64(r.CDNBytes) / mib / float64(r.Generated)
+		r.ServedMiBPerToken = float64(r.ServedBytes) / mib / float64(r.Generated)
+		r.SSDMiBPerToken = float64(r.SSDDirDelta) / mib / float64(r.Generated)
+	}
+}
+
+func percentile(sorted []float64, q float64) float64 {
+	if len(sorted) == 0 {
+		return 0
+	}
+	// Nearest-rank: p95 of 3 samples is the largest, not the middle.
+	i := int(math.Ceil(q*float64(len(sorted)))) - 1
+	if i < 0 {
+		i = 0
+	}
+	if i >= len(sorted) {
+		i = len(sorted) - 1
+	}
+	return sorted[i]
+}
+
+type metricsReport struct {
+	Model               string          `json:"model"`
+	EnginePath          string          `json:"engine_path"` // generate-stream | arch-forward-logits
+	Prompt              string          `json:"prompt"`
+	RawPrompt           bool            `json:"raw_prompt"`
+	MaxNew              int             `json:"max_new"`
+	LoadSeconds         float64         `json:"load_s"`
+	Runs                []metricsRun    `json:"runs"`
+	Deterministic       bool            `json:"deterministic"`
+	Divergence          int             `json:"repeat_first_divergence"` // -1 = identical
+	LogitRepeatMaxAbs   *float64        `json:"logit_repeat_max_abs,omitempty"`
+	MedianTTFT          float64         `json:"median_ttft_s,omitempty"`
+	MedianDecodeTokPerS float64         `json:"median_decode_tok_s,omitempty"`
+	Compare             *metricsCompare `json:"compare_vs_ref,omitempty"`
+	RefSource           string          `json:"ref_source,omitempty"`
+}
+
+func medianFloat(v []float64) float64 {
+	if len(v) == 0 {
+		return 0
+	}
+	s := append([]float64(nil), v...)
+	sort.Float64s(s)
+	if len(s)%2 == 1 {
+		return s[len(s)/2]
+	}
+	return (s[len(s)/2-1] + s[len(s)/2]) / 2
+}
+
+// greedySampler is the validation sampler: argmax, no penalties, fixed
+// seed. Anything else makes token/logit comparison meaningless.
+func greedySampler() SamplerConfig {
+	return SamplerConfig{Temperature: 0, RepeatPenalty: 1, Seed: 1}
+}
+
+// runMetricsBenchOnce executes one greedy generation on an open
+// session, timing every sampled token. When logitsMode != "none" and
+// the session is the generic archModel, it drives Forward directly so
+// each step's logits are captured; other architectures (qwen4exp,
+// deepseek41) expose no logits through the session, so the run falls
+// back to GenerateStream and the trace simply has no logits — the
+// report's engine_path says which happened.
+func runMetricsBenchOnce(s *nativeSession, ids []int, maxNew int, plan ContextPlan, logitsMode string, topk int) (metricsRun, *metricsTrace, error) {
+	var run metricsRun
+	run.PromptTokens = len(ids)
+	trace := &metricsTrace{Model: s.m.Name, Source: "native", PromptTokens: append([]int(nil), ids...)}
+	cacheBefore := expertFetchCacheMetrics()
+	ssdBefore := cacheDirBytes()
+	sampler := startRSSSampler(20 * time.Millisecond)
+	start := time.Now()
+	var tokenTimes []time.Duration
+	cfg := greedySampler()
+
+	if logitsMode != "none" && s.arch != nil {
+		applyContextPlan(s.arch, plan)
+		kv := s.arch.NewKV()
+		var step archStep
+		var err error
+		for pos, tok := range ids {
+			step, err = s.arch.forward(tok, pos, kv, pos == len(ids)-1)
+			if err != nil {
+				_ = sampler.Peak()
+				return run, trace, fmt.Errorf("metrics bench prefill pos %d: %w", pos, err)
+			}
+		}
+		history := append([]int(nil), ids...)
+		pos := len(ids)
+		for len(run.Tokens) < maxNew {
+			next := sampleLogits(step.Logits, cfg, history, rand.New(rand.NewSource(1)))
+			if next < 0 {
+				_ = sampler.Peak()
+				return run, trace, fmt.Errorf("metrics bench: sampler returned %d", next)
+			}
+			isEOS := false
+			for _, e := range s.stop {
+				if next == e {
+					isEOS = true
+				}
+			}
+			if isEOS {
+				run.HitEOS = true
+				break
+			}
+			tokenTimes = append(tokenTimes, time.Since(start))
+			run.Tokens = append(run.Tokens, next)
+			ms := metricsStep{Token: next, TopK: topKFromLogits(step.Logits, topk)}
+			if lp := logprobOf(step.Logits, next); lp != nil {
+				ms.Logprob = lp
+			}
+			if logitsMode == "full" {
+				ms.Logits = make([]float64, len(step.Logits))
+				for i, v := range step.Logits {
+					ms.Logits[i] = float64(v)
+				}
+			}
+			trace.Steps = append(trace.Steps, ms)
+			history = append(history, next)
+			if len(run.Tokens) >= maxNew {
+				break
+			}
+			step, err = s.arch.Forward(next, pos, kv)
+			if err != nil {
+				_ = sampler.Peak()
+				return run, trace, fmt.Errorf("metrics bench decode pos %d: %w", pos, err)
+			}
+			pos++
+		}
+	} else {
+		if s.arch != nil {
+			applyContextPlan(s.arch, plan)
+		}
+		out, _, hitEOS, err := s.generate(ids, maxNew, cfg, s.stop, rand.New(rand.NewSource(1)), func(id int) error {
+			tokenTimes = append(tokenTimes, time.Since(start))
+			return nil
+		})
+		run.HitEOS = hitEOS
+		run.Tokens = out
+		for _, id := range out {
+			trace.Steps = append(trace.Steps, metricsStep{Token: id})
+		}
+		if err != nil {
+			_ = sampler.Peak()
+			return run, trace, err
+		}
+	}
+	total := time.Since(start)
+	run.PeakRSSBytes = sampler.Peak()
+	run.HWMBytes = processHWMBytes()
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	run.HeapAllocBytes, run.HeapSysBytes = ms.HeapAlloc, ms.HeapSys
+	cacheAfter := expertFetchCacheMetrics()
+	run.CacheHits = cacheAfter.Hits - cacheBefore.Hits
+	run.CacheMisses = cacheAfter.Misses - cacheBefore.Misses
+	run.CacheDeduped = cacheAfter.Deduped - cacheBefore.Deduped
+	run.CDNBytes = cacheAfter.CDNBytes - cacheBefore.CDNBytes
+	run.ServedBytes = cacheAfter.ServedBytes - cacheBefore.ServedBytes
+	run.SSDStoredDelta = cacheAfter.StoredBytes - cacheBefore.StoredBytes
+	run.SSDDirDelta = cacheDirBytes() - ssdBefore
+	if text, err := s.tok.Decode(run.Tokens, true); err == nil {
+		run.Text = strings.TrimSpace(text)
+	}
+	summarizeRun(&run, tokenTimes, total)
+	return run, trace, nil
+}
+
+func logprobOf(logits []float32, id int) *float64 {
+	if id < 0 || id >= len(logits) {
+		return nil
+	}
+	lp := float64(logits[id]) - logSumExp32(logits)
+	return &lp
+}
+
+// ---- llama.cpp reference (already-running llama-server) ---------------
+
+// fetchLlamaRefTrace asks a running llama-server for a greedy
+// completion of the exact prompt token ids, with n_probs top-k
+// probabilities per generated token. Probabilities become logprobs;
+// llama.cpp does not expose raw logits over this API, so the trace
+// carries logprobs only (compare handles that). No server is started
+// and no model is downloaded here.
+func fetchLlamaRefTrace(baseURL string, promptTokens []int, maxNew, topk int, client *http.Client) (*metricsTrace, error) {
+	if client == nil {
+		client = &http.Client{Timeout: 0}
+	}
+	reqBody, _ := json.Marshal(map[string]any{
+		"prompt":       promptTokens,
+		"n_predict":    maxNew,
+		"temperature":  0,
+		"n_probs":      topk,
+		"cache_prompt": false,
+	})
+	url := strings.TrimRight(baseURL, "/") + "/completion"
+	resp, err := client.Post(url, "application/json", bytes.NewReader(reqBody))
+	if err != nil {
+		return nil, fmt.Errorf("metrics: llama-server %s: %w", url, err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("metrics: llama-server %s: status %d: %s", url, resp.StatusCode, strings.TrimSpace(string(body[:min(len(body), 300)])))
+	}
+	return parseLlamaCompletion(body, promptTokens)
+}
+
+// parseLlamaCompletion converts a llama-server /completion response
+// (completion_probabilities: [{id, token, probs:[{id,token,prob}]}])
+// into a trace. Split out for fixture tests.
+func parseLlamaCompletion(body []byte, promptTokens []int) (*metricsTrace, error) {
+	var raw struct {
+		CompletionProbabilities []struct {
+			ID    int `json:"id"`
+			Probs []struct {
+				ID   int     `json:"id"`
+				Prob float64 `json:"prob"`
+			} `json:"probs"`
+		} `json:"completion_probabilities"`
+	}
+	if err := json.Unmarshal(body, &raw); err != nil {
+		return nil, fmt.Errorf("metrics: parse llama-server response: %w", err)
+	}
+	if len(raw.CompletionProbabilities) == 0 {
+		return nil, fmt.Errorf("metrics: llama-server response has no completion_probabilities (was n_probs honoured?)")
+	}
+	tr := &metricsTrace{Source: "llama.cpp", PromptTokens: append([]int(nil), promptTokens...)}
+	for _, step := range raw.CompletionProbabilities {
+		ms := metricsStep{Token: step.ID}
+		for _, p := range step.Probs {
+			entry := metricsTopK{ID: p.ID}
+			if p.Prob > 0 {
+				lp := math.Log(p.Prob)
+				entry.Logprob = &lp
+				if p.ID == step.ID {
+					ms.Logprob = &lp
+				}
+			}
+			ms.TopK = append(ms.TopK, entry)
+		}
+		tr.Steps = append(tr.Steps, ms)
+	}
+	return tr, nil
+}
+
+// ---- CLI ---------------------------------------------------------------
+
+const metricsUsage = `usage:
+  lightllama metrics bench <model> [--prompt TEXT] [--raw] [--max-new N] [--repeat R]
+      [--logits none|topk|full] [--topk K] [--trace-out FILE]
+      [--ref TRACE.json | --llama-url URL] [--json]
+  lightllama metrics compare --native TRACE.json --ref TRACE.json [--json]
+      [--max-logit-mae X] [--min-token-agreement X]
+Greedy (temperature 0, no penalties) always: validation needs argmax.
+--raw encodes the prompt verbatim (no chat template); reference traces
+must use the same prompt token ids. --llama-url points at an already
+running llama-server serving the same GGUF; nothing is downloaded or
+started. See docs/metrics.md.`
+
+type metricsBenchOptions struct {
+	Model, Prompt, LogitsMode, TraceOut, RefPath, LlamaURL string
+	Raw, JSON                                              bool
+	MaxNew, Repeat, TopK                                   int
+}
+
+func parseMetricsBenchArgs(args []string) (metricsBenchOptions, error) {
+	o := metricsBenchOptions{Prompt: "hello", LogitsMode: "topk", MaxNew: 16, Repeat: 2, TopK: 10}
+	var positional []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		next := func() (string, error) {
+			if i+1 >= len(args) {
+				return "", fmt.Errorf("metrics bench: %s needs a value\n%s", a, metricsUsage)
+			}
+			i++
+			return args[i], nil
+		}
+		var err error
+		var v string
+		switch a {
+		case "--raw":
+			o.Raw = true
+		case "--json":
+			o.JSON = true
+		case "--prompt":
+			if o.Prompt, err = next(); err != nil {
+				return o, err
+			}
+		case "--logits":
+			if o.LogitsMode, err = next(); err != nil {
+				return o, err
+			}
+		case "--trace-out":
+			if o.TraceOut, err = next(); err != nil {
+				return o, err
+			}
+		case "--ref":
+			if o.RefPath, err = next(); err != nil {
+				return o, err
+			}
+		case "--llama-url":
+			if o.LlamaURL, err = next(); err != nil {
+				return o, err
+			}
+		case "--max-new", "--repeat", "--topk":
+			if v, err = next(); err != nil {
+				return o, err
+			}
+			n, cerr := strconv.Atoi(v)
+			if cerr != nil || n < 0 {
+				return o, fmt.Errorf("metrics bench: %s %q (want non-negative integer)", a, v)
+			}
+			switch a {
+			case "--max-new":
+				o.MaxNew = n
+			case "--repeat":
+				o.Repeat = n
+			case "--topk":
+				o.TopK = n
+			}
+		default:
+			if strings.HasPrefix(a, "--") {
+				return o, fmt.Errorf("metrics bench: unknown flag %s\n%s", a, metricsUsage)
+			}
+			positional = append(positional, a)
+		}
+	}
+	if len(positional) != 1 {
+		return o, fmt.Errorf("metrics bench: want exactly one model\n%s", metricsUsage)
+	}
+	o.Model = positional[0]
+	if o.LogitsMode != "none" && o.LogitsMode != "topk" && o.LogitsMode != "full" {
+		return o, fmt.Errorf("metrics bench: --logits %q (want none|topk|full)", o.LogitsMode)
+	}
+	if o.Repeat < 1 {
+		o.Repeat = 1
+	}
+	if o.RefPath != "" && o.LlamaURL != "" {
+		return o, fmt.Errorf("metrics bench: --ref and --llama-url are mutually exclusive")
+	}
+	return o, nil
+}
+
+func runMetricsCommand(args []string, out io.Writer) error {
+	if len(args) == 0 {
+		return fmt.Errorf("%s", metricsUsage)
+	}
+	switch args[0] {
+	case "bench":
+		return runMetricsBench(args[1:], out)
+	case "compare":
+		return runMetricsCompare(args[1:], out)
+	default:
+		return fmt.Errorf("metrics: unknown subcommand %q\n%s", args[0], metricsUsage)
+	}
+}
+
+func runMetricsBench(args []string, out io.Writer) error {
+	o, err := parseMetricsBenchArgs(args)
+	if err != nil {
+		return err
+	}
+	m, err := resolve(o.Model)
+	if err != nil {
+		return err
+	}
+	loadStart := time.Now()
+	s, err := openNativeSession(m)
+	if err != nil {
+		return err
+	}
+	loadSeconds := time.Since(loadStart).Seconds()
+
+	var ids []int
+	if o.Raw {
+		ids, err = s.tok.Encode(o.Prompt, EncodeOptions{})
+	} else {
+		ids, err = s.encodeMessages([]ChatMessage{{Role: "user", Content: o.Prompt}})
+	}
+	if err != nil {
+		return fmt.Errorf("metrics bench: encode prompt: %w", err)
+	}
+	plan, err := normalizeContextPlan(m, o.Prompt, ContextPlan{})
+	if err != nil {
+		return err
+	}
+	maxNew, err := fitContextBudget(len(ids), o.MaxNew, plan)
+	if err != nil {
+		return err
+	}
+
+	rep := metricsReport{
+		Model: m.Name, Prompt: o.Prompt, RawPrompt: o.Raw, MaxNew: maxNew,
+		LoadSeconds: loadSeconds, Divergence: -1, Deterministic: true,
+		EnginePath: "generate-stream",
+	}
+	if o.LogitsMode != "none" && s.arch != nil {
+		rep.EnginePath = "arch-forward-logits"
+	}
+	var firstTrace *metricsTrace
+	for r := 0; r < o.Repeat; r++ {
+		run, trace, err := runMetricsBenchOnce(s, ids, maxNew, plan, o.LogitsMode, o.TopK)
+		if err != nil {
+			return err
+		}
+		rep.Runs = append(rep.Runs, run)
+		if r == 0 {
+			firstTrace = trace
+		} else {
+			if d := firstTokenDivergence(rep.Runs[0].Tokens, run.Tokens); d >= 0 || len(run.Tokens) != len(rep.Runs[0].Tokens) {
+				rep.Deterministic = false
+				if rep.Divergence < 0 {
+					rep.Divergence = d
+				}
+			}
+			if d := traceLogitMaxAbs(firstTrace, trace); d != nil {
+				if rep.LogitRepeatMaxAbs == nil || *d > *rep.LogitRepeatMaxAbs {
+					rep.LogitRepeatMaxAbs = d
+				}
+				if *d > 0 {
+					rep.Deterministic = false
+				}
+			}
+		}
+	}
+	var ttfts, decodes []float64
+	for _, r := range rep.Runs {
+		if r.TTFTSeconds > 0 {
+			ttfts = append(ttfts, r.TTFTSeconds)
+		}
+		if r.DecodeTokPerS > 0 {
+			decodes = append(decodes, r.DecodeTokPerS)
+		}
+	}
+	rep.MedianTTFT = medianFloat(ttfts)
+	rep.MedianDecodeTokPerS = medianFloat(decodes)
+
+	if o.TraceOut != "" {
+		if err := writeMetricsTrace(o.TraceOut, firstTrace); err != nil {
+			return err
+		}
+	}
+	var ref *metricsTrace
+	switch {
+	case o.RefPath != "":
+		if ref, err = readMetricsTrace(o.RefPath); err != nil {
+			return err
+		}
+		rep.RefSource = o.RefPath
+	case o.LlamaURL != "":
+		if ref, err = fetchLlamaRefTrace(o.LlamaURL, ids, maxNew, o.TopK, nil); err != nil {
+			return err
+		}
+		rep.RefSource = o.LlamaURL + " (llama-server)"
+	}
+	if ref != nil {
+		c := compareTraces(firstTrace, ref)
+		rep.Compare = &c
+	}
+
+	if o.JSON {
+		data, _ := json.MarshalIndent(rep, "", "  ")
+		fmt.Fprintln(out, string(data))
+		return nil
+	}
+	printMetricsReport(out, &rep)
+	return nil
+}
+
+// traceLogitMaxAbs is the largest |logit difference| between two
+// traces' full-logit steps, nil when either side has none.
+func traceLogitMaxAbs(a, b *metricsTrace) *float64 {
+	var max float64
+	seen := false
+	for i := 0; i < min(len(a.Steps), len(b.Steps)); i++ {
+		la, lb := a.Steps[i].Logits, b.Steps[i].Logits
+		if len(la) == 0 || len(la) != len(lb) {
+			continue
+		}
+		seen = true
+		for j := range la {
+			if d := math.Abs(la[j] - lb[j]); d > max {
+				max = d
+			}
+		}
+	}
+	if !seen {
+		return nil
+	}
+	return &max
+}
+
+func printMetricsReport(out io.Writer, rep *metricsReport) {
+	fmt.Fprintf(out, "metrics model=%s engine_path=%s prompt_tokens=%d max_new=%d load_s=%.3f repeats=%d deterministic=%v repeat_first_divergence=%d\n",
+		rep.Model, rep.EnginePath, promptTokensOf(rep), rep.MaxNew, rep.LoadSeconds, len(rep.Runs), rep.Deterministic, rep.Divergence)
+	if rep.LogitRepeatMaxAbs != nil {
+		fmt.Fprintf(out, "logit_repeat_max_abs=%g\n", *rep.LogitRepeatMaxAbs)
+	}
+	for i, r := range rep.Runs {
+		fmt.Fprintf(out, "run %d: generated=%d hit_eos=%v ttft_s=%.3f total_s=%.3f decode_tok_s=%.3f overall_tok_s=%.3f token_latency_p50_ms=%.1f p95_ms=%.1f peak_rss_bytes=%d hwm_bytes=%d heap_alloc=%d heap_sys=%d cache_hits=%d cache_misses=%d cache_deduped=%d cache_hit_rate=%.3f cdn_bytes=%d served_bytes=%d ssd_stored_delta=%d ssd_dir_delta=%d cdn_mib_per_token=%.4f served_mib_per_token=%.4f ssd_mib_per_token=%.4f tokens=%v text=%q\n",
+			i, r.Generated, r.HitEOS, r.TTFTSeconds, r.TotalSeconds, r.DecodeTokPerS, r.OverallTokPerS,
+			r.TokenLatencyP50Ms, r.TokenLatencyP95Ms, r.PeakRSSBytes, r.HWMBytes, r.HeapAllocBytes, r.HeapSysBytes,
+			r.CacheHits, r.CacheMisses, r.CacheDeduped, r.CacheHitRate, r.CDNBytes, r.ServedBytes,
+			r.SSDStoredDelta, r.SSDDirDelta, r.CDNMiBPerToken, r.ServedMiBPerToken, r.SSDMiBPerToken, r.Tokens, r.Text)
+	}
+	fmt.Fprintf(out, "median_ttft_s=%.3f median_decode_tok_s=%.3f\n", rep.MedianTTFT, rep.MedianDecodeTokPerS)
+	if rep.Compare != nil {
+		fmt.Fprintf(out, "compare_vs_ref source=%s\n", rep.RefSource)
+		printMetricsCompare(out, rep.Compare)
+	}
+}
+
+func promptTokensOf(rep *metricsReport) int {
+	if len(rep.Runs) > 0 {
+		return rep.Runs[0].PromptTokens
+	}
+	return 0
+}
+
+func printMetricsCompare(out io.Writer, c *metricsCompare) {
+	fmt.Fprintf(out, "prompt_match=%v native_steps=%d ref_steps=%d aligned=%d token_matches=%d token_agreement=%.4f first_divergence=%d comparable_steps=%d\n",
+		c.PromptMatch, c.NativeSteps, c.RefSteps, c.AlignedSteps, c.TokenMatches, c.TokenAgreement, c.FirstDivergence, c.ComparableSteps)
+	if c.Top1Steps > 0 {
+		fmt.Fprintf(out, "top1_agreement=%.4f (%d steps) topk_overlap_mean=%.4f logprob_mae=%.6f (%d pairs)\n",
+			c.Top1Agreement, c.Top1Steps, c.TopKOverlapMean, c.LogprobMAE, c.LogprobPairs)
+	}
+	if c.RefLogprobOfNativeMean != nil {
+		fmt.Fprintf(out, "ref_logprob_of_native_token_mean=%.4f\n", *c.RefLogprobOfNativeMean)
+	}
+	if c.LogitSteps > 0 {
+		fmt.Fprintf(out, "logits steps=%d mae=%.6f rmse=%.6f max_abs=%.6f cosine_mean=%.6f kl_ref_native_mean=%.6f\n",
+			c.LogitSteps, c.LogitMAE, c.LogitRMSE, c.LogitMaxAbs, c.LogitCosineMean, c.KLRefNativeMean)
+	}
+}
+
+func runMetricsCompare(args []string, out io.Writer) error {
+	var nativePath, refPath string
+	jsonOut := false
+	maxLogitMAE, minAgreement := 0.0, 0.0
+	maxLogitMAESet, minAgreementSet := false, false
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		next := func() (string, error) {
+			if i+1 >= len(args) {
+				return "", fmt.Errorf("metrics compare: %s needs a value\n%s", a, metricsUsage)
+			}
+			i++
+			return args[i], nil
+		}
+		var err error
+		var v string
+		switch a {
+		case "--json":
+			jsonOut = true
+		case "--native":
+			if nativePath, err = next(); err != nil {
+				return err
+			}
+		case "--ref":
+			if refPath, err = next(); err != nil {
+				return err
+			}
+		case "--max-logit-mae", "--min-token-agreement":
+			if v, err = next(); err != nil {
+				return err
+			}
+			f, cerr := strconv.ParseFloat(v, 64)
+			if cerr != nil {
+				return fmt.Errorf("metrics compare: %s %q (want number)", a, v)
+			}
+			if a == "--max-logit-mae" {
+				maxLogitMAE, maxLogitMAESet = f, true
+			} else {
+				minAgreement, minAgreementSet = f, true
+			}
+		default:
+			return fmt.Errorf("metrics compare: unknown argument %s\n%s", a, metricsUsage)
+		}
+	}
+	if nativePath == "" || refPath == "" {
+		return fmt.Errorf("metrics compare: --native and --ref are required\n%s", metricsUsage)
+	}
+	native, err := readMetricsTrace(nativePath)
+	if err != nil {
+		return err
+	}
+	ref, err := readMetricsTrace(refPath)
+	if err != nil {
+		return err
+	}
+	c := compareTraces(native, ref)
+	if jsonOut {
+		data, _ := json.MarshalIndent(c, "", "  ")
+		fmt.Fprintln(out, string(data))
+	} else {
+		printMetricsCompare(out, &c)
+	}
+	// Thresholds turn compare into a CI gate: non-zero exit via error.
+	if !c.PromptMatch {
+		return fmt.Errorf("metrics compare: prompt token ids differ; traces are not comparable")
+	}
+	if minAgreementSet && c.TokenAgreement < minAgreement {
+		return fmt.Errorf("metrics compare: token_agreement %.4f < %.4f", c.TokenAgreement, minAgreement)
+	}
+	if maxLogitMAESet {
+		if c.LogitSteps == 0 {
+			return fmt.Errorf("metrics compare: --max-logit-mae set but traces carry no comparable full logits")
+		}
+		if c.LogitMAE > maxLogitMAE {
+			return fmt.Errorf("metrics compare: logit_mae %.6f > %.6f", c.LogitMAE, maxLogitMAE)
+		}
+	}
+	return nil
+}

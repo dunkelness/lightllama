@@ -38,8 +38,11 @@ verify() { # verify FILE CHECKSUMS_FILE BASENAME ; missing line/file = warn
 }
 finish() { # finish BINARY_PATH
   install -m 0755 "$1" "$DIR/lightllama"
-  case ":$PATH:" in *":$DIR:"*) ;; *) echo "Add to PATH: export PATH=\"$DIR:\$PATH\"  (then reopen terminal)";; esac
-  "$DIR/lightllama" doctor || true
+  # Smoke test: never report success for a binary that cannot run here
+  # (wrong arch, truncated download). doctor itself stays advisory.
+  "$DIR/lightllama" version || { echo "Installed $DIR/lightllama but it does not run on this machine; install FAILED" >&2; exit 1; }
+  case ":$PATH:" in *":$DIR:"*) ;; *) echo "Add to PATH: export PATH=\"$DIR:\$PATH\"  (add it to ~/.zshrc or ~/.bashrc to keep it)";; esac
+  "$DIR/lightllama" doctor || echo "WARNING: doctor reported problems (see above); binary itself runs" >&2
   echo "Next: lightllama search qwen3"
   echo "      lightllama run qwen2.5:0.5b \"Hola en una frase\""
   echo "      lightllama serve"
@@ -84,12 +87,12 @@ if [ "${LIGHTLLAMA_NO_SOURCE:-}" != "1" ] && command -v go >/dev/null 2>&1; then
   SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd || echo .)
   if [ -f "$SCRIPT_DIR/go.mod" ] && [ -d "$SCRIPT_DIR/cmd/lightllama" ]; then
     echo "Building from this checkout ($SCRIPT_DIR) with Go..."
-    (cd "$SCRIPT_DIR" && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$TMP/lightllama" ./cmd/lightllama)
+    (cd "$SCRIPT_DIR" && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.version=${VERSION#v}" -o "$TMP/lightllama" ./cmd/lightllama)
     finish "$TMP/lightllama"
   elif command -v git >/dev/null 2>&1; then
     echo "Building from source: git clone https://github.com/dunkelness/lightllama.git (needs network)..."
     git clone --depth 1 https://github.com/dunkelness/lightllama.git "$TMP/src"
-    (cd "$TMP/src" && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$TMP/lightllama" ./cmd/lightllama)
+    (cd "$TMP/src" && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.version=${VERSION#v}" -o "$TMP/lightllama" ./cmd/lightllama)
     finish "$TMP/lightllama"
   fi
 fi

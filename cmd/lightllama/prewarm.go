@@ -614,8 +614,10 @@ type prewarmSummary struct {
 	SkippedRowN     int               `json:"skipped_row_addressed_tensors"`
 	SkippedRowB     int64             `json:"skipped_row_addressed_bytes"`
 	SkippedUnknownN int               `json:"skipped_unknown_type_tensors"`
-	CachedItems     int               `json:"cached_items"` // already on SSD at scan
+	CachedItems     int               `json:"cached_items"` // already on SSD at scan (chunk cache or local model file)
 	CachedBytes     int64             `json:"cached_bytes"`
+	LocalItems      int               `json:"local_items,omitempty"` // subset of cached: in local GGUF/.part, no chunk copy needed
+	LocalBytes      int64             `json:"local_bytes,omitempty"`
 	FetchedItems    int               `json:"fetched_items"`  // fetched+stored this run
 	FetchedBytes    int64             `json:"fetched_bytes"`  // CDN bytes this run
 	DeferredItems   int               `json:"deferred_items"` // not fetched: cap/offline/dry-run/interrupt
@@ -658,17 +660,38 @@ type prewarmProgress struct {
 // plan order. Resume scans and final verification are otherwise
 // thousands of serial stat syscalls before/after any fetching.
 // Callers tally sequentially, so progress order stays deterministic.
+// Hybrid: an item whose range a local GGUF/.part already covers
+// (hybrid.go) is present without a chunk-cache copy — prewarming it
+// would duplicate disk for zero network saving. localOnly marks
+// those items (present locally, absent from the chunk cache).
 func verifyPresent(cache *expertFetchCache, items []prewarmItem, promote bool) []bool {
-	present := make([]bool, len(items))
+	present, _ := verifyPresentLocal(cache, items, promote)
+	return present
+}
+
+func verifyPresentLocal(cache *expertFetchCache, items []prewarmItem, promote bool) (present, localOnly []bool) {
+	present = make([]bool, len(items))
+	localOnly = make([]bool, len(items))
+	check := func(i int) {
+		it := items[i]
+		if cache.Has(it.Key, it.Bytes, promote) {
+			present[i] = true
+			return
+		}
+		if localRangeAvailable(it.model, it.Start, it.Bytes) {
+			present[i] = true
+			localOnly[i] = true
+		}
+	}
 	workers := 8
 	if len(items) < 64 {
 		workers = 1
 	}
 	if workers == 1 {
-		for i, it := range items {
-			present[i] = cache.Has(it.Key, it.Bytes, promote)
+		for i := range items {
+			check(i)
 		}
-		return present
+		return present, localOnly
 	}
 	var next atomic.Int64
 	var wg sync.WaitGroup
@@ -681,12 +704,12 @@ func verifyPresent(cache *expertFetchCache, items []prewarmItem, promote bool) [
 				if i >= len(items) {
 					return
 				}
-				present[i] = cache.Has(items[i].Key, items[i].Bytes, promote)
+				check(i)
 			}
 		}()
 	}
 	wg.Wait()
-	return present
+	return present, localOnly
 }
 
 // runPrewarm executes a plan against a fetch cache. fetch pulls one
@@ -716,7 +739,8 @@ func runPrewarm(plan *prewarmPlan, cache *expertFetchCache, opts prewarmOptions,
 	if sum.InflightBytes <= 0 {
 		sum.InflightBytes = defaultPrewarmInflightBytes
 	}
-	if fetch == nil {
+	defaultFetch := fetch == nil
+	if defaultFetch {
 		fetch = func(it prewarmItem) ([]byte, error) {
 			return fetchModelRange(it.model, it.Start, it.Bytes)
 		}
@@ -728,12 +752,16 @@ func runPrewarm(plan *prewarmPlan, cache *expertFetchCache, opts prewarmOptions,
 	// disk is the truth.
 	done := map[string]int64{}
 	var missing []prewarmItem
-	present := verifyPresent(cache, plan.Items, !readOnly)
+	present, localOnly := verifyPresentLocal(cache, plan.Items, !readOnly)
 	for idx, it := range plan.Items {
 		if present[idx] {
 			done[it.Key] = it.Bytes
 			sum.CachedItems++
 			sum.CachedBytes += it.Bytes
+			if localOnly[idx] {
+				sum.LocalItems++
+				sum.LocalBytes += it.Bytes
+			}
 			if progress != nil {
 				progress(prewarmProgress{Item: it, Status: "cached",
 					DoneItems: len(done), DoneBytes: sum.CachedBytes + sum.FetchedBytes,
@@ -906,9 +934,19 @@ func runPrewarm(plan *prewarmPlan, cache *expertFetchCache, opts prewarmOptions,
 					sem.release(held)
 					return // reserved but never attempted: deferred
 				}
-				_, hit, err := cache.Get(item.Key, item.Bytes, func() ([]byte, error) {
-					return fetch(item)
-				})
+				var hit bool
+				var err error
+				if defaultFetch {
+					// Hybrid-sourced: local bytes are a hit and are
+					// never duplicated into the chunk cache.
+					_, hit, err = cache.GetSourced(item.Key, item.Bytes, func() ([]byte, bool, error) {
+						return fetchModelRangeSourced(item.model, item.Start, item.Bytes)
+					})
+				} else {
+					_, hit, err = cache.Get(item.Key, item.Bytes, func() ([]byte, error) {
+						return fetch(item)
+					})
+				}
 				sem.release(held)
 				switch {
 				case err != nil:
@@ -976,8 +1014,11 @@ func finishSummary(sum *prewarmSummary, done map[string]int64, start time.Time, 
 // loadExpertTrace reads router choices recorded with
 // LIGHTLLAMA_EXPERT_TRACE (one JSON object per line:
 // {"layer":L,"experts":[...]}; speed.go) and returns, per layer, the
-// perLayer most-routed expert ids (frequency desc, id asc on ties;
-// perLayer <= 0 keeps all). The returned scope string hashes the
+// perLayer most-routed expert ids (recency-weighted frequency desc,
+// id asc on ties; perLayer <= 0 keeps all). Later records weigh up
+// to 2x the earliest: routing drifts with topic/session, so the
+// tail of the trace predicts the next run better than its head.
+// The returned scope string hashes the
 // trace bytes + cap for the manifest scope, so editing the trace or
 // changing the cap rebuilds the plan instead of resuming a stale one.
 func loadExpertTrace(path string, perLayer int) (map[int][]int, string, error) {
@@ -985,11 +1026,24 @@ func loadExpertTrace(path string, perLayer int) (map[int][]int, string, error) {
 	if err != nil {
 		return nil, "", fmt.Errorf("prewarm: expert trace: %w", err)
 	}
-	freq := map[int]map[int]int{}
-	for i, line := range strings.Split(string(data), "\n") {
+	lines := strings.Split(string(data), "\n")
+	nonEmpty := 0
+	for _, line := range lines {
+		if strings.TrimSpace(line) != "" {
+			nonEmpty++
+		}
+	}
+	freq := map[int]map[int]float64{}
+	seen := 0
+	for i, line := range lines {
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
+		}
+		seen++
+		weight := 1.0
+		if nonEmpty > 1 {
+			weight = 1.0 + float64(seen-1)/float64(nonEmpty-1)
 		}
 		var rec struct {
 			Layer   int   `json:"layer"`
@@ -1002,13 +1056,13 @@ func loadExpertTrace(path string, perLayer int) (map[int][]int, string, error) {
 			return nil, "", fmt.Errorf("prewarm: expert trace %s line %d: layer %d", path, i+1, rec.Layer)
 		}
 		if freq[rec.Layer] == nil {
-			freq[rec.Layer] = map[int]int{}
+			freq[rec.Layer] = map[int]float64{}
 		}
 		for _, e := range rec.Experts {
 			if e < 0 {
 				return nil, "", fmt.Errorf("prewarm: expert trace %s line %d: expert %d", path, i+1, e)
 			}
-			freq[rec.Layer][e]++
+			freq[rec.Layer][e] += weight
 		}
 	}
 	if len(freq) == 0 {

@@ -14,14 +14,22 @@ package main
 // chat model) gets mean pooling over its tokens.
 //
 // Honest limits, all reported as errEmbedUnavailable so the serve
-// layer can fall back to feature hashing (auto mode) or fail
-// loudly (LIGHTLLAMA_EMBEDDINGS=model):
-//   - encoder embedding models (bert/nomic-bert/jina-bert/...):
-//     bidirectional attention + LayerNorm/GELU blocks do not
-//     assemble on the causal generic engine, and a causal pass
-//     over them would be a wrong vector, not an approximation.
-//     <arch>.attention.causal=false is rejected for the same
-//     reason even if the tensor layout happened to assemble.
+// layer fails loudly by default. Feature hashing (lexical, NOT
+// semantic) is never a silent/default fallback: it answers only
+// when the operator explicitly opts in with
+// LIGHTLLAMA_EMBEDDINGS=hashing (hashing only) or =auto (model,
+// with hashing fallback). A vector store that ingested hashing
+// vectors believing them semantic is silently corrupted data, and
+// most clients never look at the X-LightLlama-Embedding header:
+//   - encoder embedding models other than bert/nomic-bert
+//     (jina-bert, modern-bert, ...): bert and nomic-bert run their
+//     real bidirectional forward (encoder.go: LayerNorm post-norm
+//     blocks, GELU / SwiGLU+RoPE, WordPiece [CLS]...[SEP]); the
+//     rest do not assemble here, and a causal pass over any of
+//     them would be a wrong vector, not an approximation.
+//     <arch>.attention.causal=false on a causal-engine session is
+//     rejected for the same reason even if its tensor layout
+//     happened to assemble.
 //   - pooling_type none (0, per-token only) and rank (4, a
 //     reranker head, not an embedding).
 //   - an extra dense projection head after pooling
@@ -48,10 +56,11 @@ import (
 )
 
 // errEmbedUnavailable marks "this model cannot produce a model
-// embedding here" (422 in model mode). Transient assembly/fetch/
-// forward failures are plain errors (classified 502/422 by the
-// serve layer in model mode). In auto mode both fall back to
-// hashing with the reason in X-LightLlama-Embedding-Fallback.
+// embedding here" (422 in the default/model mode). Transient
+// assembly/fetch/forward failures are plain errors (classified
+// 502/422 by the serve layer in model mode). Only the explicit
+// LIGHTLLAMA_EMBEDDINGS=auto opt-in falls back to hashing, with
+// the reason in X-LightLlama-Embedding-Fallback.
 // errEmbedTooLong is a client error in every mode.
 var errEmbedUnavailable = errors.New("model embeddings unavailable")
 var errEmbedTooLong = errors.New("input too long for embedding")
@@ -73,25 +82,43 @@ type embedInfo struct {
 
 // embedBackend is the optional serveBackend extension for model
 // embeddings. Backends without it (legacy llama.cpp runner, test
-// fakes) get the feature-hashing fallback.
+// fakes) error by default; hashing answers only on explicit
+// operator opt-in (see embeddingMode).
 type embedBackend interface {
 	Embed(ctx context.Context, m Model, inputs []string, truncate bool) ([][]float64, embedInfo, error)
 }
 
-// embeddingMode: LIGHTLLAMA_EMBEDDINGS=auto (default, model when
-// viable, honest hashing fallback) | model (model or error) |
-// hashing (never load a model for embeddings). Unknown values are
-// auto: a typo must not silently change the vector space.
-func embeddingMode() string {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv("LIGHTLLAMA_EMBEDDINGS"))) {
-	case "model":
-		return "model"
-	case "hashing", "hash", "off", "none":
-		return "hashing"
+// embeddingMode resolves LIGHTLLAMA_EMBEDDINGS:
+//
+//   - unset/empty or "model" (DEFAULT): semantic model vectors
+//     or an error. Hashing never answers by default.
+//   - "hashing"/"hash": explicit opt-in to lexical feature
+//     hashing only; never loads a model. NOT semantic — for
+//     tests/smoke checks that know what they are getting.
+//   - "auto": explicit opt-in to model-with-hashing-fallback.
+//   - "off"/"none": embeddings disabled (an error, never
+//     hashing vectors dressed as "off").
+//   - anything else: a configuration error. A typo must not
+//     silently change the vector space a client ingests.
+func embeddingMode() (string, error) {
+	switch v := strings.ToLower(strings.TrimSpace(os.Getenv("LIGHTLLAMA_EMBEDDINGS"))); v {
+	case "", "model":
+		return "model", nil
+	case "hashing", "hash":
+		return "hashing", nil
+	case "auto":
+		return "auto", nil
+	case "off", "none":
+		return "off", nil
 	default:
-		return "auto"
+		return "", fmt.Errorf("LIGHTLLAMA_EMBEDDINGS=%q not understood, want model (default), hashing, auto or off", v)
 	}
 }
+
+// hashingOptInHint is appended to default-mode embedding errors
+// so the operator learns the explicit opt-in exists, with its
+// non-semantic nature named in the same breath.
+const hashingOptInHint = " (feature hashing is lexical, not semantic, and never answers by default; set LIGHTLLAMA_EMBEDDINGS=hashing or =auto to explicitly opt in)"
 
 // ggufPooling reads <arch>.pooling_type. declared=false means the
 // GGUF carries no pooling metadata (plain causal LM). An invalid
@@ -142,6 +169,19 @@ func ggufPooling(info *GGUFInfo) (pooling string, declared bool, err error) {
 // embeddings, else the honest reason it cannot. Checked before any
 // weight fetch beyond session assembly.
 func (s *nativeSession) embedBlocker() (pooling string, reason string) {
+	if s.encoder != nil {
+		cfg := s.encoder.Cfg
+		if cfg.PoolingErr != "" {
+			return "", cfg.PoolingErr
+		}
+		if cfg.HeadBlocker != "" {
+			return "", cfg.HeadBlocker
+		}
+		if cfg.Pooling == "cls" && s.tok != nil && s.tok.CLS < 0 && s.tok.BOS < 0 {
+			return "", "pooling_type=cls but the tokenizer has no [CLS]/BOS token to pool"
+		}
+		return cfg.Pooling, ""
+	}
 	if s.arch == nil {
 		arch := ""
 		if s.info != nil {
@@ -180,10 +220,28 @@ func (s *nativeSession) embedBlocker() (pooling string, reason string) {
 // explicit (the API
 // layer reports it via prompt_tokens and honours truncate=false).
 func (s *nativeSession) embedMaxTokens() int {
+	// Encoder hard cap: bert cannot address positions past its
+	// position table, and neither encoder was trained past its
+	// declared context (nomic RoPE extrapolation is a different
+	// vector space than the published one). The env override can
+	// only lower this, never raise it past the table.
+	encCap := 0
+	if s.encoder != nil {
+		encCap = s.encoder.Cfg.Context
+		if s.encoder.Cfg.PosRows > 0 && (encCap == 0 || s.encoder.Cfg.PosRows < encCap) {
+			encCap = s.encoder.Cfg.PosRows
+		}
+	}
 	if v := os.Getenv("LIGHTLLAMA_EMBED_MAX_TOKENS"); v != "" {
 		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n > 0 {
+			if encCap > 0 && n > encCap {
+				return encCap
+			}
 			return n
 		}
+	}
+	if encCap > 0 {
+		return encCap
 	}
 	if s.info != nil {
 		arch := s.info.Metadata["general.architecture"]
@@ -202,6 +260,36 @@ func (s *nativeSession) embedMaxTokens() int {
 // anchor token when the defaults did not add it (last pooling is
 // trained on a trailing EOS, cls on a leading BOS/CLS).
 func (s *nativeSession) embedTokens(text, pooling string) ([]int, error) {
+	if s.encoder != nil {
+		// WordPiece body, wrapped [CLS] ... [SEP] exactly once
+		// regardless of add_bos/add_eos metadata (converters set
+		// those inconsistently for bert; the reference tokenizer
+		// always wraps a single sequence this way). BOS/EOS stand
+		// in only when the vocab has no literal [CLS]/[SEP].
+		ids, err := s.tok.Encode(text, EncodeOptions{})
+		if err != nil {
+			return nil, err
+		}
+		cls, sep := s.tok.CLS, s.tok.SEP
+		if cls < 0 {
+			cls = s.tok.BOS
+		}
+		if sep < 0 {
+			sep = s.tok.EOS
+		}
+		out := make([]int, 0, len(ids)+2)
+		if cls >= 0 {
+			out = append(out, cls)
+		}
+		out = append(out, ids...)
+		if sep >= 0 {
+			out = append(out, sep)
+		}
+		if len(out) == 0 {
+			return nil, fmt.Errorf("input tokenizes to zero tokens")
+		}
+		return out, nil
+	}
 	ids, err := s.tok.Encode(text, s.tok.DefaultEncodeOptions())
 	if err != nil {
 		return nil, err
@@ -334,7 +422,7 @@ func (s *nativeSession) archEmbedStates(ctx context.Context, ids []int) ([][]flo
 				if prefetch != nil {
 					<-prefetch
 				}
-				if len(arch.Layers) > 8 {
+				if arch.shouldUnloadLayers() {
 					l.unload()
 				}
 				return nil, fmt.Errorf("embed pos %d layer %d: %w", start, i, err)
@@ -345,7 +433,7 @@ func (s *nativeSession) archEmbedStates(ctx context.Context, ids []int) ([][]flo
 				}
 			}
 		}
-		if len(arch.Layers) > 8 {
+		if arch.shouldUnloadLayers() {
 			l.unload()
 		}
 	}
@@ -418,15 +506,22 @@ func (s *nativeSession) embedInputs(ctx context.Context, inputs []string, trunca
 	if reason != "" {
 		return nil, embedInfo{}, embedUnavailable("%s", reason)
 	}
-	info := embedInfo{Mode: "model-" + pooling, Pooling: pooling, Dims: s.arch.Cfg.Hidden}
+	info := embedInfo{Mode: "model-" + pooling, Pooling: pooling}
+	if s.encoder != nil {
+		info.Dims = s.encoder.Cfg.Hidden
+	} else {
+		info.Dims = s.arch.Cfg.Hidden
+	}
 	maxTokens := s.embedMaxTokens()
-	// KV shape for the embedding pass: q8_0 like generation, capped
-	// at the input cap so nothing evicts mid-sequence (sliding
-	// layers keep their own smaller window inside NewKV). The
-	// generation path re-applies its context plan per request, so
-	// this does not leak into chat. Serialized by the serve queue.
-	s.arch.KVQuant = "q8_0"
-	s.arch.KVMax = maxTokens
+	if s.arch != nil {
+		// KV shape for the embedding pass: q8_0 like generation, capped
+		// at the input cap so nothing evicts mid-sequence (sliding
+		// layers keep their own smaller window inside NewKV). The
+		// generation path re-applies its context plan per request, so
+		// this does not leak into chat. Serialized by the serve queue.
+		s.arch.KVQuant = "q8_0"
+		s.arch.KVMax = maxTokens
+	}
 	out := make([][]float64, len(inputs))
 	for i, text := range inputs {
 		if err := ctx.Err(); err != nil {
@@ -445,9 +540,21 @@ func (s *nativeSession) embedInputs(ctx context.Context, inputs []string, trunca
 			if pooling == "last" && s.tok.EOS >= 0 {
 				ids[len(ids)-1] = s.tok.EOS
 			}
+			if s.encoder != nil && s.tok.SEP >= 0 && len(ids) > 1 {
+				ids[len(ids)-1] = s.tok.SEP
+			}
 		}
 		info.PromptTokens += len(ids)
-		vec, err := s.embedOne(ctx, ids, pooling)
+		var vec []float64
+		if s.encoder != nil {
+			var states [][]float32
+			states, err = s.encoder.forward(ctx, ids)
+			if err == nil {
+				vec = poolStates(states, pooling)
+			}
+		} else {
+			vec, err = s.embedOne(ctx, ids, pooling)
+		}
 		if err == nil {
 			// A non-finite component would make json.Encode fail
 			// after the 200 header: an empty body dressed as

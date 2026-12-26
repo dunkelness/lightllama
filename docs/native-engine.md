@@ -13,8 +13,11 @@ for cold weights. Models are never downloaded whole.
   `LIGHTLLAMA_TEMP/TOP_K/TOP_P/...`, `LIGHTLLAMA_FETCH_PARALLEL`,
   `LIGHTLLAMA_CACHE_BUDGET_MB` (default 32 GiB), `LIGHTLLAMA_PREFETCH=0`,
   `LIGHTLLAMA_PREFILL_BATCH=0`, `LIGHTLLAMA_MEM_LIMIT_MB`.
-- `run`/`serve` still use the llama.cpp backend for runnable dense models;
-  huge MoE aliases are `runnable:false` there and generate via `native-run`.
+- `run`/`serve` generate on the native engine for dense and huge MoE
+  alike; auto mode keeps a llama.cpp fallback only for small dense
+  aliases / pre-first-token native failure within an explicit download
+  budget. An on-disk GGUF is reused by the native path (local-file
+  resident reads, zero CDN) instead of being re-fetched by chunks.
 - Architectures: qwen4exp (HC, QSA+indexer, PLE, SSM Gated DeltaNet, MoE),
   deepseek41 (MLA shared-KV, indexer, HC, Engram/PLE, sqrtsoftplus gating,
   YaRN, MoE top-6/384), muse-glimmer (SWA/NoPE, centered norms, gated
@@ -38,12 +41,17 @@ for cold weights. Models are never downloaded whole.
   Chat prefill is fetch-bound cold; batched prefill + prefetch + warm
   persistent cache are the phase-5 answer, chat hello still slow on this VM.
 - DeepSeek V4.1 Flash (232.98 GB): ~7.88 GB active weights/token
-  (5.78 GB deterministic + 1.58 GB experts + 0.52 GB LM head). Warm
-  SSD/RAM decode extrapolates to ~55-65 s/token compute-bound; cold first
-  chat token is 1.5-2.5 h on this CDN without offline cache prewarming.
-- Muse Glimmer 30B (10.74 GB dense IQ2_XXS): forward runs at ~290 MB RSS
-  with mem limit; chat template is 158 prompt tokens, so prefill compute
-  dominates on 1.5 CPU.
+  (5.78 GB deterministic + 1.58 GB experts + 0.52 GB LM head).
+  2026-12-26: prewarm complete, first native token `.` in 666.7 s,
+  RSS ~1.78 GiB. Warm decode ~55-65 s/token remains an extrapolation.
+- Muse Glimmer 30B (10.74 GB dense IQ2_XXS): 2026-12-26 prewarm
+  730/730 (~9.45 GiB), first native token (raw `Hola`) 488.7 s,
+  RSS ~996 MiB, no OOM.
+- Qwen4 warm-cache chat 2026-12-26: 4 tokens (`The user just said`),
+  TTFT 849 s under contention — contended, not a benchmark number.
+- Small dense local file 2026-12-26: native `run qwen2.5:0.5b` from
+  the on-disk GGUF, network proxy broken: 16 tokens/24.3 s,
+  `cdn_bytes=0`.
 
 ## Qwen4 layer-major prefill + quantized matmat (phase 6)
 
@@ -105,8 +113,10 @@ for cold weights. Models are never downloaded whole.
 - Native dense small-model generation fast enough to retire llama.cpp in
   `run`/`serve`; fused QKV (qwen3.5) support.
 - Exactness tests token-by-token against llama.cpp per family.
-- Encoder (bert/nomic) embeddings and dense projection heads;
-  causal pooled embeddings landed (`embeddings.go`). Signed releases.
+- Dense projection heads after pooling and non-bert/nomic encoders
+  (jina-bert, modern-bert); causal pooled embeddings and the
+  bert/nomic-bert bidirectional encoder forward landed
+  (`embeddings.go`, `encoder.go`). Signed releases.
   (Tools/structured outputs
   landed in `serve`: prompt-instructed `<tool_call>` JSON + schema
   validation/repair, buffered rather than streamed.)

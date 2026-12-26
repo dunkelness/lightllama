@@ -82,9 +82,16 @@ func rangeChunkSize(length int64, workers int) int64 {
 // fetchRangeParallel fetches [start, start+length) via fetch,
 // splitting into subranges fetched concurrently and assembled in
 // order. Small fetches and workers<=1 keep the single-call path.
-// Any subrange error or short read fails the whole fetch and stops
-// scheduling further subranges: partial tensor bytes are never
-// returned, and a dead CDN is not charged for the remaining chunks.
+// A subrange error fails the whole fetch and stops scheduling
+// further subranges, so a dead CDN is not charged for the remaining
+// chunks. The one exception is a short subrange read with no error:
+// fetchRangeInto only returns one for a proven EOF (Content-Range
+// ending at the file's last byte), so the assembled result is
+// truncated at EOF exactly like the single-call path — rejecting it
+// broke DeepSeek-V4.1-Flash shard 1/5, a 5,782,365-byte header-only
+// file whose second 4MiB header Range ends mid-subrange. Callers
+// that need an exact length (tensor/expert loads) enforce it via
+// cacheChunkSized, so an EOF-short result never passes as weights.
 func fetchRangeParallel(fetch func(start, length int64) ([]byte, error), start, length int64) ([]byte, error) {
 	return fetchRangeParallelInto(func(s int64, buf []byte) (int, error) {
 		data, err := fetch(s, int64(len(buf)))
@@ -116,6 +123,10 @@ func fetchRangeParallelInto(fetchInto func(start int64, buf []byte) (int, error)
 	}
 	out := make([]byte, length)
 	errs := make([]error, nChunks)
+	gots := make([]int64, nChunks)
+	for i := range gots {
+		gots[i] = -1 // not fetched (scheduling stopped)
+	}
 	var next atomic.Int64
 	var failed atomic.Bool
 	var wg sync.WaitGroup
@@ -134,11 +145,18 @@ func fetchRangeParallelInto(fetchInto func(start int64, buf []byte) (int, error)
 					n = length - off
 				}
 				got, err := fetchInto(start+off, out[off:off+n])
-				if err == nil && int64(got) != n {
-					err = fmt.Errorf("subrange %d: %d bytes, want %d", i, got, n)
+				if err == nil && (got < 0 || int64(got) > n) {
+					err = fmt.Errorf("subrange %d: %d bytes, want at most %d", i, got, n)
 				}
+				gots[i] = int64(got)
 				if err != nil {
 					errs[i] = err
+					failed.Store(true)
+					return
+				}
+				if int64(got) < n {
+					// Proven EOF (see fetchRangeParallel): nothing
+					// beyond this subrange exists; stop scheduling.
 					failed.Store(true)
 					return
 				}
@@ -146,12 +164,38 @@ func fetchRangeParallelInto(fetchInto func(start int64, buf []byte) (int, error)
 		}()
 	}
 	wg.Wait()
-	for _, err := range errs {
-		if err != nil {
-			return nil, err
+	// A short subrange proves EOF at off+got; take the earliest.
+	// Subranges are grabbed in order, so every subrange before the
+	// EOF one was already fetched; subranges at/after EOF may have
+	// errored (416 past end of file) or never run — both are moot.
+	eof := length
+	for i := 0; i < nChunks; i++ {
+		off := int64(i) * chunk
+		n := chunk
+		if off+n > length {
+			n = length - off
+		}
+		if errs[i] == nil && gots[i] >= 0 && gots[i] < n && off+gots[i] < eof {
+			eof = off + gots[i]
 		}
 	}
-	return out, nil
+	for i := 0; i < nChunks; i++ {
+		off := int64(i) * chunk
+		if off >= eof {
+			continue
+		}
+		n := chunk
+		if off+n > length {
+			n = length - off
+		}
+		if errs[i] != nil {
+			return nil, errs[i]
+		}
+		if gots[i] < 0 || (off+gots[i] < eof && gots[i] != n) {
+			return nil, fmt.Errorf("subrange %d: %d bytes, want %d", i, gots[i], n)
+		}
+	}
+	return out[:eof], nil
 }
 
 // fetchRangeParallelURL is fetchRangeParallelInto against a raw URL
@@ -162,12 +206,28 @@ func fetchRangeParallelURL(url string, start, length int64) ([]byte, error) {
 	}, start, length)
 }
 
-// fetchModelRange is fetchRangeParallelInto against the model's CDN URL.
-func fetchModelRange(m Model, start, length int64) ([]byte, error) {
+// fetchModelRangeSourced is the hybrid range source (hybrid.go): a
+// local GGUF/.part covering the range serves it from SSD
+// (local=true, zero network); only missing ranges go to the CDN by
+// parallel subranges. A complete-but-truncated local file does not
+// cover the range, so this falls through to the CDN — demand tensor
+// loads still error on that via fetchModelChunk (local_gguf.go),
+// header/prewarm ranges get the missing bytes instead of short ones.
+func fetchModelRangeSourced(m Model, start, length int64) ([]byte, bool, error) {
+	if data, ok := localModelRange(m, start, length); ok {
+		return data, true, nil
+	}
 	url := hfURL(m)
-	return fetchRangeParallelInto(func(s int64, buf []byte) (int, error) {
+	data, err := fetchRangeParallelInto(func(s int64, buf []byte) (int, error) {
 		return fetchRangeInto(url, s, buf)
 	}, start, length)
+	return data, false, err
+}
+
+// fetchModelRange is fetchModelRangeSourced without the source flag.
+func fetchModelRange(m Model, start, length int64) ([]byte, error) {
+	data, _, err := fetchModelRangeSourced(m, start, length)
+	return data, err
 }
 
 func tensorElements(t TensorInfo) uint64 {
@@ -254,9 +314,7 @@ func fetchTensorRawRemote(m Model, info *GGUFInfo, t TensorInfo) ([]byte, bool, 
 	}
 	start := info.DataStart + int64(t.Offset)
 	key := fmt.Sprintf("%s/%s:%s:%d:%d", m.cacheID(), m.File, t.Name, start, length)
-	return cacheChunkSized(key, length, func() ([]byte, error) {
-		return fetchModelRange(m, start, length)
-	})
+	return fetchModelChunk(m, key, start, length)
 }
 
 func loadTensorRemote(m Model, info *GGUFInfo, t TensorInfo) ([]float32, bool, error) {
@@ -293,9 +351,7 @@ func fetchExpertSlice(m Model, info *GGUFInfo, t TensorInfo, expert int) ([]byte
 	slice := total / experts
 	start := info.DataStart + int64(t.Offset) + int64(expert)*slice
 	key := expertCacheKey(m, t, expert, start, slice)
-	return cacheChunkSized(key, slice, func() ([]byte, error) {
-		return fetchModelRange(m, start, slice)
-	})
+	return fetchModelChunk(m, key, start, slice)
 }
 
 // decodeFetchExperts raw-fetches (no dequant) the gate/up/down slices for

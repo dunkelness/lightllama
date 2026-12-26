@@ -333,11 +333,36 @@ func TestServeEmbedModelVectors(t *testing.T) {
 func TestServeEmbedFallbackAndModes(t *testing.T) {
 	cliTestEnv(t)
 	unavailable := embedUnavailable("architecture bert has no pooled embedding path")
-	// auto: honest hashing fallback with reason, session unloaded.
-	t.Setenv("LIGHTLLAMA_EMBEDDINGS", "auto")
 	fake := &fakeEmbedBackend{err: unavailable}
 	_, mux := embedMux(fake)
+	// DEFAULT (unset): model-or-error. Hashing must not answer
+	// silently for a model that cannot embed semantically.
+	t.Setenv("LIGHTLLAMA_EMBEDDINGS", "")
 	rec := serveReq(mux, http.MethodPost, "/api/embed",
+		`{"model":"qwen2.5:0.5b","input":"hola","dimensions":16}`)
+	if rec.Code != http.StatusUnprocessableEntity ||
+		rec.Header().Get("X-LightLlama-Embedding") == "feature-hashing" ||
+		!strings.Contains(rec.Body.String(), "never answers by default") {
+		t.Fatalf("default embed fallback: %d headers=%v %s", rec.Code, rec.Header(), rec.Body)
+	}
+	// off: disabled error, never hashing in disguise.
+	t.Setenv("LIGHTLLAMA_EMBEDDINGS", "off")
+	if rec := serveReq(mux, http.MethodPost, "/api/embed",
+		`{"model":"qwen2.5:0.5b","input":"hola"}`); rec.Code != http.StatusUnprocessableEntity ||
+		!strings.Contains(rec.Body.String(), "disabled") {
+		t.Fatalf("off embed: %d %s", rec.Code, rec.Body)
+	}
+	// Unknown value: config error, no guessed vector space.
+	t.Setenv("LIGHTLLAMA_EMBEDDINGS", "banana")
+	if rec := serveReq(mux, http.MethodPost, "/api/embed",
+		`{"model":"qwen2.5:0.5b","input":"hola"}`); rec.Code != http.StatusInternalServerError {
+		t.Fatalf("unknown embed mode: %d %s", rec.Code, rec.Body)
+	}
+	// auto (explicit opt-in): hashing fallback with reason,
+	// session unloaded.
+	t.Setenv("LIGHTLLAMA_EMBEDDINGS", "auto")
+	unloadsBefore := fake.unloadCount()
+	rec = serveReq(mux, http.MethodPost, "/api/embed",
 		`{"model":"qwen2.5:0.5b","input":"hola","dimensions":16}`)
 	if rec.Code != 200 || rec.Header().Get("X-LightLlama-Embedding") != "feature-hashing" ||
 		!strings.Contains(rec.Header().Get("X-LightLlama-Embedding-Fallback"), "bert") {
@@ -349,7 +374,7 @@ func TestServeEmbedFallbackAndModes(t *testing.T) {
 	if json.Unmarshal(rec.Body.Bytes(), &resp) != nil || len(resp.Embeddings[0]) != 16 {
 		t.Fatalf("fallback dims: %s", rec.Body)
 	}
-	if fake.unloadCount() != 1 {
+	if fake.unloadCount() != unloadsBefore+1 {
 		t.Fatalf("fallback left model resident: unloads=%d", fake.unloadCount())
 	}
 	// model: fallback is an error, never a silent space change.

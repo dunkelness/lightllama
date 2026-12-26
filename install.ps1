@@ -17,6 +17,8 @@ New-Item -ItemType Directory $Tmp | Out-Null
 
 function Finish($Exe) {
   Copy-Item $Exe "$Dir\lightllama.exe" -Force
+  & "$Dir\lightllama.exe" version
+  if ($LASTEXITCODE -ne 0) { throw "Installed $Dir\lightllama.exe but it does not run on this machine; install FAILED" }
   $path = [Environment]::GetEnvironmentVariable('Path', 'User')
   if ([string]::IsNullOrEmpty($path)) { [Environment]::SetEnvironmentVariable('Path', $Dir, 'User') } elseif ($path -notlike "*$Dir*") { [Environment]::SetEnvironmentVariable('Path', ($path.TrimEnd(';') + ';' + $Dir), 'User') }
   & "$Dir\lightllama.exe" doctor
@@ -74,13 +76,13 @@ try {
     if ((Test-Path "$here\go.mod") -and (Test-Path "$here\cmd\lightllama")) {
       Write-Host "Building from this checkout ($here) with Go..."
       Push-Location $here; $env:CGO_ENABLED = '0'
-      go build -trimpath -ldflags '-s -w' -o "$Tmp\lightllama.exe" ./cmd/lightllama
+      go build -trimpath -ldflags "-s -w -X main.version=$($Version.TrimStart('v'))" -o "$Tmp\lightllama.exe" ./cmd/lightllama
       Pop-Location; Finish "$Tmp\lightllama.exe"
     } elseif (Get-Command git -ErrorAction SilentlyContinue) {
       Write-Host 'Building from source: git clone https://github.com/dunkelness/lightllama.git ...'
       git clone --depth 1 https://github.com/dunkelness/lightllama.git "$Tmp\src"
       Push-Location "$Tmp\src"; $env:CGO_ENABLED = '0'
-      go build -trimpath -ldflags '-s -w' -o "$Tmp\lightllama.exe" ./cmd/lightllama
+      go build -trimpath -ldflags "-s -w -X main.version=$($Version.TrimStart('v'))" -o "$Tmp\lightllama.exe" ./cmd/lightllama
       Pop-Location; Finish "$Tmp\lightllama.exe"
     }
   }

@@ -27,8 +27,6 @@ import (
 	"time"
 )
 
-var version = "1.9.0"
-
 // Model is one catalog entry: a built-in alias, a pulled generic GGUF
 // (owner/repo:file, pinned revision, or direct URL; see catalog.go) or a
 // registry copy. Revision/URL/Source/Architecture/Capabilities are filled
@@ -300,7 +298,7 @@ func fetchRangeInto(rawURL string, start int64, buf []byte) (int, error) {
 		if err != nil {
 			return 0, err
 		}
-		req.Header.Set("User-Agent", "LightLlama/"+version)
+		req.Header.Set("User-Agent", "LightLlama/"+buildVersion())
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, start+length-1))
 		rangeFetchSem <- struct{}{}
 		resp, err := cdnClient.Do(req)
@@ -379,6 +377,14 @@ func remoteHeader(m Model) (int, string, error) {
 
 func download(rawURL, dest string) error {
 	if st, err := os.Stat(dest); err == nil && st.Size() > 4 {
+		if !strings.HasSuffix(strings.ToLower(dest), ".gguf") {
+			// Non-GGUF payload (llama.cpp release archive): an
+			// existing file is the cached download. The GGUF magic
+			// check below used to delete it and re-download every
+			// run. A corrupt archive fails at extraction, where
+			// ensureLlamaCLI removes it and retries the download.
+			return nil
+		}
 		f, e := os.Open(dest)
 		if e == nil {
 			magic := make([]byte, 4)
@@ -397,7 +403,7 @@ func download(rawURL, dest string) error {
 		offset = st.Size()
 	}
 	req, _ := http.NewRequest("GET", rawURL, nil)
-	req.Header.Set("User-Agent", "LightLlama/"+version)
+	req.Header.Set("User-Agent", "LightLlama/"+buildVersion())
 	if offset > 0 {
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
 	}
@@ -443,6 +449,18 @@ func ensureLlamaCLI() (string, error) {
 	if found != "" {
 		return found, nil
 	}
+	// Cached release archive but no extracted binary (isolated HOME
+	// with a symlinked/copied vendor dir, or an interrupted extract):
+	// unpack locally instead of hitting the network again.
+	if archive := cachedLlamaArchive(vendor); archive != "" {
+		if err := extractLlamaArchive(archive, vendor); err == nil {
+			if p := findLlamaCLI(vendor); p != "" {
+				return p, nil
+			}
+		} else {
+			_ = os.Remove(archive) // corrupt/truncated: re-download below
+		}
+	}
 	if err := downloadLlama(vendor); err != nil {
 		return "", err
 	}
@@ -458,6 +476,49 @@ func ensureLlamaCLI() (string, error) {
 		return found, nil
 	}
 	return "", fmt.Errorf("llama-cli download did not produce a binary")
+}
+
+// findLlamaCLI locates an extracted llama-cli under vendor, or "".
+func findLlamaCLI(vendor string) string {
+	found := ""
+	_ = filepath.Walk(vendor, func(path string, info os.FileInfo, err error) error {
+		if err == nil && !info.IsDir() && strings.HasPrefix(info.Name(), "llama-cli") {
+			found = path
+		}
+		return nil
+	})
+	if found != "" {
+		_ = os.Chmod(found, 0o755)
+	}
+	return found
+}
+
+// cachedLlamaArchive returns a previously downloaded llama.cpp
+// release archive in vendor, or "".
+func cachedLlamaArchive(vendor string) string {
+	entries, err := os.ReadDir(vendor)
+	if err != nil {
+		return ""
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasPrefix(name, "llama-") {
+			continue
+		}
+		if strings.HasSuffix(name, ".tar.gz") || strings.HasSuffix(name, ".zip") {
+			if st, err := e.Info(); err == nil && st.Size() > 4 {
+				return filepath.Join(vendor, name)
+			}
+		}
+	}
+	return ""
+}
+
+func extractLlamaArchive(archive, vendor string) error {
+	if strings.HasSuffix(archive, ".zip") {
+		return unzip(archive, vendor)
+	}
+	return untarGz(archive, vendor)
 }
 
 func runModel(m Model, prompt string) (string, error) {
@@ -497,8 +558,13 @@ func runModel(m Model, prompt string) (string, error) {
 	for _, file := range files {
 		shard := m
 		shard.File = file
-		fmt.Fprintf(os.Stderr, "fallback: downloading %s (%.3f GB total model, budget %.1f GB) to %s\n", file, m.SizeGB, fallbackMaxGB(), dir)
-		if err := download(hfURL(shard), filepath.Join(dir, filepath.Base(file))); err != nil {
+		dest := filepath.Join(dir, filepath.Base(file))
+		if local, ok := localModelPath(shard); ok {
+			fmt.Fprintf(os.Stderr, "fallback: reusing local %s (no download)\n", local)
+		} else {
+			fmt.Fprintf(os.Stderr, "fallback: downloading %s (%.3f GB total model, budget %.1f GB) to %s\n", file, m.SizeGB, fallbackMaxGB(), dir)
+		}
+		if err := download(hfURL(shard), dest); err != nil {
 			return "", err
 		}
 	}
@@ -608,7 +674,7 @@ func usage() { usageTo(os.Stdout) }
 
 func usageTo(w io.Writer) {
 	fmt.Fprintln(w, "Usage: lightllama [command]")
-	fmt.Fprintln(w, "Commands: run list pull show rm cp create serve ps stop search analyze fit capabilities fetch-experts engine inspect cache prewarm plan bench selftest context load-test fetch-decode memory compact search-memory native index-project project-search context-auto agent write-file doctor arch-map native-run hello hello-compare tokenize version")
+	fmt.Fprintln(w, "Commands: run list pull show rm cp create serve ps stop search analyze fit capabilities fetch-experts engine inspect cache prewarm plan bench selftest context load-test fetch-decode memory compact search-memory native index-project project-search context-auto agent write-file doctor arch-map native-run hello hello-compare tokenize metrics validate version")
 }
 
 func main() {
@@ -639,7 +705,7 @@ func main() {
 	switch cmd {
 	case "--version", "-v", "version":
 		must(requireExactArgs("lightllama version", args, 0))
-		fmt.Println("lightllama version is", version)
+		fmt.Println("lightllama version is", buildVersion())
 	case "list":
 		if len(args) > 1 || (len(args) == 1 && args[0] != "--remote") {
 			must(fmt.Errorf("usage: lightllama list [--remote]"))
@@ -876,6 +942,16 @@ func main() {
 		must(runHello(args, os.Stdout, nativeDecode))
 	case "tokenize":
 		must(runTokenize(args))
+	case "metrics", "validate":
+		// Validation/metrics harness: greedy bench (TTFT, tok/s,
+		// RSS, SSD/CDN bytes per token, cache hit rate, repeat
+		// determinism) and trace comparison vs a reference
+		// (llama.cpp when available); see metrics.go, docs/metrics.md.
+		if len(args) > 0 && (args[0] == "--help" || args[0] == "-h" || args[0] == "help") {
+			fmt.Println(metricsUsage)
+			break
+		}
+		must(runMetricsCommand(args, os.Stdout))
 	case "hello-compare":
 		must(requireExactArgs("lightllama hello-compare", args, 0))
 		for _, name := range []string{"qwen4:35b-a3b", "deepseek-v4.1:flash", "muse-glimmer:30b"} {
@@ -922,13 +998,16 @@ func main() {
 	case "analyze", "fit":
 		must(runAnalyzeCommand(args, os.Stdout))
 	case "ps":
+		// Real: lists models resident on the running serve
+		// instance (ps_stop.go); no server is an error, not a
+		// fake empty table.
 		must(requireExactArgs("lightllama ps", args, 0))
-		fmt.Printf("%-28s %10s %s\n%-28s %10s %s\n", "NAME", "SIZE", "PROCESSOR", "none", "-", "-")
+		must(runPSCommand(os.Stdout))
 	case "stop":
+		// Real: unloads the model on the serve instance and
+		// verifies it left /api/ps before claiming "stopped".
 		must(requireExactArgs("lightllama stop <model>", args, 1))
-		_, err := resolve(args[0])
-		must(err)
-		fmt.Printf("stopped '%s'\n", args[0])
+		must(runStopCommand(os.Stdout, args[0]))
 	case "run":
 		// Ollama-style chat on the native engine (dense + MoE,
 		// streaming, history, /bye); see chat.go for fallback rules.

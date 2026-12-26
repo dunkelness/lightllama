@@ -1,0 +1,548 @@
+package toolcall
+
+import (
+	"encoding/json"
+	"fmt"
+	"regexp"
+	"strings"
+)
+
+var (
+	toolCallRe   = regexp.MustCompile(`(?s)<tool_call>\s*(.*?)\s*</tool_call>`)
+	functionRe   = regexp.MustCompile(`(?s)<function=([A-Za-z0-9_.\-]+)>(.*?)</function>`)
+	parameterRe  = regexp.MustCompile(`(?s)<parameter=([A-Za-z0-9_.\-]+)>\s*(.*?)\s*</parameter>`)
+	argKeyRe     = regexp.MustCompile(`(?s)<arg_key>\s*(.*?)\s*</arg_key>\s*<arg_value>\s*(.*?)\s*</arg_value>`)
+	invokeRe     = regexp.MustCompile(`(?s)<invoke\s+name="([^"]+)">(.*?)</invoke>`)
+	invokeParRe  = regexp.MustCompile(`(?s)<parameter\s+name="([^"]+)"(?:\s+string="(?:true|false)")?>\s*(.*?)\s*</parameter>`)
+	gemmaRe      = regexp.MustCompile(`(?s)<start_function_call>\s*call:([A-Za-z0-9_.\-]+)\s*(\{.*?\})\s*<end_function_call>`)
+	dsmlInvokeRe = regexp.MustCompile(`(?s)<｜DSML｜invoke\s+name="([^"]+)">(.*?)</｜DSML｜invoke>`)
+	dsmlParRe    = regexp.MustCompile(`(?s)<｜DSML｜parameter\s+name="([^"]+)"(?:\s+string="(true|false)")?>\s*(.*?)\s*</｜DSML｜parameter>`)
+	// DeepSeek V3/R1 special-token form.
+	dsCallRe      = regexp.MustCompile("(?s)<｜tool▁call▁begin｜>\\s*(?:function)?\\s*<｜tool▁sep｜>\\s*([A-Za-z0-9_.\\-]+)\\s*(.*?)<｜tool▁call▁end｜>")
+	mistralArgsRe = regexp.MustCompile(`(?s)\[TOOL_CALLS\]\s*([A-Za-z0-9_.\-]+)\s*\[ARGS\]\s*(\{.*)`)
+)
+
+// extract finds the one explicit format present, or falls back to
+// whole-reply bare forms. Two different explicit formats = error:
+// silently picking one could execute a call the model quoted as an
+// example of another format.
+func (p *parser) extract(content string) ([]rawCall, string, string, bool, error) {
+	type hit struct {
+		format string
+		found  bool
+	}
+	probes := []hit{
+		{"deepseek-dsml", strings.Contains(content, "DSML｜invoke")},
+		{"deepseek-tokens", strings.Contains(content, "<｜tool▁call▁begin｜>")},
+		{"mistral", strings.Contains(content, "[TOOL_CALLS]")},
+		{"granite", strings.Contains(content, "<|tool_call|>")},
+		{"gemma", strings.Contains(content, "<start_function_call>")},
+		{"invoke", strings.Contains(content, "<function_calls>") || invokeRe.MatchString(content)},
+		{"llama-python-tag", strings.Contains(content, "<|python_tag|>")},
+		{"qwen-coder", functionRe.MatchString(content) && strings.Contains(content, "<parameter=")},
+		{"llama-function", functionRe.MatchString(content)},
+		{"glm", toolCallRe.MatchString(content) && strings.Contains(content, "<arg_key>")},
+		{"hermes", toolCallRe.MatchString(content)},
+	}
+	var formats []string
+	for _, h := range probes {
+		if h.found {
+			formats = append(formats, h.format)
+		}
+	}
+	// qwen-coder is a specialisation of llama-function; glm of hermes.
+	filtered := formats[:0]
+	for _, f := range formats {
+		if f == "llama-function" && contains(formats, "qwen-coder") {
+			continue
+		}
+		if f == "hermes" && contains(formats, "glm") {
+			continue
+		}
+		filtered = append(filtered, f)
+	}
+	formats = filtered
+	if len(formats) > 1 {
+		return nil, "", strings.Join(formats, "+"), true,
+			&Error{Kind: ErrMixedFormats, Format: strings.Join(formats, "+"), Message: "reply mixes tool-call formats; re-emit in one native format"}
+	}
+	if len(formats) == 1 {
+		switch formats[0] {
+		case "deepseek-dsml":
+			return p.extractDSML(content)
+		case "deepseek-tokens":
+			return p.extractDeepSeekTokens(content)
+		case "mistral":
+			return p.extractMistral(content)
+		case "granite":
+			return p.extractGranite(content)
+		case "gemma":
+			return p.extractGemma(content)
+		case "invoke":
+			return p.extractInvoke(content)
+		case "llama-python-tag":
+			return p.extractPythonTag(content)
+		case "qwen-coder":
+			return p.extractFunctionXML(content, true)
+		case "llama-function":
+			return p.extractFunctionXML(content, false)
+		case "glm":
+			return p.extractGLM(content)
+		case "hermes":
+			return p.extractHermes(content)
+		}
+	}
+	// Unterminated explicit markup: attempted, never prose.
+	for _, m := range []string{"<tool_call>", "<function=", "[TOOL_CALLS]", "<|tool_call|>", "<start_function_call>", "<function_calls>", "<｜tool▁calls▁begin｜>"} {
+		if strings.Contains(content, m) {
+			return nil, "", "unterminated", true, &Error{Kind: ErrUnterminated, Format: m, Message: "unterminated tool call block (truncated reply? increase max_tokens)"}
+		}
+	}
+	return p.extractBare(content)
+}
+
+func contains(s []string, v string) bool {
+	for _, x := range s {
+		if x == v {
+			return true
+		}
+	}
+	return false
+}
+
+func stripBlocks(content string, re *regexp.Regexp) string {
+	return strings.TrimSpace(re.ReplaceAllString(content, ""))
+}
+
+// callFromJSON accepts {"name","arguments"|"parameters"},
+// {"type":"function","function":{...}} and {"tool","args"|"input"}.
+func (p *parser) callFromJSON(s, format string) (rawCall, error) {
+	fixed, notes, err := repairJSON(strings.TrimSpace(s), p.opts.Repair)
+	if err != nil {
+		return rawCall{}, &Error{Kind: ErrInvalidJSON, Format: format, Message: err.Error()}
+	}
+	p.repairs = append(p.repairs, notes...)
+	var v struct {
+		Name       string          `json:"name"`
+		Tool       string          `json:"tool"`
+		Arguments  json.RawMessage `json:"arguments"`
+		Parameters json.RawMessage `json:"parameters"`
+		Args       json.RawMessage `json:"args"`
+		Input      json.RawMessage `json:"input"`
+		Function   *struct {
+			Name       string          `json:"name"`
+			Arguments  json.RawMessage `json:"arguments"`
+			Parameters json.RawMessage `json:"parameters"`
+		} `json:"function"`
+	}
+	if err := json.Unmarshal(fixed, &v); err != nil {
+		return rawCall{}, &Error{Kind: ErrInvalidJSON, Format: format, Message: err.Error()}
+	}
+	name, args := v.Name, firstRaw(v.Arguments, v.Parameters, v.Args, v.Input)
+	if v.Function != nil && v.Function.Name != "" {
+		name, args = v.Function.Name, firstRaw(v.Function.Arguments, v.Function.Parameters)
+	}
+	if name == "" {
+		name = v.Tool
+	}
+	if name == "" {
+		return rawCall{}, &Error{Kind: ErrInvalidJSON, Format: format, Message: "tool call without a name: " + truncate(s, 200)}
+	}
+	return rawCall{name: name, args: args}, nil
+}
+
+func firstRaw(rs ...json.RawMessage) json.RawMessage {
+	for _, r := range rs {
+		if len(r) > 0 {
+			return r
+		}
+	}
+	return nil
+}
+
+func truncate(s string, n int) string {
+	s = strings.TrimSpace(s)
+	if len(s) > n {
+		return s[:n] + "…"
+	}
+	return s
+}
+
+func (p *parser) extractHermes(content string) ([]rawCall, string, string, bool, error) {
+	var raws []rawCall
+	for _, blk := range toolCallRe.FindAllStringSubmatch(content, -1) {
+		rc, err := p.callFromJSON(blk[1], "hermes")
+		if err != nil {
+			return nil, "", "hermes", true, err
+		}
+		raws = append(raws, rc)
+	}
+	return raws, stripBlocks(content, toolCallRe), "hermes", true, nil
+}
+
+func (p *parser) extractGLM(content string) ([]rawCall, string, string, bool, error) {
+	var raws []rawCall
+	for _, blk := range toolCallRe.FindAllStringSubmatch(content, -1) {
+		body := blk[1]
+		name := strings.TrimSpace(body[:strings.Index(body, "<arg_key>")])
+		args := map[string]any{}
+		for _, kv := range argKeyRe.FindAllStringSubmatch(body, -1) {
+			args[strings.TrimSpace(kv[1])] = typedValue(kv[2])
+		}
+		raw, _ := json.Marshal(args)
+		raws = append(raws, rawCall{name: name, args: raw})
+	}
+	return raws, stripBlocks(content, toolCallRe), "glm", true, nil
+}
+
+// typedValue: JSON if it parses as JSON, else the literal string.
+// (XML parameter bodies are untyped; schema coercion runs later.)
+func typedValue(s string) any {
+	s = strings.TrimSpace(s)
+	var v any
+	if json.Unmarshal([]byte(s), &v) == nil {
+		return v
+	}
+	return s
+}
+
+func (p *parser) extractFunctionXML(content string, coder bool) ([]rawCall, string, string, bool, error) {
+	format := "llama-function"
+	if coder {
+		format = "qwen-coder"
+	}
+	var raws []rawCall
+	for _, blk := range functionRe.FindAllStringSubmatch(content, -1) {
+		if coder {
+			args := map[string]any{}
+			for _, pm := range parameterRe.FindAllStringSubmatch(blk[2], -1) {
+				args[pm[1]] = typedValue(pm[2])
+			}
+			raw, _ := json.Marshal(args)
+			raws = append(raws, rawCall{name: blk[1], args: raw})
+		} else {
+			body := strings.TrimSpace(blk[2])
+			if body == "" {
+				body = "{}"
+			}
+			raws = append(raws, rawCall{name: blk[1], args: json.RawMessage(body)})
+		}
+	}
+	return raws, stripBlocks(content, functionRe), format, true, nil
+}
+
+func (p *parser) extractMistral(content string) ([]rawCall, string, string, bool, error) {
+	if m := mistralArgsRe.FindStringSubmatch(content); m != nil {
+		// [TOOL_CALLS]name[ARGS]{...} possibly repeated; JSON object
+		// may be followed by another [TOOL_CALLS] block.
+		var raws []rawCall
+		rest := content
+		for {
+			mm := mistralArgsRe.FindStringSubmatchIndex(rest)
+			if mm == nil {
+				break
+			}
+			name := rest[mm[2]:mm[3]]
+			obj, end, err := scanJSONValue(rest[mm[4]:])
+			if err != nil {
+				return nil, "", "mistral-args", true, &Error{Kind: ErrInvalidJSON, Format: "mistral-args", Tool: name, Message: err.Error()}
+			}
+			raws = append(raws, rawCall{name: name, args: obj})
+			rest = rest[:mm[0]] + rest[mm[4]+end:]
+		}
+		return raws, strings.TrimSpace(rest), "mistral-args", true, nil
+	}
+	i := strings.Index(content, "[TOOL_CALLS]")
+	tail := strings.TrimSpace(content[i+len("[TOOL_CALLS]"):])
+	raw, end, err := scanJSONValue(tail)
+	if err != nil {
+		return nil, "", "mistral", true, &Error{Kind: ErrInvalidJSON, Format: "mistral", Message: err.Error()}
+	}
+	raws, err := p.callsFromJSONValue(raw, "mistral")
+	if err != nil {
+		return nil, "", "mistral", true, err
+	}
+	rest := strings.TrimSpace(content[:i] + tail[end:])
+	return raws, rest, "mistral", true, nil
+}
+
+func (p *parser) extractGranite(content string) ([]rawCall, string, string, bool, error) {
+	i := strings.Index(content, "<|tool_call|>")
+	tail := strings.TrimSpace(content[i+len("<|tool_call|>"):])
+	raw, end, err := scanJSONValue(tail)
+	if err != nil {
+		return nil, "", "granite", true, &Error{Kind: ErrInvalidJSON, Format: "granite", Message: err.Error()}
+	}
+	raws, err := p.callsFromJSONValue(raw, "granite")
+	if err != nil {
+		return nil, "", "granite", true, err
+	}
+	return raws, strings.TrimSpace(content[:i] + tail[end:]), "granite", true, nil
+}
+
+// callsFromJSONValue: array of call objects, or one call object.
+func (p *parser) callsFromJSONValue(raw json.RawMessage, format string) ([]rawCall, error) {
+	fixed, notes, err := repairJSON(string(raw), p.opts.Repair)
+	if err != nil {
+		return nil, &Error{Kind: ErrInvalidJSON, Format: format, Message: err.Error()}
+	}
+	p.repairs = append(p.repairs, notes...)
+	var arr []json.RawMessage
+	if json.Unmarshal(fixed, &arr) == nil {
+		if len(arr) == 0 {
+			return nil, &Error{Kind: ErrEmpty, Format: format, Message: "empty tool call array"}
+		}
+		var raws []rawCall
+		for _, item := range arr {
+			rc, err := p.callFromJSON(string(item), format)
+			if err != nil {
+				return nil, err
+			}
+			raws = append(raws, rc)
+		}
+		return raws, nil
+	}
+	rc, err := p.callFromJSON(string(fixed), format)
+	if err != nil {
+		return nil, err
+	}
+	return []rawCall{rc}, nil
+}
+
+func (p *parser) extractGemma(content string) ([]rawCall, string, string, bool, error) {
+	var raws []rawCall
+	for _, blk := range gemmaRe.FindAllStringSubmatch(content, -1) {
+		args, err := parseLooseObject(blk[2])
+		if err != nil {
+			return nil, "", "gemma", true, &Error{Kind: ErrInvalidArgs, Format: "gemma", Tool: blk[1], Message: err.Error()}
+		}
+		raw, _ := json.Marshal(args)
+		raws = append(raws, rawCall{name: blk[1], args: raw})
+	}
+	if len(raws) == 0 {
+		return nil, "", "gemma", true, &Error{Kind: ErrUnterminated, Format: "gemma", Message: "malformed <start_function_call> block"}
+	}
+	return raws, stripBlocks(content, gemmaRe), "gemma", true, nil
+}
+
+func (p *parser) extractInvoke(content string) ([]rawCall, string, string, bool, error) {
+	var raws []rawCall
+	for _, blk := range invokeRe.FindAllStringSubmatch(content, -1) {
+		args := map[string]any{}
+		for _, pm := range invokeParRe.FindAllStringSubmatch(blk[2], -1) {
+			args[pm[1]] = typedValue(pm[2])
+		}
+		raw, _ := json.Marshal(args)
+		raws = append(raws, rawCall{name: blk[1], args: raw})
+	}
+	if len(raws) == 0 {
+		return nil, "", "invoke", true, &Error{Kind: ErrUnterminated, Format: "invoke", Message: "malformed <function_calls> block"}
+	}
+	rest := regexp.MustCompile(`(?s)<function_calls>.*?</function_calls>`).ReplaceAllString(content, "")
+	return raws, strings.TrimSpace(rest), "invoke", true, nil
+}
+
+func (p *parser) extractDSML(content string) ([]rawCall, string, string, bool, error) {
+	var raws []rawCall
+	for _, blk := range dsmlInvokeRe.FindAllStringSubmatch(content, -1) {
+		args := map[string]any{}
+		for _, pm := range dsmlParRe.FindAllStringSubmatch(blk[2], -1) {
+			if pm[2] == "true" {
+				args[pm[1]] = pm[3]
+			} else {
+				args[pm[1]] = typedValue(pm[3])
+			}
+		}
+		raw, _ := json.Marshal(args)
+		raws = append(raws, rawCall{name: blk[1], args: raw})
+	}
+	if len(raws) == 0 {
+		return nil, "", "deepseek-dsml", true, &Error{Kind: ErrUnterminated, Format: "deepseek-dsml", Message: "malformed DSML function_calls block"}
+	}
+	rest := regexp.MustCompile(`(?s)<｜DSML｜function_calls>.*?</｜DSML｜function_calls>`).ReplaceAllString(content, "")
+	return raws, strings.TrimSpace(rest), "deepseek-dsml", true, nil
+}
+
+func (p *parser) extractDeepSeekTokens(content string) ([]rawCall, string, string, bool, error) {
+	var raws []rawCall
+	for _, blk := range dsCallRe.FindAllStringSubmatch(content, -1) {
+		body := strings.TrimSpace(blk[2])
+		body = strings.TrimPrefix(body, "```json")
+		body = strings.TrimPrefix(body, "```")
+		body = strings.TrimSuffix(strings.TrimSpace(body), "```")
+		body = strings.TrimSpace(body)
+		if body == "" {
+			body = "{}"
+		}
+		raws = append(raws, rawCall{name: blk[1], args: json.RawMessage(body)})
+	}
+	if len(raws) == 0 {
+		return nil, "", "deepseek-tokens", true, &Error{Kind: ErrUnterminated, Format: "deepseek-tokens", Message: "malformed tool▁call block"}
+	}
+	rest := dsCallRe.ReplaceAllString(content, "")
+	rest = strings.ReplaceAll(rest, "<｜tool▁calls▁begin｜>", "")
+	rest = strings.ReplaceAll(rest, "<｜tool▁calls▁end｜>", "")
+	return raws, strings.TrimSpace(rest), "deepseek-tokens", true, nil
+}
+
+func (p *parser) extractPythonTag(content string) ([]rawCall, string, string, bool, error) {
+	i := strings.Index(content, "<|python_tag|>")
+	tail := strings.TrimSpace(content[i+len("<|python_tag|>"):])
+	// Llama also emits a bare JSON object after the tag.
+	if strings.HasPrefix(tail, "{") {
+		raw, end, err := scanJSONValue(tail)
+		if err != nil {
+			return nil, "", "llama-python-tag", true, &Error{Kind: ErrInvalidJSON, Format: "llama-python-tag", Message: err.Error()}
+		}
+		rc, err := p.callFromJSON(string(raw), "llama-python-tag")
+		if err != nil {
+			return nil, "", "llama-python-tag", true, err
+		}
+		return []rawCall{rc}, strings.TrimSpace(content[:i] + tail[end:]), "llama-python-tag", true, nil
+	}
+	raws, consumed, err := p.parsePythonic(tail)
+	if err != nil {
+		return nil, "", "llama-python-tag", true, err
+	}
+	return raws, strings.TrimSpace(content[:i] + tail[consumed:]), "llama-python-tag", true, nil
+}
+
+// extractBare: whole-reply JSON shapes and pythonic calls to declared
+// tools only. Anything else is prose.
+func (p *parser) extractBare(content string) ([]rawCall, string, string, bool, error) {
+	s := strings.TrimSpace(content)
+	fenced := false
+	if strings.HasPrefix(s, "```") {
+		lines := strings.Split(s, "\n")
+		if len(lines) >= 2 && strings.HasPrefix(strings.TrimSpace(lines[len(lines)-1]), "```") {
+			s = strings.TrimSpace(strings.Join(lines[1:len(lines)-1], "\n"))
+			fenced = true
+		}
+	}
+	if strings.HasPrefix(s, "{") || strings.HasPrefix(s, "[") {
+		if raw, end, err := scanJSONValue(s); err == nil && strings.TrimSpace(s[end:]) == "" {
+			// {"tool_calls":[...]}
+			var probe map[string]json.RawMessage
+			if json.Unmarshal(raw, &probe) == nil {
+				if _, has := probe["tool_calls"]; has {
+					var wrap struct {
+						ToolCalls []json.RawMessage `json:"tool_calls"`
+					}
+					if err := json.Unmarshal(raw, &wrap); err != nil {
+						return nil, "", "bare-json", true, &Error{Kind: ErrInvalidJSON, Format: "bare-json", Message: err.Error()}
+					}
+					if len(wrap.ToolCalls) == 0 {
+						return nil, "", "bare-json", true, &Error{Kind: ErrEmpty, Format: "bare-json", Message: "tool_calls is empty"}
+					}
+					var raws []rawCall
+					for _, item := range wrap.ToolCalls {
+						rc, err := p.callFromJSON(string(item), "bare-json")
+						if err != nil {
+							return nil, "", "bare-json", true, err
+						}
+						raws = append(raws, rc)
+					}
+					return raws, "", "bare-json", true, nil
+				}
+				// {"name":...,"arguments"|"parameters":...} — only an
+				// attempt if the name is declared; otherwise it is a
+				// normal JSON answer that happens to have those keys.
+				if rc, err := p.callFromJSON(string(raw), "bare-json"); err == nil {
+					if _, known := p.tools[rc.name]; known {
+						return []rawCall{rc}, "", "bare-json", true, nil
+					}
+				}
+				return nil, content, "", false, nil
+			}
+			// Bare array: attempt only if every element is call-shaped.
+			var arr []json.RawMessage
+			if json.Unmarshal(raw, &arr) == nil && len(arr) > 0 {
+				var raws []rawCall
+				for _, item := range arr {
+					var keys map[string]json.RawMessage
+					if json.Unmarshal(item, &keys) != nil {
+						return nil, content, "", false, nil
+					}
+					_, hasArgs := keys["arguments"]
+					_, hasParams := keys["parameters"]
+					_, hasFn := keys["function"]
+					if !hasArgs && !hasParams && !hasFn {
+						return nil, content, "", false, nil
+					}
+					rc, err := p.callFromJSON(string(item), "bare-json")
+					if err != nil {
+						return nil, content, "", false, nil
+					}
+					raws = append(raws, rc)
+				}
+				return raws, "", "bare-json", true, nil
+			}
+			// Not valid JSON: may still be pythonic [name(args)].
+			if raws, consumed, err := p.parsePythonic(s); err == nil && len(raws) > 0 && strings.TrimSpace(s[consumed:]) == "" {
+				return raws, "", "pythonic", true, nil
+			}
+			return nil, content, "", false, nil
+		}
+		if fenced {
+			// Fenced but unparseable JSON-ish: prose, not a call.
+			return nil, content, "", false, nil
+		}
+	}
+	// Pythonic: [name(args), ...] or name(args), declared tools only.
+	if raws, consumed, err := p.parsePythonic(s); err == nil && len(raws) > 0 && strings.TrimSpace(s[consumed:]) == "" {
+		return raws, "", "pythonic", true, nil
+	}
+	return nil, content, "", false, nil
+}
+
+// scanJSONValue returns the first JSON value and its length. When the
+// strict decode fails it falls back to a bracket-balanced scan so the
+// bounded repairs (trailing commas, single quotes) can still apply to
+// exactly that span, even with prose after it.
+func scanJSONValue(s string) (json.RawMessage, int, error) {
+	dec := json.NewDecoder(strings.NewReader(s))
+	var raw json.RawMessage
+	if err := dec.Decode(&raw); err == nil {
+		return raw, int(dec.InputOffset()), nil
+	}
+	if end := balancedEnd(s); end > 0 {
+		return json.RawMessage(s[:end]), end, nil
+	}
+	return nil, 0, fmt.Errorf("invalid JSON: %s", truncate(s, 120))
+}
+
+// balancedEnd returns the end offset of the bracket-balanced span
+// starting at s[0] ({ or [), honouring both quote styles, or 0.
+func balancedEnd(s string) int {
+	if len(s) == 0 || (s[0] != '{' && s[0] != '[') {
+		return 0
+	}
+	depth := 0
+	var quote byte
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if quote != 0 {
+			if c == '\\' {
+				i++
+			} else if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch c {
+		case '"', '\'':
+			quote = c
+		case '{', '[':
+			depth++
+		case '}', ']':
+			depth--
+			if depth == 0 {
+				return i + 1
+			}
+			if depth < 0 {
+				return 0
+			}
+		}
+	}
+	return 0
+}

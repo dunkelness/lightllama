@@ -83,6 +83,12 @@ type analyzePlanOptions struct {
 	CacheBudgetBytes int64 // SSD fetch-cache budget; 0 = unknown
 	CPUs             int
 
+	// Hybrid local/remote (hybrid.go): model bytes already on local
+	// disk (complete GGUF or .part prefixes, headers included).
+	LocalBytes         int64
+	LocalShardsPresent int
+	LocalShardsTotal   int
+
 	ContextTokens int    // KV sizing context; 0 = 8192
 	KVQuant       string // "" = f16 | f32 | f16 | q8_0 | q4_0
 
@@ -153,6 +159,21 @@ type analyzeRAMPlan struct {
 	TotalFitsDisk          bool  `json:"total_fits_disk,omitempty"`
 }
 
+// analyzeHybridPlan is the local-first accounting: what the CDN
+// still has to supply vs what SSD already holds, and the budgets
+// governing the discretionary part (prefetch network, disk reserve).
+type analyzeHybridPlan struct {
+	LocalBytes            int64 `json:"local_bytes,omitempty"`
+	LocalShardsPresent    int   `json:"local_shards_present,omitempty"`
+	LocalShardsTotal      int   `json:"local_shards_total,omitempty"`
+	RemoteBytesApprox     int64 `json:"remote_bytes_approx"` // total - local (headers make this approximate)
+	FullyLocal            bool  `json:"fully_local,omitempty"`
+	CacheBudgetBytes      int64 `json:"cache_budget_bytes,omitempty"`
+	DiskReserveBytes      int64 `json:"disk_reserve_bytes,omitempty"`
+	PrefetchInflightBytes int64 `json:"prefetch_inflight_bytes,omitempty"` // -1 = unlimited
+	PrefetchCallBytes     int64 `json:"prefetch_call_budget_bytes,omitempty"`
+}
+
 type analyzePlan struct {
 	Model        string `json:"model,omitempty"`
 	Architecture string `json:"architecture,omitempty"`
@@ -194,6 +215,7 @@ type analyzePlan struct {
 	LayerPlans []analyzeLayerPlan `json:"layers_detail,omitempty"`
 	KV         analyzeKVPlan      `json:"kv"`
 	RAM        analyzeRAMPlan     `json:"ram"`
+	Hybrid     analyzeHybridPlan  `json:"hybrid"`
 
 	Strategy    string   `json:"strategy"`
 	Reasons     []string `json:"reasons"`
@@ -753,6 +775,27 @@ func buildAnalyzePlanFromTensors(info *GGUFInfo, opts analyzePlanOptions) analyz
 	}
 	plan.RAM = ram
 
+	// --- hybrid local/remote ---
+	local := opts.LocalBytes
+	if local > plan.TotalBytes {
+		local = plan.TotalBytes
+	}
+	if local < 0 {
+		local = 0
+	}
+	plan.Hybrid = analyzeHybridPlan{
+		LocalBytes:            opts.LocalBytes,
+		LocalShardsPresent:    opts.LocalShardsPresent,
+		LocalShardsTotal:      opts.LocalShardsTotal,
+		RemoteBytesApprox:     plan.TotalBytes - local,
+		CacheBudgetBytes:      opts.CacheBudgetBytes,
+		DiskReserveBytes:      diskReserveBytes(),
+		PrefetchInflightBytes: hybridEnvMB("LIGHTLLAMA_PREFETCH_INFLIGHT_MB", defaultPrefetchInflightBytes),
+		PrefetchCallBytes:     prefetchCallBudgetBytes(),
+	}
+	plan.Hybrid.FullyLocal = opts.LocalShardsTotal > 0 &&
+		opts.LocalShardsPresent >= opts.LocalShardsTotal && plan.Hybrid.RemoteBytesApprox == 0
+
 	// --- strategy ---
 	plan.Strategy, plan.Reasons, plan.Next = analyzeStrategy(plan, opts)
 	if kv.MaxContextForBudget > 0 && kv.MaxContextForBudget < ctx {
@@ -845,6 +888,7 @@ func analyzeStrategy(plan analyzePlan, opts analyzePlanOptions) (string, []strin
 // buildAnalyzePlan adapts the types runAnalyzeCommand already holds.
 // One-line hook: report["plan"] = buildAnalyzePlan(m, set, hw)
 func buildAnalyzePlan(m Model, set *shardSet, hw hardwareProfile) analyzePlan {
+	localBytes, localPresent, localTotal := localModelBytes(m)
 	opts := analyzePlanOptions{
 		ModelName: m.Name, SizeGB: m.SizeGB,
 		RAMBytes: hw.RAMBytes, DiskFreeBytes: hw.DiskFree, CPUs: hw.CPUs,
@@ -852,6 +896,9 @@ func buildAnalyzePlan(m Model, set *shardSet, hw hardwareProfile) analyzePlan {
 		FallbackEligible:    fallbackEligible(m),
 		FallbackKnown:       true,
 		FallbackBudgetBytes: int64(fallbackMaxGB() * 1e9),
+		LocalBytes:          localBytes,
+		LocalShardsPresent:  localPresent,
+		LocalShardsTotal:    localTotal,
 	}
 	if set == nil || set.Merged == nil {
 		return buildAnalyzePlanFromTensors(nil, opts)
@@ -896,6 +943,11 @@ func formatAnalyzePlan(p analyzePlan) string {
 		formatBytes(p.RAM.HeadroomBytes), p.RAM.Fits, formatBytes(p.RAM.RecommendedResidentCap),
 		formatBytes(p.RAM.LayerStreamBytes), formatBytes(p.RAM.CacheBudgetBytes),
 		p.RAM.PrewarmFitsCache, p.RAM.RoutedFitsCache)
+	fmt.Fprintf(&b, "plan hybrid local=%s shards=%d/%d remote_approx=%s fully_local=%v cache_budget=%s disk_reserve=%s prefetch_inflight=%s prefetch_call_budget=%s\n",
+		formatBytes(p.Hybrid.LocalBytes), p.Hybrid.LocalShardsPresent, p.Hybrid.LocalShardsTotal,
+		formatBytes(p.Hybrid.RemoteBytesApprox), p.Hybrid.FullyLocal,
+		formatBytes(p.Hybrid.CacheBudgetBytes), formatBytes(p.Hybrid.DiskReserveBytes),
+		formatBytes(p.Hybrid.PrefetchInflightBytes), formatBytes(p.Hybrid.PrefetchCallBytes))
 	for _, r := range p.Reasons {
 		fmt.Fprintf(&b, "plan reason: %s\n", r)
 	}

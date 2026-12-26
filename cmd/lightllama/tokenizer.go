@@ -6,7 +6,8 @@ package main
 // whose GGUF header has been mapped. It is clean-room Go: byte-level
 // BPE for tokenizer.ggml.model=gpt2 (Qwen2/Qwen4, DeepSeek-V4.1 and
 // Muse-Glimmer all ship this, with pre=qwen2/qwen4/joyai-llm/inkling2),
-// SentencePiece-style BPE for model=llama, special-token handling, and
+// SentencePiece-style BPE for model=llama, BERT WordPiece for
+// model=bert (encoder embedding vocabularies), special-token handling, and
 // chat-template rendering for the template families those models use.
 //
 // Honesty boundaries:
@@ -57,6 +58,7 @@ type Tokenizer struct {
 	Scores []float32
 
 	BOS, EOS, PAD, UNK int // -1 when the GGUF does not declare them
+	CLS, SEP           int // bert WordPiece anchors; -1 when absent
 	AddBOS, AddEOS     bool
 	AddSpacePrefix     bool // SentencePiece models
 	ChatTemplate       string
@@ -110,6 +112,34 @@ func tokenizerFromGGUF(info *GGUFInfo) (*Tokenizer, error) {
 	}
 	for _, list := range t.specials {
 		sort.Slice(list, func(i, j int) bool { return len(list[i]) > len(list[j]) })
+	}
+	// BERT anchors. The GGUF key for SEP is spelled
+	// "seperator_token_id" in llama.cpp's constants (sic); accept the
+	// correct spelling too, then fall back to the literal vocab
+	// entries, which every bert/nomic GGUF carries.
+	t.CLS = metadataID(info, "tokenizer.ggml.cls_token_id")
+	if t.CLS < 0 {
+		if id, ok := t.tokenToID["[CLS]"]; ok {
+			t.CLS = id
+		} else {
+			t.CLS = -1
+		}
+	}
+	t.SEP = metadataID(info, "tokenizer.ggml.seperator_token_id")
+	if t.SEP < 0 {
+		t.SEP = metadataID(info, "tokenizer.ggml.separator_token_id")
+	}
+	if t.SEP < 0 {
+		if id, ok := t.tokenToID["[SEP]"]; ok {
+			t.SEP = id
+		} else {
+			t.SEP = -1
+		}
+	}
+	if t.UNK < 0 {
+		if id, ok := t.tokenToID["[UNK]"]; ok {
+			t.UNK = id
+		}
 	}
 	for rank, merge := range info.TokenizerMerges {
 		// Merge entries are "left right"; neither side contains a
@@ -292,8 +322,10 @@ func (t *Tokenizer) encodePlain(text string) ([]int, error) {
 		return ids, nil
 	case "llama":
 		return t.encodeSentencePiece(text)
+	case "bert":
+		return t.encodeWordPiece(text)
 	default:
-		return nil, fmt.Errorf("unsupported tokenizer.ggml.model %q (native: gpt2, llama)", t.Model)
+		return nil, fmt.Errorf("unsupported tokenizer.ggml.model %q (native: gpt2, llama, bert)", t.Model)
 	}
 }
 
@@ -352,6 +384,159 @@ func (t *Tokenizer) encodeSentencePiece(text string) ([]int, error) {
 	}
 	return ids, nil
 }
+
+// encodeWordPiece is BERT WordPiece (tokenizer.ggml.model=bert, the
+// bert/nomic-bert encoder vocabularies): basic tokenization splits on
+// whitespace, isolates punctuation and CJK characters and drops
+// control characters; each resulting word is segmented greedily
+// longest-match-first with "##" continuations, and a word that cannot
+// be segmented whole becomes one [UNK] (HF BertTokenizer semantics).
+//
+// Case/accents: GGUF does not record do_lower_case, so the exact form
+// is tried first (cased vocabularies keep their distinctions) and
+// only a word that fails exact segmentation retries lowercased and
+// accent-stripped (uncased vocabularies, e.g. nomic/bge/MiniLM).
+// That order can differ from a reference uncased tokenizer only for
+// a word whose cased form also exists in an uncased vocab — by
+// construction it does not.
+func (t *Tokenizer) encodeWordPiece(text string) ([]int, error) {
+	var ids []int
+	for _, word := range bertBasicTokens(text) {
+		part := t.wordPieceWord(word)
+		if part == nil {
+			if lower := stripAccents(strings.ToLower(word)); lower != word {
+				part = t.wordPieceWord(lower)
+			}
+		}
+		if part == nil {
+			if t.UNK < 0 {
+				return nil, fmt.Errorf("word %q not in WordPiece vocabulary and no [UNK] token", word)
+			}
+			part = []int{t.UNK}
+		}
+		ids = append(ids, part...)
+	}
+	return ids, nil
+}
+
+// wordPieceWord segments one basic token, or returns nil when any
+// piece is missing (the caller then tries the uncased form / [UNK]).
+func (t *Tokenizer) wordPieceWord(word string) []int {
+	runes := []rune(word)
+	if len(runes) == 0 || len(runes) > 100 { // HF max_input_chars_per_word
+		return nil
+	}
+	var ids []int
+	for start := 0; start < len(runes); {
+		end := len(runes)
+		found := -1
+		for end > start {
+			piece := string(runes[start:end])
+			if start > 0 {
+				piece = "##" + piece
+			}
+			if id, ok := t.tokenToID[piece]; ok {
+				found = id
+				break
+			}
+			end--
+		}
+		if found < 0 {
+			return nil
+		}
+		ids = append(ids, found)
+		start = end
+	}
+	return ids
+}
+
+// bertBasicTokens is HF BasicTokenizer's split (without its
+// lowercasing, which encodeWordPiece applies as a fallback): control
+// characters are dropped, whitespace separates, punctuation/symbols
+// and CJK characters become single-character tokens.
+func bertBasicTokens(text string) []string {
+	var out []string
+	var cur []rune
+	flush := func() {
+		if len(cur) > 0 {
+			out = append(out, string(cur))
+			cur = nil
+		}
+	}
+	for _, r := range text {
+		switch {
+		case r == 0 || r == 0xFFFD || (unicode.IsControl(r) && !unicode.IsSpace(r)):
+			// dropped, as HF _clean_text does
+		case unicode.IsSpace(r):
+			flush()
+		case isCJK(r) || unicode.IsPunct(r) || unicode.IsSymbol(r):
+			flush()
+			out = append(out, string(r))
+		default:
+			cur = append(cur, r)
+		}
+	}
+	flush()
+	return out
+}
+
+func isCJK(r rune) bool {
+	return (r >= 0x4E00 && r <= 0x9FFF) || (r >= 0x3400 && r <= 0x4DBF) ||
+		(r >= 0x20000 && r <= 0x2A6DF) || (r >= 0x2A700 && r <= 0x2B73F) ||
+		(r >= 0x2B740 && r <= 0x2B81F) || (r >= 0x2B820 && r <= 0x2CEAF) ||
+		(r >= 0xF900 && r <= 0xFAFF) || (r >= 0x2F800 && r <= 0x2FA1F)
+}
+
+// stripAccents removes combining marks after NFD-style decomposition
+// of the common Latin ranges (HF _run_strip_accents). Go's stdlib has
+// no normalizer, so precomposed Latin-1/Latin Extended-A letters map
+// through this table and bare combining marks are dropped; anything
+// else passes through unchanged (and will [UNK] if not in vocab,
+// exactly as an unmapped character should).
+func stripAccents(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if unicode.Is(unicode.Mn, r) {
+			continue
+		}
+		if base, ok := accentBase[r]; ok {
+			b.WriteRune(base)
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+var accentBase = func() map[rune]rune {
+	m := map[rune]rune{}
+	groups := map[rune]string{
+		'a': "àáâãäåāăąǎȁȃạảấầẩẫậắằẳẵặ",
+		'c': "çćĉċč",
+		'd': "ďđð",
+		'e': "èéêëēĕėęěȅȇẹẻẽếềểễệ",
+		'g': "ĝğġģ",
+		'h': "ĥħ",
+		'i': "ìíîïĩīĭįıǐȉȋịỉ",
+		'j': "ĵ",
+		'k': "ķ",
+		'l': "ĺļľŀł",
+		'n': "ñńņňŉŋ",
+		'o': "òóôõöøōŏőǒȍȏọỏốồổỗộớờởỡợơ",
+		'r': "ŕŗř",
+		's': "śŝşšș",
+		't': "ţťŧț",
+		'u': "ùúûüũūŭůűųǔȕȗụủứừửữựư",
+		'y': "ýÿŷỳỵỷỹ",
+		'z': "źżž",
+	}
+	for base, accented := range groups {
+		for _, r := range accented {
+			m[r] = base
+		}
+	}
+	return m
+}()
 
 // applyMerges is ranked BPE: repeatedly merge every non-overlapping
 // occurrence of the lowest-rank pair present. (The old bpeMerge
@@ -575,6 +760,17 @@ func (t *Tokenizer) decodeBytes(ids []int, skipSpecial bool) ([]byte, error) {
 			}
 		}
 		switch t.Model {
+		case "bert":
+			// WordPiece: "##" continuations attach to the previous
+			// piece, other pieces are space-separated.
+			if strings.HasPrefix(tok, "##") {
+				buf = append(buf, tok[2:]...)
+			} else {
+				if len(buf) > 0 {
+					buf = append(buf, ' ')
+				}
+				buf = append(buf, tok...)
+			}
 		case "llama":
 			buf = append(buf, strings.ReplaceAll(tok, "▁", " ")...)
 		default: // gpt2 byte-level: map runes back to bytes

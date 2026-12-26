@@ -70,6 +70,10 @@ type fetchCacheConfig struct {
 	MemBudgetBytes int64
 	// MaxPrefetchConcurrent bounds async prefetch fetches. 0 = default 4.
 	MaxPrefetchConcurrent int
+	// PrefetchInflightBytes caps queued+fetching prefetch bytes (the
+	// network budget: prefetch is discretionary traffic). 0 = default
+	// 256 MiB, <0 = unlimited. Demand is never refused by it.
+	PrefetchInflightBytes int64
 	// TouchInterval throttles mtime refresh on demand hits so LRU order
 	// survives restarts without a write syscall per hit. 0 = 1h, <0 = never.
 	TouchInterval time.Duration
@@ -104,6 +108,14 @@ type fetchCacheMetrics struct {
 	PrefetchWasted       int64 `json:"prefetch_wasted"` // evicted before any demand
 	PrefetchWastedBytes  int64 `json:"prefetch_wasted_bytes"`
 	MemEvictions         int64 `json:"mem_evictions"`
+	LocalHits            int64 `json:"local_hits"` // demand served from a local GGUF/.part (hybrid.go)
+	LocalBytes           int64 `json:"local_bytes"`
+	PrefetchLocalSkipped int64 `json:"prefetch_local_skipped"` // already in local model file: zero CDN/disk
+	PrefetchLocalBytes   int64 `json:"prefetch_local_bytes"`
+	PredictHits          int64 `json:"predict_hits"`   // predicted experts that actually routed
+	PredictTotal         int64 `json:"predict_total"`  // predicted experts scored
+	PredictActual        int64 `json:"predict_actual"` // routed experts in scored layers
+	PrefetchInflight     int64 `json:"prefetch_inflight_bytes"`
 	Entries              int   `json:"entries"`
 	StoredBytes          int64 `json:"stored_bytes"`
 	BudgetBytes          int64 `json:"budget_bytes"`
@@ -123,13 +135,14 @@ func (m fetchCacheMetrics) HitRate() float64 {
 }
 
 func (m fetchCacheMetrics) String() string {
-	return fmt.Sprintf("fetch_cache entries=%d stored=%d budget=%d mem_entries=%d mem_stored=%d hits=%d mem_hits=%d misses=%d deduped=%d hit_rate=%.3f hit_bytes=%d served_bytes=%d cdn_bytes=%d evictions=%d evicted_bytes=%d bypassed=%d prefetch_fetches=%d prefetch_bytes=%d prefetch_hits=%d prefetch_skipped=%d prefetch_used=%d prefetch_used_bytes=%d prefetch_wasted=%d prefetch_wasted_bytes=%d errors=%d",
+	return fmt.Sprintf("fetch_cache entries=%d stored=%d budget=%d mem_entries=%d mem_stored=%d hits=%d mem_hits=%d misses=%d deduped=%d hit_rate=%.3f hit_bytes=%d served_bytes=%d cdn_bytes=%d evictions=%d evicted_bytes=%d bypassed=%d prefetch_fetches=%d prefetch_bytes=%d prefetch_hits=%d prefetch_skipped=%d prefetch_used=%d prefetch_used_bytes=%d prefetch_wasted=%d prefetch_wasted_bytes=%d local_hits=%d local_bytes=%d prefetch_local_skipped=%d predict_hits=%d/%d errors=%d",
 		m.Entries, m.StoredBytes, m.BudgetBytes, m.MemEntries, m.MemStoredBytes,
 		m.Hits, m.MemHits, m.Misses, m.Deduped, m.HitRate(), m.HitBytes,
 		m.ServedBytes, m.CDNBytes, m.Evictions, m.EvictedBytes, m.Bypassed,
 		m.PrefetchFetches, m.PrefetchBytes, m.PrefetchHits, m.PrefetchSkipped,
 		m.PrefetchUsed, m.PrefetchUsedBytes, m.PrefetchWasted,
-		m.PrefetchWastedBytes, m.Errors)
+		m.PrefetchWastedBytes, m.LocalHits, m.LocalBytes,
+		m.PrefetchLocalSkipped, m.PredictHits, m.PredictTotal, m.Errors)
 }
 
 type fetchCacheEntry struct {
@@ -155,6 +168,7 @@ type fetchCall struct {
 	data     []byte
 	err      error
 	prefetch bool
+	local    bool // leader served from a local GGUF/.part, not the CDN
 }
 
 type expertFetchCache struct {
@@ -178,8 +192,11 @@ type expertFetchCache struct {
 	// pool slot: without it, repeated next-layer predictions queue
 	// duplicate goroutines that each wake, lock and find a hit.
 	prefetchQueued map[string]bool
-	metrics        fetchCacheMetrics // counters only; sizes filled on snapshot
-	history        map[int][]int     // layer -> experts routed last token
+	// prefetchInflight is queued+fetching prefetch bytes, reserved in
+	// PrefetchAsync against cfg.PrefetchInflightBytes.
+	prefetchInflight int64
+	metrics          fetchCacheMetrics // counters only; sizes filled on snapshot
+	predictor        *expertPredictor  // ranked router-history prediction (hybrid.go)
 
 	sem        chan struct{}
 	prefetchWG sync.WaitGroup
@@ -194,6 +211,9 @@ func newExpertFetchCache(cfg fetchCacheConfig) *expertFetchCache {
 	}
 	if cfg.MaxPrefetchConcurrent <= 0 {
 		cfg.MaxPrefetchConcurrent = defaultPrefetchConcurrent
+	}
+	if cfg.PrefetchInflightBytes == 0 {
+		cfg.PrefetchInflightBytes = defaultPrefetchInflightBytes
 	}
 	if cfg.TouchInterval == 0 {
 		cfg.TouchInterval = defaultFetchCacheTouch
@@ -212,7 +232,7 @@ func newExpertFetchCache(cfg fetchCacheConfig) *expertFetchCache {
 		memIndex:       map[string]*fetchMemEntry{},
 		inflight:       map[string]*fetchCall{},
 		prefetchQueued: map[string]bool{},
-		history:        map[int][]int{},
+		predictor:      newExpertPredictor(),
 		sem:            make(chan struct{}, cfg.MaxPrefetchConcurrent),
 	}
 }
@@ -418,6 +438,18 @@ func (c *expertFetchCache) markUsedLocked(e *fetchCacheEntry) {
 // cacheChunkSized: hit reports cache service, want>0 validates slice size
 // (a wrong-size cached file is deleted and refetched, never served).
 func (c *expertFetchCache) Get(key string, want int64, fetch func() ([]byte, error)) ([]byte, bool, error) {
+	return c.get(key, want, func() ([]byte, bool, error) {
+		data, err := fetch()
+		return data, false, err
+	}, false)
+}
+
+// GetSourced is Get for hybrid sources: fetch reports whether the
+// bytes came from a local model file (hybrid.go). Local bytes are
+// served as a hit, counted as local_hits/local_bytes (never CDN),
+// and NOT stored in the chunk cache — the model file already is the
+// SSD copy, storing would duplicate disk for zero benefit.
+func (c *expertFetchCache) GetSourced(key string, want int64, fetch func() ([]byte, bool, error)) ([]byte, bool, error) {
 	return c.get(key, want, fetch, false)
 }
 
@@ -479,9 +511,21 @@ func (c *expertFetchCache) Has(key string, want int64, promote bool) bool {
 // admission would not fit. Returns true when the slice is cached afterwards
 // (already present or stored), false when admission refused it.
 func (c *expertFetchCache) Prefetch(key string, want int64, fetch func() ([]byte, error)) (bool, error) {
-	_, _, err := c.get(key, want, fetch, true)
+	return c.prefetchSourced(key, want, func() ([]byte, bool, error) {
+		data, err := fetch()
+		return data, false, err
+	})
+}
+
+// prefetchSourced is Prefetch for hybrid sources. A locally served
+// slice counts as available (true) without entering the chunk cache.
+func (c *expertFetchCache) prefetchSourced(key string, want int64, fetch func() ([]byte, bool, error)) (bool, error) {
+	_, hit, err := c.get(key, want, fetch, true)
 	if err != nil {
 		return false, err
+	}
+	if hit {
+		return true, nil // already cached, or present in the local model file
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -493,6 +537,19 @@ func (c *expertFetchCache) Prefetch(key string, want int64, fetch func() ([]byte
 // PrefetchAsync schedules Prefetch on the bounded prefetch pool. Pair with
 // FlushPrefetch; never call FlushPrefetch from inside a fetch function.
 func (c *expertFetchCache) PrefetchAsync(key string, want int64, fetch func() ([]byte, error)) {
+	c.prefetchAsyncSourced(key, want, func() ([]byte, bool, error) {
+		data, err := fetch()
+		return data, false, err
+	})
+}
+
+// prefetchAsyncSourced is PrefetchAsync for hybrid sources, with the
+// network budget: queued+fetching prefetch bytes are reserved against
+// cfg.PrefetchInflightBytes before queueing, so a burst of predictions
+// cannot queue unbounded CDN traffic (or goroutines) behind the pool.
+// A single slice larger than the budget still prefetches when nothing
+// else is in flight (else it could never warm).
+func (c *expertFetchCache) prefetchAsyncSourced(key string, want int64, fetch func() ([]byte, bool, error)) {
 	// Admission/dedup pre-check before queueing: a slice already
 	// cached, in flight, queued, or refused by the budget must not
 	// occupy a pool slot (or a goroutine) just to rediscover that.
@@ -520,17 +577,34 @@ func (c *expertFetchCache) PrefetchAsync(key string, want int64, fetch func() ([
 		c.mu.Unlock()
 		return
 	}
+	if want > 0 && c.cfg.PrefetchInflightBytes > 0 && c.prefetchInflight > 0 &&
+		c.prefetchInflight+want > c.cfg.PrefetchInflightBytes {
+		c.metrics.PrefetchSkipped++
+		c.metrics.PrefetchSkippedBytes += want
+		c.mu.Unlock()
+		return
+	}
 	c.prefetchQueued[key] = true
+	if want > 0 {
+		c.prefetchInflight += want
+	}
 	c.mu.Unlock()
 	c.prefetchWG.Add(1)
 	go func() {
 		defer c.prefetchWG.Done()
+		defer func() {
+			if want > 0 {
+				c.mu.Lock()
+				c.prefetchInflight -= want
+				c.mu.Unlock()
+			}
+		}()
 		c.sem <- struct{}{}
 		c.mu.Lock()
 		delete(c.prefetchQueued, key) // inflight dedup takes over in get
 		c.mu.Unlock()
 		defer func() { <-c.sem }()
-		_, _ = c.Prefetch(key, want, fetch)
+		_, _ = c.prefetchSourced(key, want, fetch)
 	}()
 }
 
@@ -540,7 +614,10 @@ func (c *expertFetchCache) FlushPrefetch() fetchCacheMetrics {
 	return c.Metrics()
 }
 
-func (c *expertFetchCache) get(key string, want int64, fetch func() ([]byte, error), prefetch bool) ([]byte, bool, error) {
+// get is the shared demand/prefetch path. fetch reports local=true
+// when the bytes came from a local model file (hybrid.go): no CDN
+// accounting, no chunk-cache store (no duplicate disk).
+func (c *expertFetchCache) get(key string, want int64, fetch func() ([]byte, bool, error), prefetch bool) ([]byte, bool, error) {
 	if fetch == nil {
 		return nil, false, fmt.Errorf("fetch cache %s: nil fetch function", key)
 	}
@@ -591,12 +668,16 @@ func (c *expertFetchCache) get(key string, want int64, fetch func() ([]byte, err
 			}
 			c.metrics.Deduped++
 			c.metrics.ServedBytes += int64(len(call.data))
+			if call.local {
+				c.metrics.LocalHits++
+				c.metrics.LocalBytes += int64(len(call.data))
+			}
 			if e := c.lookupLocked(key); e != nil && e.ready {
 				c.markUsedLocked(e)
 			}
 			c.memAdmitLocked(key, call.data)
 			c.mu.Unlock()
-			return call.data, false, nil
+			return call.data, call.local, nil
 		}
 
 		// SSD hit.
@@ -656,9 +737,22 @@ func (c *expertFetchCache) get(key string, want int64, fetch func() ([]byte, err
 		c.inflight[key] = call
 		c.mu.Unlock()
 
-		data, err := fetch()
+		data, local, err := fetch()
 		if err == nil && want > 0 && int64(len(data)) != want {
 			err = fmt.Errorf("chunk %s: fetched %d bytes, want %d", key, len(data), want)
+		}
+		// Disk budget: never store into the free-space reserve. The
+		// slice is still served; it just is not persisted (and a
+		// prefetch that cannot persist is counted skipped, since
+		// warming RAM nobody asked for is pure waste). Unknown free
+		// space (0, e.g. Windows) keeps the old store-always path.
+		diskOK := true
+		if err == nil && !local {
+			if reserve := diskReserveBytes(); reserve > 0 {
+				if free := diskFreeBytes(c.cfg.Dir); free > 0 && free < reserve+int64(len(data)) {
+					diskOK = false
+				}
+			}
 		}
 
 		// Reserve budget and insert a pinned placeholder before writing, so
@@ -669,15 +763,39 @@ func (c *expertFetchCache) get(key string, want int64, fetch func() ([]byte, err
 			c.metrics.Errors++
 		} else {
 			size := int64(len(data))
-			c.metrics.CDNBytes += size
-			if prefetch {
-				c.metrics.PrefetchFetches++
-				c.metrics.PrefetchBytes += size
+			if local {
+				// Local model file: zero CDN, zero duplicate disk.
+				if prefetch {
+					c.metrics.PrefetchLocalSkipped++
+					c.metrics.PrefetchLocalBytes += size
+				} else {
+					c.metrics.LocalHits++
+					c.metrics.LocalBytes += size
+					c.metrics.Hits++
+					c.metrics.HitBytes += size
+					c.metrics.ServedBytes += size
+				}
 			} else {
-				c.metrics.Misses++
-				c.metrics.ServedBytes += size
+				c.metrics.CDNBytes += size
+				if prefetch {
+					c.metrics.PrefetchFetches++
+					c.metrics.PrefetchBytes += size
+				} else {
+					c.metrics.Misses++
+					c.metrics.ServedBytes += size
+				}
 			}
 			switch {
+			case local:
+				// Already on SSD in the model file; do not copy.
+			case !diskOK:
+				if prefetch {
+					c.metrics.PrefetchSkipped++
+					c.metrics.PrefetchSkippedBytes += size
+				} else {
+					c.metrics.Bypassed++
+					c.metrics.BypassedBytes += size
+				}
 			case c.cfg.BudgetBytes >= 0 && size > c.cfg.BudgetBytes:
 				c.metrics.Bypassed++
 				c.metrics.BypassedBytes += size
@@ -722,7 +840,7 @@ func (c *expertFetchCache) get(key string, want int64, fetch func() ([]byte, err
 
 		c.mu.Lock()
 		delete(c.inflight, key)
-		call.data, call.err = data, err
+		call.data, call.err, call.local = data, err, local
 		close(call.done)
 		c.mu.Unlock()
 
@@ -730,9 +848,10 @@ func (c *expertFetchCache) get(key string, want int64, fetch func() ([]byte, err
 			return nil, false, err
 		}
 		if prefetch {
-			return nil, false, nil // warmed; caller does not need the bytes
+			// hit=true only for local: available without chunk cache.
+			return nil, local, nil
 		}
-		return data, false, nil
+		return data, local, nil
 	}
 }
 
@@ -772,6 +891,7 @@ func (c *expertFetchCache) Metrics() fetchCacheMetrics {
 	m.MemStoredBytes = c.memStored
 	m.MemBudgetBytes = c.cfg.MemBudgetBytes
 	m.MemEntries = len(c.memIndex)
+	m.PrefetchInflight = c.prefetchInflight
 	for _, e := range c.index {
 		if e.ready {
 			m.Entries++
@@ -812,6 +932,19 @@ func expertSliceGeometry(info *GGUFInfo, t TensorInfo, expert int) (start, slice
 	return info.DataStart + int64(t.Offset) + int64(expert)*slice, slice, nil
 }
 
+// hybridRangeFetch is the sourced fetch for one model range: local
+// GGUF/.part first (hybrid.go), CDN (cfg.FetchRange, injectable in
+// tests) only for ranges the local file does not cover.
+func (c *expertFetchCache) hybridRangeFetch(m Model, start, length int64) func() ([]byte, bool, error) {
+	return func() ([]byte, bool, error) {
+		if data, ok := localModelRange(m, start, length); ok {
+			return data, true, nil
+		}
+		data, err := c.cfg.FetchRange(hfURL(m), start, length)
+		return data, false, err
+	}
+}
+
 // FetchExpertSlice is fetchExpertSlice through the budgeted cache.
 func (c *expertFetchCache) FetchExpertSlice(m Model, info *GGUFInfo, t TensorInfo, expert int) ([]byte, bool, error) {
 	start, slice, err := expertSliceGeometry(info, t, expert)
@@ -819,9 +952,7 @@ func (c *expertFetchCache) FetchExpertSlice(m Model, info *GGUFInfo, t TensorInf
 		return nil, false, err
 	}
 	key := expertCacheKey(m, t, expert, start, slice)
-	return c.Get(key, slice, func() ([]byte, error) {
-		return c.cfg.FetchRange(hfURL(m), start, slice)
-	})
+	return c.GetSourced(key, slice, c.hybridRangeFetch(m, start, slice))
 }
 
 func expertTensorsForLayer(info *GGUFInfo, layer int) []TensorInfo {
@@ -890,77 +1021,94 @@ func (c *expertFetchCache) FetchLayerExperts(m Model, info *GGUFInfo, layer int,
 	return stats, nil
 }
 
-// RecordChoices remembers which experts a layer routed for this token.
-// Last token's choices per layer are the cheapest useful predictor for the
-// next token: routing is far more stable across tokens than across layers.
+// RecordChoices folds a layer's actual routing into the predictor
+// (hybrid.go: last/prev sets, weight-aware EMA, cross-layer
+// co-occurrence) and scores the pending prediction for that layer
+// into predict_hits/predict_total, so prediction quality is measured
+// on every real run.
 func (c *expertFetchCache) RecordChoices(layer int, choices []ExpertChoice) {
-	seen := map[int]bool{}
-	var experts []int
-	for _, ch := range choices {
-		if !seen[ch.Expert] && len(experts) < maxHistoryExpertsPerLayer {
-			seen[ch.Expert] = true
-			experts = append(experts, ch.Expert)
-		}
+	if len(choices) > maxHistoryExpertsPerLayer {
+		choices = choices[:maxHistoryExpertsPerLayer]
 	}
-	c.mu.Lock()
-	c.history[layer] = experts
-	c.mu.Unlock()
+	hits, predicted, actual, scored := c.predictor.record(layer, choices)
+	if scored {
+		c.mu.Lock()
+		c.metrics.PredictHits += int64(hits)
+		c.metrics.PredictTotal += int64(predicted)
+		c.metrics.PredictActual += int64(actual)
+		c.mu.Unlock()
+	}
 }
 
-// PredictExperts predicts a layer's experts: last token's recorded choices
-// for that layer when available, else the current layer's choices.
+// PredictExperts predicts a layer's experts, ranked most-likely
+// first, topK-sized. See expertPredictor.predict (hybrid.go).
 func (c *expertFetchCache) PredictExperts(layer int, current []ExpertChoice) []int {
-	c.mu.Lock()
-	if hist := c.history[layer]; len(hist) > 0 {
-		out := append([]int(nil), hist...)
-		c.mu.Unlock()
-		return out
-	}
-	c.mu.Unlock()
-	seen := map[int]bool{}
-	var out []int
-	for _, ch := range current {
-		if !seen[ch.Expert] {
-			seen[ch.Expert] = true
-			out = append(out, ch.Expert)
-		}
-	}
-	return out
+	return c.predictor.predict(layer, current, 0)
+}
+
+// predictExpertsRanked is PredictExperts with an explicit limit
+// (topK + speculation extras for prefetch).
+func (c *expertFetchCache) predictExpertsRanked(layer int, current []ExpertChoice, limit int) []int {
+	return c.predictor.predict(layer, current, limit)
 }
 
 // PrefetchLayer schedules async warming of gate/up/down slices for the
-// given experts of one layer. Returns slices scheduled (0 when the layer
-// has no expert tensors, e.g. past the last layer). Raw slices only: no
-// dequant, no RAM admission, admission-controlled against the budget.
+// given experts of one layer, in the order given (ranked: most likely
+// expert first, all its matrices before the next expert, so budget
+// truncation drops whole speculative experts, not one matrix of
+// each). Returns slices scheduled (0 when the layer has no expert
+// tensors, e.g. past the last layer). Raw slices only: no dequant, no
+// RAM admission, admission-controlled against the disk budget, the
+// in-flight network budget, and the optional per-call budget
+// (LIGHTLLAMA_PREFETCH_BUDGET_MB). Slices already in a local model
+// file are skipped outright: demand will read them from SSD.
 func (c *expertFetchCache) PrefetchLayer(m Model, info *GGUFInfo, layer int, experts []int) int {
+	tensors := expertTensorsForLayer(info, layer)
+	budget := prefetchCallBudgetBytes()
+	var spent int64
 	scheduled := 0
-	for _, t := range expertTensorsForLayer(info, layer) {
-		for _, expert := range experts {
+	for _, expert := range experts {
+		for _, t := range tensors {
 			start, slice, err := expertSliceGeometry(info, t, expert)
 			if err != nil {
 				continue
 			}
+			if localRangeAvailable(m, start, slice) {
+				c.mu.Lock()
+				c.metrics.PrefetchLocalSkipped++
+				c.metrics.PrefetchLocalBytes += slice
+				c.mu.Unlock()
+				continue
+			}
+			if budget >= 0 && spent > 0 && spent+slice > budget {
+				c.mu.Lock()
+				c.metrics.PrefetchSkipped++
+				c.metrics.PrefetchSkippedBytes += slice
+				c.mu.Unlock()
+				continue
+			}
+			spent += slice
 			key := expertCacheKey(m, t, expert, start, slice)
-			s, n := start, slice
-			c.PrefetchAsync(key, slice, func() ([]byte, error) {
-				return c.cfg.FetchRange(hfURL(m), s, n)
-			})
+			c.prefetchAsyncSourced(key, slice, c.hybridRangeFetch(m, start, slice))
 			scheduled++
 		}
 	}
 	return scheduled
 }
 
-// PrefetchNextLayer records this layer's routing and warms the predicted
-// experts of layer+1 while the current layer computes. Prediction is last
-// token's choices for layer+1, falling back to this layer's choices.
-// Returns the predicted experts and slices scheduled.
+// PrefetchNextLayer records this layer's routing and warms the
+// predicted experts of layer+1 while the current layer computes.
+// Prediction is ranked (hybrid.go) and includes
+// LIGHTLLAMA_PREFETCH_EXTRA speculative experts beyond topK,
+// scheduled last. Returns the predicted experts and slices scheduled.
 func (c *expertFetchCache) PrefetchNextLayer(m Model, info *GGUFInfo, layer int, choices []ExpertChoice) ([]int, int) {
 	c.RecordChoices(layer, choices)
-	predicted := c.PredictExperts(layer+1, choices)
+	limit := len(choices) + prefetchExtraExperts()
+	predicted := c.predictExpertsRanked(layer+1, choices, limit)
 	if !prefetchEnabled() {
 		return predicted, 0
 	}
+	c.predictor.notePrediction(layer+1, predicted)
 	return predicted, c.PrefetchLayer(m, info, layer+1, predicted)
 }
 
@@ -977,25 +1125,57 @@ func (s *shardSet) prefetchNextLayer(layer int, choices []ExpertChoice) int {
 	if !prefetchEnabled() {
 		return 0
 	}
-	predicted := c.PredictExperts(layer+1, choices)
-	scheduled := 0
+	predicted := c.predictExpertsRanked(layer+1, choices, len(choices)+prefetchExtraExperts())
+	c.predictor.notePrediction(layer+1, predicted)
+	// Ranked experts outer, matrices inner (see PrefetchLayer):
+	// budget truncation drops whole speculative experts first, and
+	// slices already in a local shard file are skipped.
+	type sliceRef struct {
+		sm    Model
+		t     TensorInfo
+		shard int
+	}
+	parts := map[string]sliceRef{}
 	for _, part := range []string{"gate", "up", "down"} {
 		name := fmt.Sprintf("blk.%d.ffn_%s_exps.weight", layer+1, part)
 		st, ok := s.tensor(name)
 		if !ok {
 			continue // dense layer or past the last layer
 		}
-		sm := s.shardModel(st.Shard)
-		for _, expert := range predicted {
-			start, slice, err := expertSliceGeometry(s.Shards[st.Shard], st.Tensor, expert)
+		// Geometry depends on the expert; resolved per expert below
+		// against the owning shard's header.
+		parts[part] = sliceRef{sm: s.shardModel(st.Shard), t: st.Tensor, shard: st.Shard}
+	}
+	budget := prefetchCallBudgetBytes()
+	var spent int64
+	scheduled := 0
+	for _, expert := range predicted {
+		for _, part := range []string{"gate", "up", "down"} {
+			ref, ok := parts[part]
+			if !ok {
+				continue
+			}
+			start, slice, err := expertSliceGeometry(s.Shards[ref.shard], ref.t, expert)
 			if err != nil {
 				continue
 			}
-			key := expertCacheKey(sm, st.Tensor, expert, start, slice)
-			url, at, n := hfURL(sm), start, slice
-			c.PrefetchAsync(key, slice, func() ([]byte, error) {
-				return c.cfg.FetchRange(url, at, n)
-			})
+			if localRangeAvailable(ref.sm, start, slice) {
+				c.mu.Lock()
+				c.metrics.PrefetchLocalSkipped++
+				c.metrics.PrefetchLocalBytes += slice
+				c.mu.Unlock()
+				continue
+			}
+			if budget >= 0 && spent > 0 && spent+slice > budget {
+				c.mu.Lock()
+				c.metrics.PrefetchSkipped++
+				c.metrics.PrefetchSkippedBytes += slice
+				c.mu.Unlock()
+				continue
+			}
+			spent += slice
+			key := expertCacheKey(ref.sm, ref.t, expert, start, slice)
+			c.prefetchAsyncSourced(key, slice, c.hybridRangeFetch(ref.sm, start, slice))
 			scheduled++
 		}
 	}
@@ -1027,7 +1207,11 @@ func fetchCacheEnvMB(name string, fallback int64) int64 {
 // LIGHTLLAMA_CACHE_BUDGET_MB (SSD, default 32768; negative = unlimited),
 // LIGHTLLAMA_EXPERT_RAM_CACHE_MB (RAM tier, default 0 = off; set it at
 // or above the per-token working set or LRU thrashes uselessly),
-// LIGHTLLAMA_PREFETCH_CONCURRENT (default 4).
+// LIGHTLLAMA_PREFETCH_CONCURRENT (default 4),
+// LIGHTLLAMA_PREFETCH_INFLIGHT_MB (network budget for queued+fetching
+// prefetch, default 256; <=0 = unlimited),
+// LIGHTLLAMA_EXPERT_TRACE_PRIOR (seed the expert predictor from a
+// previous run's router trace; hybrid.go).
 func defaultExpertFetchCache() *expertFetchCache {
 	dir := filepath.Join(home(), "cache", "chunks")
 	defaultFetchCachesMu.Lock()
@@ -1036,9 +1220,10 @@ func defaultExpertFetchCache() *expertFetchCache {
 		return c
 	}
 	cfg := fetchCacheConfig{
-		Dir:            dir,
-		BudgetBytes:    fetchCacheEnvMB("LIGHTLLAMA_CACHE_BUDGET_MB", defaultFetchCacheBudgetBytes),
-		MemBudgetBytes: fetchCacheEnvMB("LIGHTLLAMA_EXPERT_RAM_CACHE_MB", 0),
+		Dir:                   dir,
+		BudgetBytes:           fetchCacheEnvMB("LIGHTLLAMA_CACHE_BUDGET_MB", defaultFetchCacheBudgetBytes),
+		MemBudgetBytes:        fetchCacheEnvMB("LIGHTLLAMA_EXPERT_RAM_CACHE_MB", 0),
+		PrefetchInflightBytes: hybridEnvMB("LIGHTLLAMA_PREFETCH_INFLIGHT_MB", defaultPrefetchInflightBytes),
 	}
 	if v := strings.TrimSpace(os.Getenv("LIGHTLLAMA_PREFETCH_CONCURRENT")); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
@@ -1046,6 +1231,9 @@ func defaultExpertFetchCache() *expertFetchCache {
 		}
 	}
 	c := newExpertFetchCache(cfg)
+	if prior := strings.TrimSpace(os.Getenv("LIGHTLLAMA_EXPERT_TRACE_PRIOR")); prior != "" {
+		c.predictor.seedFromTrace(prior, 20000)
+	}
 	defaultFetchCaches[dir] = c
 	return c
 }
@@ -1053,6 +1241,30 @@ func defaultExpertFetchCache() *expertFetchCache {
 // cachedChunkBudgeted is the drop-in replacement for cacheChunkSized.
 func cachedChunkBudgeted(key string, want int64, fetch func() ([]byte, error)) ([]byte, bool, error) {
 	return defaultExpertFetchCache().Get(key, want, fetch)
+}
+
+// recordLocalDemand counts a demand served straight from a local
+// model file outside the chunk cache (fetchModelChunk, local_gguf.go),
+// so local_bytes is the whole local-served total, not just the
+// sourced-cache subset.
+func (c *expertFetchCache) recordLocalDemand(n int64) {
+	c.mu.Lock()
+	c.metrics.LocalHits++
+	c.metrics.LocalBytes += n
+	c.metrics.Hits++
+	c.metrics.HitBytes += n
+	c.metrics.ServedBytes += n
+	c.mu.Unlock()
+}
+
+// cachedChunkModelRange is cacheChunkSized for a model file range,
+// hybrid-sourced: local GGUF/.part first, CDN only for missing ranges,
+// local bytes never duplicated into the chunk cache (hybrid.go).
+func cachedChunkModelRange(key string, m Model, start, length int64) ([]byte, bool, error) {
+	c := defaultExpertFetchCache()
+	return c.GetSourced(key, length, func() ([]byte, bool, error) {
+		return fetchModelRangeSourced(m, start, length)
+	})
 }
 
 func expertFetchCacheMetrics() fetchCacheMetrics {

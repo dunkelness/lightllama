@@ -360,9 +360,13 @@ func orderCapabilities(set map[string]bool) []string {
 func modelCapabilities(m Model) []string {
 	if len(m.Capabilities) > 0 {
 		set := map[string]bool{}
-		for _, c := range m.Capabilities { set[c] = true }
+		for _, c := range m.Capabilities {
+			set[c] = true
+		}
 		if _, isAlias := aliases[m.Name]; isAlias {
-			for _, c := range []string{"completion","chat","tools","thinking","run","serve"} { set[c]=true }
+			for _, c := range []string{"completion", "chat", "tools", "thinking", "run", "serve"} {
+				set[c] = true
+			}
 		}
 		return orderCapabilities(set)
 	}
@@ -397,15 +401,17 @@ func deriveCapabilities(m Model, set *shardSet) []string {
 	hasTokenizer := len(info.TokenizerTokens) > 0 ||
 		info.Metadata["tokenizer.ggml.model"] != ""
 	arch := strings.ToLower(info.Metadata["general.architecture"])
+	encoder := isEncoderArch(info)
 	native := arch == "deepseek41" || arch == "qwen4exp"
-	if !native {
+	if !native && !encoder {
 		_, err := parseArchConfig(info)
 		native = err == nil
 	}
 	if native && hasTokenizer {
 		caps["native-run"] = true
 	}
-	if (native && hasTokenizer) || fallbackEligible(m) {
+	// Encoder models embed; they never generate, on either engine.
+	if !encoder && ((native && hasTokenizer) || fallbackEligible(m)) {
 		caps["completion"], caps["run"], caps["serve"] = true, true, true
 		if info.Metadata["tokenizer.chat_template"] != "" || fallbackEligible(m) {
 			caps["chat"] = true
@@ -413,12 +419,20 @@ func deriveCapabilities(m Model, set *shardSet) []string {
 		caps["tools"], caps["thinking"] = true, true
 	}
 	// "embedding" (Ollama's capability name) only for a GGUF that
-	// declares pooling AND assembles on the generic native engine:
-	// encoder embedding models (bert/...) declare pooling too but
-	// cannot run here, and claiming it would send clients to the
-	// hashing fallback believing it semantic. Plain chat models
+	// declares pooling AND assembles on an engine that executes it:
+	// the causal generic engine, or the bert/nomic-bert encoder
+	// forward (encoder.go). Claiming it for anything else would send
+	// clients to an error (hashing is opt-in only, never a silent
+	// fallback) believing the model semantic here. Plain chat models
 	// still answer /api/embed with mean-pooled vectors, unclaimed.
-	if native && hasTokenizer && arch != "deepseek41" && arch != "qwen4exp" {
+	if encoder && hasTokenizer {
+		if cfg, err := parseEncoderConfig(info); err == nil &&
+			cfg.PoolingErr == "" && cfg.HeadBlocker == "" {
+			if _, declared, perr := ggufPooling(info); perr == nil && declared {
+				caps["embedding"] = true
+			}
+		}
+	} else if native && hasTokenizer && arch != "deepseek41" && arch != "qwen4exp" {
 		if pooling, declared, err := ggufPooling(info); err == nil && declared && pooling != "" {
 			if _, perr := parseArchConfig(info); perr == nil {
 				caps["embedding"] = true
@@ -646,7 +660,7 @@ func searchHF(query string, client *http.Client) ([]hfSearchModel, error) {
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", "LightLlama/"+version)
+	req.Header.Set("User-Agent", "LightLlama/"+buildVersion())
 	if tok := os.Getenv("HF_TOKEN"); tok != "" {
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}
@@ -674,7 +688,7 @@ func searchHF(query string, client *http.Client) ([]hfSearchModel, error) {
 		if err != nil {
 			continue
 		}
-		req2.Header.Set("User-Agent", "LightLlama/"+version)
+		req2.Header.Set("User-Agent", "LightLlama/"+buildVersion())
 		if tok := os.Getenv("HF_TOKEN"); tok != "" {
 			req2.Header.Set("Authorization", "Bearer "+tok)
 		}

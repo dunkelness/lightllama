@@ -39,9 +39,10 @@ type chatTurnFunc func(messages []ChatMessage, maxNew int, plan ContextPlan, onT
 
 // chatDeps are the injectable engines for runChat (tests use fakes).
 type chatDeps struct {
-	native   chatTurnFunc // nil = native unavailable
-	fallback chatTurnFunc // llama.cpp; nil = no fallback for this model
-	mode     string       // "native" (native-first) or "llama"
+	native    chatTurnFunc // nil = native unavailable
+	fallback  chatTurnFunc // llama.cpp; nil = no fallback for this model
+	mode      string       // "native" (native-first) or "llama"
+	autoLlama bool         // mode=llama chosen by auto routing, not explicit LIGHTLLAMA_ENGINE=llama
 }
 
 type runOptions struct {
@@ -113,6 +114,7 @@ func productionChatDeps(m Model) (chatDeps, error) {
 	if mode == "native" && os.Getenv("LIGHTLLAMA_ENGINE") == "" || mode == "native" && strings.EqualFold(os.Getenv("LIGHTLLAMA_ENGINE"), "auto") {
 		if fallbackEligible(m) && !strings.Contains(m.Kind, "moe") {
 			deps.mode = "llama"
+			deps.autoLlama = true
 			fmt.Fprintf(os.Stderr, "run: auto engine: llama.cpp for small dense %s (LIGHTLLAMA_ENGINE=native forces LightLlama native)\n", m.Name)
 		}
 	}
@@ -227,6 +229,18 @@ func (s *chatSession) turn() error {
 			return fmt.Errorf("run: model %s has no llama.cpp backend (kind=%s); use the native engine: LIGHTLLAMA_ENGINE=native lightllama run %s", s.opts.model.Name, s.opts.model.Kind, s.opts.model.Name)
 		}
 		text, err = s.deps.fallback(s.history, maxNew, plan, onText)
+		if err != nil && s.deps.autoLlama && s.deps.native != nil && streamed == 0 && strings.TrimSpace(text) == "" {
+			// Auto routing picked llama.cpp for speed; if it cannot
+			// even start (llama-cli download failed, no network), the
+			// native engine — which needs no download when the GGUF
+			// is already local — is the answer, not a dead end.
+			// Explicit LIGHTLLAMA_ENGINE=llama stays strict.
+			fmt.Fprintf(s.errOut, "run: llama.cpp backend failed (%v); falling back to LightLlama native engine for %s\n", err, s.opts.model.Name)
+			text, err = s.deps.native(s.history, maxNew, plan, onText)
+			if err != nil {
+				err = fmt.Errorf("llama.cpp backend and native engine both failed: %w", err)
+			}
+		}
 	} else {
 		text, err = s.deps.native(s.history, maxNew, plan, onText)
 		if err != nil && streamed == 0 && strings.TrimSpace(text) == "" && s.deps.fallback != nil {

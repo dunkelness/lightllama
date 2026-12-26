@@ -1,6 +1,7 @@
 # Benchmark notes
 
-Updated 2026-12-25 (independent verification pass, version 1.8.0).
+Updated 2026-12-26 (next release 1.9.0, not yet published; the
+2026-12-25 numbers below were measured with version 1.8.0).
 Machine: Linux x86_64 VM, 4 vCPU visible (~1.5 CPU quota, shared/noisy),
 7.8 GiB RAM, CPU only, slow CDN (~2.3 MB/s aggregate). Cold-cache and
 warm-cache numbers differ by orders of magnitude and are never mixed.
@@ -52,13 +53,56 @@ Extrapolations are labelled; everything else below was measured.
   600 s cap at layer 15/40; cold chat prefill extrapolates to ~23 min
   on this CDN. `prewarm` + the persistent SSD cache move that cost
   offline; they do not remove it.
-- DeepSeek V4.1 Flash (232.98 GB): no end-to-end native generation
-  measured yet. `prewarm` plan is ~6.15 GiB (deterministic trunk +
-  LM head, resumable/capped). Cold first token 1.5–2.5 h and warm
-  decode ~55–65 s/token are *extrapolations*, not measurements.
-- Muse Glimmer 30B (10.741 GB): native forward runs at ~290 MB RSS
-  with a memory limit; 158-token chat prefill is compute-bound on
-  1.5 CPU. No timed end-to-end generation recorded.
+- DeepSeek V4.1 Flash (232.98 GB): **superseded 2026-12-26** — see
+  below. (At this point: prewarm plan ~6.15 GiB; cold first token
+  1.5–2.5 h and warm decode ~55–65 s/token were *extrapolations*.)
+- Muse Glimmer 30B (10.741 GB): **superseded 2026-12-26** — see below.
+  (At this point: forward at ~290 MB RSS, no timed generation.)
+
+## Verified 2026-12-26
+
+- DeepSeek V4.1 Flash: prewarm complete; first native token `.` in
+  **666.7 s**, RSS ~1.78 GiB. End-to-end native generation measured;
+  decode throughput/chat latency not claimed. (A loader bug found by
+  this run was fixed in the same integration; older `dist/` binaries
+  predate the fix.)
+- Muse Glimmer 30B: prewarm 730/730 (~9.45 GiB cached); first native
+  token, raw prompt `Hola`, **488.7 s**, RSS ~996 MiB, no OOM.
+- Qwen4-35B-A3B warm-cache chat: 4 tokens generated
+  (`The user just said`), TTFT 849 s **under contention** (parallel
+  agents saturating CPU/CDN). Recorded as contended, discarded as a
+  benchmark number; the 2026-12-25 cold raw record above stands.
+- Small dense local-file reuse: `HTTPS_PROXY=http://127.0.0.1:9
+  LIGHTLLAMA_ENGINE=native LIGHTLLAMA_MAX_NEW=16 lightllama run
+  qwen2.5:0.5b "Di hola en una frase corta"` → 16 tokens, 24.3 s
+  native elapsed, `cdn_bytes=0`, `local_hits=342`, heap ~564 MB,
+  coherent Spanish output. Zero-CDN native generation from the
+  on-disk GGUF is proven; the 2026-12-25 cold `hello` timeout
+  predates local-file reuse. Auto mode for this alias still prefers
+  the llama.cpp fallback (~4 s hello, local file reused).
+- CPU SIMD dot/axpy (AVX/SSE2/NEON, bit-identical grouping,
+  `LIGHTLLAMA_SIMD=0` scalar kill switch) is in tree; `doctor`
+  reports `simd=avx` and explicit CPU route (no GPU kernels yet).
+- `gofmt` clean, `go vet ./...` clean, `go test ./... -count=1`:
+  313 PASS, 3 SKIP (env-gated). Working-tree binary reports
+  `dev+<rev>-dirty`, never the unpublished 1.9.0.
+
+### Reproducible benchmark protocol (required for new numbers)
+
+1. Record commit, binary sha256, `lightllama version`, OS/arch, CPU
+   model and quota, RAM, GPU (none/CPU-only if so), CDN/cache state.
+2. Idle machine: no parallel builds/agents; note load before/after.
+   Discard contended runs — do not average them away.
+3. Fix env explicitly: model alias/spec+revision, prompt (raw vs chat
+   template), `LIGHTLLAMA_MAX_NEW`, temperature/seed, SIMD on/off,
+   backend, mem limit, cache budget, prefetch on/off.
+4. Separate cold (empty chunk cache), prewarmed (trunk+head cached,
+   experts cold) and warm (repeat run) — three different numbers.
+5. Report per run: TTFT, total time, tokens, s/token after first,
+   peak RSS, bytes fetched (misses/hits), exit code. Minimum 3 warm
+   repetitions; publish median and range, not best run.
+6. A claim needs the exact command line next to the number.
+   Extrapolations must say "extrapolation" in the same sentence.
 
 ## Historical (first test, superseded)
 
@@ -68,3 +112,64 @@ Extrapolations are labelled; everything else below was measured.
 - Ollama Linux amd64 release asset at first test: 1,757,318,934 bytes
   tar.zst before any model download. Ollama/Colibri were not executed
   in this VM; see `docs/comparative.md`.
+
+## Headline benchmark vs llama.cpp --cpu-moe (harness ready, numbers pending)
+
+Added 2026-12-26. No new figure is claimed in this section: the shared VM
+was busy with DeepSeek/Qwen native runs, so only the harness was prepared
+and dry-run/guard-tested. The README headline table keeps the one
+already-measured LightLlama cold record above (Qwen4-35B-A3B: 497.7 s,
+4 tokens, RSS ~295 MB, 925 MB fetched) and marks every llama.cpp and
+prewarmed/warm cell *pending* until this harness produces it.
+
+Harness: `scripts/bench-headline.py` (stdlib Python, dry-run by default).
+
+```bash
+# plan only, executes nothing:
+python3 scripts/bench-headline.py --model qwen4:35b-a3b \
+  --gguf /path/to/Qwen4-35B-A3B.gguf
+# measure on an idle machine (refuses if a native-run is active,
+# MemAvailable < 2 GiB, or load is high; --force labels it contended):
+python3 scripts/bench-headline.py --run --mode prewarmed --reps 3 \
+  --model qwen4:35b-a3b --gguf /path/to/Qwen4-35B-A3B.gguf \
+  --llama-cli /path/to/llama-cli --prompt hello --max-new 16
+# also run --mode cold and --mode warm; report the three separately.
+```
+
+Method (enforced by the harness, not by convention):
+
+- Same GGUF weights both arms; raw prompt (`LIGHTLLAMA_RAW_PROMPT=1` vs
+  `llama-cli -p`), temp 0, seed 42, same `--max-new`, `-ngl 0 --cpu-moe`
+  for llama.cpp. The harness aborts the llama.cpp arm if the binary has
+  no `--cpu-moe` flag instead of benchmarking a different configuration.
+- Arms interleaved per rep (AB, BA, ...) against drift; median + range
+  over reps, never best run; failed runs stay in `results.json` and are
+  excluded from aggregates, with exit codes.
+- Per run recorded: wall, TTFT (first stdout byte; progress is stderr),
+  peak RSS (`ru_maxrss`), exit code, load before, exact command, machine
+  manifest; LightLlama arm also cache bytes before/after (= bytes
+  fetched), llama.cpp arm the GGUF bytes that had to be on disk first.
+- Fairness caveats printed in every `summary.md`: cold/prewarmed/warm
+  never mixed; llama.cpp reps after the first benefit from OS page
+  cache (dropping caches needs root and is not done); the up-front
+  download cost is a row of the table, not hidden.
+- Output: `bench-results/<timestamp>/results.json` (raw) + `summary.md`
+  (paste-ready README table). A number enters README only with its
+  mode, prompt, max_new, machine and n next to it.
+
+Small-model sanity arm available locally (dense, `--cpu-moe` is a no-op
+there but the flag path is exercised): `qwen2.5:0.5b` vs the local
+Qwen2.5-0.5B Q4_K_M GGUF + llama.cpp b13707 `llama-cli`. Still requires
+an idle machine; do not run it against the shared VM under load.
+
+## The 16 GB demo
+
+`scripts/demo-16gb.sh` — one demo, one model (`qwen4:35b-a3b`, 21.27 GB)
+on a 16 GB machine: `doctor` → `analyze` → `pull` (headers only) →
+`prewarm --dry-run` → `prewarm --max-bytes 2GB` (resumable) → timed
+`native-run` with `LIGHTLLAMA_MEM_LIMIT_MB=4096`, then `du` of the cache.
+Dry-run by default; `--run` executes. It states up front that cold first
+token is CDN-bound and can take minutes; what it proves is generation +
+peak RSS + bytes fetched, all measured at run time. Record wall, RSS,
+cache `du`, exact output, machine/OS, link and cold-vs-prewarmed state
+here after the first real 16 GB run — until then, no demo figure exists.

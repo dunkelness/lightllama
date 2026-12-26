@@ -93,6 +93,7 @@ type nativeSession struct {
 	stop     []int
 	describe string // architecture summary for stderr diagnostics
 	arch     *archModel
+	encoder  *encoderModel // bert/nomic-bert embedding sessions (arch nil)
 	rng      *rand.Rand
 	generate func(ids []int, maxNew int, cfg SamplerConfig, eos []int, rng *rand.Rand, onToken func(int) error) ([]int, fetchStats, bool, error)
 }
@@ -147,6 +148,19 @@ func openNativeSession(m Model) (*nativeSession, error) {
 			s.stop = append(s.stop, model.Cfg.PLE.EOS)
 		}
 		s.generate = model.GenerateStream
+	case isEncoderArch(info):
+		// Embedding-only session: bidirectional encoder trunk
+		// (encoder.go), no lm-head, no generation. Chat/completion
+		// against it fails by name instead of fabricating text.
+		model, err := loadEncoderModelShards(set)
+		if err != nil {
+			return nil, fmt.Errorf("native encoder assembly: %w", err)
+		}
+		s.encoder = model
+		s.describe = fmt.Sprintf("%s", model.Cfg)
+		s.generate = func(ids []int, maxNew int, cfg SamplerConfig, eos []int, rng *rand.Rand, onToken func(int) error) ([]int, fetchStats, bool, error) {
+			return nil, fetchStats{}, false, fmt.Errorf("architecture %s is an embedding-only encoder model; it cannot generate text (use /api/embed or /v1/embeddings)", model.Cfg.Arch)
+		}
 	default:
 		arch, err := loadArchModelShards(set)
 		if err != nil {

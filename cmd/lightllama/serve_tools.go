@@ -2,10 +2,11 @@ package main
 
 // Tool calling + structured output for serve, on top of plain native
 // text generation. No architecture here has a native tool-call head:
-// the model is instructed (system prompt) to emit <tool_call> JSON
-// blocks (Qwen convention) or bare JSON, and the reply is parsed and
-// validated against the declared tools / JSON schema before anything
-// reaches the client. When tools or a format are in play the reply is
+// the model is instructed (system prompt) in its family's native
+// tool syntax (Qwen/Hermes, Llama python_tag, Mistral [TOOL_CALLS],
+// DeepSeek DSML, GLM, Granite, Gemma, invoke-style; see the toolcall
+// package) and the reply is parsed and validated against the declared
+// tools / JSON schema before anything reaches the client. When tools or a format are in play the reply is
 // buffered whole (a half-streamed tool call is worse than none for an
 // agent) and one repair round-trip is attempted on invalid output.
 
@@ -15,10 +16,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"os"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/dunkelness/lightllama/cmd/lightllama/toolcall"
 )
 
 type serveTool struct {
@@ -48,33 +52,31 @@ func serveID(prefix string) string {
 	return prefix + hex.EncodeToString(b[:])
 }
 
+// toolFamily detects the model's native tool syntax from arch/name
+// (chat template is not available at this layer; the parser itself
+// auto-detects every supported format from content, so the family
+// only steers the instruction and the repair prompt).
+func toolFamily(m Model) toolcall.Family {
+	return toolcall.DetectFamily("", m.Architecture, m.Name+" "+m.Repo+" "+m.File)
+}
+
+func toToolcallTools(tools []serveTool) []toolcall.Tool {
+	out := make([]toolcall.Tool, len(tools))
+	for i, t := range tools {
+		out[i] = toolcall.Tool{Name: t.Name, Description: t.Description, Parameters: t.Parameters}
+	}
+	return out
+}
+
 // toolInstruction is appended to the system prompt when tools are
-// active. It teaches both shapes the parser accepts and, for
-// tool_choice=required/<name>, that a call is mandatory.
+// active, teaching the family-native syntax instead of forcing Qwen
+// <tool_call> blocks on every model.
+func toolInstructionFor(m Model, tools []serveTool, choice string, parallel bool) string {
+	return toolcall.Instruction(toolFamily(m), toToolcallTools(tools), choice, parallel)
+}
+
 func toolInstruction(tools []serveTool, choice string, parallel bool) string {
-	var b strings.Builder
-	b.WriteString("\n\nYou can call tools. Available tools (JSON schema for arguments):\n")
-	for _, t := range tools {
-		params := string(t.Parameters)
-		if params == "" {
-			params = `{"type":"object","properties":{}}`
-		}
-		fmt.Fprintf(&b, "- %s: %s\n  arguments schema: %s\n", t.Name, t.Description, params)
-	}
-	b.WriteString("When you need a tool, respond with ONLY one or more blocks of the form " +
-		"<tool_call>{\"name\":\"<tool name>\",\"arguments\":{...}}</tool_call> and no other text. " +
-		"Arguments must be a JSON object matching the schema. " +
-		"After a tool result is provided, continue the task; call more tools if needed, otherwise answer normally without tool_call blocks.")
-	switch {
-	case choice == "required":
-		b.WriteString(" You MUST call at least one tool in this reply.")
-	case choice != "" && choice != "auto" && choice != "none":
-		fmt.Fprintf(&b, " You MUST call the tool %q in this reply, and no other tool.", choice)
-	}
-	if !parallel {
-		b.WriteString(" Call at most ONE tool in this reply (parallel_tool_calls=false).")
-	}
-	return b.String()
+	return toolcall.Instruction(toolcall.FamilyGeneric, toToolcallTools(tools), choice, parallel)
 }
 
 func formatInstruction(f *serveFormat) string {
@@ -90,13 +92,7 @@ func formatInstruction(f *serveFormat) string {
 	return "\n\nRespond with ONLY a valid JSON value, no markdown fences, no commentary."
 }
 
-var (
-	toolCallBlockRe = regexp.MustCompile(`(?s)<tool_call>\s*(.*?)\s*</tool_call>`)
-	// Qwen3-Coder style: <function=name><parameter=k>v</parameter></function>
-	functionBlockRe  = regexp.MustCompile(`(?s)<function=([A-Za-z0-9_.\-]+)>(.*?)</function>`)
-	parameterBlockRe = regexp.MustCompile(`(?s)<parameter=([A-Za-z0-9_.\-]+)>\s*(.*?)\s*</parameter>`)
-	thinkBlockRe     = regexp.MustCompile(`(?s)<think>(.*?)</think>`)
-)
+var thinkBlockRe = regexp.MustCompile(`(?s)<think>(.*?)</think>`)
 
 // splitThinking separates <think>...</think> reasoning from visible
 // content. A leading unclosed <think> (generation prompt opened it,
@@ -183,119 +179,33 @@ func (p *thinkStreamParser) flush() []thinkDelta {
 	return []thinkDelta{d}
 }
 
-// parseToolCalls extracts tool calls from model content. attempted
-// reports whether the text looks like a tool call at all (so an
-// invalid attempt can be repaired/errored instead of silently passed
-// to the agent as prose). Remaining prose is returned as content.
-func parseToolCalls(content string, tools []serveTool) (calls []serveToolCall, rest string, attempted bool, err error) {
-	byName := map[string]serveTool{}
-	for _, t := range tools {
-		byName[t.Name] = t
+// parseToolCalls extracts tool calls from model content via the
+// toolcall package: every family-native format, validated against
+// the declared tools and their JSON schemas, with bounded reported
+// repairs (fences, trailing commas, stringified/coerced arguments).
+// attempted reports whether the text looks like a tool call at all
+// (so an invalid attempt can be repaired/errored instead of silently
+// passed to the agent as prose). tool_choice/parallel violations are
+// errors here too, so the caller's single repair round covers them.
+func parseToolCallsFor(m Model, content string, tools []serveTool, choice string, parallel bool) (calls []serveToolCall, rest string, attempted bool, err error) {
+	res, perr := toolcall.Parse(content, toToolcallTools(tools), toolcall.Options{
+		Family: toolFamily(m), Choice: choice, Parallel: parallel, Repair: true,
+	})
+	if len(res.Repairs) > 0 {
+		fmt.Fprintf(os.Stderr, "serve: tool-call repairs applied (%s): %s\n", res.Format, strings.Join(res.Repairs, "; "))
 	}
-	add := func(name string, args json.RawMessage) error {
-		tool, ok := byName[name]
-		if !ok {
-			return fmt.Errorf("tool call to unknown tool %q", name)
-		}
-		args, err := normalizeArguments(args)
-		if err != nil {
-			return fmt.Errorf("tool %s: %w", name, err)
-		}
-		if len(tool.Parameters) > 0 {
-			if err := validateJSONSchema(args, tool.Parameters); err != nil {
-				return fmt.Errorf("tool %s arguments: %w", name, err)
-			}
-		}
-		calls = append(calls, serveToolCall{ID: serveID("call_"), Name: name, Arguments: args})
-		return nil
+	if perr != nil {
+		// A choice violation on plain prose is still repairable.
+		return nil, "", true, perr
 	}
+	for _, c := range res.Calls {
+		calls = append(calls, serveToolCall{ID: c.ID, Name: c.Name, Arguments: c.Arguments})
+	}
+	return calls, res.Content, res.Attempted, nil
+}
 
-	rest = content
-	if blocks := toolCallBlockRe.FindAllStringSubmatch(content, -1); len(blocks) > 0 {
-		attempted = true
-		for _, blk := range blocks {
-			name, args, perr := parseToolCallJSON(blk[1])
-			if perr != nil {
-				return nil, "", true, perr
-			}
-			if err := add(name, args); err != nil {
-				return nil, "", true, err
-			}
-		}
-		rest = strings.TrimSpace(toolCallBlockRe.ReplaceAllString(content, ""))
-		return calls, rest, true, nil
-	}
-	if blocks := functionBlockRe.FindAllStringSubmatch(content, -1); len(blocks) > 0 {
-		attempted = true
-		for _, blk := range blocks {
-			args := map[string]any{}
-			for _, pm := range parameterBlockRe.FindAllStringSubmatch(blk[2], -1) {
-				var v any
-				if json.Unmarshal([]byte(pm[2]), &v) == nil {
-					args[pm[1]] = v
-				} else {
-					args[pm[1]] = pm[2]
-				}
-			}
-			raw, _ := json.Marshal(args)
-			if err := add(blk[1], raw); err != nil {
-				return nil, "", true, err
-			}
-		}
-		rest = strings.TrimSpace(functionBlockRe.ReplaceAllString(content, ""))
-		return calls, rest, true, nil
-	}
-	// Unterminated blocks (max_tokens hit mid-call, or the model
-	// forgot the closer): an attempted call, never prose for the
-	// agent to execute as text. The repair round / 502 names it.
-	if strings.Contains(content, "<tool_call>") || strings.Contains(content, "<function=") {
-		return nil, "", true, fmt.Errorf("unterminated tool call block (truncated reply? increase max_tokens, or close the </tool_call> block)")
-	}
-	// Bare JSON: {"tool_calls":[...]}, {"name":..,"arguments":..} or
-	// {"function":{"name":..,"arguments":..}} (fenced or not). Only
-	// treated as an attempt when the whole reply is that JSON, so a
-	// normal answer that merely mentions JSON stays prose.
-	if raw, ok := extractJSONValue(content); ok && strings.TrimSpace(strings.Trim(content, "`")) != "" {
-		var probe map[string]json.RawMessage
-		if json.Unmarshal(raw, &probe) == nil {
-			if _, has := probe["tool_calls"]; has {
-				attempted = true
-				var wrap struct {
-					ToolCalls []json.RawMessage `json:"tool_calls"`
-				}
-				if err := json.Unmarshal(raw, &wrap); err != nil {
-					return nil, "", true, fmt.Errorf("tool_calls: %w", err)
-				}
-				for _, item := range wrap.ToolCalls {
-					name, args, perr := parseToolCallJSON(string(item))
-					if perr != nil {
-						return nil, "", true, perr
-					}
-					if err := add(name, args); err != nil {
-						return nil, "", true, err
-					}
-				}
-				if len(calls) == 0 {
-					return nil, "", true, fmt.Errorf("tool_calls is empty")
-				}
-				return calls, "", true, nil
-			}
-			if _, hasName := probe["name"]; hasName {
-				if _, hasArgs := probe["arguments"]; hasArgs {
-					name, args, perr := parseToolCallJSON(string(raw))
-					if perr == nil {
-						if _, known := byName[name]; known {
-							if err := add(name, args); err != nil {
-								return nil, "", true, err
-							}
-							return calls, "", true, nil
-						}
-					}
-				}
-			}
-		}
-	}
-	return nil, content, false, nil
+func parseToolCalls(content string, tools []serveTool) ([]serveToolCall, string, bool, error) {
+	return parseToolCallsFor(Model{}, content, tools, "auto", true)
 }
 
 // parseToolCallJSON accepts {"name","arguments"} and the OpenAI

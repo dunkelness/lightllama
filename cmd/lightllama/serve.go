@@ -26,10 +26,12 @@ package main
 //   - embeddings are semantic model vectors when the named GGUF
 //     assembles on the native engine (pooled final-norm hidden
 //     state, pooling from <arch>.pooling_type; embeddings.go),
-//     with an honest feature-hashing fallback (lexical, L2
-//     normalised) when it cannot; X-LightLlama-Embedding names
-//     the vector space on every response, and
-//     LIGHTLLAMA_EMBEDDINGS=model|hashing pins the choice
+//     or an explicit error when it cannot: lexical feature
+//     hashing NEVER answers by default (a client ingesting it as
+//     semantic silently corrupts its vector store). Hashing is
+//     explicit operator opt-in only
+//     (LIGHTLLAMA_EMBEDDINGS=hashing|auto); X-LightLlama-Embedding
+//     names the vector space on every response
 //
 // Errors are explicit: unsupported content (images/audio), n>1,
 // logprobs, legacy context arrays/functions and invalid option
@@ -54,6 +56,8 @@ import (
 	"sync"
 	"time"
 	"unicode"
+
+	"github.com/dunkelness/lightllama/cmd/lightllama/toolcall"
 )
 
 // --- backend contract ---------------------------------------------------
@@ -506,7 +510,7 @@ func (s *serveMux) version(w http.ResponseWriter, r *http.Request) {
 	if !requireMethod(w, r, http.MethodGet, http.MethodHead) {
 		return
 	}
-	writeJSON(w, map[string]any{"version": version})
+	writeJSON(w, map[string]any{"version": buildVersion()})
 }
 
 // ps lists models currently loaded (keep_alive), Ollama-shaped.
@@ -606,17 +610,19 @@ func (s *serveMux) modelByID(w http.ResponseWriter, r *http.Request) {
 
 // embed serves /api/embed, /api/embeddings and /v1/embeddings.
 //
-// Vector space, in order (LIGHTLLAMA_EMBEDDINGS, embeddings.go):
-// auto (default) computes semantic model embeddings when the
-// named GGUF assembles on the native engine — pooled final-norm
-// hidden state, pooling from <arch>.pooling_type — and falls back
-// to local feature hashing (word + character n-grams, signed
-// hashing, L2-normalised, lexical only) when it cannot, with the
-// reason in X-LightLlama-Embedding-Fallback. model makes the
-// fallback an error instead (a vector store must never silently
-// mix spaces); hashing never loads a model. Every response
-// carries X-LightLlama-Embedding: model-mean|model-cls|model-last|
-// feature-hashing so no client mistakes one space for another.
+// Vector space (LIGHTLLAMA_EMBEDDINGS, embeddings.go): the
+// DEFAULT is model-or-error — semantic model embeddings when the
+// named GGUF assembles on the native engine (pooled final-norm
+// hidden state, pooling from <arch>.pooling_type), an explicit
+// 422/502 when it cannot. Local feature hashing (word +
+// character n-grams, signed hashing, L2-normalised, lexical
+// only, NOT semantic) answers only on explicit operator opt-in:
+// =hashing (hashing only, never loads a model) or =auto (model
+// with hashing fallback, reason in
+// X-LightLlama-Embedding-Fallback). =off disables embeddings; an
+// unknown value is a 500 config error, never a silent space
+// change. Every response carries X-LightLlama-Embedding:
+// model-mean|model-cls|model-last|feature-hashing.
 //
 // Model vectors are native hidden size unless dimensions asks for
 // fewer (truncated + renormalised); more than native is a 400.
@@ -775,7 +781,17 @@ func (s *serveMux) embed(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	truncate := payload.Truncate == nil || *payload.Truncate
-	mode := embeddingMode()
+	mode, merr := embeddingMode()
+	if merr != nil {
+		// Operator config error: never guess a vector space.
+		writeAPIError(w, r, http.StatusInternalServerError, "embedding_config", merr.Error())
+		return
+	}
+	if mode == "off" {
+		writeAPIError(w, r, http.StatusUnprocessableEntity, "embedding_not_supported",
+			"embeddings are disabled on this server (LIGHTLLAMA_EMBEDDINGS=off)")
+		return
+	}
 
 	var embeddings [][]float64
 	var info embedInfo
@@ -835,7 +851,7 @@ func (s *serveMux) embed(w http.ResponseWriter, r *http.Request) {
 					s.backend.Unload(m)
 				}
 				if errors.Is(eerr, errEmbedUnavailable) {
-					writeAPIError(w, r, http.StatusUnprocessableEntity, "embedding_not_supported", eerr.Error())
+					writeAPIError(w, r, http.StatusUnprocessableEntity, "embedding_not_supported", eerr.Error()+hashingOptInHint)
 				} else if ce := classifyGenError(m, eerr, true); ce != nil {
 					var se *serveError
 					if errors.As(ce, &se) {
@@ -853,12 +869,12 @@ func (s *serveMux) embed(w http.ResponseWriter, r *http.Request) {
 					// resident or claim it in /api/ps.
 					s.backend.Unload(m)
 				}
-				fmt.Fprintf(os.Stderr, "serve: embeddings for %s fell back to feature-hashing: %v\n", m.Name, eerr)
+				fmt.Fprintf(os.Stderr, "serve: embeddings for %s fell back to feature-hashing (LIGHTLLAMA_EMBEDDINGS=auto opt-in): %v\n", m.Name, eerr)
 			}
 			release()
 		} else if mode == "model" {
 			writeAPIError(w, r, http.StatusUnprocessableEntity, "embedding_not_supported",
-				"LIGHTLLAMA_EMBEDDINGS=model but this backend has no model embedding path")
+				"this backend has no model embedding path"+hashingOptInHint)
 			return
 		} else {
 			fallbackReason = "backend has no model embedding path"
@@ -1581,7 +1597,7 @@ func (pg *parsedGen) effectiveRequest() serveGenRequest {
 	req := pg.req
 	var instruction string
 	if len(pg.tools) > 0 && pg.toolChoice != "none" {
-		instruction += toolInstruction(pg.tools, pg.toolChoice, pg.parallel)
+		instruction += toolInstructionFor(pg.req.Model, pg.tools, pg.toolChoice, pg.parallel)
 	}
 	instruction += formatInstruction(pg.format)
 	if req.Mode != "chat" {
@@ -1773,7 +1789,7 @@ func (s *serveMux) runGeneration(ctx context.Context, pg *parsedGen, emitDelta f
 		// text answers (validating the <tool_call> block as JSON
 		// first made the combination unusable).
 		if len(pg.tools) > 0 && pg.toolChoice != "none" {
-			calls, rest, attempted, perr := parseToolCalls(content, pg.tools)
+			calls, rest, attempted, perr := parseToolCallsFor(pg.req.Model, content, pg.tools, pg.toolChoice, pg.parallel)
 			switch {
 			case perr != nil && attempted:
 				invalid, invalidCode = perr, "invalid_tool_call"
@@ -1821,6 +1837,9 @@ func (s *serveMux) runGeneration(ctx context.Context, pg *parsedGen, emitDelta f
 		}
 		repair := req
 		correction := fmt.Sprintf("Your previous reply was invalid: %v. Reply again correctly, following the instructions exactly, with no extra commentary.", invalid)
+		if invalidCode == "invalid_tool_call" {
+			correction = toolcall.RepairPrompt(invalid, toToolcallTools(pg.tools), toolFamily(pg.req.Model), content)
+		}
 		if repair.Mode == "chat" {
 			repair.Messages = append(append([]serveMessage{}, req.Messages...),
 				serveMessage{Role: "assistant", Content: content},
@@ -2008,7 +2027,7 @@ func (s *serveMux) writeFinalJSON(w http.ResponseWriter, r *http.Request, pg *pa
 		}
 		writeJSON(w, map[string]any{
 			"id": serveID("chatcmpl-"), "object": "chat.completion", "created": created,
-			"model": pg.req.Model.Name, "system_fingerprint": "lightllama-" + version,
+			"model": pg.req.Model.Name, "system_fingerprint": "lightllama-" + buildVersion(),
 			"choices": []map[string]any{{"index": 0, "message": msg, "finish_reason": out.finishReason}},
 			"usage":   usage,
 		})

@@ -22,6 +22,14 @@ package main
 //	LIGHTLLAMA_EXPERT_TRACE     append router choices (JSON lines) to this
 //	                            file; `prewarm --expert-trace` then warms
 //	                            the most-routed experts per layer
+//	Hybrid local/remote + prediction (hybrid.go):
+//	LIGHTLLAMA_LOCAL_FIRST=0    CDN-only ranges (ignore local GGUF/.part)
+//	LIGHTLLAMA_LOCAL_MODELS     extra dirs searched for local GGUFs
+//	LIGHTLLAMA_PREFETCH_INFLIGHT_MB  queued+fetching prefetch cap (256)
+//	LIGHTLLAMA_PREFETCH_BUDGET_MB    per-layer prefetch CDN cap (unlimited)
+//	LIGHTLLAMA_PREFETCH_EXTRA   speculative experts beyond topK (2)
+//	LIGHTLLAMA_DISK_RESERVE_MB  free space chunk cache must not eat (64)
+//	LIGHTLLAMA_EXPERT_TRACE_PRIOR    seed predictor from a previous trace
 
 import (
 	"encoding/json"

@@ -11,7 +11,7 @@ import (
 // the same honest answer about what can run natively and why not.
 type genericCapabilities struct {
 	Architecture  string   `json:"architecture"`
-	Engine        string   `json:"engine"` // generic|qwen4exp|deepseek41
+	Engine        string   `json:"engine"` // generic|qwen4exp|deepseek41|encoder
 	Kind          string   `json:"kind"`   // dense|moe|mixed
 	Layers        int      `json:"layers"`
 	ExpertLayers  int      `json:"expert_layers"`
@@ -30,6 +30,8 @@ func detectModelCapabilities(info *GGUFInfo) genericCapabilities {
 		c.Engine = "deepseek41"
 	} else if isQwen4Exp(info) {
 		c.Engine = "qwen4exp"
+	} else if isEncoderArch(info) {
+		c.Engine = "encoder"
 	}
 	layers, expertLayers, types := map[int]bool{}, map[int]bool{}, map[uint32]bool{}
 	for _, t := range info.Tensors {
@@ -42,6 +44,11 @@ func detectModelCapabilities(info *GGUFInfo) genericCapabilities {
 			}
 		}
 		for _, bad := range []string{"attn_q_a", "ssm_", "attn_qkv", "attn_sinks"} {
+			// Fused QKV is executed by the encoder forward; it is
+			// only unsupported on the causal generic engine.
+			if bad == "attn_qkv" && c.Engine == "encoder" {
+				continue
+			}
 			if strings.Contains(t.Name, bad) && c.Engine == "generic" {
 				c.Unsupported = append(c.Unsupported, t.Name)
 			}

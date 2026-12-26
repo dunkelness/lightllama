@@ -640,6 +640,10 @@ func readGGUFValue(r *bytes.Reader, typ uint32) (string, error) {
 // or silently returning a partial tensor table. For split models this
 // maps ONE shard; inspectShardModel (shard.go) merges all of them.
 func inspectModel(m Model) (*GGUFInfo, error) {
+	if path, ok := localModelPath(m); ok {
+		// Local GGUF: parse the header in place, zero CDN traffic.
+		return parseGGUFHeaderFile(path)
+	}
 	return inspectHeader(func(start, length int64) ([]byte, error) {
 		return fetchModelRange(m, start, length)
 	}, 4*1024*1024)

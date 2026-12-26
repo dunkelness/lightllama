@@ -429,7 +429,7 @@ func TestServeVersionModelByIDCORS(t *testing.T) {
 	cliTestEnv(t)
 	mux := newServeMuxBackend(&scriptedBackend{})
 	if rec := serveReq(mux, http.MethodGet, "/api/version", ""); rec.Code != 200 ||
-		!strings.Contains(rec.Body.String(), version) {
+		!strings.Contains(rec.Body.String(), buildVersion()) {
 		t.Fatalf("version: %d %s", rec.Code, rec.Body)
 	}
 	if rec := serveReq(mux, http.MethodGet, "/v1/models/qwen2.5:0.5b", ""); rec.Code != 200 {
@@ -606,6 +606,17 @@ func TestServeConcurrentLoadDedupedAndStaleExpireIgnored(t *testing.T) {
 func TestServeEmbeddingsFeatureHashing(t *testing.T) {
 	cliTestEnv(t)
 	mux := newServeMuxBackend(&scriptedBackend{})
+	// Default (no env): hashing must NOT answer for a backend
+	// with no model embedding path — 422, no vector space header
+	// claiming a space, opt-in named in the error.
+	t.Setenv("LIGHTLLAMA_EMBEDDINGS", "")
+	if rec := serveReq(mux, http.MethodPost, "/v1/embeddings",
+		`{"model":"qwen2.5:0.5b","input":"hola"}`); rec.Code != http.StatusUnprocessableEntity ||
+		!strings.Contains(rec.Body.String(), "LIGHTLLAMA_EMBEDDINGS=hashing") {
+		t.Fatalf("default embed must not hash: %d %s", rec.Code, rec.Body)
+	}
+	// Explicit opt-in: lexical hashing answers, labelled.
+	t.Setenv("LIGHTLLAMA_EMBEDDINGS", "hashing")
 	rec := serveReq(mux, http.MethodPost, "/v1/embeddings",
 		`{"model":"qwen2.5:0.5b","dimensions":64,"input":["el gato duerme en casa","el gato duerme en el tejado","bolsa valores mercado financiero"]}`)
 	if rec.Code != 200 {

@@ -40,6 +40,7 @@ func cliTestEnv(t *testing.T) {
 	t.Setenv("LIGHTLLAMA_CONTEXT", "")
 	t.Setenv("LIGHTLLAMA_MAX_NEW", "")
 	t.Setenv("LIGHTLLAMA_KV_BUDGET_MB", "")
+	t.Setenv("LIGHTLLAMA_EMBEDDINGS", "")
 }
 
 func TestRunNativeRunNoArgsNoPanic(t *testing.T) {
@@ -475,6 +476,9 @@ func TestServeStreamingPreservesWhitespaceAndFinishes(t *testing.T) {
 
 func TestServeEmbedArrayAndValidation(t *testing.T) {
 	cliTestEnv(t)
+	// Legacy fake backend has no model embedding path; hashing
+	// answers only on explicit opt-in (default is model-or-error).
+	t.Setenv("LIGHTLLAMA_EMBEDDINGS", "hashing")
 	mux := newServeMux((&fakeRunner{}).run)
 	rec := serveReq(mux, http.MethodPost, "/v1/embeddings",
 		`{"model":"qwen2.5:0.5b","input":["hola","mundo"]}`)

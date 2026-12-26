@@ -685,6 +685,87 @@ type archModel struct {
 	// of every position's routing would waste CDN bytes).
 	prefetchNext  func(layer int, choices []ExpertChoice)
 	recordChoices func(layer int, choices []ExpertChoice)
+
+	// keepResident: small dense model whose whole quantized tensor
+	// set fits the resident budget (keepDenseResident). Layers (and
+	// the lm-head, wired by the loaders) stay in RAM across tokens
+	// instead of unload/reload per token — the >8-layer streaming
+	// rule exists for giants, and applying it to a 24-layer 0.5B
+	// re-read its entire trunk from SSD/CDN cache every token.
+	keepResident bool
+}
+
+// residentDenseBudget bounds whole-model quantized residency for
+// small dense GGUFs. Default 1 GiB (covers 0.5-1.5B-class quants
+// whole, head included); LIGHTLLAMA_RESIDENT_MAX_MB overrides,
+// 0 disables residency (old streaming behaviour everywhere).
+func residentDenseBudget() int64 {
+	if v := os.Getenv("LIGHTLLAMA_RESIDENT_MAX_MB"); v != "" {
+		if mb, err := strconv.Atoi(v); err == nil && mb >= 0 {
+			return int64(mb) << 20
+		}
+	}
+	return 1 << 30
+}
+
+// keepDenseResident reports whether this model should stay resident:
+// dense only (MoE experts keep streaming by design), quantized-raw
+// source only (float32 expansion would multiply the estimate), and
+// the sum of every tensor's on-disk bytes within budget. Unknown
+// tensor types (tensorBytes 0) refuse residency rather than guess.
+func keepDenseResident(info *GGUFInfo, cfg archConfig, hasRaw bool) bool {
+	if !hasRaw || cfg.ExpertCount > 0 || info == nil {
+		return false
+	}
+	budget := residentDenseBudget()
+	if budget <= 0 {
+		return false
+	}
+	var total int64
+	for _, t := range info.Tensors {
+		n := int64(tensorBytes(t))
+		if n <= 0 {
+			return false
+		}
+		total += n
+		if total > budget {
+			return false
+		}
+	}
+	return total > 0
+}
+
+// shouldUnloadLayers is the per-token layer streaming rule: only
+// deep models stream, and never a resident small dense model.
+func (m *archModel) shouldUnloadLayers() bool {
+	return len(m.Layers) > 8 && !m.keepResident
+}
+
+// residentLMHead loads the head matrix once (quantized, via getRaw)
+// and dots it in RAM per token, instead of streaming vocab/1024
+// row chunks through the chunk cache/local file every token (149
+// chunk reads per token for a 152k vocab). Any load/shape failure
+// falls back to the chunked head permanently for this session: the
+// streamed path is always correct, residency is only speed.
+func residentLMHead(getRaw rawTensorGetter, headName string, vocab, hidden int,
+	fallback func(h []float32) ([]float32, error)) func(h []float32) ([]float32, error) {
+	var q *quantMatrix
+	var loadOnce sync.Once
+	return func(h []float32) ([]float32, error) {
+		loadOnce.Do(func() {
+			t, data, err := getRaw(headName)
+			if err != nil {
+				return
+			}
+			if m, err := newQuantMatrix(t.Type, data, vocab, hidden); err == nil {
+				q = m
+			}
+		})
+		if q == nil {
+			return fallback(h)
+		}
+		return q.matvec(h)
+	}
 }
 
 // assembleArch validates every layer against the tensor table and wires
@@ -696,7 +777,8 @@ func assembleArch(info *GGUFInfo, cfg archConfig, get tensorGetter, getRaw rawTe
 		return nil, fmt.Errorf("architecture %s: nil weight source", cfg.Arch)
 	}
 	idx := tensorIndex(info)
-	m := &archModel{Cfg: cfg, Experts: experts, embedRow: embedRow, lmHead: lmHead, get: get, getRaw: getRaw}
+	m := &archModel{Cfg: cfg, Experts: experts, embedRow: embedRow, lmHead: lmHead, get: get, getRaw: getRaw,
+		keepResident: keepDenseResident(info, cfg, getRaw != nil)}
 	if _, ok := idx["output_norm.weight"]; !ok {
 		return nil, fmt.Errorf("architecture %s: output_norm.weight missing", cfg.Arch)
 	}
@@ -949,9 +1031,7 @@ func tensorRowFetcher(m Model, info *GGUFInfo, t TensorInfo, hidden int) func(st
 		length := int64(count) * rowBytes
 		byteStart := info.DataStart + int64(t.Offset) + int64(start)*rowBytes
 		key := rowChunkCacheKey(m, t.Name, start, count, byteStart, length)
-		data, _, err := cacheChunkSized(key, length, func() ([]byte, error) {
-			return fetchModelRange(m, byteStart, length)
-		})
+		data, _, err := fetchModelChunk(m, key, byteStart, length)
 		if err != nil {
 			return nil, err
 		}
@@ -996,9 +1076,7 @@ func tensorRawRowFetcher(m Model, info *GGUFInfo, t TensorInfo, hidden int) (raw
 		// Same cache key as tensorRowFetcher: raw and dequantized row
 		// loads share SSD chunks.
 		key := rowChunkCacheKey(m, t.Name, start, count, byteStart, length)
-		data, _, err := cacheChunkSized(key, length, func() ([]byte, error) {
-			return fetchModelRange(m, byteStart, length)
-		})
+		data, _, err := fetchModelChunk(m, key, byteStart, length)
 		return data, err
 	}, true
 }
@@ -1111,6 +1189,13 @@ func loadArchModel(m Model, info *GGUFInfo) (*archModel, error) {
 		lmHead = func(h []float32) ([]float32, error) {
 			return chunkedLMHead(h, cfg.Vocab, cfg.Hidden, lmHeadChunkRows, headRows)
 		}
+	}
+	if keepDenseResident(info, cfg, true) {
+		headName := "token_embd.weight"
+		if !cfg.Tied {
+			headName = "output.weight"
+		}
+		lmHead = residentLMHead(getRaw, headName, cfg.Vocab, cfg.Hidden, lmHead)
 	}
 	var experts expertSource
 	if cfg.ExpertCount > 0 {
@@ -1263,7 +1348,7 @@ func (m *archModel) forward(token, pos int, kv []*KVCache, wantLogits bool) (arc
 		// iteration or before any error return below.
 		prefetch = m.startLayerPrefetch(i+1, l)
 		choices, stats, err := m.layerForward(x, l, i, kv[i], pos)
-		if len(m.Layers) > 8 {
+		if m.shouldUnloadLayers() {
 			l.unload()
 		}
 		step.Stats.add(stats)
@@ -1275,9 +1360,14 @@ func (m *archModel) forward(token, pos int, kv []*KVCache, wantLogits bool) (arc
 		}
 		step.Choices[i] = choices
 		if m.prefetchNext != nil && len(choices) > 0 && i+1 < len(m.Layers) {
-			// Warm layer i+1's predicted experts (last token's
-			// routing there) while this layer's output is consumed.
+			// Warm layer i+1's predicted experts (ranked router
+			// history, hybrid.go) while this layer's output is consumed.
 			m.prefetchNext(i, choices)
+		} else if m.recordChoices != nil && len(choices) > 0 {
+			// Last layer: no next layer to warm, but its routing is
+			// next token's prediction input and scores the pending
+			// prediction for this layer.
+			m.recordChoices(i, choices)
 		}
 	}
 	if !wantLogits {
@@ -1351,7 +1441,7 @@ func (m *archModel) prefillBatch(prompt []int, kv []*KVCache, progress bool, gen
 				if prefetch != nil {
 					<-prefetch
 				}
-				if len(m.Layers) > 8 {
+				if m.shouldUnloadLayers() {
 					l.unload()
 				}
 				return step, fmt.Errorf("prefill pos %d layer %d: %w", start, i, err)
@@ -1366,7 +1456,7 @@ func (m *archModel) prefillBatch(prompt []int, kv []*KVCache, progress bool, gen
 				}
 			}
 		}
-		if len(m.Layers) > 8 {
+		if m.shouldUnloadLayers() {
 			l.unload()
 		}
 		if progress {

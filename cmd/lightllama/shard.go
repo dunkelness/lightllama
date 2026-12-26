@@ -404,9 +404,7 @@ func (s *shardSet) fetchTensorRaw(name string) ([]byte, bool, error) {
 	sm := s.shardModel(st.Shard)
 	start := st.absOffset()
 	key := fmt.Sprintf("%s/%s:%s:%d:%d", sm.cacheID(), sm.File, name, start, length)
-	return cacheChunkSized(key, length, func() ([]byte, error) {
-		return fetchModelRange(sm, start, length)
-	})
+	return fetchModelChunk(sm, key, start, length)
 }
 
 // fetchExpertSlice pulls one expert's slice from the shard owning the

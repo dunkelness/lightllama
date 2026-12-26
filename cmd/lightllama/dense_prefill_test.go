@@ -326,11 +326,43 @@ func TestFetchRangeParallel(t *testing.T) {
 	if _, err := fetchRangeParallel(boom, 0, total); err == nil {
 		t.Fatal("subrange error swallowed")
 	}
-	// Short subrange read fails too.
-	short := func(start, length int64) ([]byte, error) {
-		return make([]byte, length-1), nil
+	// A short subrange read with no error is a proven EOF
+	// (fetchRangeInto's contract): the result truncates there,
+	// like the single-call path. Regression: DeepSeek-V4.1-Flash
+	// shard 1/5 is a 5,782,365-byte header-only file, so its
+	// second 4MiB header Range ends mid-subrange; rejecting the
+	// short read made inspect/prewarm/native-run fail outright.
+	// Subranges past EOF erroring (416) or never running is moot.
+	const fileLen = 5_782_365
+	eofFetch := func(start, length int64) ([]byte, error) {
+		if start >= fileLen {
+			return nil, fmt.Errorf("CDN did not honor HTTP Range; status=416")
+		}
+		if start+length > fileLen {
+			return append([]byte(nil), src[start:fileLen]...), nil
+		}
+		return append([]byte(nil), src[start:start+length]...), nil
 	}
-	if _, err := fetchRangeParallel(short, 0, total); err == nil {
-		t.Fatal("short subrange read swallowed")
+	got, err = fetchRangeParallel(eofFetch, 4<<20, 4<<20)
+	if err != nil {
+		t.Fatalf("EOF-short parallel fetch: %v", err)
+	}
+	if want := int64(fileLen - (4 << 20)); int64(len(got)) != want {
+		t.Fatalf("EOF-short len=%d, want %d", len(got), want)
+	}
+	for i := range got {
+		if got[i] != src[(4<<20)+i] {
+			t.Fatalf("EOF-short byte %d: %d want %d", i, got[i], src[(4<<20)+i])
+		}
+	}
+	// An error before EOF still fails the whole fetch.
+	boomBeforeEOF := func(start, length int64) ([]byte, error) {
+		if start == 0 {
+			return nil, fmt.Errorf("boom")
+		}
+		return eofFetch(start, length)
+	}
+	if _, err := fetchRangeParallel(boomBeforeEOF, 0, total); err == nil {
+		t.Fatal("error before EOF swallowed")
 	}
 }

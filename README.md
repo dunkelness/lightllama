@@ -5,7 +5,7 @@
 ```bash
 # macOS / Linux (release asset if published; else zip/source routes, see Install)
 curl -fsSL https://raw.githubusercontent.com/dunkelness/lightllama/main/install.sh | sh
-# Windows: install.bat, or install.ps1 in PowerShell
+# Windows (PowerShell): irm https://raw.githubusercontent.com/dunkelness/lightllama/main/install.ps1 | iex
 # No release yet / offline: LIGHTLLAMA_ZIP=/path/lightllama-binaries.zip sh install.sh
 
 lightllama doctor
@@ -53,9 +53,13 @@ LightLlama keeps the familiar Ollama command surface, but changes the storage mo
   use). HormigaAI provides the memory policy, chunk planning, dynamic
   cache and Settings AUTO.
 
-> A substitute for Ollama for people whose disk/RAM cannot hold monster models.
+> An Ollama-shaped CLI/API for people whose disk/RAM cannot hold monster
+> models — a substitute in surface, not yet in speed (limits below).
 
-Version 1.9.0. Linux amd64 binary is about 8 MB stripped.
+Next release: 1.9.0 (not yet published). Only release builds stamp that
+version into the binary; `make build` / `go build` from a working tree
+report an honest `dev[+<rev>[-dirty]]` (`lightllama version`, `/api/version`).
+Linux amd64 binary is about 8 MB stripped.
 
 ## Commands
 
@@ -68,10 +72,10 @@ lightllama pull https://huggingface.co/owner/repo/resolve/main/dir/model-Q4_K_M.
 lightllama show qwen4:35b-a3b                 # spec, URL, architecture, capabilities
 lightllama inspect deepseek-v4.1:flash        # shard-merged GGUF directory as JSON
 lightllama run qwen2.5:0.5b "Hola, preséntate en una frase"   # native engine, streamed
-lightllama run qwen4:35b-a3b                                  # interactive native MoE chat
+lightllama run qwen4:35b-a3b                                  # native MoE chat (prewarm first; cold is CDN-bound, minutes)
 lightllama hello                              # native hello smoke test (qwen2.5:0.5b)
 lightllama native-run qwen4:35b-a3b "hello"   # native MoE generation, experts from CDN/SSD
-lightllama native-run deepseek-v4.1:flash "Hola"
+lightllama native-run deepseek-v4.1:flash "Hola"   # after prewarm; first token measured 666.7 s on the test VM
 lightllama prewarm deepseek-v4.1:flash --dry-run
 lightllama prewarm deepseek-v4.1:flash --max-bytes 500MB   # resumable; rerun to continue
 lightllama cp qwen2.5:0.5b mi-modelo
@@ -191,7 +195,14 @@ are built with `make release` (they are not signed yet).
 
 ## Install
 
-On Windows, set `LIGHTLLAMA_NO_PAUSE=1` to skip the final pause in `install.bat` (automation).
+On Windows, set `LIGHTLLAMA_NO_PAUSE=1` to skip the final pause in `install.bat` (automation);
+`install.bat` needs `install.ps1` next to it, the `irm … | iex` one-liner above does not.
+
+Timing, honestly: the per-platform archive is ~3.5 MB, so install +
+`doctor` is well under a minute on a normal connection once a release
+exists (the all-platforms zip is ~17 MB). The first `run qwen2.5:0.5b`
+additionally fetches that model (~0.4 GB) — that part is network-bound,
+not part of the 1-minute install.
 
 Routes, in the order the installers try them (`install.sh` macOS/Linux,
 `install.ps1`/`install.bat` Windows amd64; all verify sha256 against
@@ -204,6 +215,8 @@ Routes, in the order the installers try them (`install.sh` macOS/Linux,
    or just unzip it and run `./lightllama-<os>-<arch> doctor`.
 2. **GitHub Release** (once published, no Go/git):
    `curl -fsSL https://raw.githubusercontent.com/dunkelness/lightllama/main/install.sh | sh`
+   (Windows PowerShell:
+   `irm https://raw.githubusercontent.com/dunkelness/lightllama/main/install.ps1 | iex`)
    downloads `lightllama_v1.9.0_<os>_<arch>.tar.gz` (Windows:
    `lightllama_v1.9.0_windows_amd64.zip`), falling back to the raw
    `lightllama-<os>-<arch>` asset. Until the release exists this route
@@ -226,7 +239,11 @@ or `xattr -d com.apple.quarantine ./lightllama`).
 windows-amd64 into `dist/` (raw binaries, installer archives,
 `lightllama-binaries.zip`, `checksums.txt`); `make verify-release`
 re-checks the hashes. Rebuild right before publishing so the assets
-match the tagged commit. Then, with `gh` authenticated as the repo owner:
+match the tagged commit. Easiest: commit everything, then
+`git tag v1.9.0 && git push origin main v1.9.0` — the
+`.github/workflows/release.yml` workflow builds, verifies and publishes
+the release with exactly the asset names the installers request.
+Manual equivalent, with `gh` authenticated as the repo owner:
 
 ```bash
 git tag v1.9.0 && git push origin main v1.9.0
@@ -250,8 +267,13 @@ else to change (asset names above are exactly what they request).
 Ollama-shaped CLI subset today: `run`, `list`, `pull`, `show`, `rm`, `cp`,
 `create`, `serve`, `ps`, `stop`, `version` — plus LightLlama-native commands
 (`native-run`, `hello`, `prewarm`, `inspect`, `doctor`, `context-auto`, …).
-Known stubs: `ps` always reports no running models and `stop` only prints a
-confirmation; there is no daemon tracking yet.
+`ps` and `stop` are real client commands against the running `serve`
+instance (`LIGHTLLAMA_HOST`/`OLLAMA_HOST`, default `127.0.0.1:11434`):
+`ps` lists models resident on the server, `stop <model>` unloads it there
+and verifies it left `/api/ps` before printing `stopped`. With no server
+running, a model that is not loaded, or a busy model whose unload is only
+pending, both fail with a clear error and non-zero exit — never a fake
+empty table or a fake confirmation.
 
 API in `serve` on port 11434 by default (`LIGHTLLAMA_HOST`/`OLLAMA_HOST`,
 `--host`/`--port`), for OpenCode, DSH and other agents:
@@ -268,7 +290,12 @@ Agent base URL: `http://127.0.0.1:11434/v1`
 Generation in `serve` is the native engine (same as `native-run`), for
 dense and huge MoE aliases alike, streamed token by token as tokens are
 sampled. Agent features: `tools`/`tool_choice` with tool-result history
-and `finish_reason=tool_calls`, structured output (Ollama `format` as
+and `finish_reason=tool_calls` — parsed in each family's native syntax
+(Qwen/Hermes, Qwen3-Coder, Llama python_tag, Mistral `[TOOL_CALLS]`,
+DeepSeek DSML, GLM, Granite, Gemma, invoke-style, generic JSON),
+validated against the declared schemas with bounded, logged repairs
+(fences, trailing commas, stringified/coerced arguments; unknown tools
+are never auto-corrected) and one repair round-trip on invalid output, structured output (Ollama `format` as
 `"json"` or a JSON schema; OpenAI `response_format` `json_object` /
 `json_schema`) validated before replying with one repair round-trip,
 sampling options (`temperature`, `top_p`, `top_k`, `min_p`, penalties,
@@ -288,13 +315,20 @@ named GGUF assembles on the native engine — pooled final-norm hidden
 state, pooling from `<arch>.pooling_type` (mean/cls/last; mean for
 plain chat models), native hidden size, `dimensions` truncates and
 renormalises, `encoding_format=base64` supported, `keep_alive` real.
-When the model cannot embed here (encoder/bert layouts, rank/none
-pooling, dense projection heads, qwen4exp/deepseek41 trunks) the
-fallback is local feature-hashing, named in the
-`X-LightLlama-Embedding` response header with the reason in
-`X-LightLlama-Embedding-Fallback`; `LIGHTLLAMA_EMBEDDINGS=model`
-makes that an error instead, `=hashing` never loads a model. The
-built-in RAG memory keeps its own stored feature-hashing vectors.
+Encoder embedding models run their real bidirectional forward
+(bert: position table + GELU; nomic-bert: RoPE + SwiGLU; WordPiece
+[CLS]...[SEP], pooling mean/cls/last). When the model cannot embed
+here (other encoder layouts such as jina-bert, rank/none
+pooling, dense projection heads, qwen4exp/deepseek41 trunks) that is an
+explicit error by default: local feature-hashing is lexical, not semantic,
+and never answers silently, because a client ingesting it as semantic
+would corrupt its vector store. Hashing is explicit operator opt-in only:
+`LIGHTLLAMA_EMBEDDINGS=hashing` (hashing only, never loads a model) or
+`=auto` (model, with hashing fallback named in the
+`X-LightLlama-Embedding` header and the reason in
+`X-LightLlama-Embedding-Fallback`); `=off` disables embeddings and an
+unknown value is a config error. The built-in RAG memory keeps its own
+stored feature-hashing vectors.
 Unsupported requests (images/audio, `n>1`, logprobs) are explicit 400s.
 
 Interactive run:
@@ -310,7 +344,8 @@ lightllama run qwen4:35b-a3b
 
 Colibri analysis: `docs/colibri-analysis.md`.
 
-If Colibri is installed by the user, LightLlama can delegate huge MoE generation to it:
+If Colibri is installed by the user (external binary, untested here),
+LightLlama can delegate huge MoE generation to it:
 
 ```bash
 COLI_BIN=/path/to/coli COLI_MODEL=/path/to/model lightllama run qwen4:35b-a3b "Hola"
@@ -359,23 +394,73 @@ applied identically to the native sampler and llama.cpp. Invalid env values
 are ignored and the automatic plan is used instead — check with
 `context-auto` if a setting seems not to apply.
 
+## Headline benchmark vs llama.cpp `--cpu-moe`
+
+Same weights, same raw prompt, temp 0, fixed seed, arms interleaved,
+cold/prewarmed/warm never mixed. Harness: `scripts/bench-headline.py`
+(dry-run by default; `--run` refuses a busy machine and emits
+`results.json` + a paste-ready `summary.md`). The llama.cpp arm needs the
+complete GGUF on local disk before it can start; LightLlama fetches only
+the chunks it routes to. Cells marked *pending* have not been measured
+yet — no number is published here until the harness produces it on an
+idle machine (protocol in `docs/benchmark.md`).
+
+| Qwen4-35B-A3B (21.27 GB), raw prompt `hello` | LightLlama native | llama.cpp `--cpu-moe` |
+|---|---|---|
+| Model bytes on disk before first token | 0 (CDN/SSD chunks) | 21.27 GB (full download first) |
+| Bytes fetched during first cold run | 925 MB (measured 2026-12-25) | 0 (pre-downloaded) |
+| Peak RSS, cold | ~295 MB (measured 2026-12-25) | *pending* |
+| Time to first token | *pending* (cold total below) | *pending* |
+| Total, 4 tokens, cold, small shared VM | 497.7 s (measured 2026-12-25) | *pending* |
+| Prewarmed/warm median (3 reps) | *pending* | *pending* |
+
+One-command 16 GB demo (same model, no wholesale download):
+`sh scripts/demo-16gb.sh` prints the plan; `--run` executes it and
+measures wall time, peak RSS and cache size.
+
 ## Status and measured numbers
 
-Native generation is real today for qwen4exp, deepseek41, muse-glimmer and
-generic dense/MoE architectures, with exact dequant (incl. IQ1–IQ4 and
-Q2_K–Q8_K) and quantized matvec/matmat. It is **slow cold on a small VM**:
-the bottleneck is CDN fetch of the deterministic trunk + first routed
-experts, which is what `prewarm` and the persistent SSD cache are for.
-That includes small models: on 2026-12-25 native `hello`
-(qwen2.5:0.5b, max_new=8, cold chunk cache) did not finish within
-240 s and emitted no text, while the same hello via the llama.cpp
-backend takes ~6–8 s — use `run` for a quick smoke test, `hello` to
-exercise the native path. `go vet`, `go test` (146 tests), `doctor`
-and `selftest` pass; details in `docs/benchmark.md`.
-Measured numbers, extrapolations (labelled as such) and what still has to
-land (GPU kernels, native dense fast enough to retire llama.cpp in
-`run`/`serve`, exactness tests vs llama.cpp, encoder (bert) embeddings, signed
-releases) are in `docs/native-engine.md` and `docs/comparative.md`.
+Native generation is proven end-to-end today for qwen4exp, deepseek41,
+muse-glimmer and generic dense/MoE architectures, with exact dequant
+(incl. IQ1–IQ4 and Q2_K–Q8_K), quantized matvec/matmat and CPU SIMD
+dot/axpy (AVX/SSE2/NEON, bit-identical grouping; `LIGHTLLAMA_SIMD=0` is
+the scalar kill switch). Exact *dequant* is test-pinned; per-family
+token-exactness against llama.cpp is still pending. It is **slow cold
+on a small VM**: the bottleneck is CDN fetch of the deterministic
+trunk + first routed experts, which is what `prewarm` and the
+persistent SSD cache are for. No native GPU kernels exist yet
+(Metal/CUDA/Vulkan are detected and fall back to CPU SIMD explicitly;
+design in `docs/gpu-design.md`).
+
+Measured 2026-12-26 on the test VM (Linux x86_64, ~1.5 CPU quota
+shared/noisy, 7.8 GiB RAM, CPU only; method in `docs/benchmark.md`):
+
+- DeepSeek V4.1 Flash (232.98 GB, never downloaded whole): prewarm
+  complete, first native token `.` in **666.7 s**, RSS ~1.78 GiB.
+  End-to-end generation proven; not a chat-speed claim.
+- Muse Glimmer 30B (10.741 GB): prewarm 730/730 (~9.45 GiB cached),
+  first native token (raw prompt `Hola`) in **488.7 s**, RSS ~996 MiB,
+  no OOM.
+- Qwen4-35B-A3B: raw-prompt record 4 tokens in 497.7 s cold, RSS
+  ~295 MB, 925 MB fetched of 21.27 GB (2026-12-25). A warm-cache chat
+  turn generated 4 tokens (`The user just said`) with TTFT 849 s
+  **under contention** from parallel agents — recorded as contended,
+  not representative; re-measure idle before quoting.
+- Small dense, local GGUF resident: `LIGHTLLAMA_ENGINE=native
+  lightllama run qwen2.5:0.5b` with the network proxy broken generated
+  16 coherent tokens in 24.3 s with `cdn_bytes=0` (342 local-file hits,
+  heap ~564 MB) — the native path reuses an on-disk GGUF instead of
+  re-fetching it. (The 2026-12-25 cold-cache native `hello` that did
+  not finish in 240 s predates local-file reuse; the llama.cpp
+  fallback hello takes ~4–8 s.)
+- `go vet ./...` clean; `go test ./... -count=1`: **313 PASS, 3 SKIP**
+  (env-gated), incl. the tool-call parser corpus. `doctor` exits 0.
+
+What still has to land: GPU kernels, per-family token-exactness vs
+llama.cpp, idle-machine warm benchmarks (headline table above),
+signed releases (binaries are unsigned; release 1.9.0 not yet
+published — see `docs/release.md`). Details: `docs/benchmark.md`,
+`docs/native-engine.md`, `docs/comparative.md`.
 
 ## License / attribution
 
