@@ -1,10 +1,59 @@
 # GPU backend design (Metal / MLX / CUDA / Vulkan)
 
-Status: detection + honest CPU-SIMD fallback for native GGUF, plus a
-real MLX adaptor on Apple Silicon. `LIGHTLLAMA_BACKEND=metal|cuda|vulkan`
+Status: detection + honest CPU-SIMD fallback for native GGUF, a real
+MLX adaptor on Apple Silicon, and now native kernel sources + host
+bindings in `internal/gpu` (below). `LIGHTLLAMA_BACKEND=metal|cuda|vulkan`
 detects and falls back with an explicit note; `doctor` reports the
-route. No native GPU kernels exist today; `doctor` must keep saying
-so until an end-to-end native GPU generation test passes.
+route plus `kernels=embedded[...] compiled=[...]`. The engine does
+not dispatch to GPU yet and no GPU execution is proven; `doctor` must
+keep saying so until an end-to-end native GPU generation test passes.
+
+## Native kernels (`internal/gpu`, implemented, hardware-untested)
+
+Kernels (one 256-thread workgroup per row/norm/softmax): matvec
+F32/Q8_0/Q4_K/Q6_K with fused dequant, RMSNorm, Softmax, SiLU-mul.
+One ABI across stacks: buffer A = weights/gate raw bytes, B = x/up
+f32, out f32, and a 48-byte little-endian params block
+(rows/cols/blocks_per_row/op/eps/scale/strides/flags; layout token
+pinned in every shader source and by golden-byte tests). Vulkan uses
+a single `main` entry dispatched by `op`/`flags` (GGML type) with
+push constants; Metal/CUDA use named entry points. Dispatch planning
+splits workgroups over grid X/Y within spec-guaranteed limits.
+
+- Sources embedded in the binary: `shaders/metal/kernels.metal`
+  (MSL, compiled at runtime by the Metal framework),
+  `shaders/cuda/kernels.cu` (compiled at runtime via NVRTC for the
+  device's compute capability), `shaders/vulkan/kernels.comp`
+  (GLSL, compiled to SPIR-V at runtime via libshaderc). Embedding
+  source, not binaries, keeps the default `CGO_ENABLED=0` release
+  free of GPU artefacts.
+- Host bindings are opt-in build tags + cgo, dlopen-based (no
+  headers/toolkit at build time): Metal on darwin
+  (`-tags lightllama_metal`), CUDA/Vulkan on linux
+  (`-tags lightllama_cuda` / `lightllama_vulkan`). Tag without
+  cgo/platform registers an explicitly unavailable backend with the
+  rebuild reason. `gpu.Select` returns a native backend only when
+  compiled + detected + driver probe succeeds; otherwise the CPU
+  reference with the exact reason. No silent GPU claims.
+- CPU reference (`reference.go`) implements the shader semantics and
+  is cross-checked against the engine's exact GGML dequantizers on
+  random Q8_0/Q4_K/Q6_K blocks (`cmd/lightllama/gpu_reference_test.go`);
+  it is the oracle for hardware diffs (tolerance, not bit equality:
+  reduction order differs).
+- Build a GPU variant, e.g. on the M1:
+  `CGO_ENABLED=1 go build -tags lightllama_metal ./cmd/lightllama`
+  (linux NVIDIA: `lightllama_cuda`, needs driver + libnvrtc at
+  runtime; Vulkan: `lightllama_vulkan`, needs loader + ICD +
+  libshaderc_shared at runtime).
+- Verified on the Linux VM (no GPU/M1): unit tests for packing,
+  params layout, dispatch, reference math and fallback honesty;
+  cross-compile of all 5 release platforms x tag combinations with
+  `CGO_ENABLED=0`; CUDA/Vulkan cgo bindings compile and link, and
+  their probes report unavailable with reasons (no libcuda/NVRTC;
+  Vulkan loader present but no device/shaderc). NOT verified: Metal
+  binding compilation against the macOS SDK, any kernel execution,
+  engine dispatch integration. Next hardware steps are the
+  validation gates below, per-op vs the CPU reference first.
 
 ## MLX adaptor (implemented, Apple Silicon)
 
@@ -18,8 +67,13 @@ Limits, plainly: MLX uses safetensors MLX repos, not GGUF and not
 CDN expert streaming; mlx-lm downloads the whole MLX model on first
 use. Command construction/detection are unit-tested on Linux;
 end-to-end Metal generation is NOT yet proven — it needs the M1
-16 GB test: `lightllama mlx qwen2.5:0.5b "Hola en una frase"` with
-TTFT/tok-s/RAM recorded here before any speed claim.
+16 GB test: `sh scripts/mlx-m1.sh --run` on the M1 (platform/arm64
+python checks, venv + mlx-lm install, `doctor` expecting
+`mlx=detected`, timed cold+warm `lightllama mlx qwen2.5:0.5b` via
+`/usr/bin/time -l`, native `benchmark --mode warm` comparison), with
+TTFT/tok-s/RAM recorded in `docs/benchmark.md` before any speed
+claim. `doctor` prints the `mlx=` state and this checklist path on
+every platform.
 `LIGHTLLAMA_BACKEND=mlx` routes doctor reporting to this adaptor;
 the native GGUF engine remains CPU SIMD.
 
@@ -39,13 +93,15 @@ the native GGUF engine remains CPU SIMD.
 
 ## Interface (Go side)
 
-A small backend interface over the existing resident-weight
-abstraction: `MatVecQ`, `MatMatQ` (prefill), `Attention`, `RMSNorm`,
-`RoPE`, `Softmax`, `MoEGroupedMatVec` (experts grouped by id),
-`KVAppend/Read`, plus buffer management (`Upload`, `Evict`, `Sync`)
-with a VRAM budget and LRU for expert/trunk chunks mirroring the SSD
-cache keys. Sampler and tokenizer stay on CPU; logits return once per
-token.
+Implemented in `internal/gpu`: `Backend` with `MatVecQ`, `RMSNorm`,
+`Softmax`, `SiLUMul`, `Available`, `Close`, plus `Select` fallback.
+Still planned over the resident-weight abstraction: `MatMatQ`
+(prefill), `Attention`, `RoPE`, `MoEGroupedMatVec` (experts grouped
+by id), `KVAppend/Read`, plus buffer management (`Upload`, `Evict`,
+`Sync`) with a VRAM budget and LRU for expert/trunk chunks mirroring
+the SSD cache keys (today each launch uploads its buffers; caching
+comes with engine integration). Sampler and tokenizer stay on CPU;
+logits return once per token.
 
 ## Metal (macOS, priority: M1 16 GB)
 

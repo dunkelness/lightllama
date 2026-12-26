@@ -4,12 +4,15 @@ package main
 //
 // Honest state: the native engine executes on CPU only — AVX/SSE2/
 // NEON SIMD kernels (dot_simd.go) over the quantized-resident
-// matvec/matmat paths. There are NO native Metal/CUDA/Vulkan kernels
-// in this binary, and this file must never imply otherwise: it
-// detects what GPU stack the machine offers, reports it for
-// doctor/diagnostics, and routes execution to the CPU SIMD path,
-// noting that the llama.cpp fallback (when present and built with
-// GPU support) is the only route that can use the GPU today.
+// matvec/matmat paths. Native Metal/CUDA/Vulkan kernel sources and
+// host bindings now exist in internal/gpu (embedded MSL/CUDA/GLSL,
+// CPU reference oracle, build-tagged cgo bindings), but they are NOT
+// dispatched by the engine yet and have NOT run on GPU hardware, so
+// this file must never imply GPU execution: it detects what GPU
+// stack the machine offers, reports which kernels are embedded vs
+// compiled into this binary, and routes execution to CPU SIMD. The
+// llama.cpp fallback (when present and built with GPU support) and
+// the MLX adaptor remain the only routes that can use a GPU today.
 //
 // LIGHTLLAMA_BACKEND=auto|cpu|metal|mlx|cuda|vulkan selects the
 // requested backend. Requesting a GPU backend does not fake GPU
@@ -22,6 +25,8 @@ import (
 	"os/exec"
 	"runtime"
 	"strings"
+
+	"github.com/dunkelness/lightllama/internal/gpu"
 )
 
 // gpuDevice is one detected (or ruled-out) GPU stack.
@@ -95,6 +100,14 @@ func detectGPUs(p gpuProbe) []gpuDevice {
 		switch {
 		case p.goos == "linux" && p.stat("/dev/dri/renderD128") == nil:
 			vk.Detected, vk.Detail = true, "/dev/dri/renderD128 present"
+		case p.goos == "linux" && (p.stat("/usr/lib/x86_64-linux-gnu/libvulkan.so.1") == nil ||
+			p.stat("/usr/lib/aarch64-linux-gnu/libvulkan.so.1") == nil ||
+			p.stat("/usr/lib/libvulkan.so.1") == nil ||
+			p.stat("/usr/lib64/libvulkan.so.1") == nil):
+			// Loader present is not proof of a device (this VM has
+			// the loader and no ICD); the internal/gpu probe is the
+			// authority on usability.
+			vk.Detected, vk.Detail = true, "libvulkan.so.1 loader present (device unproven)"
 		default:
 			if path, err := p.lookPath("vulkaninfo"); err == nil {
 				vk.Detected, vk.Detail = true, "vulkaninfo at "+path
@@ -111,9 +124,11 @@ func detectGPUs(p gpuProbe) []gpuDevice {
 }
 
 // backendRoute resolves LIGHTLLAMA_BACKEND against detected devices.
-// Route is always "cpu" today (native GPU kernels do not exist);
-// Note says plainly when a requested/detected GPU is not being used
-// by the native engine and what could use it instead.
+// Route is always "cpu" today: internal/gpu kernels exist as embedded
+// sources (plus opt-in build-tagged bindings) but the engine does not
+// dispatch to them and no GPU run is proven yet. Note says plainly
+// when a requested/detected GPU is not being used and what could use
+// it instead.
 func backendRoute(requested string, devices []gpuDevice) (route, note string, err error) {
 	req := strings.ToLower(strings.TrimSpace(requested))
 	switch req {
@@ -137,9 +152,19 @@ func backendRoute(requested string, devices []gpuDevice) (route, note string, er
 		return "cpu", "mlx requested but not available (needs Apple Silicon + pip install mlx-lm); executing on CPU SIMD", nil
 	}
 	if req == "metal" || req == "cuda" || req == "vulkan" {
+		compiled := false
+		for _, k := range gpu.CompiledKinds() {
+			if string(k) == req {
+				compiled = true
+			}
+		}
 		if d, ok := detected[req]; ok {
-			return "cpu", fmt.Sprintf("%s requested and detected (%s) but native %s kernels are not implemented; executing on CPU SIMD (llama.cpp fallback may use the GPU if built with %s support)",
-				req, d.Detail, req, req), nil
+			if compiled {
+				return "cpu", fmt.Sprintf("%s requested and detected (%s); native %s kernels are compiled into this build but the engine does not dispatch to GPU yet and no hardware run is proven; executing on CPU SIMD (llama.cpp fallback may use the GPU if built with %s support)",
+					req, d.Detail, req, req), nil
+			}
+			return "cpu", fmt.Sprintf("%s requested and detected (%s) but native %s kernels are not compiled into this build (embedded sources only; rebuild with CGO_ENABLED=1 -tags lightllama_%s); executing on CPU SIMD (llama.cpp fallback may use the GPU if built with %s support)",
+				req, d.Detail, req, req, req), nil
 		}
 		return "cpu", fmt.Sprintf("%s requested but not detected on this machine; executing on CPU SIMD", req), nil
 	}
@@ -152,7 +177,7 @@ func backendRoute(requested string, devices []gpuDevice) (route, note string, er
 			kinds = append(kinds, kind)
 		}
 	}
-	return "cpu", fmt.Sprintf("GPU detected (%s) but native GPU kernels are not implemented; native engine executes on CPU SIMD, llama.cpp fallback may use the GPU if built with support",
+	return "cpu", fmt.Sprintf("GPU detected (%s) but the native engine does not dispatch to GPU yet (internal/gpu kernels embedded, hardware run unproven); executing on CPU SIMD, llama.cpp fallback may use the GPU if built with support",
 		strings.Join(kinds, "+")), nil
 }
 
@@ -172,8 +197,9 @@ func backendInfo() string {
 	if err != nil {
 		route, note = "cpu", err.Error()+"; executing on CPU SIMD"
 	}
-	return fmt.Sprintf("simd=%s%s gpu=[%s] route=%s note=%s",
-		simdName(), simdEnvNote(), strings.Join(parts, "; "), route, note)
+	return fmt.Sprintf("simd=%s%s gpu=[%s] %s route=%s note=%s",
+		simdName(), simdEnvNote(), strings.Join(parts, "; "),
+		gpu.SourcesSummary(), route, note)
 }
 
 // gpuInfo keeps its historical name for doctor/self-test callers;

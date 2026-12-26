@@ -19,9 +19,22 @@
 - Gate before tagging: `gofmt -l` clean, `go vet ./...`,
   `go test ./... -count=1`, independent verifier, `doctor`/`selftest`
   smoke on the built binary, `make verify-release` hash re-check.
-- Not yet: code signing / macOS notarisation, SBOM/provenance
-  attestation. README must keep saying binaries are unsigned until
-  that changes.
+- Signing, free route (minisign-ready, no keys in repo): maintainer
+  runs `minisign -G` once, keeps the secret key offline, publishes the
+  PUBLIC key in README, and per release runs
+  `make sign-release MINISIGN_SECRET_KEY=~/.minisign/minisign.key`,
+  which signs `dist/checksums.txt` (release route) and the zip's inner
+  checksums as `dist/checksums-binaries.txt.minisig` (zip route).
+  Upload both `.minisig` files with the release; installers verify them
+  when `LIGHTLLAMA_MINISIGN_PUBKEY` is set and refuse on failure.
+  Until a public key is published, releases are checksums-only
+  (integrity, not authenticity) — README says so.
+- Not yet: Apple code signing/notarisation and Microsoft Authenticode
+  (paid accounts), SBOM/provenance attestation. README must keep saying
+  binaries are unsigned until that changes. No CI workflow publishes
+  releases: manual `gh release create` or GitHub UI only (exact steps
+  in README "Publishing a release"); installers are fail-closed on
+  checksums for zip/release routes.
 - Release notes must use the evidence levels of `docs/benchmark.md`:
   measured vs in-progress vs extrapolation; no GPU claim and no
   chat-speed claim for huge MoE without a measured idle-machine run

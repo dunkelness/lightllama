@@ -2,6 +2,7 @@ package toolcall
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"regexp"
@@ -16,6 +17,17 @@ import (
 // pattern, allOf/anyOf/oneOf/not, $ref to local #/... paths.
 // Unknown keywords (format, if/then, propertyNames, ...) are ignored
 // — a documented limit, not a silently-claimed constraint.
+//
+// The schema is client-supplied, so validation carries a node
+// budget: a self-referential $ref cycle or an exponentially
+// branching anyOf over $defs is a validation error, never a
+// stack-overflow crash or a CPU hang of the whole server. Legit
+// recursive schemas (trees) validate fine: the budget counts
+// total node visits, and real values are finite.
+var errSchemaBudget = errors.New("schema too complex (validation budget exceeded; cyclic $ref or exponential anyOf/oneOf?)")
+
+const schemaBudget = 100000
+
 func ValidateSchema(value, schema json.RawMessage) error {
 	var v, root any
 	if err := json.Unmarshal(value, &v); err != nil {
@@ -24,29 +36,37 @@ func ValidateSchema(value, schema json.RawMessage) error {
 	if err := json.Unmarshal(schema, &root); err != nil {
 		return fmt.Errorf("invalid schema: %w", err)
 	}
-	return validateAgainst(v, root, root, "$")
+	budget := schemaBudget
+	return validateAgainst(v, root, root, "$", &budget)
 }
 
-func validateAgainst(v, schema, root any, path string) error {
+func validateAgainst(v, schema, root any, path string, budget *int) error {
+	*budget--
+	if *budget < 0 {
+		return fmt.Errorf("%s: %w", path, errSchemaBudget)
+	}
 	s, ok := schema.(map[string]any)
 	if !ok {
-		if b, isBool := schema.(bool); isBool && !b {
-			return fmt.Errorf("%s: not allowed here", path)
+		if b, isBool := schema.(bool); isBool {
+			if !b {
+				return fmt.Errorf("%s: not allowed here", path)
+			}
+			return nil
 		}
-		return nil
+		return fmt.Errorf("%s: invalid schema (want an object or boolean)", path)
 	}
 	if ref, ok := s["$ref"].(string); ok {
 		target := resolveRef(ref, root)
 		if target == nil {
 			return fmt.Errorf("%s: unresolvable $ref %q", path, ref)
 		}
-		if err := validateAgainst(v, target, root, path); err != nil {
+		if err := validateAgainst(v, target, root, path, budget); err != nil {
 			return err
 		}
 	}
 	if all, ok := s["allOf"].([]any); ok {
 		for _, sub := range all {
-			if err := validateAgainst(v, sub, root, path); err != nil {
+			if err := validateAgainst(v, sub, root, path, budget); err != nil {
 				return err
 			}
 		}
@@ -54,7 +74,11 @@ func validateAgainst(v, schema, root any, path string) error {
 	if anyOf, ok := s["anyOf"].([]any); ok {
 		matched := false
 		for _, sub := range anyOf {
-			if validateAgainst(v, sub, root, path) == nil {
+			err := validateAgainst(v, sub, root, path, budget)
+			if errors.Is(err, errSchemaBudget) {
+				return err
+			}
+			if err == nil {
 				matched = true
 				break
 			}
@@ -66,7 +90,11 @@ func validateAgainst(v, schema, root any, path string) error {
 	if oneOf, ok := s["oneOf"].([]any); ok {
 		n := 0
 		for _, sub := range oneOf {
-			if validateAgainst(v, sub, root, path) == nil {
+			err := validateAgainst(v, sub, root, path, budget)
+			if errors.Is(err, errSchemaBudget) {
+				return err
+			}
+			if err == nil {
 				n++
 			}
 		}
@@ -74,8 +102,14 @@ func validateAgainst(v, schema, root any, path string) error {
 			return fmt.Errorf("%s: matches %d of oneOf, want exactly 1", path, n)
 		}
 	}
-	if not, ok := s["not"]; ok && validateAgainst(v, not, root, path) == nil {
-		return fmt.Errorf("%s: matches forbidden 'not' schema", path)
+	if not, ok := s["not"]; ok {
+		err := validateAgainst(v, not, root, path, budget)
+		if errors.Is(err, errSchemaBudget) {
+			return err
+		}
+		if err == nil {
+			return fmt.Errorf("%s: matches forbidden 'not' schema", path)
+		}
 	}
 	if enum, ok := s["enum"].([]any); ok {
 		matched := false
@@ -123,14 +157,14 @@ func validateAgainst(v, schema, root any, path string) error {
 		sort.Strings(keys)
 		for _, k := range keys {
 			if sub, ok := props[k]; ok {
-				if err := validateAgainst(val[k], sub, root, path+"."+k); err != nil {
+				if err := validateAgainst(val[k], sub, root, path+"."+k, budget); err != nil {
 					return err
 				}
 			} else if hasAdditional {
 				if b, isBool := additional.(bool); isBool && !b {
 					return fmt.Errorf("%s: additional property %q not allowed", path, k)
 				}
-				if err := validateAgainst(val[k], additional, root, path+"."+k); err != nil {
+				if err := validateAgainst(val[k], additional, root, path+"."+k, budget); err != nil {
 					return err
 				}
 			}
@@ -145,14 +179,14 @@ func validateAgainst(v, schema, root any, path string) error {
 		prefix, _ := s["prefixItems"].([]any)
 		for i, sub := range prefix {
 			if i < len(val) {
-				if err := validateAgainst(val[i], sub, root, fmt.Sprintf("%s[%d]", path, i)); err != nil {
+				if err := validateAgainst(val[i], sub, root, fmt.Sprintf("%s[%d]", path, i), budget); err != nil {
 					return err
 				}
 			}
 		}
 		if items, ok := s["items"]; ok {
 			for i := len(prefix); i < len(val); i++ {
-				if err := validateAgainst(val[i], items, root, fmt.Sprintf("%s[%d]", path, i)); err != nil {
+				if err := validateAgainst(val[i], items, root, fmt.Sprintf("%s[%d]", path, i), budget); err != nil {
 					return err
 				}
 			}
@@ -160,7 +194,11 @@ func validateAgainst(v, schema, root any, path string) error {
 		if contains, ok := s["contains"]; ok {
 			found := false
 			for _, item := range val {
-				if validateAgainst(item, contains, root, path) == nil {
+				err := validateAgainst(item, contains, root, path, budget)
+				if errors.Is(err, errSchemaBudget) {
+					return err
+				}
+				if err == nil {
 					found = true
 					break
 				}
@@ -221,21 +259,30 @@ func resolveRef(ref string, root any) any {
 }
 
 func checkType(v any, typ any, path string) error {
+	known := map[string]bool{"object": true, "array": true, "string": true,
+		"boolean": true, "null": true, "number": true, "integer": true}
 	switch t := typ.(type) {
 	case string:
+		if !known[t] {
+			return fmt.Errorf("%s: invalid schema type %q", path, t)
+		}
 		if typeMatches(v, t) {
 			return nil
 		}
 		return fmt.Errorf("%s: want type %s, got %s", path, t, typeName(v))
 	case []any:
 		for _, e := range t {
-			if s, ok := e.(string); ok && typeMatches(v, s) {
+			s, ok := e.(string)
+			if !ok || !known[s] {
+				return fmt.Errorf("%s: invalid schema type %v", path, e)
+			}
+			if typeMatches(v, s) {
 				return nil
 			}
 		}
 		return fmt.Errorf("%s: want one of types %v, got %s", path, t, typeName(v))
 	}
-	return nil
+	return fmt.Errorf("%s: invalid schema type %v", path, typ)
 }
 
 func typeMatches(v any, t string) bool {

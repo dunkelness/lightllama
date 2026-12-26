@@ -102,6 +102,48 @@ func TestMatmatAxpyBitIdentical(t *testing.T) {
 	}
 }
 
+// axpyF32 (attention V accumulation, MoE combine) must match the
+// scalar two-rounding form bit for bit: separate mul/add in SIMD,
+// never FMA. Includes lengths crossing the 16/8/4 unrolls and the
+// scalar tail, plus special values (NaN by class).
+func TestAxpyF32BitIdentical(t *testing.T) {
+	rng := rand.New(rand.NewSource(11))
+	for n := 0; n <= 130; n++ {
+		v := make([]float32, n)
+		dstGo := make([]float32, n)
+		for i := range v {
+			v[i] = float32(rng.NormFloat64() * math.Pow(10, float64(rng.Intn(9)-4)))
+			dstGo[i] = float32(rng.NormFloat64())
+		}
+		dstSIMD := append([]float32(nil), dstGo...)
+		for _, w := range []float32{0, -0.0, 0.37, -1.5, 3.4e30} {
+			axpyF32Go(dstGo, w, v)
+			axpyF32(dstSIMD, w, v)
+		}
+		for i := range dstGo {
+			if math.Float32bits(dstGo[i]) != math.Float32bits(dstSIMD[i]) {
+				t.Fatalf("n=%d i=%d got %v (%x) want %v (%x)", n, i,
+					dstSIMD[i], math.Float32bits(dstSIMD[i]), dstGo[i], math.Float32bits(dstGo[i]))
+			}
+		}
+	}
+	special := []float32{0, float32(math.Copysign(0, -1)), 1, -1,
+		math.Float32frombits(1), 3.4e38, -3.4e38, 1e-30,
+		float32(math.Inf(1)), float32(math.Inf(-1)), float32(math.NaN()), 2}
+	dstGo := append([]float32(nil), special...)
+	dstSIMD := append([]float32(nil), special...)
+	axpyF32Go(dstGo, -0.5, special)
+	axpyF32(dstSIMD, -0.5, special)
+	for i := range dstGo {
+		if math.IsNaN(float64(dstGo[i])) && math.IsNaN(float64(dstSIMD[i])) {
+			continue
+		}
+		if math.Float32bits(dstGo[i]) != math.Float32bits(dstSIMD[i]) {
+			t.Fatalf("special i=%d got %v want %v", i, dstSIMD[i], dstGo[i])
+		}
+	}
+}
+
 func TestSIMDNameHonest(t *testing.T) {
 	name := simdName()
 	if name == "" {
@@ -195,5 +237,100 @@ func BenchmarkMatmatF32_2048x32(b *testing.B) {
 			b.Fatal(err)
 		}
 		fastBenchSink = out[0][0]
+	}
+}
+
+// Attention-shaped axpy: one head's V accumulation over headDim=128,
+// scalar reference vs dispatched SIMD.
+func BenchmarkAxpyF32_128Go(b *testing.B) {
+	dst := quantTestX(128, 1)
+	v := quantTestX(128, 2)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		axpyF32Go(dst, 0.37, v)
+	}
+	fastBenchSink = dst[0]
+}
+
+func BenchmarkAxpyF32_128SIMD(b *testing.B) {
+	dst := quantTestX(128, 1)
+	v := quantTestX(128, 2)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		axpyF32(dst, 0.37, v)
+	}
+	fastBenchSink = dst[0]
+}
+
+// GQA over a quantized KV cache must be bit-identical to GQA over
+// the same cache dequantized to f32: the range decode
+// (kVecRangeInto) and the axpyF32 V accumulation change no values.
+func TestAttentionGQAQuantizedBitIdentical(t *testing.T) {
+	rng := rand.New(rand.NewSource(5))
+	nHead, nKVHead, headDim, n := 8, 2, 32, 37
+	dim := nKVHead * headDim
+	for _, quant := range []string{"q8_0", "q4_0"} {
+		qcache := &KVCache{Quant: quant}
+		fcache := &KVCache{}
+		for i := 0; i < n; i++ {
+			k := make([]float32, dim)
+			v := make([]float32, dim)
+			for j := range k {
+				k[j] = float32(rng.NormFloat64())
+				v[j] = float32(rng.NormFloat64())
+			}
+			qcache.Append(k, v)
+			// f32 cache holding exactly the dequantized values.
+			fcache.Append(qcache.KVec(i), qcache.VVec(i))
+		}
+		q := make([]float32, nHead*headDim)
+		for j := range q {
+			q[j] = float32(rng.NormFloat64())
+		}
+		got := attentionGQA(q, qcache, nHead, nKVHead, headDim)
+		want := attentionGQA(q, fcache, nHead, nKVHead, headDim)
+		for j := range want {
+			if math.Float32bits(got[j]) != math.Float32bits(want[j]) {
+				t.Fatalf("%s j=%d got %v want %v", quant, j, got[j], want[j])
+			}
+		}
+		// Range decode equals slicing the whole-vector decode.
+		scratch := make([]float32, headDim)
+		for i := 0; i < n; i++ {
+			full := qcache.KVec(i)
+			for off := 0; off < dim; off += headDim {
+				r := qcache.kVecRangeInto(i, off, headDim, scratch)
+				for j := range r {
+					if r[j] != full[off+j] {
+						t.Fatalf("%s i=%d off=%d j=%d range %v full %v", quant, i, off, j, r[j], full[off+j])
+					}
+				}
+			}
+		}
+	}
+}
+
+// Decode-shaped GQA: 32 query heads / 8 KV heads / headDim 128 over
+// a 1024-token quantized KV cache (scores dot + softmax + axpy).
+func BenchmarkAttentionGQAQuant1024(b *testing.B) {
+	rng := rand.New(rand.NewSource(5))
+	nHead, nKVHead, headDim, n := 32, 8, 128, 1024
+	dim := nKVHead * headDim
+	cache := &KVCache{Quant: "q8_0"}
+	for i := 0; i < n; i++ {
+		k := make([]float32, dim)
+		v := make([]float32, dim)
+		for j := range k {
+			k[j] = float32(rng.NormFloat64())
+			v[j] = float32(rng.NormFloat64())
+		}
+		cache.Append(k, v)
+	}
+	q := quantTestX(nHead*headDim, 1)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		out := attentionGQA(q, cache, nHead, nKVHead, headDim)
+		fastBenchSink = out[0]
 	}
 }

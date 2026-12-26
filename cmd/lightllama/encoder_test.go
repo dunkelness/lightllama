@@ -258,7 +258,7 @@ func TestEncoderSessionEmbedMeanClsBidirectional(t *testing.T) {
 	// WordPiece ids [CLS] hello world [SEP], unit norm, deterministic.
 	f := encoderFixture("nomic-bert", "1")
 	s := encoderSession(t, f)
-	vecs, info, err := s.embedInputs(context.Background(), []string{"Hello world"}, true)
+	vecs, info, err := s.embedInputs(context.Background(), []string{"Hello world"}, true, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -271,7 +271,7 @@ func TestEncoderSessionEmbedMeanClsBidirectional(t *testing.T) {
 			t.Fatalf("mean vec %v want %v", vecs[0], want)
 		}
 	}
-	again, _, err := s.embedInputs(context.Background(), []string{"Hello world"}, true)
+	again, _, err := s.embedInputs(context.Background(), []string{"Hello world"}, true, 0)
 	if err != nil || again[0][0] != vecs[0][0] {
 		t.Fatalf("not deterministic: %v %v", again, err)
 	}
@@ -279,7 +279,7 @@ func TestEncoderSessionEmbedMeanClsBidirectional(t *testing.T) {
 	// changes the [CLS] vector. A causal trunk would return the
 	// identical position-0 vector for both inputs.
 	cls := encoderSession(t, encoderFixture("bert", "2"))
-	pair, info, err := cls.embedInputs(context.Background(), []string{"hello world", "hello hola"}, true)
+	pair, info, err := cls.embedInputs(context.Background(), []string{"hello world", "hello hola"}, true, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -342,14 +342,14 @@ func TestEncoderFusedQKVMatchesSplit(t *testing.T) {
 func TestEncoderBlockersAndInventory(t *testing.T) {
 	// pooling_type=rank: assembles, embed refused as unavailable.
 	rank := encoderSession(t, encoderFixture("bert", "4"))
-	if _, _, err := rank.embedInputs(context.Background(), []string{"hello"}, true); !errors.Is(err, errEmbedUnavailable) {
+	if _, _, err := rank.embedInputs(context.Background(), []string{"hello"}, true, 0); !errors.Is(err, errEmbedUnavailable) {
 		t.Fatalf("rank: err=%v", err)
 	}
 	// Dense head after pooling: refused, not pooled past.
 	f := encoderFixture("nomic-bert", "1")
 	f.addSeq("dense_2.weight", []uint64{4, 4}, 99)
 	head := encoderSession(t, f)
-	if _, _, err := head.embedInputs(context.Background(), []string{"hello"}, true); !errors.Is(err, errEmbedUnavailable) {
+	if _, _, err := head.embedInputs(context.Background(), []string{"hello"}, true, 0); !errors.Is(err, errEmbedUnavailable) {
 		t.Fatalf("dense head: err=%v", err)
 	}
 	// Closed inventory: an unknown tensor fails assembly naming it.
@@ -401,7 +401,7 @@ func TestEncoderTruncateKeepsSEP(t *testing.T) {
 	t.Setenv("LIGHTLLAMA_EMBED_MAX_TOKENS", "4")
 	s := encoderSession(t, encoderFixture("bert", "3")) // last pooling
 	vecs, info, err := s.embedInputs(context.Background(),
-		[]string{"hello world hola mundo hello world"}, true)
+		[]string{"hello world hola mundo hello world"}, true, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -421,7 +421,7 @@ func TestEncoderTruncateKeepsSEP(t *testing.T) {
 		}
 	}
 	if _, _, err := s.embedInputs(context.Background(),
-		[]string{"hello world hola mundo"}, false); !errors.Is(err, errEmbedTooLong) {
+		[]string{"hello world hola mundo"}, false, 0); !errors.Is(err, errEmbedTooLong) {
 		t.Fatalf("truncate=false: err=%v", err)
 	}
 }

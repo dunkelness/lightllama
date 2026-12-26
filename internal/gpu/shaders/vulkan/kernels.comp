@@ -1,0 +1,157 @@
+// LightLlama Vulkan compute shader (GLSL ES 3.10 / Vulkan GLSL 450).
+// Compiled to SPIR-V at runtime from this embedded source via
+// libshaderc by the linux+cgo binding (gpu_vulkan_linux.go); without
+// shaderc the backend reports unavailable instead of guessing.
+// Single entry point "main"; Params.op (+ flags = GGML type for
+// matvec) selects the kernel. One workgroup (256 invocations) per
+// matvec row / RMSNorm / Softmax; SiLU-mul is elementwise.
+//
+// Buffers: binding 0 = A (weights/gate, uint32 words, little-endian
+// bytes), 1 = B (x/up, float), 2 = out (float); params push constants.
+// layout: rows@0 cols@4 blocks_per_row@8 op@12 eps@16 scale@20 row_stride_bytes@24 x_stride@28 out_stride@32 flags@36 reserved0@40 reserved1@44
+#version 450
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer ABuf { uint a[]; };
+layout(std430, binding = 1) readonly buffer BBuf { float b[]; };
+layout(std430, binding = 2) writeonly buffer OutBuf { float outv[]; };
+
+layout(push_constant) uniform LLParams {
+    uint rows; uint cols; uint blocks_per_row; uint op;
+    float eps; float scale;
+    uint row_stride_bytes; uint x_stride; uint out_stride; uint flags;
+    uint reserved0; uint reserved1;
+} p;
+
+shared float red[256];
+
+uint ll_byte(uint idx) {
+    return (a[idx >> 2u] >> ((idx & 3u) * 8u)) & 0xffu;
+}
+
+float ll_f16(uint off) {
+    uint h = ll_byte(off) | (ll_byte(off + 1u) << 8);
+    float sign = (h & 0x8000u) != 0u ? -1.0 : 1.0;
+    uint exp = (h >> 10) & 0x1fu;
+    float frac = float(h & 0x3ffu);
+    if (exp == 0u) return sign * frac * (1.0 / 16777216.0);
+    if (exp == 31u)
+        return frac == 0.0 ? sign * uintBitsToFloat(0x7f800000u)
+                           : uintBitsToFloat(0x7fc00000u);
+    return sign * (1.0 + frac / 1024.0) * exp2(float(int(exp) - 15));
+}
+
+void ll_scale_min_k4(uint j, uint scales, out uint sc, out uint mn) {
+    if (j < 4u) {
+        sc = ll_byte(scales + j) & 63u;
+        mn = ll_byte(scales + j + 4u) & 63u;
+    } else {
+        sc = (ll_byte(scales + j + 4u) & 0x0fu) |
+             ((ll_byte(scales + j - 4u) >> 6) << 4);
+        mn = (ll_byte(scales + j + 4u) >> 4) |
+             ((ll_byte(scales + j) >> 6) << 4);
+    }
+}
+
+// Value i (0..255) of the Q4_K block (144 bytes) at byte offset blk.
+float ll_value_q4_k(uint blk, uint i) {
+    float d = ll_f16(blk);
+    float dmin = ll_f16(blk + 2u);
+    uint qs = blk + 16u;
+    uint g = i / 64u, w = i % 64u, sub, nib;
+    if (w < 32u) { sub = 2u * g;      nib = ll_byte(qs + g * 32u + w) & 0x0fu; }
+    else         { sub = 2u * g + 1u; nib = ll_byte(qs + g * 32u + w - 32u) >> 4; }
+    uint sc, mn;
+    ll_scale_min_k4(sub, blk + 4u, sc, mn);
+    return d * float(sc) * float(nib) - dmin * float(mn);
+}
+
+// Value i (0..255) of the Q6_K block (210 bytes) at byte offset blk.
+float ll_value_q6_k(uint blk, uint i) {
+    float d = ll_f16(blk + 208u);
+    uint half = i / 128u, rem = i % 128u, quad = rem / 32u, l = rem % 32u;
+    uint ql_idx = blk + half * 64u + (quad % 2u) * 32u + l;
+    uint qh_byte = ll_byte(blk + 128u + half * 32u + l);
+    uint q;
+    if (quad == 0u)      q = (ll_byte(ql_idx) & 0x0fu) | ((qh_byte & 0x03u) << 4);
+    else if (quad == 1u) q = (ll_byte(ql_idx) & 0x0fu) | (((qh_byte >> 2) & 0x03u) << 4);
+    else if (quad == 2u) q = (ll_byte(ql_idx) >> 4)    | (((qh_byte >> 4) & 0x03u) << 4);
+    else                 q = (ll_byte(ql_idx) >> 4)    | (((qh_byte >> 6) & 0x03u) << 4);
+    int scale = int(ll_byte(blk + 192u + half * 8u + l / 16u + quad * 2u));
+    if (scale >= 128) scale -= 256;
+    return d * float(scale) * float(int(q) - 32);
+}
+
+float ll_reduce_sum(uint tid, float v) {
+    red[tid] = v;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) red[tid] += red[tid + s];
+        barrier();
+    }
+    return red[0];
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint group = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+
+    if (p.op == 1u) { // matvec, flags = GGML type
+        uint row = group;
+        if (row >= p.rows) return;
+        uint rowp = row * p.row_stride_bytes;
+        float acc = 0.0;
+        for (uint c = tid; c < p.cols; c += 256u) {
+            float v;
+            if (p.flags == 0u) {          // F32
+                v = uintBitsToFloat(a[row * p.cols + c]);
+            } else if (p.flags == 8u) {   // Q8_0
+                uint blk = rowp + (c / 32u) * 34u;
+                int q = int(ll_byte(blk + 2u + (c % 32u)));
+                if (q >= 128) q -= 256;
+                v = ll_f16(blk) * float(q);
+            } else if (p.flags == 12u) {  // Q4_K
+                v = ll_value_q4_k(rowp + (c / 256u) * 144u, c % 256u);
+            } else {                      // Q6_K (14)
+                v = ll_value_q6_k(rowp + (c / 256u) * 210u, c % 256u);
+            }
+            acc += v * b[c];
+        }
+        float total = ll_reduce_sum(tid, acc);
+        if (tid == 0u) outv[row] = total;
+    } else if (p.op == 2u) { // rmsnorm, A = weight floats
+        uint n = p.rows;
+        float ss = 0.0;
+        for (uint i = tid; i < n; i += 256u) ss += b[i] * b[i];
+        float total = ll_reduce_sum(tid, ss);
+        float inv = inversesqrt(total / float(n) + p.eps);
+        for (uint i = tid; i < n; i += 256u)
+            outv[i] = b[i] * inv * uintBitsToFloat(a[i]);
+    } else if (p.op == 3u) { // softmax
+        uint n = p.rows;
+        float mx = -uintBitsToFloat(0x7f800000u);
+        for (uint i = tid; i < n; i += 256u) mx = max(mx, b[i] * p.scale);
+        red[tid] = mx;
+        barrier();
+        for (uint s = 128u; s > 0u; s >>= 1u) {
+            if (tid < s) red[tid] = max(red[tid], red[tid + s]);
+            barrier();
+        }
+        mx = red[0];
+        barrier();
+        float sum = 0.0;
+        for (uint i = tid; i < n; i += 256u) {
+            float e = exp(b[i] * p.scale - mx);
+            outv[i] = e;
+            sum += e;
+        }
+        float total = ll_reduce_sum(tid, sum);
+        float inv = 1.0 / total;
+        for (uint i = tid; i < n; i += 256u) outv[i] *= inv;
+    } else if (p.op == 4u) { // silu_mul, A = gate floats
+        uint i = group * 256u + tid;
+        if (i >= p.rows) return;
+        float g = uintBitsToFloat(a[i]);
+        outv[i] = g / (1.0 + exp(-g)) * b[i];
+    }
+}

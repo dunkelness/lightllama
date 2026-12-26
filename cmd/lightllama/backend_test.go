@@ -31,7 +31,7 @@ func TestBackendDetectMetal(t *testing.T) {
 		t.Fatalf("darwin/arm64 devices=%+v", devs)
 	}
 	route, note, err := backendRoute("metal", devs)
-	if err != nil || route != "cpu" || !strings.Contains(note, "not implemented") {
+	if err != nil || route != "cpu" || !(strings.Contains(note, "not compiled into this build") || strings.Contains(note, "does not dispatch to GPU yet")) {
 		t.Fatalf("metal route=%q note=%q err=%v", route, note, err)
 	}
 }
@@ -89,7 +89,7 @@ func TestBackendRouteFallbackHonest(t *testing.T) {
 
 func TestBackendInfoShape(t *testing.T) {
 	info := backendInfo()
-	for _, want := range []string{"simd=", "gpu=[", "route=cpu"} {
+	for _, want := range []string{"simd=", "gpu=[", "kernels=embedded[metal@", "compiled=[", "route=cpu"} {
 		if !strings.Contains(info, want) {
 			t.Fatalf("backendInfo %q missing %q", info, want)
 		}

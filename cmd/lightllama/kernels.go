@@ -382,6 +382,55 @@ func (c *KVCache) VVec(i int) []float32 {
 	return c.V[i]
 }
 
+// kVecRangeInto / vVecRangeInto return values [off, off+m) of cached
+// vector i, m capped at what the vector holds (nil when off is past
+// the end). Quantized caches decode only that range into scratch
+// (cap >= m) instead of the whole vector; f32 caches return a
+// sub-slice. Values are identical to slicing KVec(i)/VVec(i).
+func (c *KVCache) kVecRangeInto(i, off, m int, scratch []float32) []float32 {
+	if c.Quant == "q8_0" || c.Quant == "q4_0" {
+		if avail := c.dim - off; avail < m {
+			m = avail
+		}
+		if m <= 0 {
+			return nil
+		}
+		dst := scratch[:m]
+		dequantizeVecRangeInto(c.kq[i], c.ks[i], off, c.Quant, dst)
+		return dst
+	}
+	k := c.K[i]
+	if avail := len(k) - off; avail < m {
+		m = avail
+	}
+	if m <= 0 {
+		return nil
+	}
+	return k[off : off+m]
+}
+
+func (c *KVCache) vVecRangeInto(i, off, m int, scratch []float32) []float32 {
+	if c.Quant == "q8_0" || c.Quant == "q4_0" {
+		if avail := c.dim - off; avail < m {
+			m = avail
+		}
+		if m <= 0 {
+			return nil
+		}
+		dst := scratch[:m]
+		dequantizeVecRangeInto(c.vq[i], c.vs[i], off, c.Quant, dst)
+		return dst
+	}
+	v := c.V[i]
+	if avail := len(v) - off; avail < m {
+		m = avail
+	}
+	if m <= 0 {
+		return nil
+	}
+	return v[off : off+m]
+}
+
 func attention(q []float32, cache *KVCache) []float32 {
 	out := make([]float32, len(q))
 	if cache == nil || cache.Len() == 0 || len(q) == 0 {
@@ -399,9 +448,8 @@ func attention(q []float32, cache *KVCache) []float32 {
 		if len(v) < m {
 			m = len(v)
 		}
-		w := weights[i]
-		for j := 0; j < m; j++ {
-			out[j] += w * v[j]
+		if m > 0 {
+			axpyF32(out[:m], weights[i], v[:m])
 		}
 	}
 	return out
@@ -419,10 +467,13 @@ func attentionGQA(q []float32, cache *KVCache, nHead, nKVHead, headDim int) []fl
 	group := nHead / nKVHead
 	scale := float32(1.0 / math.Sqrt(float64(headDim)))
 	n := cache.Len()
-	// Loop over KV heads outer, query heads of the group inner: with
-	// a quantized KV cache KVec/VVec dequantize on every call, and
-	// the head-outer form paid that group times per position. Each
-	// head's scores/accumulation keep their exact original order.
+	// Loop over KV heads outer, query heads of the group inner, and
+	// decode only this head's range of each cached vector
+	// (kVecRangeInto): the whole-vector KVec/VVec form dequantized
+	// dim values per position per KV head to use headDim of them.
+	// Each head's scores/accumulation keep their exact original
+	// order, so results are bit-identical.
+	scratch := make([]float32, headDim)
 	scores := make([][]float32, group)
 	for g := range scores {
 		scores[g] = make([]float32, n)
@@ -433,15 +484,11 @@ func attentionGQA(q []float32, cache *KVCache, nHead, nKVHead, headDim int) []fl
 			clear(scores[g])
 		}
 		for i := 0; i < n; i++ {
-			k := cache.KVec(i)
-			m := headDim
-			if avail := len(k) - off; avail < m {
-				m = avail
-			}
+			ks := cache.kVecRangeInto(i, off, headDim, scratch)
+			m := len(ks)
 			if m <= 0 {
 				continue
 			}
-			ks := k[off : off+m]
 			for g := 0; g < group; g++ {
 				qh := q[(kvHead*group+g)*headDim : (kvHead*group+g+1)*headDim]
 				mm := m
@@ -458,21 +505,14 @@ func attentionGQA(q []float32, cache *KVCache, nHead, nKVHead, headDim int) []fl
 			weights[g] = softmax(scores[g])
 		}
 		for i := 0; i < n; i++ {
-			v := cache.VVec(i)
-			m := headDim
-			if avail := len(v) - off; avail < m {
-				m = avail
-			}
+			vs := cache.vVecRangeInto(i, off, headDim, scratch)
+			m := len(vs)
 			if m <= 0 {
 				continue
 			}
-			vs := v[off : off+m]
 			for g := 0; g < group; g++ {
-				w := weights[g][i]
 				dst := out[(kvHead*group+g)*headDim : (kvHead*group+g)*headDim+m]
-				for j, vv := range vs {
-					dst[j] += w * vv
-				}
+				axpyF32(dst, weights[g][i], vs)
 			}
 		}
 	}

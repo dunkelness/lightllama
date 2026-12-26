@@ -46,8 +46,8 @@ func normalizeContextPlan(m Model, prompt string, plan ContextPlan) (ContextPlan
 	if plan.ContextTokens <= 0 || plan.KVType == "" {
 		plan = autoContextPlan(m, prompt, 0)
 	}
-	if plan.KVType != "q8_0" && plan.KVType != "q4_0" {
-		return plan, fmt.Errorf("native decode: unsupported KV type %q (want q8_0 or q4_0)", plan.KVType)
+	if plan.KVType != "q8_0" && plan.KVType != "q4_0" && plan.KVType != "f32" {
+		return plan, fmt.Errorf("native decode: unsupported KV type %q (want f32, q8_0 or q4_0)", plan.KVType)
 	}
 	return plan, nil
 }

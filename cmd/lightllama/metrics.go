@@ -445,10 +445,12 @@ func cacheDirBytes() int64 {
 // ---- bench run --------------------------------------------------------
 
 type metricsRun struct {
+	CacheState        string  `json:"cache_state,omitempty"` // first-as-found | warm-repeat-same-process
 	PromptTokens      int     `json:"prompt_tokens"`
 	Generated         int     `json:"generated_tokens"`
 	HitEOS            bool    `json:"hit_eos"`
-	TTFTSeconds       float64 `json:"ttft_s,omitempty"` // 0 when no token sampled (immediate EOS)
+	TTFTSeconds       float64 `json:"ttft_s,omitempty"`           // generation only, session load excluded; 0 = immediate EOS
+	TTFTInclLoadSecs  float64 `json:"ttft_incl_load_s,omitempty"` // run 0 only: load_s + ttft_s (cold-process first token)
 	TotalSeconds      float64 `json:"total_s"`
 	DecodeTokPerS     float64 `json:"decode_tok_s,omitempty"`  // (n-1)/(last-first)
 	OverallTokPerS    float64 `json:"overall_tok_s,omitempty"` // n/total
@@ -466,6 +468,9 @@ type metricsRun struct {
 	ServedBytes       int64   `json:"served_bytes"`
 	SSDStoredDelta    int64   `json:"ssd_stored_delta_bytes"`
 	SSDDirDelta       int64   `json:"ssd_dir_delta_bytes"`
+	CDNMBPerToken     float64 `json:"cdn_mb_per_token,omitempty"` // decimal MB (10^6 B), the headline unit
+	ServedMBPerToken  float64 `json:"served_mb_per_token,omitempty"`
+	SSDMBPerToken     float64 `json:"ssd_mb_per_token,omitempty"`
 	CDNMiBPerToken    float64 `json:"cdn_mib_per_token,omitempty"`
 	ServedMiBPerToken float64 `json:"served_mib_per_token,omitempty"`
 	SSDMiBPerToken    float64 `json:"ssd_mib_per_token,omitempty"`
@@ -502,6 +507,9 @@ func summarizeRun(r *metricsRun, tokenTimes []time.Duration, total time.Duration
 	}
 	if r.Generated > 0 {
 		const mib = 1024 * 1024
+		r.CDNMBPerToken = float64(r.CDNBytes) / 1e6 / float64(r.Generated)
+		r.ServedMBPerToken = float64(r.ServedBytes) / 1e6 / float64(r.Generated)
+		r.SSDMBPerToken = float64(r.SSDDirDelta) / 1e6 / float64(r.Generated)
 		r.CDNMiBPerToken = float64(r.CDNBytes) / mib / float64(r.Generated)
 		r.ServedMiBPerToken = float64(r.ServedBytes) / mib / float64(r.Generated)
 		r.SSDMiBPerToken = float64(r.SSDDirDelta) / mib / float64(r.Generated)
@@ -524,20 +532,29 @@ func percentile(sorted []float64, q float64) float64 {
 }
 
 type metricsReport struct {
-	Model               string          `json:"model"`
-	EnginePath          string          `json:"engine_path"` // generate-stream | arch-forward-logits
-	Prompt              string          `json:"prompt"`
-	RawPrompt           bool            `json:"raw_prompt"`
-	MaxNew              int             `json:"max_new"`
-	LoadSeconds         float64         `json:"load_s"`
-	Runs                []metricsRun    `json:"runs"`
-	Deterministic       bool            `json:"deterministic"`
-	Divergence          int             `json:"repeat_first_divergence"` // -1 = identical
-	LogitRepeatMaxAbs   *float64        `json:"logit_repeat_max_abs,omitempty"`
-	MedianTTFT          float64         `json:"median_ttft_s,omitempty"`
-	MedianDecodeTokPerS float64         `json:"median_decode_tok_s,omitempty"`
-	Compare             *metricsCompare `json:"compare_vs_ref,omitempty"`
-	RefSource           string          `json:"ref_source,omitempty"`
+	Version             string            `json:"version"`
+	StartedAt           string            `json:"started_at"` // RFC3339 UTC
+	OSArch              string            `json:"os_arch"`
+	CPUs                int               `json:"cpus"`
+	Backend             string            `json:"backend"` // doctor gpu/simd line: route actually used
+	CacheHome           string            `json:"cache_home"`
+	CacheBytesBefore    int64             `json:"cache_bytes_before"`
+	Env                 map[string]string `json:"env,omitempty"` // LIGHTLLAMA_* knobs that change numbers
+	Model               string            `json:"model"`
+	EnginePath          string            `json:"engine_path"` // generate-stream | arch-forward-logits
+	Prompt              string            `json:"prompt"`
+	RawPrompt           bool              `json:"raw_prompt"`
+	MaxNew              int               `json:"max_new"`
+	LoadSeconds         float64           `json:"load_s"`
+	Runs                []metricsRun      `json:"runs"`
+	Deterministic       bool              `json:"deterministic"`
+	Divergence          int               `json:"repeat_first_divergence"` // -1 = identical
+	LogitRepeatMaxAbs   *float64          `json:"logit_repeat_max_abs,omitempty"`
+	MedianTTFT          float64           `json:"median_ttft_s,omitempty"`
+	MedianDecodeTokPerS float64           `json:"median_decode_tok_s,omitempty"`
+	MedianScope         string            `json:"median_scope,omitempty"` // warm-repeats | single-run; cold/first never averaged into warm
+	Compare             *metricsCompare   `json:"compare_vs_ref,omitempty"`
+	RefSource           string            `json:"ref_source,omitempty"`
 }
 
 func medianFloat(v []float64) float64 {
@@ -690,9 +707,9 @@ func fetchLlamaRefTrace(baseURL string, promptTokens []int, maxNew, topk int, cl
 		client = &http.Client{Timeout: 0}
 	}
 	reqBody, _ := json.Marshal(map[string]any{
-		"prompt":       promptTokens,
-		"n_predict":    maxNew,
-		"temperature":  0,
+		"prompt":      promptTokens,
+		"n_predict":   maxNew,
+		"temperature": 0, "top_k": 0, "top_p": 1, "min_p": 0, "repeat_penalty": 1, "presence_penalty": 0, "frequency_penalty": 0, "seed": 42,
 		"n_probs":      topk,
 		"cache_prompt": false,
 	})
@@ -754,7 +771,7 @@ func parseLlamaCompletion(body []byte, promptTokens []int) (*metricsTrace, error
 
 const metricsUsage = `usage:
   lightllama metrics bench <model> [--prompt TEXT] [--raw] [--max-new N] [--repeat R]
-      [--logits none|topk|full] [--topk K] [--trace-out FILE]
+      [--logits none|topk|full] [--topk K] [--kv auto|f32|q8_0|q4_0] [--trace-out FILE]
       [--ref TRACE.json | --llama-url URL] [--json]
   lightllama metrics compare --native TRACE.json --ref TRACE.json [--json]
       [--max-logit-mae X] [--min-token-agreement X]
@@ -765,13 +782,13 @@ running llama-server serving the same GGUF; nothing is downloaded or
 started. See docs/metrics.md.`
 
 type metricsBenchOptions struct {
-	Model, Prompt, LogitsMode, TraceOut, RefPath, LlamaURL string
-	Raw, JSON                                              bool
-	MaxNew, Repeat, TopK                                   int
+	Model, Prompt, LogitsMode, TraceOut, RefPath, LlamaURL, KV string
+	Raw, JSON                                                  bool
+	MaxNew, Repeat, TopK                                       int
 }
 
 func parseMetricsBenchArgs(args []string) (metricsBenchOptions, error) {
-	o := metricsBenchOptions{Prompt: "hello", LogitsMode: "topk", MaxNew: 16, Repeat: 2, TopK: 10}
+	o := metricsBenchOptions{Prompt: "hello", LogitsMode: "topk", MaxNew: 16, Repeat: 2, TopK: 10, KV: "auto"}
 	var positional []string
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -795,6 +812,10 @@ func parseMetricsBenchArgs(args []string) (metricsBenchOptions, error) {
 			}
 		case "--logits":
 			if o.LogitsMode, err = next(); err != nil {
+				return o, err
+			}
+		case "--kv":
+			if o.KV, err = next(); err != nil {
 				return o, err
 			}
 		case "--trace-out":
@@ -838,6 +859,9 @@ func parseMetricsBenchArgs(args []string) (metricsBenchOptions, error) {
 	o.Model = positional[0]
 	if o.LogitsMode != "none" && o.LogitsMode != "topk" && o.LogitsMode != "full" {
 		return o, fmt.Errorf("metrics bench: --logits %q (want none|topk|full)", o.LogitsMode)
+	}
+	if o.KV != "auto" && o.KV != "f32" && o.KV != "q8_0" && o.KV != "q4_0" {
+		return o, fmt.Errorf("metrics bench: --kv %q (want auto|f32|q8_0|q4_0)", o.KV)
 	}
 	if o.Repeat < 1 {
 		o.Repeat = 1
@@ -891,12 +915,24 @@ func runMetricsBench(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	if o.KV != "auto" {
+		plan.KVType = o.KV // exactness runs: f32 KV removes KV-quant divergence vs llama.cpp
+	}
 	maxNew, err := fitContextBudget(len(ids), o.MaxNew, plan)
 	if err != nil {
 		return err
 	}
 
+	env := map[string]string{}
+	for _, k := range []string{"LIGHTLLAMA_BACKEND", "LIGHTLLAMA_SIMD", "LIGHTLLAMA_MEM_LIMIT_MB", "LIGHTLLAMA_CACHE_GB", "LIGHTLLAMA_CONTEXT", "LIGHTLLAMA_PREFETCH"} {
+		if v := os.Getenv(k); v != "" {
+			env[k] = v
+		}
+	}
 	rep := metricsReport{
+		Version: buildVersion(), StartedAt: loadStart.UTC().Format(time.RFC3339),
+		OSArch: runtime.GOOS + "/" + runtime.GOARCH, CPUs: runtime.NumCPU(),
+		Backend: gpuInfo(), CacheHome: home(), CacheBytesBefore: cacheDirBytes(), Env: env,
 		Model: m.Name, Prompt: o.Prompt, RawPrompt: o.Raw, MaxNew: maxNew,
 		LoadSeconds: loadSeconds, Divergence: -1, Deterministic: true,
 		EnginePath: "generate-stream",
@@ -909,6 +945,14 @@ func runMetricsBench(args []string, out io.Writer) error {
 		run, trace, err := runMetricsBenchOnce(s, ids, maxNew, plan, o.LogitsMode, o.TopK)
 		if err != nil {
 			return err
+		}
+		if r == 0 {
+			run.CacheState = "first-as-found"
+			if run.TTFTSeconds > 0 {
+				run.TTFTInclLoadSecs = loadSeconds + run.TTFTSeconds
+			}
+		} else {
+			run.CacheState = "warm-repeat-same-process"
 		}
 		rep.Runs = append(rep.Runs, run)
 		if r == 0 {
@@ -930,8 +974,17 @@ func runMetricsBench(args []string, out io.Writer) error {
 			}
 		}
 	}
+	// Median over warm repeats only when there are any: run 0 may be
+	// cold and must never be averaged into the warm number (protocol
+	// in docs/benchmark.md). Single run: median is that run, labelled.
+	medianRuns := rep.Runs
+	rep.MedianScope = "single-run"
+	if len(rep.Runs) > 1 {
+		medianRuns = rep.Runs[1:]
+		rep.MedianScope = "warm-repeats"
+	}
 	var ttfts, decodes []float64
-	for _, r := range rep.Runs {
+	for _, r := range medianRuns {
 		if r.TTFTSeconds > 0 {
 			ttfts = append(ttfts, r.TTFTSeconds)
 		}
@@ -998,19 +1051,19 @@ func traceLogitMaxAbs(a, b *metricsTrace) *float64 {
 }
 
 func printMetricsReport(out io.Writer, rep *metricsReport) {
-	fmt.Fprintf(out, "metrics model=%s engine_path=%s prompt_tokens=%d max_new=%d load_s=%.3f repeats=%d deterministic=%v repeat_first_divergence=%d\n",
-		rep.Model, rep.EnginePath, promptTokensOf(rep), rep.MaxNew, rep.LoadSeconds, len(rep.Runs), rep.Deterministic, rep.Divergence)
+	fmt.Fprintf(out, "metrics model=%s engine_path=%s prompt_tokens=%d max_new=%d load_s=%.3f repeats=%d deterministic=%v repeat_first_divergence=%d version=%s os_arch=%s cpus=%d cache_home=%s cache_bytes_before=%d started_at=%s\n",
+		rep.Model, rep.EnginePath, promptTokensOf(rep), rep.MaxNew, rep.LoadSeconds, len(rep.Runs), rep.Deterministic, rep.Divergence, rep.Version, rep.OSArch, rep.CPUs, rep.CacheHome, rep.CacheBytesBefore, rep.StartedAt)
 	if rep.LogitRepeatMaxAbs != nil {
 		fmt.Fprintf(out, "logit_repeat_max_abs=%g\n", *rep.LogitRepeatMaxAbs)
 	}
 	for i, r := range rep.Runs {
-		fmt.Fprintf(out, "run %d: generated=%d hit_eos=%v ttft_s=%.3f total_s=%.3f decode_tok_s=%.3f overall_tok_s=%.3f token_latency_p50_ms=%.1f p95_ms=%.1f peak_rss_bytes=%d hwm_bytes=%d heap_alloc=%d heap_sys=%d cache_hits=%d cache_misses=%d cache_deduped=%d cache_hit_rate=%.3f cdn_bytes=%d served_bytes=%d ssd_stored_delta=%d ssd_dir_delta=%d cdn_mib_per_token=%.4f served_mib_per_token=%.4f ssd_mib_per_token=%.4f tokens=%v text=%q\n",
-			i, r.Generated, r.HitEOS, r.TTFTSeconds, r.TotalSeconds, r.DecodeTokPerS, r.OverallTokPerS,
+		fmt.Fprintf(out, "run %d: cache_state=%s generated=%d hit_eos=%v ttft_s=%.3f ttft_incl_load_s=%.3f total_s=%.3f decode_tok_s=%.3f overall_tok_s=%.3f token_latency_p50_ms=%.1f p95_ms=%.1f peak_rss_bytes=%d hwm_bytes=%d heap_alloc=%d heap_sys=%d cache_hits=%d cache_misses=%d cache_deduped=%d cache_hit_rate=%.3f cdn_bytes=%d served_bytes=%d ssd_stored_delta=%d ssd_dir_delta=%d cdn_mb_per_token=%.4f served_mb_per_token=%.4f ssd_mb_per_token=%.4f cdn_mib_per_token=%.4f served_mib_per_token=%.4f ssd_mib_per_token=%.4f tokens=%v text=%q\n",
+			i, r.CacheState, r.Generated, r.HitEOS, r.TTFTSeconds, r.TTFTInclLoadSecs, r.TotalSeconds, r.DecodeTokPerS, r.OverallTokPerS,
 			r.TokenLatencyP50Ms, r.TokenLatencyP95Ms, r.PeakRSSBytes, r.HWMBytes, r.HeapAllocBytes, r.HeapSysBytes,
 			r.CacheHits, r.CacheMisses, r.CacheDeduped, r.CacheHitRate, r.CDNBytes, r.ServedBytes,
-			r.SSDStoredDelta, r.SSDDirDelta, r.CDNMiBPerToken, r.ServedMiBPerToken, r.SSDMiBPerToken, r.Tokens, r.Text)
+			r.SSDStoredDelta, r.SSDDirDelta, r.CDNMBPerToken, r.ServedMBPerToken, r.SSDMBPerToken, r.CDNMiBPerToken, r.ServedMiBPerToken, r.SSDMiBPerToken, r.Tokens, r.Text)
 	}
-	fmt.Fprintf(out, "median_ttft_s=%.3f median_decode_tok_s=%.3f\n", rep.MedianTTFT, rep.MedianDecodeTokPerS)
+	fmt.Fprintf(out, "median_ttft_s=%.3f median_decode_tok_s=%.3f median_scope=%s\n", rep.MedianTTFT, rep.MedianDecodeTokPerS, rep.MedianScope)
 	if rep.Compare != nil {
 		fmt.Fprintf(out, "compare_vs_ref source=%s\n", rep.RefSource)
 		printMetricsCompare(out, rep.Compare)

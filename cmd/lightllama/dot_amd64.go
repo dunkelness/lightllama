@@ -34,6 +34,15 @@ func matmatAxpyArch(acc []float64, wv float32, xc []float32) {
 	matmatAxpySSE2(acc, wv, xc)
 }
 
+// axpyF32Arch: len(v) multiple of 4, > 0, len(dst) >= len(v).
+func axpyF32Arch(dst []float32, w float32, v []float32) {
+	if cpuAVX {
+		axpyF32AVX(dst, w, v)
+		return
+	}
+	axpyF32SSE2(dst, w, v)
+}
+
 // cpuHasAVX reports AVX usability: CPUID leaf 1 OSXSAVE+AVX and
 // XCR0[2:1] (XMM+YMM state enabled by the OS). Checking the CPUID
 // bit alone would fault on an OS that does not save YMM registers.
@@ -49,3 +58,7 @@ func dotAccAddSSE2(a dotAcc, w, x []float32) dotAcc
 // matmatAxpyAVX / matmatAxpySSE2: acc[p] += float64(wv*xc[p]).
 func matmatAxpyAVX(acc []float64, wv float32, xc []float32)
 func matmatAxpySSE2(acc []float64, wv float32, xc []float32)
+
+// axpyF32AVX / axpyF32SSE2: dst[j] += w*v[j], mul and add separate.
+func axpyF32AVX(dst []float32, w float32, v []float32)
+func axpyF32SSE2(dst []float32, w float32, v []float32)

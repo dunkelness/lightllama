@@ -4,9 +4,15 @@
 #   2. Release archive lightllama_<version>_windows_amd64.zip
 #   3. Release raw binary lightllama-windows-amd64.exe
 #   4. Source build: this checkout, else git clone + go build
-#      (needs git+Go; $env:LIGHTLLAMA_NO_SOURCE=1 skips)
+#      (needs git+Go; $env:LIGHTLLAMA_NO_SOURCE=1 skips; dev version)
+# Checksums fail-closed for zip/release routes; override with
+# $env:LIGHTLLAMA_ALLOW_UNVERIFIED='1'. Optional authenticity:
+# $env:LIGHTLLAMA_MINISIGN_PUBKEY=<public key from README> requires
+# checksums.txt.minisig + minisign.exe. Not Microsoft code-signed
+# (SmartScreen: More info -> Run anyway).
 $ErrorActionPreference = 'Stop'
 $Version = if ($env:LIGHTLLAMA_VERSION) { $env:LIGHTLLAMA_VERSION } else { 'v1.9.0' }
+if ($Version -match '^[0-9]') { $Version = "v$Version" }
 $Base = if ($env:LIGHTLLAMA_DOWNLOAD_BASE) { $env:LIGHTLLAMA_DOWNLOAD_BASE } else { "https://github.com/dunkelness/lightllama/releases/download/$Version" }
 $Dir = if ($env:LIGHTLLAMA_INSTALL_DIR) { $env:LIGHTLLAMA_INSTALL_DIR } else { "$env:LOCALAPPDATA\Programs\LightLlama" }
 $Asset = "lightllama_${Version}_windows_amd64.zip"
@@ -27,9 +33,22 @@ function Finish($Exe) {
   exit 0
 }
 function Verify($File, $Sums, $Name) {
-  if (-not (Test-Path $Sums)) { Write-Warning "No checksums.txt available; installing $Name unverified"; return }
+  if (-not (Test-Path $Sums)) {
+    if ($env:LIGHTLLAMA_ALLOW_UNVERIFIED -eq '1') { Write-Warning "No checksums.txt; installing $Name UNVERIFIED"; return }
+    throw "No checksums.txt available for $Name; refusing unverified install (set LIGHTLLAMA_ALLOW_UNVERIFIED=1 to override)"
+  }
+  if ($env:LIGHTLLAMA_MINISIGN_PUBKEY) {
+    if (-not (Get-Command minisign -ErrorAction SilentlyContinue)) { throw 'LIGHTLLAMA_MINISIGN_PUBKEY set but minisign not found; refusing' }
+    if (-not (Test-Path "$Sums.minisig")) { throw "LIGHTLLAMA_MINISIGN_PUBKEY set but $Sums.minisig missing; refusing" }
+    & minisign -Vm $Sums -P $env:LIGHTLLAMA_MINISIGN_PUBKEY | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'minisign verification FAILED for checksums.txt; refusing to install' }
+    Write-Host 'minisign OK: checksums.txt'
+  }
   $line = Get-Content $Sums | Where-Object { $_ -match ('\s\*?' + [regex]::Escape($Name) + '$') } | Select-Object -First 1
-  if (-not $line) { Write-Warning "$Name not listed in checksums.txt; installing unverified"; return }
+  if (-not $line) {
+    if ($env:LIGHTLLAMA_ALLOW_UNVERIFIED -eq '1') { Write-Warning "$Name not in checksums.txt; installing UNVERIFIED"; return }
+    throw "$Name not listed in checksums.txt; refusing unverified install"
+  }
   $want = ($line -split '\s+')[0].ToLower()
   $got = (Get-FileHash $File -Algorithm SHA256).Hash.ToLower()
   if ($want -ne $got) { throw "Checksum verification FAILED for $Name (want $want, got $got); refusing to install" }
@@ -49,6 +68,8 @@ try {
   if ($env:LIGHTLLAMA_ZIP) {
     if (-not (Test-Path $env:LIGHTLLAMA_ZIP)) { throw "LIGHTLLAMA_ZIP not found: $($env:LIGHTLLAMA_ZIP)" }
     Expand-Archive $env:LIGHTLLAMA_ZIP -DestinationPath "$Tmp\zip" -Force
+    $zipSig = Join-Path (Split-Path $env:LIGHTLLAMA_ZIP) 'checksums-binaries.txt.minisig'
+    if (Test-Path $zipSig) { Copy-Item $zipSig "$Tmp\zip\checksums.txt.minisig" -Force }
     if (-not (Test-Path "$Tmp\zip\$Raw")) { throw "$($env:LIGHTLLAMA_ZIP) does not contain $Raw" }
     Verify "$Tmp\zip\$Raw" "$Tmp\zip\checksums.txt" $Raw
     Finish "$Tmp\zip\$Raw"
@@ -57,6 +78,7 @@ try {
   Write-Host "Downloading $Base/$Asset"
   if (TryDownload "$Base/$Asset" "$Tmp\$Asset") {
     [void](TryDownload "$Base/checksums.txt" "$Tmp\checksums.txt")
+    [void](TryDownload "$Base/checksums.txt.minisig" "$Tmp\checksums.txt.minisig")
     Verify "$Tmp\$Asset" "$Tmp\checksums.txt" $Asset
     Expand-Archive "$Tmp\$Asset" -DestinationPath $Tmp -Force
     if (-not (Test-Path "$Tmp\lightllama.exe")) { throw "Archive $Asset did not contain lightllama.exe" }
@@ -66,6 +88,7 @@ try {
   # 3. Release raw binary
   if (TryDownload "$Base/$Raw" "$Tmp\$Raw") {
     [void](TryDownload "$Base/checksums.txt" "$Tmp\checksums.txt")
+    [void](TryDownload "$Base/checksums.txt.minisig" "$Tmp\checksums.txt.minisig")
     Verify "$Tmp\$Raw" "$Tmp\checksums.txt" $Raw
     Finish "$Tmp\$Raw"
   }
@@ -76,13 +99,13 @@ try {
     if ((Test-Path "$here\go.mod") -and (Test-Path "$here\cmd\lightllama")) {
       Write-Host "Building from this checkout ($here) with Go..."
       Push-Location $here; $env:CGO_ENABLED = '0'
-      go build -trimpath -ldflags "-s -w -X main.version=$($Version.TrimStart('v'))" -o "$Tmp\lightllama.exe" ./cmd/lightllama
+      go build -trimpath -ldflags "-s -w" -o "$Tmp\lightllama.exe" ./cmd/lightllama
       Pop-Location; Finish "$Tmp\lightllama.exe"
     } elseif (Get-Command git -ErrorAction SilentlyContinue) {
       Write-Host 'Building from source: git clone https://github.com/dunkelness/lightllama.git ...'
       git clone --depth 1 https://github.com/dunkelness/lightllama.git "$Tmp\src"
       Push-Location "$Tmp\src"; $env:CGO_ENABLED = '0'
-      go build -trimpath -ldflags "-s -w -X main.version=$($Version.TrimStart('v'))" -o "$Tmp\lightllama.exe" ./cmd/lightllama
+      go build -trimpath -ldflags "-s -w" -o "$Tmp\lightllama.exe" ./cmd/lightllama
       Pop-Location; Finish "$Tmp\lightllama.exe"
     }
   }

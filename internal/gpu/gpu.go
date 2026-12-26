@@ -1,0 +1,486 @@
+// Package gpu is LightLlama's native GPU kernel layer: Metal, CUDA
+// and Vulkan compute kernels for the decode hot ops, behind build
+// tags, with an honest CPU reference and fallback.
+//
+// Honest state (2026-12-26, Linux VM with no GPU and no Mac):
+//   - Kernel sources for all three stacks are embedded below
+//     (shaders/) and share one params/buffer layout, pinned by tests.
+//   - The CPU reference in reference.go implements the exact shader
+//     semantics in Go and is validated against the engine's GGML
+//     dequantizers; it is the correctness oracle for hardware runs.
+//   - Native host bindings compile only with
+//     -tags lightllama_metal|lightllama_cuda|lightllama_vulkan and
+//     CGO_ENABLED=1 (Metal: darwin; CUDA/Vulkan: linux). The default
+//     release build (CGO_ENABLED=0, no tags) contains no GPU code
+//     paths and routes to CPU SIMD, saying so.
+//   - No GPU execution has been proven yet: that needs an M1 (Metal),
+//     an NVIDIA box (CUDA + NVRTC) or a Vulkan device (+ shaderc).
+//     Available() probes the real driver/device and reports false
+//     with the reason instead of pretending.
+package gpu
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"math"
+	"sort"
+	"strings"
+	"sync"
+)
+
+// Kind identifies a compute stack.
+type Kind string
+
+const (
+	KindCPU    Kind = "cpu"
+	KindMetal  Kind = "metal"
+	KindCUDA   Kind = "cuda"
+	KindVulkan Kind = "vulkan"
+)
+
+// GGML tensor type ids covered by the GPU matvec kernels (same ids as
+// GGUF headers / cmd/lightllama ggmlTypes).
+const (
+	TypeF32  uint32 = 0
+	TypeQ8_0 uint32 = 8
+	TypeQ4_K uint32 = 12
+	TypeQ6_K uint32 = 14
+)
+
+// Op codes; also written into Params.Op for the Vulkan single-entry
+// shader. Values are part of the shader ABI: do not renumber.
+const (
+	OpMatVec  uint32 = 1
+	OpRMSNorm uint32 = 2
+	OpSoftmax uint32 = 3
+	OpSiLUMul uint32 = 4
+)
+
+// ThreadsPerGroup is the fixed workgroup/block size every kernel is
+// written for (one group per matvec row / norm / softmax).
+const ThreadsPerGroup = 256
+
+var (
+	// ErrNotCompiled: the requested stack was not built into this
+	// binary (missing build tag or CGO_ENABLED=0).
+	ErrNotCompiled = errors.New("gpu: backend not compiled into this build")
+	// ErrNotAvailable: compiled in, but no usable device/driver here.
+	ErrNotAvailable = errors.New("gpu: backend not available on this machine")
+	// ErrUnsupported: op/type/shape the kernels do not cover.
+	ErrUnsupported = errors.New("gpu: unsupported op, type or shape")
+)
+
+// Caps are the conservative, spec-guaranteed dispatch limits used for
+// planning; a real device may allow more, never less.
+type Caps struct {
+	MaxGridX, MaxGridY uint32
+	ThreadsPerGroup    uint32
+	SourceLanguage     string // "MSL" | "CUDA C++ (NVRTC)" | "GLSL (shaderc)"
+	BuildTag           string
+}
+
+func (k Kind) Caps() Caps {
+	switch k {
+	case KindMetal:
+		return Caps{65535, 65535, ThreadsPerGroup, "MSL", "lightllama_metal"}
+	case KindCUDA:
+		return Caps{2147483647, 65535, ThreadsPerGroup, "CUDA C++ (NVRTC)", "lightllama_cuda"}
+	case KindVulkan:
+		// Vulkan guarantees maxComputeWorkGroupCount >= 65535 per dim.
+		return Caps{65535, 65535, ThreadsPerGroup, "GLSL (shaderc)", "lightllama_vulkan"}
+	}
+	return Caps{ThreadsPerGroup: ThreadsPerGroup}
+}
+
+// Params is the uniform/push-constant block shared by every kernel in
+// every shader language. The byte layout is ABI: shaders declare the
+// same fields in the same order (tests pin the layout token in each
+// source and the golden bytes here).
+//
+//	rows@0 cols@4 blocks_per_row@8 op@12 eps@16 scale@20
+//	row_stride_bytes@24 x_stride@28 out_stride@32 flags@36
+//	reserved0@40 reserved1@44   (48 bytes total, little-endian)
+//
+// For matvec: rows/cols are the matrix shape, row_stride_bytes the
+// encoded bytes per row. For elementwise ops rows==cols==n.
+type Params struct {
+	Rows, Cols, BlocksPerRow, Op              uint32
+	Eps, Scale                                float32
+	RowStrideBytes, XStride, OutStride, Flags uint32
+}
+
+const ParamsBytes = 48
+
+func (p Params) MarshalBinary() [ParamsBytes]byte {
+	var b [ParamsBytes]byte
+	le := binary.LittleEndian
+	le.PutUint32(b[0:], p.Rows)
+	le.PutUint32(b[4:], p.Cols)
+	le.PutUint32(b[8:], p.BlocksPerRow)
+	le.PutUint32(b[12:], p.Op)
+	le.PutUint32(b[16:], math.Float32bits(p.Eps))
+	le.PutUint32(b[20:], math.Float32bits(p.Scale))
+	le.PutUint32(b[24:], p.RowStrideBytes)
+	le.PutUint32(b[28:], p.XStride)
+	le.PutUint32(b[32:], p.OutStride)
+	le.PutUint32(b[36:], p.Flags)
+	return b
+}
+
+// LayoutToken is the exact comment every shader source must carry so
+// a layout drift between Go and a shader fails tests, not hardware.
+const LayoutToken = "layout: rows@0 cols@4 blocks_per_row@8 op@12 eps@16 scale@20 row_stride_bytes@24 x_stride@28 out_stride@32 flags@36 reserved0@40 reserved1@44"
+
+// Block geometry per GGML type (elements, encoded bytes).
+func blockGeometry(typ uint32) (elems, bytes int, ok bool) {
+	switch typ {
+	case TypeF32:
+		return 1, 4, true
+	case TypeQ8_0:
+		return 32, 34, true
+	case TypeQ4_K:
+		return 256, 144, true
+	case TypeQ6_K:
+		return 256, 210, true
+	}
+	return 0, 0, false
+}
+
+// MatVecShape validates a quantized matvec and returns its Params.
+// weights must be exactly rows*cols in GGML encoding, row-major,
+// cols a multiple of the block size (rows block-aligned) — the same
+// contract as the CPU quantMatrix.
+func MatVecShape(typ uint32, weightsLen, rows, cols, xLen, outLen int) (Params, error) {
+	elems, blockBytes, ok := blockGeometry(typ)
+	if !ok {
+		return Params{}, fmt.Errorf("%w: matvec type %d (kernels cover F32, Q8_0, Q4_K, Q6_K)", ErrUnsupported, typ)
+	}
+	if rows <= 0 || cols <= 0 {
+		return Params{}, fmt.Errorf("%w: matvec shape %dx%d", ErrUnsupported, rows, cols)
+	}
+	if cols%elems != 0 {
+		return Params{}, fmt.Errorf("%w: cols=%d not a multiple of block size %d", ErrUnsupported, cols, elems)
+	}
+	if uint64(rows) > math.MaxUint32 || uint64(cols) > math.MaxUint32 {
+		return Params{}, fmt.Errorf("%w: matvec shape %dx%d overflows u32 params", ErrUnsupported, rows, cols)
+	}
+	blocksPerRow := cols / elems
+	rowBytes := blocksPerRow * blockBytes
+	if weightsLen != rows*rowBytes {
+		return Params{}, fmt.Errorf("gpu: matvec weights %d bytes for %dx%d, want %d", weightsLen, rows, cols, rows*rowBytes)
+	}
+	if xLen != cols || outLen != rows {
+		return Params{}, fmt.Errorf("gpu: matvec x=%d out=%d, want x=%d out=%d", xLen, outLen, cols, rows)
+	}
+	return Params{
+		Rows: uint32(rows), Cols: uint32(cols),
+		BlocksPerRow: uint32(blocksPerRow), Op: OpMatVec,
+		RowStrideBytes: uint32(rowBytes), XStride: 1, OutStride: 1,
+		Flags: typ, // Vulkan single-entry shader selects the type
+	}, nil
+}
+
+func elementwiseShape(op uint32, n int, eps, scale float32) (Params, error) {
+	if n <= 0 || uint64(n) > math.MaxUint32 {
+		return Params{}, fmt.Errorf("%w: elementwise n=%d", ErrUnsupported, n)
+	}
+	return Params{Rows: uint32(n), Cols: uint32(n), Op: op,
+		Eps: eps, Scale: scale, XStride: 1, OutStride: 1}, nil
+}
+
+// PlanDispatch splits `groups` workgroups over the grid X/Y dims
+// within the kind's guaranteed limits. Kernel row index is
+// gy*gridX+gx, so gridX is part of the launch contract.
+func PlanDispatch(kind Kind, groups uint32) (gridX, gridY uint32, err error) {
+	if groups == 0 {
+		return 0, 0, fmt.Errorf("%w: zero workgroups", ErrUnsupported)
+	}
+	caps := kind.Caps()
+	if caps.MaxGridX == 0 { // cpu reference: single "group"
+		return groups, 1, nil
+	}
+	gridX = groups
+	if gridX > caps.MaxGridX {
+		gridX = caps.MaxGridX
+	}
+	gridY = (groups + gridX - 1) / gridX
+	if gridY > caps.MaxGridY {
+		return 0, 0, fmt.Errorf("%w: %d workgroups exceed %s grid limits %dx%d",
+			ErrUnsupported, groups, kind, caps.MaxGridX, caps.MaxGridY)
+	}
+	return gridX, gridY, nil
+}
+
+// PackU32LE pads data to a multiple of 4 bytes with zeros. Vulkan
+// storage buffers are uint32 arrays in the shader, so weight uploads
+// are padded at the end only; row offsets are unchanged.
+func PackU32LE(data []byte) []byte {
+	if len(data)%4 == 0 {
+		return data
+	}
+	out := make([]byte, len(data)+4-len(data)%4)
+	copy(out, data)
+	return out
+}
+
+// PackF32LE encodes floats little-endian (all supported GPU stacks
+// are little-endian; the layout tests pin this).
+func PackF32LE(v []float32) []byte {
+	out := make([]byte, 4*len(v))
+	for i, f := range v {
+		binary.LittleEndian.PutUint32(out[4*i:], math.Float32bits(f))
+	}
+	return out
+}
+
+func UnpackF32LE(data []byte, out []float32) {
+	for i := range out {
+		out[i] = math.Float32frombits(binary.LittleEndian.Uint32(data[4*i:]))
+	}
+}
+
+// Backend is one compute stack. Implementations: the CPU reference
+// (always available, correctness oracle, not fast) and the native
+// Metal/CUDA/Vulkan bindings behind build tags.
+type Backend interface {
+	Kind() Kind
+	// Available probes the real driver/device. detail explains a
+	// false (missing library, no device, built without cgo...).
+	Available() (bool, string)
+	MatVecQ(ctx context.Context, typ uint32, weights []byte, rows, cols int, x, out []float32) error
+	RMSNorm(ctx context.Context, x, weight []float32, eps float32, out []float32) error
+	Softmax(ctx context.Context, x []float32, scale float32, out []float32) error
+	SiLUMul(ctx context.Context, gate, up, out []float32) error
+	Close() error
+}
+
+// --- compiled-backend registry -------------------------------------
+// Tagged binding files register themselves from init(). The default
+// build registers nothing, which is exactly what doctor reports.
+
+type nativeFactory struct {
+	probe  func() (bool, string)
+	create func() (runner, error)
+}
+
+// runner is the per-stack host binding: one kernel launch with
+// buffers A (weights/gate, raw bytes), B (x/up, f32), out (f32).
+type runner interface {
+	run(kernel string, a []byte, b, out []float32, p Params, gridX, gridY uint32) error
+	close() error
+}
+
+var (
+	registryMu sync.Mutex
+	registry   = map[Kind]nativeFactory{}
+)
+
+func registerCompiled(kind Kind, f nativeFactory) {
+	registryMu.Lock()
+	defer registryMu.Unlock()
+	registry[kind] = f
+}
+
+// CompiledKinds lists GPU stacks built into this binary (tag + cgo
+// permitting), sorted. Empty in the default release build.
+func CompiledKinds() []Kind {
+	registryMu.Lock()
+	defer registryMu.Unlock()
+	kinds := make([]Kind, 0, len(registry))
+	for k := range registry {
+		kinds = append(kinds, k)
+	}
+	sort.Slice(kinds, func(i, j int) bool { return kinds[i] < kinds[j] })
+	return kinds
+}
+
+func compiledFactory(kind Kind) (nativeFactory, bool) {
+	registryMu.Lock()
+	defer registryMu.Unlock()
+	f, ok := registry[kind]
+	return f, ok
+}
+
+// Select resolves a requested backend ("", auto, cpu, metal, cuda,
+// vulkan) against what is compiled in and what the machine offers
+// (detected: cheap OS signals from the caller, e.g. backend.go).
+// It always returns a usable Backend: the native one only when it is
+// compiled, detected AND its driver probe succeeds; otherwise the
+// CPU reference with a note naming the exact reason. It never
+// returns a GPU backend that would silently run on CPU.
+func Select(requested string, detected map[Kind]bool) (Backend, string, error) {
+	req := Kind(strings.ToLower(strings.TrimSpace(requested)))
+	switch req {
+	case "", "auto":
+		// Prefer a compiled+detected+available GPU, else CPU.
+		for _, kind := range []Kind{KindMetal, KindCUDA, KindVulkan} {
+			if b, note, ok := tryNative(kind, detected); ok {
+				return b, note, nil
+			}
+		}
+		return NewReference(), "no compiled+available GPU backend; executing on CPU reference/SIMD", nil
+	case KindCPU:
+		return NewReference(), "cpu requested; executing on CPU reference/SIMD", nil
+	case KindMetal, KindCUDA, KindVulkan:
+		if b, note, ok := tryNative(req, detected); ok {
+			return b, note, nil
+		}
+		_, reason := nativeUnavailableReason(req, detected)
+		return NewReference(), fmt.Sprintf("%s requested but %s; executing on CPU reference/SIMD", req, reason), nil
+	}
+	return nil, "", fmt.Errorf("gpu: unknown backend %q, want auto, cpu, metal, cuda or vulkan", requested)
+}
+
+func tryNative(kind Kind, detected map[Kind]bool) (Backend, string, bool) {
+	f, ok := compiledFactory(kind)
+	if !ok || !detected[kind] {
+		return nil, "", false
+	}
+	b := &nativeBackend{kind: kind, factory: f}
+	if avail, detail := b.Available(); avail {
+		return b, fmt.Sprintf("%s backend compiled and available (%s)", kind, detail), true
+	}
+	return nil, "", false
+}
+
+func nativeUnavailableReason(kind Kind, detected map[Kind]bool) (bool, string) {
+	f, ok := compiledFactory(kind)
+	if !ok {
+		return false, fmt.Sprintf("native %s kernels are not compiled into this build (rebuild with CGO_ENABLED=1 -tags %s)", kind, kind.Caps().BuildTag)
+	}
+	if !detected[kind] {
+		return false, fmt.Sprintf("no %s stack detected on this machine", kind)
+	}
+	avail, detail := f.probe()
+	if !avail {
+		return false, fmt.Sprintf("%s driver/device probe failed: %s", kind, detail)
+	}
+	return true, detail
+}
+
+// nativeBackend adapts a runner to Backend: validation, dispatch
+// planning and buffer packing live here so each stack binding only
+// does device/queue/launch.
+type nativeBackend struct {
+	kind    Kind
+	factory nativeFactory
+
+	probeOnce sync.Once
+	avail     bool
+	detail    string
+
+	mu     sync.Mutex
+	runner runner
+}
+
+func (b *nativeBackend) Kind() Kind { return b.kind }
+
+func (b *nativeBackend) Available() (bool, string) {
+	b.probeOnce.Do(func() { b.avail, b.detail = b.factory.probe() })
+	return b.avail, b.detail
+}
+
+func (b *nativeBackend) launch(kernel string, a []byte, x, out []float32, p Params, groups uint32) error {
+	if avail, detail := b.Available(); !avail {
+		return fmt.Errorf("%w: %s: %s", ErrNotAvailable, b.kind, detail)
+	}
+	gridX, gridY, err := PlanDispatch(b.kind, groups)
+	if err != nil {
+		return err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.runner == nil {
+		r, err := b.factory.create()
+		if err != nil {
+			return fmt.Errorf("gpu: %s init: %w", b.kind, err)
+		}
+		b.runner = r
+	}
+	if b.kind == KindVulkan {
+		a = PackU32LE(a)
+	}
+	return b.runner.run(kernel, a, x, out, p, gridX, gridY)
+}
+
+func (b *nativeBackend) MatVecQ(_ context.Context, typ uint32, weights []byte, rows, cols int, x, out []float32) error {
+	p, err := MatVecShape(typ, len(weights), rows, cols, len(x), len(out))
+	if err != nil {
+		return err
+	}
+	kernel, ok := matVecKernel(typ)
+	if !ok {
+		return fmt.Errorf("%w: matvec type %d", ErrUnsupported, typ)
+	}
+	return b.launch(kernel, weights, x, out, p, uint32(rows))
+}
+
+func (b *nativeBackend) RMSNorm(_ context.Context, x, weight []float32, eps float32, out []float32) error {
+	if len(weight) != len(x) || len(out) != len(x) {
+		return fmt.Errorf("gpu: rmsnorm x=%d weight=%d out=%d", len(x), len(weight), len(out))
+	}
+	p, err := elementwiseShape(OpRMSNorm, len(x), eps, 0)
+	if err != nil {
+		return err
+	}
+	return b.launch("ll_rmsnorm", PackF32LE(weight), x, out, p, 1)
+}
+
+func (b *nativeBackend) Softmax(_ context.Context, x []float32, scale float32, out []float32) error {
+	if len(out) != len(x) {
+		return fmt.Errorf("gpu: softmax x=%d out=%d", len(x), len(out))
+	}
+	p, err := elementwiseShape(OpSoftmax, len(x), 0, scale)
+	if err != nil {
+		return err
+	}
+	// A buffer is unused by softmax; pass x bytes so bindings always
+	// have a non-empty buffer 0.
+	return b.launch("ll_softmax", PackF32LE(x), x, out, p, 1)
+}
+
+func (b *nativeBackend) SiLUMul(_ context.Context, gate, up, out []float32) error {
+	if len(up) != len(gate) || len(out) != len(gate) {
+		return fmt.Errorf("gpu: silu_mul gate=%d up=%d out=%d", len(gate), len(up), len(out))
+	}
+	p, err := elementwiseShape(OpSiLUMul, len(gate), 0, 0)
+	if err != nil {
+		return err
+	}
+	groups := uint32((len(gate) + ThreadsPerGroup - 1) / ThreadsPerGroup)
+	return b.launch("ll_silu_mul", PackF32LE(gate), up, out, p, groups)
+}
+
+func (b *nativeBackend) Close() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.runner != nil {
+		err := b.runner.close()
+		b.runner = nil
+		return err
+	}
+	return nil
+}
+
+func matVecKernel(typ uint32) (string, bool) {
+	switch typ {
+	case TypeF32:
+		return "ll_matvec_f32", true
+	case TypeQ8_0:
+		return "ll_matvec_q8_0", true
+	case TypeQ4_K:
+		return "ll_matvec_q4_k", true
+	case TypeQ6_K:
+		return "ll_matvec_q6_k", true
+	}
+	return "", false
+}
+
+// KernelNames lists every entry point the shaders must provide
+// (Vulkan: single "main" dispatched by Params.Op).
+func KernelNames() []string {
+	return []string{"ll_matvec_f32", "ll_matvec_q8_0", "ll_matvec_q4_k",
+		"ll_matvec_q6_k", "ll_rmsnorm", "ll_softmax", "ll_silu_mul"}
+}

@@ -103,6 +103,35 @@ func matmatAxpy(acc []float64, wv float32, xc []float32) {
 	}
 }
 
+// axpyF32Go is the reference for axpyF32: dst[j] += w*v[j], product
+// rounded to float32 first, then the float32 add — two roundings.
+func axpyF32Go(dst []float32, w float32, v []float32) {
+	for j, vv := range v {
+		dst[j] += w * vv
+	}
+}
+
+// axpyF32 is dst[j] += w*v[j] over len(v) (len(dst) >= len(v)): the
+// attention V-accumulation and MoE weighted-sum inner loop, scalar
+// Go until now (Go does not auto-vectorise it). The SIMD kernels use
+// separate multiply and add instructions (never FMA, whose single
+// rounding would differ), so results are bit-identical to
+// axpyF32Go element for element.
+func axpyF32(dst []float32, w float32, v []float32) {
+	if !simdEnabled {
+		axpyF32Go(dst, w, v)
+		return
+	}
+	n := len(v)
+	main := n &^ 3
+	if main > 0 {
+		axpyF32Arch(dst[:main], w, v[:main])
+	}
+	for j := main; j < n; j++ {
+		dst[j] += w * v[j]
+	}
+}
+
 // simdEnvNote is a tiny helper so backend reporting can mention the
 // kill switch only when it is actually set.
 func simdEnvNote() string {

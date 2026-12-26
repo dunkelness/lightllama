@@ -23,13 +23,19 @@ func dequantQ5_KInto(block []byte, out []float32) {
 		d1, m1 := d*float32(sc), dmin*float32(mn)
 		sc, mn = getScaleMinK4(is+1, scales)
 		d2, m2 := d*float32(sc), dmin*float32(mn)
-		for l := 0; l < 32; l++ {
-			hi := int(qh[l]>>shift&1) << 4
-			out[j+l] = d1*float32(int(qs[l]&0x0f)+hi) - m1
+		// Unrolled by 4 like Q4_K: same values, fewer bounds
+		// checks / loop-carried index arithmetic per element.
+		for l := 0; l < 32; l += 4 {
+			out[j+l] = d1*float32(int(qs[l]&0x0f)+int(qh[l]>>shift&1)<<4) - m1
+			out[j+l+1] = d1*float32(int(qs[l+1]&0x0f)+int(qh[l+1]>>shift&1)<<4) - m1
+			out[j+l+2] = d1*float32(int(qs[l+2]&0x0f)+int(qh[l+2]>>shift&1)<<4) - m1
+			out[j+l+3] = d1*float32(int(qs[l+3]&0x0f)+int(qh[l+3]>>shift&1)<<4) - m1
 		}
-		for l := 0; l < 32; l++ {
-			hi := int(qh[l]>>(shift+1)&1) << 4
-			out[j+32+l] = d2*float32(int(qs[l]>>4)+hi) - m2
+		for l := 0; l < 32; l += 4 {
+			out[j+32+l] = d2*float32(int(qs[l]>>4)+int(qh[l]>>(shift+1)&1)<<4) - m2
+			out[j+33+l] = d2*float32(int(qs[l+1]>>4)+int(qh[l+1]>>(shift+1)&1)<<4) - m2
+			out[j+34+l] = d2*float32(int(qs[l+2]>>4)+int(qh[l+2]>>(shift+1)&1)<<4) - m2
+			out[j+35+l] = d2*float32(int(qs[l+3]>>4)+int(qh[l+3]>>(shift+1)&1)<<4) - m2
 		}
 		qs = qs[32:]
 		is += 2
@@ -58,16 +64,28 @@ func dequantQ6_KInto(block []byte, out []float32) {
 		for k := range ds {
 			ds[k] = d * float32(int8(scales[k]))
 		}
-		for l := 0; l < 32; l++ {
-			is := l / 16
-			q1 := int8((ql[l]&0x0f)|((qh[l]&0x03)<<4)) - 32
-			q2 := int8((ql[l+32]&0x0f)|(((qh[l]>>2)&0x03)<<4)) - 32
-			q3 := int8((ql[l]>>4)|(((qh[l]>>4)&0x03)<<4)) - 32
-			q4 := int8((ql[l+32]>>4)|(((qh[l]>>6)&0x03)<<4)) - 32
-			out[n+l] = ds[is] * float32(q1)
-			out[n+l+32] = ds[is+2] * float32(q2)
-			out[n+l+64] = ds[is+4] * float32(q3)
-			out[n+l+96] = ds[is+6] * float32(q4)
+		// Two 16-wide halves (scale index is l/16) unrolled by 4:
+		// same values, no per-element division or ds indexing.
+		for half := 0; half < 2; half++ {
+			ds0, ds2, ds4, ds6 := ds[half], ds[half+2], ds[half+4], ds[half+6]
+			for l := half * 16; l < half*16+16; l += 4 {
+				out[n+l] = ds0 * float32(int8((ql[l]&0x0f)|((qh[l]&0x03)<<4))-32)
+				out[n+l+32] = ds2 * float32(int8((ql[l+32]&0x0f)|(((qh[l]>>2)&0x03)<<4))-32)
+				out[n+l+64] = ds4 * float32(int8((ql[l]>>4)|(((qh[l]>>4)&0x03)<<4))-32)
+				out[n+l+96] = ds6 * float32(int8((ql[l+32]>>4)|(((qh[l]>>6)&0x03)<<4))-32)
+				out[n+l+1] = ds0 * float32(int8((ql[l+1]&0x0f)|((qh[l+1]&0x03)<<4))-32)
+				out[n+l+33] = ds2 * float32(int8((ql[l+33]&0x0f)|(((qh[l+1]>>2)&0x03)<<4))-32)
+				out[n+l+65] = ds4 * float32(int8((ql[l+1]>>4)|(((qh[l+1]>>4)&0x03)<<4))-32)
+				out[n+l+97] = ds6 * float32(int8((ql[l+33]>>4)|(((qh[l+1]>>6)&0x03)<<4))-32)
+				out[n+l+2] = ds0 * float32(int8((ql[l+2]&0x0f)|((qh[l+2]&0x03)<<4))-32)
+				out[n+l+34] = ds2 * float32(int8((ql[l+34]&0x0f)|(((qh[l+2]>>2)&0x03)<<4))-32)
+				out[n+l+66] = ds4 * float32(int8((ql[l+2]>>4)|(((qh[l+2]>>4)&0x03)<<4))-32)
+				out[n+l+98] = ds6 * float32(int8((ql[l+34]>>4)|(((qh[l+2]>>6)&0x03)<<4))-32)
+				out[n+l+3] = ds0 * float32(int8((ql[l+3]&0x0f)|((qh[l+3]&0x03)<<4))-32)
+				out[n+l+35] = ds2 * float32(int8((ql[l+35]&0x0f)|(((qh[l+3]>>2)&0x03)<<4))-32)
+				out[n+l+67] = ds4 * float32(int8((ql[l+3]>>4)|(((qh[l+3]>>4)&0x03)<<4))-32)
+				out[n+l+99] = ds6 * float32(int8((ql[l+35]>>4)|(((qh[l+3]>>6)&0x03)<<4))-32)
+			}
 		}
 		ql = ql[64:]
 		qh = qh[32:]
@@ -126,5 +144,10 @@ func doctor() string {
 	if p, err := exec.LookPath("llama-cli"); err == nil {
 		llama = p
 	}
-	return fmt.Sprintf("LightLlama doctor\nversion=%s\nos=%s arch=%s cpus=%d ram_bytes=%d disk_free_bytes=%d\nexecutable=%s\npath_lightllama=%s\nhome=%s\ngpu=%s\nmemory_records=%d\ncache=%s cache_budget_gb=%.0f\nllama_cli=%s\nfallback_budget=%s (LIGHTLLAMA_FALLBACK_MAX_GB)\nnative=dense+MoE GGUF, CDN/SSD experts, RAM context/KV\nbackend=native first; llama.cpp fallback any GGUF within budget; clear error otherwise, never fake text\nnext: lightllama search qwen3 | lightllama analyze qwen4:35b-a3b | lightllama run qwen2.5:0.5b\n", buildVersion(), hw.OS, hw.Arch, hw.CPUs, hw.RAMBytes, hw.DiskFree, exe, pathOK, hw.Home, gpuInfo(), len(loadMemory()), hw.Cache, hw.CacheGB, llama, fallbackBudgetLabel())
+	mlx := detectMLX(realGPUProbe())
+	mlxState := "not detected: " + mlx.Detail
+	if mlx.Detected {
+		mlxState = "detected: " + mlx.Detail
+	}
+	return fmt.Sprintf("LightLlama doctor\nversion=%s\nos=%s arch=%s cpus=%d ram_bytes=%d disk_free_bytes=%d\nexecutable=%s\npath_lightllama=%s\nhome=%s\ngpu=%s\nmlx=%s (Apple Silicon checklist: scripts/mlx-m1.sh; MLX end-to-end on M1 not yet proven)\nbenchmark=lightllama benchmark <model> (cold+warm, isolated cache home, TTFT/tok-s/RSS/CDN MB-per-token/cache-hit; docs/benchmark.md)\nmemory_records=%d\ncache=%s cache_budget_gb=%.0f\nllama_cli=%s\nfallback_budget=%s (LIGHTLLAMA_FALLBACK_MAX_GB)\nnative=dense+MoE GGUF, CDN/SSD experts, RAM context/KV\nbackend=native first; llama.cpp fallback any GGUF within budget; clear error otherwise, never fake text\nnext: lightllama search qwen3 | lightllama analyze qwen4:35b-a3b | lightllama run qwen2.5:0.5b\n", buildVersion(), hw.OS, hw.Arch, hw.CPUs, hw.RAMBytes, hw.DiskFree, exe, pathOK, hw.Home, gpuInfo(), mlxState, len(loadMemory()), hw.Cache, hw.CacheGB, llama, fallbackBudgetLabel())
 }

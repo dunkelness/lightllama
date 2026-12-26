@@ -144,11 +144,15 @@ func dequantQ5_0Into(block []byte, out []float32) {
 	scale := f16ToF32(binary.LittleEndian.Uint16(block[:2]))
 	qh := binary.LittleEndian.Uint32(block[2:6])
 	block, out = block[:22], out[:32]
-	for i := 0; i < 16; i++ {
-		lo := int(block[6+i]&0x0f) + int(qh>>uint(i)&1)<<4
-		hi := int(block[6+i]>>4) + int(qh>>uint(i+16)&1)<<4
-		out[i] = scale * float32(lo-16)
-		out[i+16] = scale * float32(hi-16)
+	for i := 0; i < 16; i += 4 {
+		out[i] = scale * float32(int(block[6+i]&0x0f)+int(qh>>uint(i)&1)<<4-16)
+		out[i+16] = scale * float32(int(block[6+i]>>4)+int(qh>>uint(i+16)&1)<<4-16)
+		out[i+1] = scale * float32(int(block[7+i]&0x0f)+int(qh>>uint(i+1)&1)<<4-16)
+		out[i+17] = scale * float32(int(block[7+i]>>4)+int(qh>>uint(i+17)&1)<<4-16)
+		out[i+2] = scale * float32(int(block[8+i]&0x0f)+int(qh>>uint(i+2)&1)<<4-16)
+		out[i+18] = scale * float32(int(block[8+i]>>4)+int(qh>>uint(i+18)&1)<<4-16)
+		out[i+3] = scale * float32(int(block[9+i]&0x0f)+int(qh>>uint(i+3)&1)<<4-16)
+		out[i+19] = scale * float32(int(block[9+i]>>4)+int(qh>>uint(i+19)&1)<<4-16)
 	}
 }
 
@@ -168,11 +172,15 @@ func dequantQ5_1Into(block []byte, out []float32) {
 	minv := f16ToF32(binary.LittleEndian.Uint16(block[2:4]))
 	qh := binary.LittleEndian.Uint32(block[4:8])
 	block, out = block[:24], out[:32]
-	for i := 0; i < 16; i++ {
-		lo := int(block[8+i]&0x0f) + int(qh>>uint(i)&1)<<4
-		hi := int(block[8+i]>>4) + int(qh>>uint(i+16)&1)<<4
-		out[i] = scale*float32(lo) + minv
-		out[i+16] = scale*float32(hi) + minv
+	for i := 0; i < 16; i += 4 {
+		out[i] = scale*float32(int(block[8+i]&0x0f)+int(qh>>uint(i)&1)<<4) + minv
+		out[i+16] = scale*float32(int(block[8+i]>>4)+int(qh>>uint(i+16)&1)<<4) + minv
+		out[i+1] = scale*float32(int(block[9+i]&0x0f)+int(qh>>uint(i+1)&1)<<4) + minv
+		out[i+17] = scale*float32(int(block[9+i]>>4)+int(qh>>uint(i+17)&1)<<4) + minv
+		out[i+2] = scale*float32(int(block[10+i]&0x0f)+int(qh>>uint(i+2)&1)<<4) + minv
+		out[i+18] = scale*float32(int(block[10+i]>>4)+int(qh>>uint(i+18)&1)<<4) + minv
+		out[i+3] = scale*float32(int(block[11+i]&0x0f)+int(qh>>uint(i+3)&1)<<4) + minv
+		out[i+19] = scale*float32(int(block[11+i]>>4)+int(qh>>uint(i+19)&1)<<4) + minv
 	}
 }
 
@@ -225,9 +233,15 @@ func dequantQ2_KInto(block []byte, out []float32) {
 			ds1, dm1 := d*float32(scales[is]&0x0f), dmin*float32(scales[is]>>4)
 			ds2, dm2 := d*float32(scales[is+1]&0x0f), dmin*float32(scales[is+1]>>4)
 			base := n + int(shift)*16
-			for l := 0; l < 16; l++ {
+			for l := 0; l < 16; l += 4 {
 				out[base+l] = ds1*float32((qs[l]>>shift)&0x03) - dm1
 				out[base+l+16] = ds2*float32((qs[l+16]>>shift)&0x03) - dm2
+				out[base+l+1] = ds1*float32((qs[l+1]>>shift)&0x03) - dm1
+				out[base+l+17] = ds2*float32((qs[l+17]>>shift)&0x03) - dm2
+				out[base+l+2] = ds1*float32((qs[l+2]>>shift)&0x03) - dm1
+				out[base+l+18] = ds2*float32((qs[l+18]>>shift)&0x03) - dm2
+				out[base+l+3] = ds1*float32((qs[l+3]>>shift)&0x03) - dm1
+				out[base+l+19] = ds2*float32((qs[l+19]>>shift)&0x03) - dm2
 			}
 			is += 2
 		}

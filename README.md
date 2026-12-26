@@ -205,11 +205,19 @@ additionally fetches that model (~0.4 GB) — that part is network-bound,
 not part of the 1-minute install.
 
 Routes, in the order the installers try them (`install.sh` macOS/Linux,
-`install.ps1`/`install.bat` Windows amd64; all verify sha256 against
-`checksums.txt` when available and refuse on mismatch):
+`install.ps1`/`install.bat` Windows amd64). Zip/release routes are
+**fail-closed**: sha256 is verified against `checksums.txt` and a missing
+checksums file, missing entry or mismatch refuses the install
+(`LIGHTLLAMA_ALLOW_UNVERIFIED=1` is the explicit override). Checksums prove
+integrity, not authenticity; for authenticity set
+`LIGHTLLAMA_MINISIGN_PUBKEY=<maintainer public key, once published here>`
+and the installer additionally requires + verifies `checksums.txt.minisig`
+(release route) or `checksums-binaries.txt.minisig` next to the zip
+(zip route) with the `minisign` binary. No minisign public key is
+published yet, so today installs are checksums-only.
 
 1. **Local zip/binary** (works today, no Go/git, no release needed):
-   get `lightllama-binaries.zip` (5 platform binaries + `checksums.txt`), then
+   get `lightllama-binaries.zip` (5 platform binaries + `install.sh`/`install.ps1`/`install.bat` + `checksums.txt`), unzip it and run the installer from that folder, or point an installer at the zip:
    `LIGHTLLAMA_ZIP=/path/to/lightllama-binaries.zip sh install.sh`
    (Windows: `$env:LIGHTLLAMA_ZIP='C:\path\lightllama-binaries.zip'; .\install.ps1`),
    or just unzip it and run `./lightllama-<os>-<arch> doctor`.
@@ -230,37 +238,53 @@ Routes, in the order the installers try them (`install.sh` macOS/Linux,
    ```
 Install dir: `~/.local/bin` (Windows `%LOCALAPPDATA%\Programs\LightLlama`),
 override `LIGHTLLAMA_INSTALL_DIR`; version override `LIGHTLLAMA_VERSION`.
-Binaries are not code-signed yet (macOS Gatekeeper: right-click → Open,
-or `xattr -d com.apple.quarantine ./lightllama`).
+Binaries are **not code-signed** (no Apple notarisation, no Microsoft
+Authenticode — both need paid accounts) and no minisign key is published
+yet. macOS Gatekeeper: right-click → Open, or
+`xattr -d com.apple.quarantine ~/.local/bin/lightllama`. Windows
+SmartScreen: *More info → Run anyway*. The source-build route reports an
+honest `dev…` version, never the next release number.
 
-### Publishing a release (maintainer)
+### Publishing a release (maintainer, manual — no CI workflow)
 
-`make release` cross-compiles darwin-arm64/amd64, linux-amd64/arm64 and
-windows-amd64 into `dist/` (raw binaries, installer archives,
-`lightllama-binaries.zip`, `checksums.txt`); `make verify-release`
-re-checks the hashes. Rebuild right before publishing so the assets
-match the tagged commit. Easiest: commit everything, then
-`git tag v1.9.0 && git push origin main v1.9.0` — the
-`.github/workflows/release.yml` workflow builds, verifies and publishes
-the release with exactly the asset names the installers request.
-Manual equivalent, with `gh` authenticated as the repo owner:
+There is deliberately no GitHub Actions workflow: publishing is a manual
+step by the repo owner after commit + push. Exact sequence:
 
 ```bash
+# 1. Clean tree, gates green, then tag the exact commit being shipped
+gofmt -l cmd/ && go vet ./... && go test ./... -count=1
 git tag v1.9.0 && git push origin main v1.9.0
+# 2. Build + verify the assets from that tagged tree
 make release && make verify-release
-gh release create v1.9.0 dist/lightllama_v1.9.0_*.tar.gz \
-  dist/lightllama_v1.9.0_windows_amd64.zip dist/lightllama-darwin-arm64 \
-  dist/lightllama-darwin-amd64 dist/lightllama-linux-amd64 \
-  dist/lightllama-linux-arm64 dist/lightllama-windows-amd64.exe \
+# 3. OPTIONAL free signing (your own key; never commit the secret):
+#    minisign -G   # once; then put the PUBLIC key in this README
+make sign-release MINISIGN_SECRET_KEY=~/.minisign/minisign.key
+# 4a. Publish with gh (authenticated as the repo owner):
+gh release create v1.9.0 \
+  dist/lightllama_v1.9.0_darwin_amd64.tar.gz \
+  dist/lightllama_v1.9.0_darwin_arm64.tar.gz \
+  dist/lightllama_v1.9.0_linux_amd64.tar.gz \
+  dist/lightllama_v1.9.0_linux_arm64.tar.gz \
+  dist/lightllama_v1.9.0_windows_amd64.zip \
+  dist/lightllama-darwin-arm64 dist/lightllama-darwin-amd64 \
+  dist/lightllama-linux-amd64 dist/lightllama-linux-arm64 \
+  dist/lightllama-windows-amd64.exe \
   dist/lightllama-binaries.zip dist/checksums.txt \
   --repo dunkelness/lightllama --title "LightLlama v1.9.0" \
-  --notes "Ollama-compatible CLI, native GGUF/MoE engine, llama.cpp fallback any size. Install: see README."
+  --notes "Ollama-compatible CLI, native GGUF/MoE engine, llama.cpp fallback any size. Binaries are not code-signed; verify sha256 against checksums.txt. Install: see README."
+#     If step 3 ran, add: dist/checksums.txt.minisig dist/checksums-binaries.txt.minisig
+# 4b. Or GitHub UI: github.com/dunkelness/lightllama → Releases →
+#     Draft a new release → Choose a tag: v1.9.0 → title "LightLlama v1.9.0"
+#     → drag the same dist/ files listed in 4a → Publish release.
+# 5. Smoke the published route on a clean machine/VM:
+curl -fsSL https://raw.githubusercontent.com/dunkelness/lightllama/main/install.sh | sh
+lightllama version   # must print 1.9.0
 ```
 
-No `gh`: github.com/dunkelness/lightllama → Releases → Draft a new
-release → tag `v1.9.0` → drag the same `dist/` files → Publish. The
-installers start working as soon as the release is published; nothing
-else to change (asset names above are exactly what they request).
+Asset names are a contract with the installers; the installers start
+working as soon as the release is published, nothing else to change.
+Until then the release route 404s and installers fall back to the local
+zip / source routes above — they never fake success.
 
 ## Compatibility
 
@@ -394,6 +418,25 @@ applied identically to the native sampler and llama.cpp. Invalid env values
 are ignored and the automatic plan is used instead — check with
 `context-auto` if a setting seems not to apply.
 
+## Measured numbers (front table)
+
+Small shared Linux VM (~1.5 CPU quota, 7.8 GiB RAM, CPU only, slow CDN),
+2026-12-25/26. Cold, prewarmed and warm are different numbers and are
+never averaged; prewarm time is excluded where stated and is itself
+CDN-bound. Reproduce with `lightllama benchmark <model>` (1 cold run in
+an isolated empty cache home + warm repeats, fresh process each:
+TTFT incl. load, tok/s, child peak RSS, CDN MB/token, SSD delta, cache
+hit rate; `--markdown` prints a paste-ready table). Full protocol and
+caveats: `docs/benchmark.md`.
+
+| Model (never downloaded whole) | Cache state | Result | Peak RSS | CDN fetched | CDN MB/token |
+|---|---|---|---|---|---|
+| Qwen4-35B-A3B (21.27 GB), raw `hello` | cold | 4 tokens in 497.7 s total (TTFT not recorded separately) | ~295 MB | 925 MB | ~231 |
+| Muse Glimmer 30B (10.741 GB), raw `Hola` | prewarmed (730/730, ~9.45 GiB cached; prewarm time excluded) | first token in 488.7 s | ~996 MiB | not recorded | — |
+| DeepSeek V4.1 Flash (232.98 GB) | prewarmed (prewarm time excluded) | first token in 666.7 s | ~1.78 GiB | not recorded | — |
+| qwen2.5:0.5b, local GGUF resident, network broken | warm/local | 16 tokens in 24.3 s (0.66 tok/s overall), `cdn_bytes=0`, 342 local hits | heap ~564 MB (RSS not recorded) | 0 | 0 |
+| MLX (Apple Silicon, `lightllama mlx qwen2.5:0.5b`) | — | **not yet proven on the M1** — checklist `scripts/mlx-m1.sh` | — | whole MLX model by mlx-lm | — |
+
 ## Headline benchmark vs llama.cpp `--cpu-moe`
 
 Same weights, same raw prompt, temp 0, fixed seed, arms interleaved,
@@ -433,7 +476,8 @@ persistent SSD cache are for. No native GPU kernels exist yet
 design in `docs/gpu-design.md`). On Apple Silicon, `lightllama mlx
 qwen2.5:0.5b "Hola"` delegates to Apple's mlx-lm for real Metal
 generation (MLX safetensors repos, whole-model download by mlx-lm,
-not GGUF/CDN streaming; M1 end-to-end proof still pending).
+not GGUF/CDN streaming; M1 end-to-end proof still pending —
+`sh scripts/mlx-m1.sh --run` on the M1 is the checklist).
 
 Measured 2026-12-26 on the test VM (Linux x86_64, ~1.5 CPU quota
 shared/noisy, 7.8 GiB RAM, CPU only; method in `docs/benchmark.md`):

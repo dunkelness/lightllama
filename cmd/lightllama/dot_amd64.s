@@ -237,3 +237,92 @@ loop4check:
 	MOVUPD X5, 16(AX)
 done:
 	RET
+
+// func axpyF32AVX(dst []float32, w float32, v []float32)
+// dst[j] += w*v[j]; len(v) multiple of 4, > 0, len(dst) >= len(v).
+// dst base 0(FP), w 24(FP), v base 32(FP), v len 40(FP).
+// VMULPS then VADDPS as separate instructions (no FMA): the product
+// rounds to float32 before the add, bit-identical to axpyF32Go.
+// Unrolled 16/8/4; elements are independent.
+TEXT ·axpyF32AVX(SB), NOSPLIT, $0-56
+	MOVQ dst_base+0(FP), AX
+	MOVQ v_base+32(FP), BX
+	MOVQ v_len+40(FP), CX
+	VBROADCASTSS w+24(FP), Y4
+	CMPQ CX, $16
+	JLT loop8check
+loop16:
+	VMOVUPS (BX), Y2
+	VMULPS Y4, Y2, Y2
+	VMOVUPS 32(BX), Y6
+	VMULPS Y4, Y6, Y6
+	VMOVUPS (AX), Y5
+	VADDPS Y2, Y5, Y5
+	VMOVUPS Y5, (AX)
+	VMOVUPS 32(AX), Y5
+	VADDPS Y6, Y5, Y5
+	VMOVUPS Y5, 32(AX)
+	ADDQ $64, AX
+	ADDQ $64, BX
+	SUBQ $16, CX
+	CMPQ CX, $16
+	JGE loop16
+loop8check:
+	CMPQ CX, $8
+	JLT loop4check
+	VMOVUPS (BX), Y2
+	VMULPS Y4, Y2, Y2
+	VMOVUPS (AX), Y5
+	VADDPS Y2, Y5, Y5
+	VMOVUPS Y5, (AX)
+	ADDQ $32, AX
+	ADDQ $32, BX
+	SUBQ $8, CX
+loop4check:
+	CMPQ CX, $4
+	JLT done
+	VMOVUPS (BX), X2
+	VMULPS X4, X2, X2
+	VMOVUPS (AX), X5
+	VADDPS X2, X5, X5
+	VMOVUPS X5, (AX)
+done:
+	VZEROUPPER
+	RET
+
+// func axpyF32SSE2(dst []float32, w float32, v []float32)
+// Same contract as axpyF32AVX, 4-wide SSE2, unrolled by 8.
+TEXT ·axpyF32SSE2(SB), NOSPLIT, $0-56
+	MOVQ dst_base+0(FP), AX
+	MOVQ v_base+32(FP), BX
+	MOVQ v_len+40(FP), CX
+	MOVSS w+24(FP), X4
+	SHUFPS $0, X4, X4 // broadcast w to 4 lanes
+	CMPQ CX, $8
+	JLT loop4check
+loop8:
+	MOVUPS (BX), X2
+	MULPS X4, X2
+	MOVUPS 16(BX), X6
+	MULPS X4, X6
+	MOVUPS (AX), X5
+	ADDPS X2, X5
+	MOVUPS X5, (AX)
+	MOVUPS 16(AX), X5
+	ADDPS X6, X5
+	MOVUPS X5, 16(AX)
+	ADDQ $32, AX
+	ADDQ $32, BX
+	SUBQ $8, CX
+	CMPQ CX, $8
+	JGE loop8
+loop4check:
+	CMPQ CX, $4
+	JLT done
+	MOVUPS (BX), X2
+	MULPS X4, X2
+	MOVUPS (AX), X5
+	ADDPS X2, X5
+	MOVUPS X5, (AX)
+done:
+	RET

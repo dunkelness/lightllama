@@ -131,3 +131,46 @@ loop4check:
 	VST1 [V8.B16], (R0)
 done:
 	RET
+
+// func axpyF32NEON(dst []float32, w float32, v []float32)
+// dst[j] += w*v[j]; len(v) multiple of 4, > 0, len(dst) >= len(v).
+// dst base 0(FP), w 24(FP), v base 32(FP), v len 40(FP).
+// Go's arm64 assembler has no VFMUL/VFADD mnemonics, so WORD
+// encodings (verified against clang --target=aarch64 output):
+//   FMUL Vd.4S, Vn.4S, Vm.4S = 0x6E20DC00 | Vm<<16 | Vn<<5 | Vd
+//   FADD Vd.4S, Vn.4S, Vm.4S = 0x4E20D400 | Vm<<16 | Vn<<5 | Vd
+// Separate mul/add (never VFMLA): product rounds to float32 before
+// the add, bit-identical to axpyF32Go. Unrolled by 8.
+TEXT ·axpyF32NEON(SB), NOSPLIT, $0-56
+	MOVD dst_base+0(FP), R0
+	MOVD v_base+32(FP), R1
+	MOVD v_len+40(FP), R2
+	FMOVS w+24(FP), F5
+	VDUP V5.S[0], V5.S4
+loop8:
+	CMP $8, R2
+	BLT loop4check
+	VLD1.P 16(R1), [V2.B16]
+	VLD1.P 16(R1), [V6.B16]
+	WORD $0x6E25DC43 // FMUL V3.4S, V2.4S, V5.4S
+	WORD $0x6E25DCCA // FMUL V10.4S, V6.4S, V5.4S
+	VLD1 (R0), [V8.B16]
+	WORD $0x4E23D508 // FADD V8.4S, V8.4S, V3.4S
+	VST1 [V8.B16], (R0)
+	ADD $16, R0
+	VLD1 (R0), [V9.B16]
+	WORD $0x4E2AD529 // FADD V9.4S, V9.4S, V10.4S
+	VST1 [V9.B16], (R0)
+	ADD $16, R0
+	SUB $8, R2
+	B loop8
+loop4check:
+	CMP $4, R2
+	BLT done
+	VLD1.P 16(R1), [V2.B16]
+	WORD $0x6E25DC43 // FMUL V3.4S, V2.4S, V5.4S
+	VLD1 (R0), [V8.B16]
+	WORD $0x4E23D508 // FADD V8.4S, V8.4S, V3.4S
+	VST1 [V8.B16], (R0)
+done:
+	RET

@@ -511,7 +511,9 @@ func pullModel(spec string, inspect func(Model) (*shardSet, error)) (Model, *sha
 			reg[canon] = m
 		}
 	}
-	saveRegistry(reg)
+	if err := saveRegistry(reg); err != nil {
+		return Model{}, nil, err
+	}
 	return m, set, nil
 }
 

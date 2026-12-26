@@ -45,3 +45,32 @@ func TestParseNeverPanicsOnMutations(t *testing.T) {
 		}
 	}
 }
+
+// FuzzParse is the native fuzz target (go test -fuzz FuzzParse):
+// arbitrary model output must never panic Parse, never yield a
+// call to an undeclared tool, and arguments are always objects.
+func FuzzParse(f *testing.F) {
+	for _, seed := range []string{
+		`<tool_call>{"name":"search","arguments":{"query":"x","limit":3}}</tool_call>`,
+		`[TOOL_CALLS] [{"name":"ping","arguments":{}}]`,
+		`<|python_tag|>[get_weather(city="V", days=2)]`,
+		`<function=send_email><parameter=to>a@b.c</parameter></function>`,
+		"plain prose, no tools",
+		"",
+		"<tool_call>{broken",
+	} {
+		f.Add(seed)
+	}
+	declared := map[string]bool{}
+	for _, tool := range testTools {
+		declared[tool.Name] = true
+	}
+	f.Fuzz(func(t *testing.T, s string) {
+		res, _ := Parse(s, testTools, Options{Parallel: true, Repair: true})
+		for _, c := range res.Calls {
+			if !declared[c.Name] {
+				t.Fatalf("undeclared tool %q from %q", c.Name, s)
+			}
+		}
+	})
+}

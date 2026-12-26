@@ -71,6 +71,14 @@ func corpus() []corpusCase {
 			[]string{`ping {}`, `search {"query":"a"}`}, ""},
 		{"bare-fenced", "```json\n{\"name\":\"ping\",\"arguments\":{}}\n```", par,
 			[]string{`ping {}`}, ""},
+		{"bare-name-json", `get_weather{"city":"Valencia"}`, par,
+			[]string{`get_weather {"city":"Valencia"}`}, ""},
+		{"bare-name-json-paren", `search({"query":"hola"})`, par,
+			[]string{`search {"query":"hola"}`}, ""},
+		{"bare-name-json-prose", `get_weather{"city":"Valencia"} is what I would call`, par,
+			nil, ""},
+		{"bare-name-json-undeclared", `unknown_tool{"city":"Valencia"}`, par,
+			nil, ""},
 
 		// --- bounded repairs (must succeed AND be reported) ---
 		{"repair-trailing-comma", `<tool_call>{"name":"search","arguments":{"query":"x",},}</tool_call>`, par,

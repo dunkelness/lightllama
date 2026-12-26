@@ -74,18 +74,59 @@ func loadRegistry() map[string]Model {
 		var wrap struct {
 			Models map[string]Model `json:"models"`
 		}
-		if json.Unmarshal(data, &wrap) == nil {
+		if json.Unmarshal(data, &wrap) == nil && wrap.Models != nil {
 			out = wrap.Models
 		}
 	}
 	return out
 }
 
-func saveRegistry(models map[string]Model) {
-	_ = os.MkdirAll(home(), 0o755)
-	data, _ := json.MarshalIndent(map[string]any{"models": models}, "", "  ")
+// saveRegistry persists the registry atomically (temp + rename, so
+// a crash or a concurrent CLI/serve write never leaves torn JSON)
+// and reports failures: cp/create/pull/rm used to claim success
+// even when nothing was written. A corrupt existing registry is
+// never silently overwritten — that would discard every pulled
+// model; the operator fixes or removes the file first.
+func saveRegistry(models map[string]Model) error {
+	if err := os.MkdirAll(home(), 0o755); err != nil {
+		return fmt.Errorf("registry: %w", err)
+	}
+	if data, err := os.ReadFile(registryPath()); err == nil {
+		var wrap struct {
+			Models map[string]Model `json:"models"`
+		}
+		if json.Unmarshal(data, &wrap) != nil {
+			return fmt.Errorf("registry: %s is corrupt JSON; refusing to overwrite it (fix or remove it, then retry)", registryPath())
+		}
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("registry: %w", err)
+	}
+	data, err := json.MarshalIndent(map[string]any{"models": models}, "", "  ")
+	if err != nil {
+		return fmt.Errorf("registry: %w", err)
+	}
+	tmp, err := os.CreateTemp(home(), ".registry-*.tmp")
+	if err != nil {
+		return fmt.Errorf("registry: %w", err)
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
 	// 0600: a pulled direct URL may carry a signed query string.
-	_ = os.WriteFile(registryPath(), append(data, '\n'), 0o600)
+	if err := tmp.Chmod(0o600); err != nil {
+		tmp.Close()
+		return fmt.Errorf("registry: %w", err)
+	}
+	if _, err := tmp.Write(append(data, '\n')); err != nil {
+		tmp.Close()
+		return fmt.Errorf("registry: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("registry: %w", err)
+	}
+	if err := os.Rename(tmpName, registryPath()); err != nil {
+		return fmt.Errorf("registry: %w", err)
+	}
+	return nil
 }
 
 // resolve accepts, in order: a registry name (pulled/copied/created), a
@@ -163,8 +204,7 @@ func removeModel(name string) error {
 		return fmt.Errorf("model '%s' not found (not pulled; try: lightllama list)", name)
 	}
 	delete(reg, name)
-	saveRegistry(reg)
-	return nil
+	return saveRegistry(reg)
 }
 
 // parseCreateArgs parses `create <name> [-f Modelfile]`: unknown
@@ -188,6 +228,95 @@ func parseCreateArgs(args []string) (name, modelfile string, err error) {
 		}
 	}
 	return name, modelfile, nil
+}
+
+// validateNewModelName rejects names cp/create must not register:
+// a built-in alias or a generic GGUF spec would shadow resolve()
+// and silently mislabel another model under that name; whitespace
+// or a leading dash makes the name unaddressable from the CLI.
+func validateNewModelName(name string) error {
+	if name == "" || strings.HasPrefix(name, "-") ||
+		strings.ContainsAny(name, " \t\r\n") {
+		return fmt.Errorf("model name %q invalid, want a single token without spaces", name)
+	}
+	if _, ok := aliases[name]; ok {
+		return fmt.Errorf("model name %q is a built-in alias; choose another name (registering it would shadow the alias)", name)
+	}
+	if _, generic, _ := parseModelSpec(name); generic {
+		return fmt.Errorf("model name %q looks like a generic GGUF spec; choose a plain name (registering it would shadow that spec)", name)
+	}
+	return nil
+}
+
+// copyModel implements `cp <model> <new-name>`.
+func copyModel(src, dst string) error {
+	if err := validateNewModelName(dst); err != nil {
+		return err
+	}
+	if src == dst {
+		return fmt.Errorf("cp: source and destination are the same model %q", src)
+	}
+	m, err := resolve(src)
+	if err != nil {
+		return err
+	}
+	m.Name = dst
+	reg := loadRegistry()
+	reg[dst] = m
+	return saveRegistry(reg)
+}
+
+// parseModelfile extracts the FROM model. Only FROM is supported:
+// any other directive (SYSTEM, PARAMETER, TEMPLATE, ...) is an
+// explicit error instead of being silently ignored behind a
+// "success" that registered a plain alias copy.
+func parseModelfile(data []byte) (string, error) {
+	source := ""
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.Fields(line)
+		directive := strings.ToUpper(fields[0])
+		if directive != "FROM" {
+			return "", fmt.Errorf("Modelfile directive %s not supported yet (only FROM); refusing to silently ignore it", directive)
+		}
+		if len(fields) != 2 {
+			return "", fmt.Errorf("Modelfile FROM wants exactly one model, got %q", line)
+		}
+		source = strings.Trim(fields[1], "\"'")
+	}
+	if source == "" {
+		return "", fmt.Errorf("Modelfile has no FROM line")
+	}
+	return source, nil
+}
+
+// createModel implements `create <name> [-f Modelfile]`. Without a
+// Modelfile it registers the smallest alias under the new name.
+func createModel(name, modelfile string) error {
+	if err := validateNewModelName(name); err != nil {
+		return err
+	}
+	source := "qwen2.5:0.5b"
+	if modelfile != "" {
+		data, err := os.ReadFile(modelfile)
+		if err != nil {
+			return err
+		}
+		if source, err = parseModelfile(data); err != nil {
+			return err
+		}
+	}
+	m, err := resolve(source)
+	if err != nil {
+		return err
+	}
+	m.Name = name
+	reg := loadRegistry()
+	reg[name] = m
+	return saveRegistry(reg)
 }
 
 // parseNonNegIntArg parses an optional positional integer argument,
@@ -674,7 +803,7 @@ func usage() { usageTo(os.Stdout) }
 
 func usageTo(w io.Writer) {
 	fmt.Fprintln(w, "Usage: lightllama [command]")
-	fmt.Fprintln(w, "Commands: run list pull show rm cp create serve ps stop search analyze fit capabilities fetch-experts engine inspect cache prewarm plan bench selftest context load-test fetch-decode memory compact search-memory native index-project project-search context-auto agent write-file doctor arch-map native-run hello hello-compare tokenize metrics validate mlx version")
+	fmt.Fprintln(w, "Commands: run list pull show rm cp create serve ps stop search analyze fit capabilities fetch-experts engine inspect cache prewarm plan bench selftest context load-test fetch-decode memory compact search-memory native index-project project-search context-auto agent write-file doctor arch-map native-run hello hello-compare tokenize metrics validate benchmark mlx version")
 }
 
 func main() {
@@ -698,7 +827,7 @@ func main() {
 	// `prewarm --help` has its own detailed help; every other
 	// command's leading --help/-h shows the general usage.
 	if len(args) > 0 && (args[0] == "--help" || args[0] == "-h") &&
-		cmd != "prewarm" && cmd != "warm-cache" {
+		cmd != "prewarm" && cmd != "warm-cache" && cmd != "benchmark" && cmd != "metrics" {
 		usage()
 		return
 	}
@@ -753,32 +882,12 @@ func main() {
 		fmt.Printf("deleted '%s'\n", args[0])
 	case "cp":
 		must(requireExactArgs("lightllama cp <model> <new-name>", args, 2))
-		m, err := resolve(args[0])
-		must(err)
-		m.Name = args[1]
-		reg := loadRegistry()
-		reg[args[1]] = m
-		saveRegistry(reg)
+		must(copyModel(args[0], args[1]))
 		fmt.Printf("copied '%s' to '%s'\n", args[0], args[1])
 	case "create":
 		name, modelfile, err := parseCreateArgs(args)
 		must(err)
-		source := "qwen2.5:0.5b"
-		if modelfile != "" {
-			data, err := os.ReadFile(modelfile)
-			must(err)
-			for _, line := range strings.Split(string(data), "\n") {
-				if strings.HasPrefix(line, "FROM ") {
-					source = strings.TrimSpace(strings.TrimPrefix(line, "FROM "))
-				}
-			}
-		}
-		m, err := resolve(source)
-		must(err)
-		m.Name = name
-		reg := loadRegistry()
-		reg[name] = m
-		saveRegistry(reg)
+		must(createModel(name, modelfile))
 		fmt.Println("success")
 	case "inspect":
 		must(requireExactArgs("lightllama inspect <model>", args, 1))
@@ -952,6 +1061,11 @@ func main() {
 			break
 		}
 		must(runMetricsCommand(args, os.Stdout))
+	case "benchmark":
+		// Reproducible cold/warm benchmark: fresh process per run,
+		// isolated empty cache home for cold, warm median excludes
+		// cold; see benchmark.go, docs/benchmark.md.
+		must(runBenchmarkCommand(args, os.Stdout))
 	case "mlx":
 		must(runMLX(args))
 	case "hello-compare":
@@ -1059,9 +1173,15 @@ func splitHostPortArg(value, host, port string) (string, string, error) {
 		return host, port, nil
 	}
 	// No (valid) port part: bare hostname/IP, or bracketed IPv6.
+	// A colon here means either a bare IPv6 literal or a malformed
+	// HOST:PORT ("a:b:c" used to pass through and fail obscurely
+	// at listen time).
+	bracketed := strings.HasPrefix(value, "[")
 	host = strings.TrimSuffix(strings.TrimPrefix(value, "["), "]")
-	if host == "" || strings.ContainsAny(host, " \t") {
-		return "", "", fmt.Errorf("serve: host %q (usage: %s)", value, serveUsage)
+	if host == "" || strings.ContainsAny(host, " \t") ||
+		(strings.Contains(host, ":") && net.ParseIP(host) == nil) ||
+		(bracketed && net.ParseIP(host) == nil) {
+		return "", "", fmt.Errorf("serve: host %q, want HOST[:PORT] or an IPv6 literal (usage: %s)", value, serveUsage)
 	}
 	return host, port, nil
 }

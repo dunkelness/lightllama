@@ -221,10 +221,15 @@ func dequantQ4_0Into(block []byte, out []float32) {
 	// GGML Q4_0: fp16 scale + 16 bytes packed nibbles for 32 values.
 	scale := f16ToF32(binary.LittleEndian.Uint16(block[:2]))
 	block, out = block[:18], out[:32]
-	for i := 0; i < 16; i++ {
-		b := block[2+i]
-		out[i] = scale * float32(int(b&0x0f)-8)
-		out[i+16] = scale * float32(int(b>>4)-8)
+	for i := 0; i < 16; i += 4 {
+		out[i] = scale * float32(int(block[2+i]&0x0f)-8)
+		out[i+16] = scale * float32(int(block[2+i]>>4)-8)
+		out[i+1] = scale * float32(int(block[3+i]&0x0f)-8)
+		out[i+17] = scale * float32(int(block[3+i]>>4)-8)
+		out[i+2] = scale * float32(int(block[4+i]&0x0f)-8)
+		out[i+18] = scale * float32(int(block[4+i]>>4)-8)
+		out[i+3] = scale * float32(int(block[5+i]&0x0f)-8)
+		out[i+19] = scale * float32(int(block[5+i]>>4)-8)
 	}
 }
 
@@ -242,10 +247,15 @@ func dequantQ4_1Into(block []byte, out []float32) {
 	scale := f16ToF32(binary.LittleEndian.Uint16(block[:2]))
 	minv := f16ToF32(binary.LittleEndian.Uint16(block[2:4]))
 	block, out = block[:20], out[:32]
-	for i := 0; i < 16; i++ {
-		b := block[4+i]
-		out[i] = scale*float32(b&0x0f) + minv
-		out[i+16] = scale*float32(b>>4) + minv
+	for i := 0; i < 16; i += 4 {
+		out[i] = scale*float32(block[4+i]&0x0f) + minv
+		out[i+16] = scale*float32(block[4+i]>>4) + minv
+		out[i+1] = scale*float32(block[5+i]&0x0f) + minv
+		out[i+17] = scale*float32(block[5+i]>>4) + minv
+		out[i+2] = scale*float32(block[6+i]&0x0f) + minv
+		out[i+18] = scale*float32(block[6+i]>>4) + minv
+		out[i+3] = scale*float32(block[7+i]&0x0f) + minv
+		out[i+19] = scale*float32(block[7+i]>>4) + minv
 	}
 }
 

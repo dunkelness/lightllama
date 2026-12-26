@@ -174,9 +174,7 @@ func moeForwardLogits(x, logits []float32, topK, layer int, cfg routerConfig, sr
 			}
 			continue
 		}
-		for j := range out {
-			out[j] += c.Weight * results[i].out[j]
-		}
+		axpyF32(out, c.Weight, results[i].out[:min(len(out), len(results[i].out))])
 	}
 	if firstErr != nil {
 		return nil, choices, stats, firstErr
@@ -287,9 +285,7 @@ func moeForwardLogitsBatch(xs, logitsAll [][]float32, topK, layer int, cfg route
 	for pos := range xs {
 		out[pos] = make([]float32, hidden)
 		for ci, c := range choicesAll[pos] {
-			for j := range out[pos] {
-				out[pos][j] += c.Weight * outs[pos][ci][j]
-			}
+			axpyF32(out[pos], c.Weight, outs[pos][ci][:min(hidden, len(outs[pos][ci]))])
 		}
 	}
 	return out, choicesAll, stats, nil

@@ -115,7 +115,7 @@ func TestSessionEmbedPoolingModes(t *testing.T) {
 			meta["qwen3.pooling_type"] = tc.poolingMeta
 		}
 		s := embedTestSession(t, meta)
-		vecs, info, err := s.embedInputs(context.Background(), []string{"ab", "a"}, true)
+		vecs, info, err := s.embedInputs(context.Background(), []string{"ab", "a"}, true, 0)
 		if err != nil {
 			t.Fatalf("pooling %q: %v", tc.poolingMeta, err)
 		}
@@ -145,7 +145,7 @@ func TestSessionEmbedPoolingModes(t *testing.T) {
 			t.Errorf("pooling %q: different inputs, same vector %v", tc.poolingMeta, vecs[0])
 		}
 		// Deterministic: same input, same vector.
-		again, _, err := s.embedInputs(context.Background(), []string{"ab"}, true)
+		again, _, err := s.embedInputs(context.Background(), []string{"ab"}, true, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -161,7 +161,7 @@ func TestSessionEmbedPoolingModes(t *testing.T) {
 // pooling the token-by-token final-norm hidden states.
 func TestSessionEmbedLastMatchesForward(t *testing.T) {
 	s := embedTestSession(t, map[string]string{"qwen3.pooling_type": "3"})
-	vecs, _, err := s.embedInputs(context.Background(), []string{"abc"}, true)
+	vecs, _, err := s.embedInputs(context.Background(), []string{"abc"}, true, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -184,7 +184,7 @@ func TestSessionEmbedLastMatchesForward(t *testing.T) {
 	}
 	// Mean over "abc" (no anchor) vs manual per-token states.
 	mean := embedTestSession(t, map[string]string{"qwen3.pooling_type": "1"})
-	mvecs, _, err := mean.embedInputs(context.Background(), []string{"abc"}, true)
+	mvecs, _, err := mean.embedInputs(context.Background(), []string{"abc"}, true, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -214,19 +214,19 @@ func TestSessionEmbedBlockers(t *testing.T) {
 		{"bidirectional", map[string]string{"qwen3.pooling_type": "1", "qwen3.attention.causal": "false"}},
 	} {
 		s := embedTestSession(t, tc.meta)
-		if _, _, err := s.embedInputs(context.Background(), []string{"ab"}, true); !errors.Is(err, errEmbedUnavailable) {
+		if _, _, err := s.embedInputs(context.Background(), []string{"ab"}, true, 0); !errors.Is(err, errEmbedUnavailable) {
 			t.Errorf("%s: err=%v, want errEmbedUnavailable", tc.name, err)
 		}
 	}
 	// Dense projection head after pooling: not faked.
 	s := embedTestSession(t, map[string]string{"qwen3.pooling_type": "1"})
 	s.info.Tensors = append(s.info.Tensors, TensorInfo{Name: "dense_2.weight", Dims: []uint64{4, 4}})
-	if _, _, err := s.embedInputs(context.Background(), []string{"ab"}, true); !errors.Is(err, errEmbedUnavailable) {
+	if _, _, err := s.embedInputs(context.Background(), []string{"ab"}, true, 0); !errors.Is(err, errEmbedUnavailable) {
 		t.Errorf("dense head: err=%v, want errEmbedUnavailable", err)
 	}
 	// Dedicated-trunk session (qwen4exp/deepseek41 shape: arch nil).
 	bare := &nativeSession{info: &GGUFInfo{Metadata: map[string]string{"general.architecture": "qwen4exp"}}}
-	if _, _, err := bare.embedInputs(context.Background(), []string{"ab"}, true); !errors.Is(err, errEmbedUnavailable) {
+	if _, _, err := bare.embedInputs(context.Background(), []string{"ab"}, true, 0); !errors.Is(err, errEmbedUnavailable) {
 		t.Errorf("arch nil: err=%v, want errEmbedUnavailable", err)
 	}
 }
@@ -234,11 +234,11 @@ func TestSessionEmbedBlockers(t *testing.T) {
 func TestSessionEmbedTruncate(t *testing.T) {
 	t.Setenv("LIGHTLLAMA_EMBED_MAX_TOKENS", "2")
 	s := embedTestSession(t, map[string]string{"qwen3.pooling_type": "1"})
-	_, info, err := s.embedInputs(context.Background(), []string{"abcd"}, true)
+	_, info, err := s.embedInputs(context.Background(), []string{"abcd"}, true, 0)
 	if err != nil || info.PromptTokens != 2 {
 		t.Fatalf("truncate=true: info=%+v err=%v", info, err)
 	}
-	if _, _, err := s.embedInputs(context.Background(), []string{"abcd"}, false); !errors.Is(err, errEmbedTooLong) {
+	if _, _, err := s.embedInputs(context.Background(), []string{"abcd"}, false, 0); !errors.Is(err, errEmbedTooLong) {
 		t.Fatalf("truncate=false: err=%v, want errEmbedTooLong", err)
 	}
 }
@@ -253,7 +253,7 @@ type fakeEmbedBackend struct {
 	calls int
 }
 
-func (b *fakeEmbedBackend) Embed(_ context.Context, _ Model, inputs []string, _ bool) ([][]float64, embedInfo, error) {
+func (b *fakeEmbedBackend) Embed(_ context.Context, _ Model, inputs []string, _ bool, _ int) ([][]float64, embedInfo, error) {
 	b.calls++
 	if b.err != nil {
 		return nil, embedInfo{}, b.err

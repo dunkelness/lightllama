@@ -7,6 +7,54 @@ Machine: Linux x86_64 VM, 4 vCPU visible (~1.5 CPU quota, shared/noisy),
 warm-cache numbers differ by orders of magnitude and are never mixed.
 Extrapolations are labelled; everything else below was measured.
 
+## Front table (measured, 2026-12-25/26, VM above)
+
+| Model (never downloaded whole) | Cache state | Result | Peak RSS | CDN fetched | CDN MB/token |
+|---|---|---|---|---|---|
+| Qwen4-35B-A3B (21.27 GB), raw `hello` | cold | 4 tokens in 497.7 s total (TTFT not recorded separately) | ~295 MB | 925 MB | ~231 |
+| Muse Glimmer 30B (10.741 GB), raw `Hola` | prewarmed (730/730, ~9.45 GiB cached; prewarm time excluded) | first token in 488.7 s | ~996 MiB | not recorded | — |
+| DeepSeek V4.1 Flash (232.98 GB) | prewarmed (prewarm time excluded) | first token in 666.7 s | ~1.78 GiB | not recorded | — |
+| qwen2.5:0.5b, local GGUF resident, network broken | warm/local | 16 tokens in 24.3 s (0.66 tok/s overall), `cdn_bytes=0`, 342 local hits | heap ~564 MB (RSS not recorded) | 0 | 0 |
+| MLX (Apple Silicon, `lightllama mlx qwen2.5:0.5b`) | — | **not yet proven on the M1** — checklist `scripts/mlx-m1.sh` | — | whole MLX model by mlx-lm | — |
+
+Reading it honestly: the huge-MoE rows prove end-to-end native
+generation without downloading the model, at CDN-bound cold/prewarmed
+latency on a small shared VM — not chat speed. Warm decode medians on
+an idle machine are still pending (harness below).
+
+## Reproducing: `lightllama benchmark`
+
+```bash
+lightllama benchmark qwen2.5:0.5b                 # 1 cold + 3 warm, isolated empty cache home
+lightllama benchmark qwen4:35b-a3b --repeat 3 --max-new 16 --markdown
+lightllama benchmark qwen2.5:0.5b --mode warm     # existing cache, as found
+lightllama benchmark <model> --mode cold --home /tmp/ll-cold   # kept, must start empty
+lightllama benchmark <model> --json               # full manifest + per-run reports
+```
+
+Every repetition is a fresh process running greedy
+`metrics bench --repeat 1 --logits none` (raw prompt `hello` by
+default, `--chat` for the chat template). Per run: TTFT (generation
+and incl. session load), total, decode/overall tok/s, child peak RSS
+from wait4 rusage (real RSS on Linux and macOS), sampled RSS/heap,
+cache hits/misses/hit-rate, CDN/served/SSD bytes, CDN MB/token
+(decimal MB; MiB/token also in JSON), cache-dir delta. The warm
+median excludes the cold run; the JSON carries version, OS/arch,
+CPUs, backend line, cache home and bytes before, env knobs and start
+time. Cold mode never touches or deletes the real cache: it uses an
+isolated `LIGHTLLAMA_HOME` and refuses a non-empty `--home`.
+`metrics bench --repeat R` remains the in-process validation harness
+(run 1 labelled `first-as-found`, later runs `warm-repeat-same-process`,
+median over warm repeats only).
+
+Command smoke-verified 2026-12-26 on this VM (shared, load ~0.6,
+not an idle-machine headline): `lightllama benchmark qwen2.5:0.5b
+--mode warm --repeat 2 --max-new 4 --markdown` → warm-as-found runs
+TTFT incl. load 3.848/2.826 s, total 8.457/6.612 s, 4 tokens each,
+decode 0.545/0.716 tok/s, child peak RSS 445.4/443.2 MiB, CDN 0 MB
+(0 MB/token), SSD delta 0, cache hit 100%; warm median (n=2) TTFT
+3.337 s, decode 0.631 tok/s, RSS 444.3 MiB.
+
 ## Verified 2026-12-25
 
 - Binary: linux/amd64, `go build -trimpath -ldflags="-s -w"` =

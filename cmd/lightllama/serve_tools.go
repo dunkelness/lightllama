@@ -18,7 +18,6 @@ import (
 	"math"
 	"os"
 	"regexp"
-	"sort"
 	"strconv"
 	"strings"
 
@@ -303,260 +302,13 @@ func parseStructured(content string, f *serveFormat) (string, error) {
 	return string(out), nil
 }
 
-// validateJSONSchema checks the JSON-Schema subset agents actually
-// send: type (incl. arrays of types), enum, const, properties,
-// required, additionalProperties, min/maxProperties, items,
-// prefixItems, contains, min/maxItems, minimum/maximum/exclusive*,
-// min/maxLength, pattern, allOf/anyOf/oneOf/not, $ref to
-// #/$defs|definitions. Unknown keywords (if/then, propertyNames,
-// unevaluatedProperties, format, ...) are ignored — a documented
-// limit, never silently treated as satisfied constraints we claim
-// to enforce.
+// validateJSONSchema delegates to the toolcall package validator
+// (one implementation for tool arguments and structured output;
+// the duplicated copy here had drifted: it silently passed invalid
+// patterns). See toolcall.ValidateSchema for the supported subset
+// and its cycle/complexity budget.
 func validateJSONSchema(value, schema json.RawMessage) error {
-	var v any
-	if err := json.Unmarshal(value, &v); err != nil {
-		return fmt.Errorf("invalid JSON: %w", err)
-	}
-	var root any
-	if err := json.Unmarshal(schema, &root); err != nil {
-		return fmt.Errorf("invalid schema: %w", err)
-	}
-	return validateAgainst(v, root, root, "$")
-}
-
-func validateAgainst(v, schema, root any, path string) error {
-	s, ok := schema.(map[string]any)
-	if !ok {
-		if b, isBool := schema.(bool); isBool {
-			if b {
-				return nil
-			}
-			return fmt.Errorf("%s: not allowed here", path)
-		}
-		return nil
-	}
-	if ref, ok := s["$ref"].(string); ok {
-		target := resolveSchemaRef(ref, root)
-		if target == nil {
-			return fmt.Errorf("%s: unresolvable $ref %q", path, ref)
-		}
-		if err := validateAgainst(v, target, root, path); err != nil {
-			return err
-		}
-	}
-	if all, ok := s["allOf"].([]any); ok {
-		for _, sub := range all {
-			if err := validateAgainst(v, sub, root, path); err != nil {
-				return err
-			}
-		}
-	}
-	if anyOf, ok := s["anyOf"].([]any); ok {
-		for _, sub := range anyOf {
-			if validateAgainst(v, sub, root, path) == nil {
-				goto anyOK
-			}
-		}
-		return fmt.Errorf("%s: matches none of anyOf", path)
-	anyOK:
-	}
-	if oneOf, ok := s["oneOf"].([]any); ok {
-		n := 0
-		for _, sub := range oneOf {
-			if validateAgainst(v, sub, root, path) == nil {
-				n++
-			}
-		}
-		if n != 1 {
-			return fmt.Errorf("%s: matches %d of oneOf, want exactly 1", path, n)
-		}
-	}
-	if not, ok := s["not"]; ok {
-		if validateAgainst(v, not, root, path) == nil {
-			return fmt.Errorf("%s: matches forbidden 'not' schema", path)
-		}
-	}
-	if enum, ok := s["enum"].([]any); ok {
-		for _, e := range enum {
-			if jsonEqual(v, e) {
-				goto enumOK
-			}
-		}
-		return fmt.Errorf("%s: %v not in enum %v", path, v, enum)
-	enumOK:
-	}
-	if c, ok := s["const"]; ok && !jsonEqual(v, c) {
-		return fmt.Errorf("%s: %v != const %v", path, v, c)
-	}
-	if typ, ok := s["type"]; ok {
-		if err := checkJSONType(v, typ, path); err != nil {
-			return err
-		}
-	}
-	switch val := v.(type) {
-	case map[string]any:
-		if n, ok := s["minProperties"].(float64); ok && float64(len(val)) < n {
-			return fmt.Errorf("%s: %d properties, want at least %v", path, len(val), n)
-		}
-		if n, ok := s["maxProperties"].(float64); ok && float64(len(val)) > n {
-			return fmt.Errorf("%s: %d properties, want at most %v", path, len(val), n)
-		}
-		props, _ := s["properties"].(map[string]any)
-		if req, ok := s["required"].([]any); ok {
-			for _, r := range req {
-				if name, ok := r.(string); ok {
-					if _, present := val[name]; !present {
-						return fmt.Errorf("%s: missing required property %q", path, name)
-					}
-				}
-			}
-		}
-		additional, hasAdditional := s["additionalProperties"]
-		keys := make([]string, 0, len(val))
-		for k := range val {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		for _, k := range keys {
-			if sub, ok := props[k]; ok {
-				if err := validateAgainst(val[k], sub, root, path+"."+k); err != nil {
-					return err
-				}
-			} else if hasAdditional {
-				if b, isBool := additional.(bool); isBool && !b {
-					return fmt.Errorf("%s: additional property %q not allowed", path, k)
-				}
-				if err := validateAgainst(val[k], additional, root, path+"."+k); err != nil {
-					return err
-				}
-			}
-		}
-	case []any:
-		if n, ok := s["minItems"].(float64); ok && float64(len(val)) < n {
-			return fmt.Errorf("%s: %d items, want at least %v", path, len(val), n)
-		}
-		if n, ok := s["maxItems"].(float64); ok && float64(len(val)) > n {
-			return fmt.Errorf("%s: %d items, want at most %v", path, len(val), n)
-		}
-		prefix, _ := s["prefixItems"].([]any)
-		for i, sub := range prefix {
-			if i < len(val) {
-				if err := validateAgainst(val[i], sub, root, fmt.Sprintf("%s[%d]", path, i)); err != nil {
-					return err
-				}
-			}
-		}
-		if items, ok := s["items"]; ok {
-			// With prefixItems, items constrains only the tail.
-			for i := len(prefix); i < len(val); i++ {
-				if err := validateAgainst(val[i], items, root, fmt.Sprintf("%s[%d]", path, i)); err != nil {
-					return err
-				}
-			}
-		}
-		if contains, ok := s["contains"]; ok {
-			found := false
-			for _, item := range val {
-				if validateAgainst(item, contains, root, path) == nil {
-					found = true
-					break
-				}
-			}
-			if !found {
-				return fmt.Errorf("%s: no item matches 'contains' schema", path)
-			}
-		}
-	case string:
-		if n, ok := s["minLength"].(float64); ok && float64(len([]rune(val))) < n {
-			return fmt.Errorf("%s: shorter than minLength %v", path, n)
-		}
-		if n, ok := s["maxLength"].(float64); ok && float64(len([]rune(val))) > n {
-			return fmt.Errorf("%s: longer than maxLength %v", path, n)
-		}
-		if pat, ok := s["pattern"].(string); ok {
-			re, err := regexp.Compile(pat)
-			if err == nil && !re.MatchString(val) {
-				return fmt.Errorf("%s: %q does not match pattern %q", path, val, pat)
-			}
-		}
-	case float64:
-		if n, ok := s["minimum"].(float64); ok && val < n {
-			return fmt.Errorf("%s: %v below minimum %v", path, val, n)
-		}
-		if n, ok := s["maximum"].(float64); ok && val > n {
-			return fmt.Errorf("%s: %v above maximum %v", path, val, n)
-		}
-		if n, ok := s["exclusiveMinimum"].(float64); ok && val <= n {
-			return fmt.Errorf("%s: %v not above exclusiveMinimum %v", path, val, n)
-		}
-		if n, ok := s["exclusiveMaximum"].(float64); ok && val >= n {
-			return fmt.Errorf("%s: %v not below exclusiveMaximum %v", path, val, n)
-		}
-	}
-	return nil
-}
-
-func resolveSchemaRef(ref string, root any) any {
-	if !strings.HasPrefix(ref, "#/") {
-		return nil
-	}
-	cur := root
-	for _, part := range strings.Split(ref[2:], "/") {
-		part = strings.ReplaceAll(strings.ReplaceAll(part, "~1", "/"), "~0", "~")
-		m, ok := cur.(map[string]any)
-		if !ok {
-			return nil
-		}
-		cur, ok = m[part]
-		if !ok {
-			return nil
-		}
-	}
-	return cur
-}
-
-func checkJSONType(v any, typ any, path string) error {
-	switch t := typ.(type) {
-	case string:
-		if jsonTypeMatches(v, t) {
-			return nil
-		}
-		return fmt.Errorf("%s: want type %s, got %s", path, t, jsonTypeName(v))
-	case []any:
-		for _, e := range t {
-			if s, ok := e.(string); ok && jsonTypeMatches(v, s) {
-				return nil
-			}
-		}
-		return fmt.Errorf("%s: want one of types %v, got %s", path, t, jsonTypeName(v))
-	}
-	return nil
-}
-
-func jsonTypeMatches(v any, t string) bool {
-	switch t {
-	case "object":
-		_, ok := v.(map[string]any)
-		return ok
-	case "array":
-		_, ok := v.([]any)
-		return ok
-	case "string":
-		_, ok := v.(string)
-		return ok
-	case "boolean":
-		_, ok := v.(bool)
-		return ok
-	case "null":
-		return v == nil
-	case "number":
-		_, ok := v.(float64)
-		return ok
-	case "integer":
-		f, ok := v.(float64)
-		return ok && !math.IsNaN(f) && f == math.Trunc(f)
-	}
-	return true
+	return toolcall.ValidateSchema(value, schema)
 }
 
 func jsonTypeName(v any) string {
@@ -575,12 +327,6 @@ func jsonTypeName(v any) string {
 		return "null"
 	}
 	return fmt.Sprintf("%T", v)
-}
-
-func jsonEqual(a, b any) bool {
-	ab, _ := json.Marshal(a)
-	bb, _ := json.Marshal(b)
-	return string(ab) == string(bb)
 }
 
 // stopFilter withholds a suffix of the stream that could still grow
@@ -654,10 +400,23 @@ func parseKeepAlive(raw json.RawMessage) (*int64, error) {
 	if len(raw) == 0 || string(raw) == "null" {
 		return nil, nil
 	}
+	// Positive values round UP to whole seconds: 0.5 / "500ms" used
+	// to truncate to 0, which means unload-now. Huge values are an
+	// error, not an int64 overflow into "forever".
+	ceil := func(secs float64) (*int64, error) {
+		if secs < 0 {
+			v := int64(-1)
+			return &v, nil
+		}
+		if secs > maxKeepAliveSeconds {
+			return nil, fmt.Errorf("keep_alive %v out of range: want -1 (forever), 0 (unload) or 1-%d seconds", secs, maxKeepAliveSeconds)
+		}
+		v := int64(math.Ceil(secs))
+		return &v, nil
+	}
 	var secs float64
 	if json.Unmarshal(raw, &secs) == nil {
-		v := int64(secs)
-		return &v, nil
+		return ceil(secs)
 	}
 	var s string
 	if json.Unmarshal(raw, &s) != nil {
@@ -665,12 +424,11 @@ func parseKeepAlive(raw json.RawMessage) (*int64, error) {
 	}
 	s = strings.TrimSpace(s)
 	if n, err := strconv.ParseInt(s, 10, 64); err == nil {
-		return &n, nil
+		return ceil(float64(n))
 	}
 	d, err := parseDurationLoose(s)
 	if err != nil {
 		return nil, fmt.Errorf("keep_alive %q: want seconds or a duration like \"5m\"", s)
 	}
-	v := int64(d.Seconds())
-	return &v, nil
+	return ceil(d.Seconds())
 }

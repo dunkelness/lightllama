@@ -85,7 +85,7 @@ type embedInfo struct {
 // fakes) error by default; hashing answers only on explicit
 // operator opt-in (see embeddingMode).
 type embedBackend interface {
-	Embed(ctx context.Context, m Model, inputs []string, truncate bool) ([][]float64, embedInfo, error)
+	Embed(ctx context.Context, m Model, inputs []string, truncate bool, numCtx int) ([][]float64, embedInfo, error)
 }
 
 // embeddingMode resolves LIGHTLLAMA_EMBEDDINGS:
@@ -501,7 +501,7 @@ func (s *nativeSession) embedOne(ctx context.Context, ids []int, pooling string)
 
 // embedInputs is the session-level work: blocker check, encode,
 // truncate-or-reject, forward+pool per input.
-func (s *nativeSession) embedInputs(ctx context.Context, inputs []string, truncate bool) ([][]float64, embedInfo, error) {
+func (s *nativeSession) embedInputs(ctx context.Context, inputs []string, truncate bool, numCtx int) ([][]float64, embedInfo, error) {
 	pooling, reason := s.embedBlocker()
 	if reason != "" {
 		return nil, embedInfo{}, embedUnavailable("%s", reason)
@@ -513,6 +513,9 @@ func (s *nativeSession) embedInputs(ctx context.Context, inputs []string, trunca
 		info.Dims = s.arch.Cfg.Hidden
 	}
 	maxTokens := s.embedMaxTokens()
+	if numCtx > 0 && numCtx < maxTokens {
+		maxTokens = numCtx // options.num_ctx caps, never raises past the model
+	}
 	if s.arch != nil {
 		// KV shape for the embedding pass: q8_0 like generation, capped
 		// at the input cap so nothing evicts mid-sequence (sliding
@@ -580,7 +583,7 @@ func (s *nativeSession) embedInputs(ctx context.Context, inputs []string, trunca
 // Embed implements embedBackend on the native backend. The
 // llama.cpp legacy engine has no embedding head here, so
 // engine=llama is unavailable rather than silently native.
-func (b *nativeServeBackend) Embed(ctx context.Context, m Model, inputs []string, truncate bool) ([][]float64, embedInfo, error) {
+func (b *nativeServeBackend) Embed(ctx context.Context, m Model, inputs []string, truncate bool, numCtx int) ([][]float64, embedInfo, error) {
 	if b.engine == "llama" {
 		return nil, embedInfo{}, embedUnavailable("LIGHTLLAMA_SERVE_ENGINE=llama: the legacy path has no model embedding head (use auto/native, or LIGHTLLAMA_EMBEDDINGS=hashing)")
 	}
@@ -592,7 +595,7 @@ func (b *nativeServeBackend) Embed(ctx context.Context, m Model, inputs []string
 		}
 		return nil, embedInfo{}, fmt.Errorf("native assembly: %w", err)
 	}
-	vecs, info, err := session.embedInputs(ctx, inputs, truncate)
+	vecs, info, err := session.embedInputs(ctx, inputs, truncate, numCtx)
 	info.LoadDuration = loadDuration
 	info.EvalDuration = time.Since(start) - loadDuration
 	if info.EvalDuration < 0 {

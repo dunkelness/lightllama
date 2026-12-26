@@ -17,3 +17,7 @@ func dotAccAddArch(a dotAcc, w, x []float32) dotAcc {
 func matmatAxpyArch(acc []float64, wv float32, xc []float32) {
 	matmatAxpyGo(acc, wv, xc)
 }
+
+func axpyF32Arch(dst []float32, w float32, v []float32) {
+	axpyF32Go(dst, w, v)
+}

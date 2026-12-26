@@ -144,6 +144,15 @@ func (b legacyBackend) Generate(_ context.Context, req serveGenRequest, emit fun
 			}
 		}
 	}
+	// A stray </think> means the chat template opened the think
+	// block (llama.cpp path): synthesise the opener like the native
+	// path does, so streaming and non-streaming split thinking the
+	// same way instead of leaking reasoning as content when streamed.
+	if close := strings.Index(answer, "</think>"); close >= 0 {
+		if open := strings.Index(answer, "<think>"); open < 0 || close < open {
+			answer = "<think>" + answer
+		}
+	}
 	if emit != nil {
 		for _, chunk := range splitStreamChunks(answer) {
 			if err := emit(chunk); err != nil {
@@ -179,6 +188,7 @@ type serveMux struct {
 	genSem      chan struct{}
 	queueMu     sync.Mutex
 	queued      int
+	inSystem    int // reserved: 1 running + waiting; admission bound
 	maxQueue    int
 	queueInit   bool
 	loadMu      sync.Mutex // serializes backend Load vs Unload (no stale unload of a fresh session)
@@ -252,14 +262,36 @@ func newServeMux(run serveRunner) http.Handler {
 	return newServeMuxBackend(legacyBackend{run: run})
 }
 
+// maxKeepAliveSeconds caps keep_alive at one year: beyond that the
+// time.Duration(secs)*time.Second timer arithmetic overflows and a
+// huge positive value silently became "forever" (or fired at once).
+const maxKeepAliveSeconds = 365 * 24 * 3600
+
+func clampKeepAlive(secs int64) int64 {
+	if secs < 0 {
+		return -1
+	}
+	if secs > maxKeepAliveSeconds {
+		return maxKeepAliveSeconds
+	}
+	return secs
+}
+
 func defaultKeepAliveSeconds() int64 {
 	for _, env := range []string{"LIGHTLLAMA_KEEP_ALIVE", "OLLAMA_KEEP_ALIVE"} {
 		if v := os.Getenv(env); v != "" {
 			if n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); err == nil {
-				return n
+				return clampKeepAlive(n)
 			}
 			if d, err := parseDurationLoose(v); err == nil {
-				return int64(d.Seconds())
+				if d < 0 {
+					return -1
+				}
+				secs := int64(d.Seconds())
+				if d > 0 && secs == 0 {
+					secs = 1
+				}
+				return clampKeepAlive(secs)
 			}
 		}
 	}
@@ -354,6 +386,7 @@ func (s *serveMux) applyKeepAliveLocked(entry *loadedModel, keepAlive *int64) {
 	if keepAlive != nil {
 		secs = *keepAlive
 	}
+	secs = clampKeepAlive(secs)
 	entry.keepSecs = secs
 	if entry.timer != nil {
 		entry.timer.Stop()
@@ -634,6 +667,9 @@ func (s *serveMux) modelByID(w http.ResponseWriter, r *http.Request) {
 const defaultEmbeddingDims = 384
 
 func featureEmbedding(text string, dims int) []float64 {
+	if dims <= 0 {
+		return nil
+	}
 	out := make([]float64, dims)
 	add := func(feature string, weight float64) {
 		h := fnv.New64a()
@@ -684,9 +720,14 @@ func featureEmbedding(text string, dims int) []float64 {
 func (s *serveMux) queueReserve() (full bool) {
 	s.queueMu.Lock()
 	defer s.queueMu.Unlock()
-	if s.queued >= s.maxQueue && len(s.genSem) > 0 {
+	// Admission counts in-system requests (one running + maxQueue
+	// waiting), not the semaphore state: under a burst, many
+	// handlers reserve before any waiter takes genSem, and a
+	// semaphore-state check admitted all of them unbounded.
+	if s.inSystem > s.maxQueue {
 		return true
 	}
+	s.inSystem++
 	s.queued++
 	return false
 }
@@ -694,12 +735,16 @@ func (s *serveMux) queueReserve() (full bool) {
 // queueWait blocks on a queueReserve slot until the engine is free
 // or the client disconnects (leaving the queue immediately).
 func (s *serveMux) queueWait(ctx context.Context) (release func(), err error) {
+	leave := func() {
+		s.queueMu.Lock()
+		s.queued--
+		s.inSystem--
+		s.queueMu.Unlock()
+	}
 	select {
 	case s.genSem <- struct{}{}:
 	case <-ctx.Done():
-		s.queueMu.Lock()
-		s.queued--
-		s.queueMu.Unlock()
+		leave()
 		return nil, ctx.Err()
 	}
 	s.queueMu.Lock()
@@ -707,9 +752,20 @@ func (s *serveMux) queueWait(ctx context.Context) (release func(), err error) {
 	s.queueMu.Unlock()
 	if ctx.Err() != nil {
 		<-s.genSem
+		s.queueMu.Lock()
+		s.inSystem--
+		s.queueMu.Unlock()
 		return nil, ctx.Err()
 	}
-	return func() { <-s.genSem }, nil
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			<-s.genSem
+			s.queueMu.Lock()
+			s.inSystem--
+			s.queueMu.Unlock()
+		})
+	}, nil
 }
 
 func (s *serveMux) waitEngine(ctx context.Context) (release func(), full bool, err error) {
@@ -752,6 +808,15 @@ func (s *serveMux) embed(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeAPIError(w, r, http.StatusBadRequest, "invalid_request", err.Error())
 		return
+	}
+	embedNumCtx := 0
+	if payload.Options != nil && payload.Options.NumCtx != nil {
+		embedNumCtx = *payload.Options.NumCtx
+		if embedNumCtx < 1 || embedNumCtx > 1048576 {
+			writeAPIError(w, r, http.StatusBadRequest, "invalid_request",
+				fmt.Sprintf("options.num_ctx %d out of range 1-1048576", embedNumCtx))
+			return
+		}
 	}
 	if payload.Model == "" {
 		payload.Model = "qwen2.5:0.5b"
@@ -813,7 +878,7 @@ func (s *serveMux) embed(w http.ResponseWriter, r *http.Request) {
 				return // client disconnected while queued
 			}
 			wasLoaded := s.isLoaded(m.Name)
-			vecs, einfo, eerr := eb.Embed(r.Context(), m, inputs, truncate)
+			vecs, einfo, eerr := eb.Embed(r.Context(), m, inputs, truncate, embedNumCtx)
 			if eerr == nil && payload.Dimensions != nil {
 				for i := range vecs {
 					if vecs[i], eerr = truncateDims(vecs[i], *payload.Dimensions); eerr != nil {
@@ -847,7 +912,10 @@ func (s *serveMux) embed(w http.ResponseWriter, r *http.Request) {
 				return
 			} else if mode == "model" {
 				release()
-				if !wasLoaded {
+				if !wasLoaded && !s.isLoaded(m.Name) {
+					// Not registered meanwhile by a concurrent
+					// load-only request: only then is the
+					// session ours to drop.
 					s.backend.Unload(m)
 				}
 				if errors.Is(eerr, errEmbedUnavailable) {
@@ -863,7 +931,7 @@ func (s *serveMux) embed(w http.ResponseWriter, r *http.Request) {
 				return
 			} else {
 				fallbackReason = eerr.Error()
-				if !wasLoaded {
+				if !wasLoaded && !s.isLoaded(m.Name) {
 					// The failed attempt may have assembled a
 					// session; hashing must not leave the model
 					// resident or claim it in /api/ps.
@@ -937,7 +1005,7 @@ func headerSafe(s string) string {
 	if len(s) > 240 {
 		s = s[:240]
 	}
-	return s
+	return strings.ToValidUTF8(s, "")
 }
 
 // --- generation request parsing -----------------------------------------
@@ -1554,8 +1622,12 @@ func (s *serveMux) parseGenPayload(w http.ResponseWriter, r *http.Request) (*par
 	if maxTokens == -1 {
 		maxTokens = 1 << 20 // context budget caps it in the engine
 	}
-	if numCtx < 0 {
-		badRequest(w, r, "num_ctx %d invalid", numCtx)
+	if numCtx < 0 || numCtx > 1048576 {
+		badRequest(w, r, "num_ctx %d out of range 0-1048576 (0 = auto)", numCtx)
+		return nil, false
+	}
+	if sampler.RepeatLastN < 0 {
+		badRequest(w, r, "repeat_last_n %d invalid, want >= 0", sampler.RepeatLastN)
 		return nil, false
 	}
 	if !seedSet {

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"sort"
 	"strings"
 )
 
@@ -488,11 +489,63 @@ func (p *parser) extractBare(content string) ([]rawCall, string, string, bool, e
 			return nil, content, "", false, nil
 		}
 	}
+	// Bare name{json} / name({json}): small models emit this whole
+	// reply shape (observed live: get_weather{"city":"Valencia"}).
+	// Declared tools only, whole reply only, arguments still
+	// schema-validated downstream — prose mentioning a tool is not
+	// a call.
+	if rc, ok := p.extractBareNameJSON(s); ok {
+		return []rawCall{rc}, "", "bare-name-json", true, nil
+	}
 	// Pythonic: [name(args), ...] or name(args), declared tools only.
 	if raws, consumed, err := p.parsePythonic(s); err == nil && len(raws) > 0 && strings.TrimSpace(s[consumed:]) == "" {
 		return raws, "", "pythonic", true, nil
 	}
 	return nil, content, "", false, nil
+}
+
+// extractBareNameJSON matches a whole reply of the form
+// name{...} or name({...}) for a declared tool.
+func (p *parser) extractBareNameJSON(s string) (rawCall, bool) {
+	names := make([]string, 0, len(p.tools))
+	for name := range p.tools {
+		names = append(names, name)
+	}
+	sort.Slice(names, func(i, j int) bool { return len(names[i]) > len(names[j]) })
+	for _, name := range names {
+		rest, ok := strings.CutPrefix(s, name)
+		if !ok {
+			continue
+		}
+		rest = strings.TrimSpace(rest)
+		paren := false
+		if strings.HasPrefix(rest, "(") {
+			paren = true
+			rest = strings.TrimSpace(rest[1:])
+		}
+		if !strings.HasPrefix(rest, "{") {
+			continue
+		}
+		raw, end, err := scanJSONValue(rest)
+		if err != nil {
+			continue
+		}
+		tail := strings.TrimSpace(rest[end:])
+		if paren {
+			if tail != ")" {
+				continue
+			}
+		} else if tail != "" {
+			continue
+		}
+		fixed, notes, err := repairJSON(string(raw), p.opts.Repair)
+		if err != nil {
+			continue
+		}
+		p.repairs = append(p.repairs, notes...)
+		return rawCall{name: name, args: fixed}, true
+	}
+	return rawCall{}, false
 }
 
 // scanJSONValue returns the first JSON value and its length. When the

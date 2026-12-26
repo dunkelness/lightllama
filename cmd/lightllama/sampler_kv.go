@@ -289,6 +289,38 @@ func dequantizeVec(data []byte, scale float32, dim int, quant string) []float32 
 	return out
 }
 
+// dequantizeVecRangeInto decodes values [off, off+len(dst)) of a
+// quantized KV vector into dst, with the exact arithmetic of
+// dequantizeVec (single per-vector scale, so a range decodes
+// independently). GQA attention reads one head (headDim values) of
+// each cached vector per KV head; decoding the whole dim-wide
+// vector there paid nKVHead times the necessary dequant work and
+// one dim-sized allocation per position per head.
+func dequantizeVecRangeInto(data []byte, scale float32, off int, quant string, dst []float32) {
+	switch quant {
+	case "q8_0":
+		for j := range dst {
+			if off+j < len(data) {
+				dst[j] = scale * float32(int8(data[off+j]))
+			} else {
+				dst[j] = 0
+			}
+		}
+	case "q4_0":
+		for j := range dst {
+			i := off + j
+			b := data[i/2]
+			q := int(b & 0x0f)
+			if i%2 == 1 {
+				q = int(b >> 4)
+			}
+			dst[j] = scale * float32(q-8)
+		}
+	default:
+		clear(dst)
+	}
+}
+
 // kvBytesPerToken estimates KV RAM for a full model. Layer/KV-dim are not in
 // the alias table, so this is a size-tier heuristic (documented as estimate,
 // overridable in effect via LIGHTLLAMA_KV_BUDGET_MB / LIGHTLLAMA_CONTEXT).
