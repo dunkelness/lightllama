@@ -146,6 +146,17 @@ type qwen4Model struct {
 	// prediction (same machinery as deepseek41); nil in tests and
 	// when LIGHTLLAMA_QWEN4_EXPERT_CACHE_MB=0.
 	expCache *ds41ExpertCache
+	// Prompt-prefix state cache (exact reuse across chat turns):
+	// the state after cachedIDs were fed, plus the step (logits)
+	// that state produced. A new prompt with cachedIDs as a strict
+	// prefix prefills only the suffix; bit-identical to re-prefilling
+	// the whole history because the state is exactly the one the
+	// full prefill would have built. Guarded by stateMu (TryLock:
+	// a concurrent generation simply runs uncached).
+	stateMu     sync.Mutex
+	cachedState *qwen4State
+	cachedIDs   []int
+	cachedStep  qwen4Step
 }
 
 // --- config parsing ---------------------------------------------------------
@@ -1031,9 +1042,9 @@ func attentionGQASelected(q []float32, K, V [][]float32, selected []int, nHead, 
 		weights := softmax(scores)
 		for si, ci := range selected {
 			vv := V[ci][kvHead*headDim : (kvHead+1)*headDim]
-			for j := range vv {
-				out[head*headDim+j] += weights[si] * vv[j]
-			}
+			// axpyF32: NEON/AVX, bit-identical to the scalar loop
+			// (separate mul/add roundings, dot_simd.go).
+			axpyF32(out[head*headDim:(head+1)*headDim], weights[si], vv)
 		}
 	}
 	return out
@@ -1347,9 +1358,10 @@ func (m *qwen4Model) layerTensorNames(layer int) []string {
 // never drops the layer being prefetched (keepLayer), so a sequential
 // layer scan cannot evict the next layer before it is used; evicting
 // an in-use entry is harmless (callers hold the byte slice).
-// LIGHTLLAMA_QWEN4_CACHE_MB bounds it (default 128 MiB, 0 = off:
-// the trunk is ~1.5 GB/token on the real model, so the cache is a
-// next-layer pipeline buffer, not whole-trunk residency).
+// LIGHTLLAMA_QWEN4_CACHE_MB bounds it (0 = off; default is
+// RAM-adaptive — 1408 MiB on a 16 GB Apple Silicon host, enough
+// for whole-trunk residency, 128 MiB elsewhere: see
+// ramCacheDefaultsMB in speed.go).
 
 type qwen4RawEntry struct {
 	ready   chan struct{}
@@ -1655,7 +1667,7 @@ func (m *qwen4Model) moeBatch(layer int, xs [][]float32, w qwen4MoEWeights) ([][
 	}
 	sharedCh := make(chan sharedResult, 1)
 	go func() {
-		outs, err := ffnWeightMatricesBatch(xs, w.gate, w.up, w.down, cfg.Hidden, cfg.SharedInter)
+		outs, err := ffnWeightMatricesBatchW(xs, w.gate, w.up, w.down, cfg.Hidden, cfg.SharedInter, max(1, computeWorkers()/4))
 		sharedCh <- sharedResult{outs, err}
 	}()
 	// Fire next-layer expert prediction at route time (last
@@ -1831,17 +1843,28 @@ var qwen4PrefillChunkSize = 32
 // Extra RAM is one chunk of residuals/intermediates plus one layer's
 // weights. On error the state is partially advanced: discard it.
 func (m *qwen4Model) prefillBatch(prompt []int, st *qwen4State, progress bool, genStart time.Time) (qwen4Step, error) {
+	step, _, err := m.prefillBatchCollect(prompt, st, progress, genStart, false)
+	return step, err
+}
+
+// prefillBatchCollect is prefillBatch; with collect=true it also
+// returns one step per position of the LAST chunk (logits after
+// each position), which speculative verification needs. The trunk
+// still runs layer-major once per chunk; only the head runs per
+// collected position.
+func (m *qwen4Model) prefillBatchCollect(prompt []int, st *qwen4State, progress bool, genStart time.Time, collect bool) (qwen4Step, []qwen4Step, error) {
 	var step qwen4Step
+	var collected []qwen4Step
 	cfg := m.Cfg
 	if len(prompt) == 0 {
-		return step, fmt.Errorf("architecture qwen4exp: empty prompt")
+		return step, nil, fmt.Errorf("architecture qwen4exp: empty prompt")
 	}
 	if st == nil || len(st.SSM) != cfg.Layers || len(st.QSA) != cfg.Layers {
-		return step, fmt.Errorf("architecture qwen4exp: state does not match %d trunk layers (use NewState)", cfg.Layers)
+		return step, nil, fmt.Errorf("architecture qwen4exp: state does not match %d trunk layers (use NewState)", cfg.Layers)
 	}
 	for pos, token := range prompt {
 		if token < 0 || token >= cfg.Vocab {
-			return step, fmt.Errorf("architecture qwen4exp: prefill pos %d token %d out of vocab %d", pos, token, cfg.Vocab)
+			return step, nil, fmt.Errorf("architecture qwen4exp: prefill pos %d token %d out of vocab %d", pos, token, cfg.Vocab)
 		}
 	}
 	chunkSize := qwen4PrefillChunkSize
@@ -1897,7 +1920,7 @@ func (m *qwen4Model) prefillBatch(prompt []int, st *qwen4State, progress bool, g
 		wg.Wait()
 		for i, err := range embErrs {
 			if err != nil {
-				return step, fmt.Errorf("prefill pos %d: %w", chunkStart+i, err)
+				return step, nil, fmt.Errorf("prefill pos %d: %w", chunkStart+i, err)
 			}
 		}
 
@@ -1909,49 +1932,49 @@ func (m *qwen4Model) prefillBatch(prompt []int, st *qwen4State, progress bool, g
 			if cfg.PLE != nil && cfg.PLE.Layer == layer {
 				var err error
 				if pleW, err = m.loadPLE(layer); err != nil {
-					return step, fmt.Errorf("prefill layer %d: %w", layer, err)
+					return step, nil, fmt.Errorf("prefill layer %d: %w", layer, err)
 				}
 			}
 			attnHC, err := m.loadHC(p+"hc_attn", true)
 			if err != nil {
-				return step, fmt.Errorf("prefill layer %d: %w", layer, err)
+				return step, nil, fmt.Errorf("prefill layer %d: %w", layer, err)
 			}
 			var ssm *ssmLayer
 			var qsaW qsaWeights
 			if cfg.Recurrent[layer] {
 				w, err := loadSSMWeightsRaw(nil, cfg.SSM, layer, m.src.get, m.src.getRaw)
 				if err != nil {
-					return step, fmt.Errorf("prefill layer %d: %w", layer, err)
+					return step, nil, fmt.Errorf("prefill layer %d: %w", layer, err)
 				}
 				if ssm, err = newSSMLayer(cfg.SSM, w); err != nil {
-					return step, fmt.Errorf("prefill layer %d: %w", layer, err)
+					return step, nil, fmt.Errorf("prefill layer %d: %w", layer, err)
 				}
 			} else if qsaW, err = m.loadQSA(layer); err != nil {
-				return step, fmt.Errorf("prefill layer %d: %w", layer, err)
+				return step, nil, fmt.Errorf("prefill layer %d: %w", layer, err)
 			}
 			ffnHC, err := m.loadHC(p+"hc_ffn", true)
 			if err != nil {
-				return step, fmt.Errorf("prefill layer %d: %w", layer, err)
+				return step, nil, fmt.Errorf("prefill layer %d: %w", layer, err)
 			}
 			moeW, err := m.loadMoE(layer)
 			if err != nil {
-				return step, fmt.Errorf("prefill layer %d: %w", layer, err)
+				return step, nil, fmt.Errorf("prefill layer %d: %w", layer, err)
 			}
 
 			if cfg.PLE != nil && cfg.PLE.Layer == layer {
 				if err := m.pleBatch(residuals, chunk, prevBefore, st.PLE, pleW); err != nil {
-					return step, fmt.Errorf("prefill layer %d ple: %w", layer, err)
+					return step, nil, fmt.Errorf("prefill layer %d ple: %w", layer, err)
 				}
 			}
 			mixed, injects, err := m.hcMixBatch(residuals, attnHC)
 			if err != nil {
-				return step, fmt.Errorf("prefill layer %d: %w", layer, err)
+				return step, nil, fmt.Errorf("prefill layer %d: %w", layer, err)
 			}
 			var branch [][]float32
 			if cfg.Recurrent[layer] {
 				branch, err = ssm.StepBatch(mixed, st.SSM[layer])
 				if err != nil {
-					return step, fmt.Errorf("prefill layer %d ssm: %w", layer, err)
+					return step, nil, fmt.Errorf("prefill layer %d ssm: %w", layer, err)
 				}
 			} else {
 				poss := make([]int, len(chunk))
@@ -1960,22 +1983,22 @@ func (m *qwen4Model) prefillBatch(prompt []int, st *qwen4State, progress bool, g
 				}
 				branch, err = m.qsaBatch(layer, mixed, poss, st.QSA[layer], qsaW)
 				if err != nil {
-					return step, fmt.Errorf("prefill layer %d qsa: %w", layer, err)
+					return step, nil, fmt.Errorf("prefill layer %d qsa: %w", layer, err)
 				}
 			}
 			for i := range chunk {
 				if err := m.hcCombine(residuals[i], branch[i], injects[i]); err != nil {
-					return step, fmt.Errorf("prefill layer %d: %w", layer, err)
+					return step, nil, fmt.Errorf("prefill layer %d: %w", layer, err)
 				}
 			}
 			mixed, injects, err = m.hcMixBatch(residuals, ffnHC)
 			if err != nil {
-				return step, fmt.Errorf("prefill layer %d: %w", layer, err)
+				return step, nil, fmt.Errorf("prefill layer %d: %w", layer, err)
 			}
 			branch, choicesAll, stats, err := m.moeBatch(layer, mixed, moeW)
 			step.Stats.add(stats)
 			if err != nil {
-				return step, fmt.Errorf("prefill layer %d moe: %w", layer, err)
+				return step, nil, fmt.Errorf("prefill layer %d moe: %w", layer, err)
 			}
 			// Next-layer prediction already fired at route time
 			// inside moeBatch (last position's routing).
@@ -1984,7 +2007,7 @@ func (m *qwen4Model) prefillBatch(prompt []int, st *qwen4State, progress bool, g
 			}
 			for i := range chunk {
 				if err := m.hcCombine(residuals[i], branch[i], injects[i]); err != nil {
-					return step, fmt.Errorf("prefill layer %d: %w", layer, err)
+					return step, nil, fmt.Errorf("prefill layer %d: %w", layer, err)
 				}
 			}
 			if progress {
@@ -2012,27 +2035,37 @@ func (m *qwen4Model) prefillBatch(prompt []int, st *qwen4State, progress bool, g
 
 		m.prefetchLayer(0) // next chunk/token trunk under head+embedding
 		if lastChunk {
-			step.Residual = residuals[len(residuals)-1]
 			headHC, err := m.loadHC("output_hc", false)
 			if err != nil {
-				return step, err
+				return step, nil, err
 			}
-			mixed, _, err := m.hcMix(step.Residual, headHC)
-			if err != nil {
-				return step, err
+			positions := []int{len(residuals) - 1}
+			if collect {
+				positions = positions[:0]
+				for i := range residuals {
+					positions = append(positions, i)
+				}
 			}
-			step.Mixed = mixed
-			logits, err := m.src.lmHead(mixed)
-			if err != nil {
-				return step, fmt.Errorf("lm-head: %w", err)
+			for _, pi := range positions {
+				mixed, _, err := m.hcMix(residuals[pi], headHC)
+				if err != nil {
+					return step, nil, err
+				}
+				logits, err := m.src.lmHead(mixed)
+				if err != nil {
+					return step, nil, fmt.Errorf("lm-head: %w", err)
+				}
+				if len(logits) != cfg.Vocab {
+					return step, nil, fmt.Errorf("lm-head: %d logits, want vocab %d", len(logits), cfg.Vocab)
+				}
+				if collect {
+					collected = append(collected, qwen4Step{Residual: residuals[pi], Mixed: mixed, Logits: logits})
+				}
+				step.Residual, step.Mixed, step.Logits = residuals[pi], mixed, logits
 			}
-			if len(logits) != cfg.Vocab {
-				return step, fmt.Errorf("lm-head: %d logits, want vocab %d", len(logits), cfg.Vocab)
-			}
-			step.Logits = logits
 		}
 	}
-	return step, nil
+	return step, collected, nil
 }
 
 // Generate prefills the prompt layer-major (prefillBatch; token-by-token
@@ -2045,6 +2078,167 @@ func (m *qwen4Model) prefillBatch(prompt []int, st *qwen4State, progress bool, g
 // returning an error. hitEOS distinguishes a natural stop from hitting
 // maxNew (finish_reason stop vs length). Prefill is not interruptible:
 // the first callback fires only after the whole prompt is processed.
+// --- prompt-prefix cache + exact speculative decode ------------------------
+//
+// Prompt cache: chat re-encodes the full history every turn, so the
+// new prompt almost always extends the tokens already fed into the
+// cached state. Reusing that state and prefilling only the suffix
+// is bit-identical to a full re-prefill (same state construction,
+// same order) and removes most of TTFT on multi-turn chat.
+// LIGHTLLAMA_PROMPT_CACHE=0 disables; the retained state is capped
+// by LIGHTLLAMA_PROMPT_CACHE_MAX_TOKENS (default 8192: QSA K/V/idx
+// retention is ~46 KiB/token on the real model).
+//
+// Speculative: LIGHTLLAMA_SPECULATIVE=ngram|auto (default off).
+// Greedy-only (temperature<=0): an n-gram draft from the history is
+// verified in one batched prefill against sampleLogits at every
+// position, so accepted output is exactly the greedy sequence —
+// never an approximation. A mismatch restores the pre-verify state
+// snapshot and falls through to the normal single-token step.
+// Sampling (temperature>0) never speculates: exact rejection
+// sampling against the top-k/top-p/penalty-transformed distribution
+// is not implemented, and faking it would change the distribution.
+// auto additionally disables itself for the rest of the generation
+// if acceptance stays under 30% after 8 rounds.
+
+func promptCacheEnabled() bool { return speedEnvEnabled("LIGHTLLAMA_PROMPT_CACHE") }
+
+func promptCacheMaxTokens() int {
+	if v := strings.TrimSpace(os.Getenv("LIGHTLLAMA_PROMPT_CACHE_MAX_TOKENS")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			return n
+		}
+	}
+	return 8192
+}
+
+func speculativeMode() string {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("LIGHTLLAMA_SPECULATIVE"))) {
+	case "ngram", "on", "1", "true":
+		return "ngram"
+	case "auto":
+		return "auto"
+	}
+	return ""
+}
+
+// ngramDraft proposes up to k continuation tokens: the tokens that
+// followed the most recent previous occurrence of history's last
+// 3 tokens (falling back to last 2). Pure history lookup, no model.
+func ngramDraft(history []int, k int) []int {
+	if k <= 0 || len(history) < 4 {
+		return nil
+	}
+	for _, order := range []int{3, 2} {
+		if len(history) < order+1 {
+			continue
+		}
+		suffix := history[len(history)-order:]
+		for i := len(history) - order - 1; i >= 0; i-- {
+			match := true
+			for j := 0; j < order; j++ {
+				if history[i+j] != suffix[j] {
+					match = false
+					break
+				}
+			}
+			if match {
+				end := i + order + k
+				if end > len(history)-order {
+					end = len(history) - order
+				}
+				if end > i+order {
+					return append([]int(nil), history[i+order:end]...)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// qwen4StateSnapshot is a restorable copy of the mutable state:
+// SSM/PLE buffers are copied (mutated in place by a forward), QSA
+// caches only grow by append so their lengths suffice.
+type qwen4StateSnapshot struct {
+	ssmConv  [][]float32
+	ssmDelta [][]float32
+	ssmSteps []int
+	qsaLen   []int
+	pleHist  [][]float32
+	prev     []int
+	pos      int
+}
+
+func (m *qwen4Model) snapshotState(st *qwen4State, snap *qwen4StateSnapshot) *qwen4StateSnapshot {
+	if snap == nil {
+		snap = &qwen4StateSnapshot{
+			ssmConv: make([][]float32, len(st.SSM)), ssmDelta: make([][]float32, len(st.SSM)),
+			ssmSteps: make([]int, len(st.SSM)), qsaLen: make([]int, len(st.QSA)),
+		}
+	}
+	for i, ss := range st.SSM {
+		if ss == nil {
+			continue
+		}
+		snap.ssmConv[i] = append(snap.ssmConv[i][:0], ss.Conv...)
+		snap.ssmDelta[i] = append(snap.ssmDelta[i][:0], ss.Delta...)
+		snap.ssmSteps[i] = ss.Steps
+	}
+	for i, qs := range st.QSA {
+		if qs != nil {
+			snap.qsaLen[i] = len(qs.K)
+		}
+	}
+	if st.PLE != nil {
+		if len(snap.pleHist) != len(st.PLE.History) {
+			snap.pleHist = make([][]float32, len(st.PLE.History))
+		}
+		for i, row := range st.PLE.History {
+			snap.pleHist[i] = append(snap.pleHist[i][:0], row...)
+		}
+	}
+	snap.prev = append(snap.prev[:0], st.Prev...)
+	snap.pos = st.Pos
+	return snap
+}
+
+func (m *qwen4Model) restoreState(st *qwen4State, snap *qwen4StateSnapshot) {
+	for i, ss := range st.SSM {
+		if ss == nil {
+			continue
+		}
+		copy(ss.Conv, snap.ssmConv[i])
+		copy(ss.Delta, snap.ssmDelta[i])
+		ss.Steps = snap.ssmSteps[i]
+	}
+	for i, qs := range st.QSA {
+		if qs == nil {
+			continue
+		}
+		n := snap.qsaLen[i]
+		qs.K, qs.V, qs.IdxRaw, qs.Pos = qs.K[:n], qs.V[:n], qs.IdxRaw[:n], qs.Pos[:n]
+	}
+	if st.PLE != nil {
+		for i, row := range st.PLE.History {
+			copy(row, snap.pleHist[i])
+		}
+	}
+	st.Prev = append(st.Prev[:0], snap.prev...)
+	st.Pos = snap.pos
+}
+
+func hasPrefixIDs(ids, prefix []int) bool {
+	if len(prefix) > len(ids) {
+		return false
+	}
+	for i, id := range prefix {
+		if ids[i] != id {
+			return false
+		}
+	}
+	return true
+}
+
 func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig, eos []int, rng *rand.Rand, onToken func(int) error) ([]int, fetchStats, bool, error) {
 	var stats fetchStats
 	hitEOS := false
@@ -2067,61 +2261,154 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 			isEOS[id] = true
 		}
 	}
+	// Prompt-prefix cache: only when this generation can hold the
+	// state exclusively; a concurrent generation runs uncached.
+	cacheOn := promptCacheEnabled() && m.stateMu.TryLock()
+	if cacheOn {
+		defer m.stateMu.Unlock()
+	}
 	st := m.NewState()
+	reused := 0
+	var step qwen4Step
+	var err error
 	progress := os.Getenv("LIGHTLLAMA_PROGRESS") != ""
 	genStart := time.Now()
 	history := append([]int(nil), prompt...)
-	var step qwen4Step
-	var err error
-	if len(prompt) > 1 && prefillBatchEnabled() {
-		step, err = m.prefillBatch(prompt, st, progress, genStart)
-		stats.add(step.Stats)
-		if err != nil {
-			return nil, stats, hitEOS, err
+	prefill := prompt
+	if cacheOn && m.cachedState != nil && len(m.cachedIDs) > 0 && hasPrefixIDs(prompt, m.cachedIDs) {
+		st = m.cachedState
+		reused = len(m.cachedIDs)
+		prefill = prompt[reused:]
+		step = m.cachedStep
+		recordPromptCache(reused)
+	}
+	// fedIDs/step always describe the state exactly (for the cache
+	// write-back); stateOK=false after any mid-forward error.
+	fedIDs := append([]int(nil), prompt[:reused]...)
+	stateOK := true
+	saveCache := func() {
+		if !cacheOn {
+			return
 		}
-	} else {
-		for pos, token := range prompt {
-			step, err = m.Forward(token, st)
-			stats.add(step.Stats)
-			if err != nil {
-				return nil, stats, hitEOS, fmt.Errorf("prefill pos %d: %w", pos, err)
-			}
-			if progress {
-				fmt.Fprintf(os.Stderr, "qwen4exp prefill pos=%d/%d token=%d elapsed=%.1fs fetch_bytes=%d hits=%d misses=%d\n",
-					pos+1, len(prompt), token, time.Since(genStart).Seconds(), stats.Bytes, stats.CacheHits, stats.CacheMisses)
-			}
+		if stateOK && len(fedIDs) > 0 && len(fedIDs) <= promptCacheMaxTokens() {
+			m.cachedState, m.cachedIDs, m.cachedStep = st, append([]int(nil), fedIDs...), step
+		} else {
+			m.cachedState, m.cachedIDs, m.cachedStep = nil, nil, qwen4Step{}
 		}
 	}
+	if len(prefill) > 0 {
+		if len(prefill) > 1 && prefillBatchEnabled() {
+			step, err = m.prefillBatch(prefill, st, progress, genStart)
+			stats.add(step.Stats)
+			if err != nil {
+				stateOK = false
+				saveCache()
+				return nil, stats, hitEOS, err
+			}
+		} else {
+			for pos, token := range prefill {
+				step, err = m.Forward(token, st)
+				stats.add(step.Stats)
+				if err != nil {
+					stateOK = false
+					saveCache()
+					return nil, stats, hitEOS, fmt.Errorf("prefill pos %d: %w", reused+pos, err)
+				}
+			}
+		}
+		fedIDs = append(fedIDs, prefill...)
+	}
+	specMode := speculativeMode()
+	specOn := specMode != "" && cfg.sanitized().Temperature <= 0
+	specRounds, specDrafted, specAccepted := 0, 0, 0
+	var snap *qwen4StateSnapshot
 	generated := []int{}
+	emit := func(next int) error {
+		generated = append(generated, next)
+		history = append(history, next)
+		if onToken != nil {
+			return onToken(next)
+		}
+		return nil
+	}
 	for len(generated) < maxNew {
 		next := sampleLogits(step.Logits, cfg, history, rng)
 		if next < 0 {
+			saveCache()
 			return generated, stats, hitEOS, fmt.Errorf("architecture qwen4exp: sampler returned %d", next)
 		}
 		if isEOS[next] {
 			hitEOS = true
 			break
 		}
-		generated = append(generated, next)
-		if onToken != nil {
-			if err := onToken(next); err != nil {
-				return generated, stats, hitEOS, err
+		// Exact speculative round: draft must start with the token
+		// greedy sampling already chose, then every following draft
+		// token must equal greedy sampling at its verified position.
+		if specOn && len(generated)+1 < maxNew {
+			if draft := ngramDraft(history, min(4, maxNew-len(generated))); len(draft) >= 2 && draft[0] == next {
+				// Truncate at an EOS draft token: generation would
+				// stop there, never emit or feed it.
+				for i, d := range draft {
+					if i > 0 && isEOS[d] {
+						draft = draft[:i]
+						break
+					}
+				}
+				if len(draft) >= 2 {
+					snap = m.snapshotState(st, snap)
+					vStep, collected, vErr := m.prefillBatchCollect(draft, st, false, genStart, true)
+					stats.add(vStep.Stats)
+					accepted := vErr == nil && len(collected) == len(draft)
+					if accepted {
+						for i := 0; i+1 < len(draft); i++ {
+							hist := append(append([]int(nil), history...), draft[:i+1]...)
+							if sampleLogits(collected[i].Logits, cfg, hist, rng) != draft[i+1] {
+								accepted = false
+								break
+							}
+						}
+					}
+					specRounds++
+					specDrafted += len(draft)
+					if accepted {
+						specAccepted += len(draft)
+						recordSpeculative(len(draft), len(draft))
+						step = collected[len(collected)-1]
+						fedIDs = append(fedIDs, draft...)
+						for _, d := range draft {
+							if err := emit(d); err != nil {
+								saveCache()
+								return generated, stats, hitEOS, err
+							}
+						}
+						continue
+					}
+					recordSpeculative(len(draft), 0)
+					m.restoreState(st, snap)
+					if specMode == "auto" && specRounds >= 8 && specAccepted*10 < specDrafted*3 {
+						specOn = false
+					}
+					// fall through: emit next normally below
+				}
 			}
 		}
-		history = append(history, next)
+		if err := emit(next); err != nil {
+			saveCache()
+			return generated, stats, hitEOS, err
+		}
 		if len(generated) >= maxNew {
 			break
 		}
 		step, err = m.Forward(next, st)
 		stats.add(step.Stats)
 		if err != nil {
+			stateOK = false
+			saveCache()
 			return generated, stats, hitEOS, fmt.Errorf("decode pos %d: %w", st.Pos, err)
 		}
-		if progress {
-			fmt.Fprintf(os.Stderr, "qwen4exp decode generated=%d token=%d elapsed=%.1fs fetch_bytes=%d hits=%d misses=%d\n",
-				len(generated), next, time.Since(genStart).Seconds(), stats.Bytes, stats.CacheHits, stats.CacheMisses)
-		}
+		fedIDs = append(fedIDs, next)
 	}
+	saveCache()
 	return generated, stats, hitEOS, nil
 }
 
@@ -2146,7 +2433,7 @@ func assembleQwen4(info *GGUFInfo, src qwen4Sources) (*qwen4Model, error) {
 	}
 	m := &qwen4Model{Cfg: cfg, src: src}
 	if src.getRaw != nil {
-		if budget := speedEnvMB("LIGHTLLAMA_QWEN4_CACHE_MB", 128); budget > 0 {
+		if budget := speedEnvMB("LIGHTLLAMA_QWEN4_CACHE_MB", defaultRAMCaches().TrunkMB); budget > 0 {
 			m.rawCache = newQwen4RawCache(src.getRaw, budget)
 			m.src.getRaw = m.rawCache.get
 		}
@@ -2159,6 +2446,10 @@ func assembleQwen4(info *GGUFInfo, src qwen4Sources) (*qwen4Model, error) {
 // shard (the PLE table lives alone in shard 2 of the real model).
 // Assembly performs no weight I/O beyond dequantizability checks.
 func loadQwen4ModelShards(set *shardSet) (*qwen4Model, error) {
+	if limit := applyAppleMemoryDefaults(); limit > 0 {
+		fmt.Fprintf(os.Stderr, "qwen4exp: resident RAM caches (trunk=%dMiB expert=%dMiB fetch=%dMiB defaults) + Go soft memory limit %d MiB\n",
+			defaultRAMCaches().TrunkMB, defaultRAMCaches().ExpertMB, defaultRAMCaches().FetchMB, limit>>20)
+	}
 	if set == nil || set.Merged == nil {
 		return nil, fmt.Errorf("architecture qwen4exp: nil shard set")
 	}
@@ -2197,13 +2488,13 @@ func loadQwen4ModelShards(set *shardSet) (*qwen4Model, error) {
 	}
 	// Routed experts get the same bounded RAM cache + next-layer
 	// prediction as deepseek41 (LIGHTLLAMA_QWEN4_EXPERT_CACHE_MB,
-	// default 128 MiB, 0 = off): repeat picks across tokens stop
+	// RAM-adaptive default, 0 = off): repeat picks across tokens stop
 	// re-reading SSD, and predicted experts stream in under the
 	// previous layer. With the cache off, afterMoE falls back to
 	// shard-aware SSD prefetch of the predicted slices.
 	experts := set.expertSource()
 	var expCache *ds41ExpertCache
-	if budget := speedEnvMB("LIGHTLLAMA_QWEN4_EXPERT_CACHE_MB", 128); budget > 0 {
+	if budget := speedEnvMB("LIGHTLLAMA_QWEN4_EXPERT_CACHE_MB", defaultRAMCaches().ExpertMB); budget > 0 {
 		expCache = newDS41ExpertCache(experts, budget)
 		experts = expCache.source()
 	}

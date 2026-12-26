@@ -18,18 +18,31 @@ package main
 //   - Any other LIGHTLLAMA_ENGINE value is a clear error.
 // A failure after partial streaming never falls back (that would
 // duplicate text); the partial reply is kept in history.
+//
+// UX: normal mode is clean like Ollama (reply only; errors and
+// important fallbacks still speak). --verbose/--debug or
+// LIGHTLLAMA_DEBUG=1 starts with debug on: technical logs plus an
+// automatic per-response stats block on stderr. In the REPL,
+// /debug toggles that live and /stats shows last-response +
+// session statistics whether debug is on or off (chat_stats.go).
+// LIGHTLLAMA_ENGINE=mlx routes turns to the MLX adaptor (Apple
+// Silicon, mlx.go) instead of the GGUF engines.
 
 import (
 	"bufio"
+	"bytes"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"os/signal"
+	"runtime"
 	"strings"
 	"sync/atomic"
+	"time"
 )
 
-const runUsage = "lightllama run [--verbose] <model> [prompt...]"
+const runUsage = "lightllama run [--verbose|--debug] <model> [prompt...]"
 
 // chatTurnFunc generates one assistant reply for the full history,
 // streaming decoded chunks to onText (return false to stop early).
@@ -41,8 +54,13 @@ type chatTurnFunc func(messages []ChatMessage, maxNew int, plan ContextPlan, onT
 type chatDeps struct {
 	native    chatTurnFunc // nil = native unavailable
 	fallback  chatTurnFunc // llama.cpp; nil = no fallback for this model
-	mode      string       // "native" (native-first) or "llama"
+	mlx       chatTurnFunc // MLX adaptor; only when mode == "mlx"
+	mode      string       // "native" (native-first), "llama" or "mlx"
 	autoLlama bool         // mode=llama chosen by auto routing, not explicit LIGHTLLAMA_ENGINE=llama
+	// Stats plumbing (chat_stats.go): each returns and clears the
+	// last turn's real counts / parsed backend footer, nil = none.
+	nativeStats  func() *nativeGenStats
+	backendStats func() *backendGenStats
 }
 
 type runOptions struct {
@@ -59,7 +77,7 @@ func parseRunArgs(args []string) (runOptions, error) {
 	i := 0
 	for i < len(args) {
 		switch a := args[i]; {
-		case a == "--verbose":
+		case a == "--verbose" || a == "--debug":
 			opts.verbose = true
 			i++
 		case a == "--nowordwrap":
@@ -87,16 +105,27 @@ model:
 	return opts, nil
 }
 
-// engineMode resolves LIGHTLLAMA_ENGINE to "native" or "llama".
+// engineMode resolves LIGHTLLAMA_ENGINE to "native", "llama" or "mlx".
 func engineMode(getenv func(string) string) (string, error) {
 	switch v := strings.ToLower(strings.TrimSpace(getenv("LIGHTLLAMA_ENGINE"))); v {
 	case "", "auto", "native":
 		return "native", nil
 	case "llama", "llama.cpp", "llamacpp":
 		return "llama", nil
+	case "mlx":
+		return "mlx", nil
 	default:
-		return "", fmt.Errorf("run: LIGHTLLAMA_ENGINE=%q, want native or llama", v)
+		return "", fmt.Errorf("run: LIGHTLLAMA_ENGINE=%q, want native, llama or mlx", v)
 	}
+}
+
+// envTruthy reports a boolean env knob (1/true/yes/on).
+func envTruthy(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "true", "yes", "on":
+		return true
+	}
+	return false
 }
 
 // productionChatDeps wires the real engines for one model: a lazily
@@ -115,11 +144,13 @@ func productionChatDeps(m Model) (chatDeps, error) {
 		if fallbackEligible(m) && !strings.Contains(m.Kind, "moe") {
 			deps.mode = "llama"
 			deps.autoLlama = true
-			fmt.Fprintf(os.Stderr, "run: auto engine: llama.cpp for small dense %s (LIGHTLLAMA_ENGINE=native forces LightLlama native)\n", m.Name)
 		}
 	}
 	if mode == "llama" && !fallbackEligible(m) {
 		return deps, fallbackUnavailableError(m)
+	}
+	if mode == "mlx" {
+		return mlxChatDeps(m)
 	}
 	var session *nativeSession
 	var openErr error
@@ -134,12 +165,67 @@ func productionChatDeps(m Model) (chatDeps, error) {
 		}
 		return session.generateText(messages, maxNew, plan, onText)
 	}
+	deps.nativeStats = func() *nativeGenStats {
+		if session == nil {
+			return nil
+		}
+		st := session.lastGen
+		session.lastGen = nil
+		return st
+	}
 	if fallbackEligible(m) && !strings.EqualFold(os.Getenv("LIGHTLLAMA_FALLBACK"), "none") {
 		deps.fallback = func(messages []ChatMessage, maxNew int, plan ContextPlan, onText func(string) bool) (string, error) {
 			// llama.cpp backend is not token-streamed here: the whole
 			// reply arrives at once and runChat prints it.
+			takeLlamaTiming() // clear any stale footer
 			return runModel(m, transcriptPrompt(messages))
 		}
+		deps.backendStats = takeLlamaTiming
+	}
+	return deps, nil
+}
+
+// mlxChatDeps wires LIGHTLLAMA_ENGINE=mlx turns to the MLX adaptor
+// (mlx.go): one mlx_lm.generate call per turn over the transcript,
+// footer parsed for /stats. Apple Silicon only; clear errors, and
+// no silent reroute to a GGUF engine the user did not ask for.
+func mlxChatDeps(m Model) (chatDeps, error) {
+	deps := chatDeps{mode: "mlx"}
+	if runtime.GOOS != "darwin" || runtime.GOARCH != "arm64" {
+		return deps, fmt.Errorf("run: LIGHTLLAMA_ENGINE=mlx requires Apple Silicon (darwin/arm64); this binary is %s/%s — use the native engine or LIGHTLLAMA_ENGINE=llama", runtime.GOOS, runtime.GOARCH)
+	}
+	repo, err := mlxModelFor(m.Name)
+	if err != nil {
+		return deps, fmt.Errorf("run: LIGHTLLAMA_ENGINE=mlx: %w", err)
+	}
+	bin, err := mlxBinary(os.Getenv, exec.LookPath)
+	if err != nil {
+		return deps, fmt.Errorf("run: LIGHTLLAMA_ENGINE=mlx: mlx_lm.generate not found: install with `pip install mlx-lm` in an arm64 Python venv and put it on PATH or set LIGHTLLAMA_MLX_BIN=/path/to/mlx_lm.generate")
+	}
+	var last *backendGenStats
+	deps.mlx = func(messages []ChatMessage, maxNew int, plan ContextPlan, onText func(string) bool) (string, error) {
+		argv := mlxCommand(bin, repo, transcriptPrompt(messages), maxNew)
+		cmd := exec.Command(argv[0], argv[1:]...)
+		var out bytes.Buffer
+		cmd.Stdout = &out
+		cmd.Stderr = &out
+		runErr := cmd.Run()
+		raw := out.String()
+		last = nil
+		if st, ok := parseMLXTiming(raw); ok {
+			cp := st
+			last = &cp
+		}
+		text := stripMLXFooter(raw)
+		if runErr != nil {
+			return text, fmt.Errorf("MLX (mlx-lm) failed: %w", runErr)
+		}
+		return text, nil
+	}
+	deps.backendStats = func() *backendGenStats {
+		st := last
+		last = nil
+		return st
 	}
 	return deps, nil
 }
@@ -184,6 +270,46 @@ type chatSession struct {
 	errOut   io.Writer
 	history  []ChatMessage
 	nativeOK bool // false once native failed and fallback took over
+	debug    bool // technical logs + automatic per-response stats
+	stats    sessionStats
+	// progressSet: we set LIGHTLLAMA_PROGRESS for debug; unset it
+	// again when debug goes off / the session ends (a user-set
+	// value is never touched).
+	progressSet bool
+}
+
+// plannedEngine names the engine the next turn will use, honestly:
+// auto-routed llama.cpp and post-failure llama.cpp are not the same
+// claim as an explicit LIGHTLLAMA_ENGINE=llama.
+func (s *chatSession) plannedEngine() string {
+	switch {
+	case s.deps.mode == "mlx":
+		return "MLX (mlx-lm)"
+	case s.deps.mode == "llama" && s.deps.autoLlama:
+		return "llama.cpp (auto)"
+	case s.deps.mode == "llama":
+		return "llama.cpp"
+	case !s.nativeOK:
+		return "llama.cpp (fallback)"
+	default:
+		return "LightLlama native"
+	}
+}
+
+// setDebug flips technical logging (decode.go techLogf, per-token
+// progress where the backend checks LIGHTLLAMA_PROGRESS per
+// generation) and automatic stats after each response.
+func (s *chatSession) setDebug(on bool) {
+	s.debug = on
+	setTechLogs(on)
+	if on && os.Getenv("LIGHTLLAMA_PROGRESS") == "" {
+		os.Setenv("LIGHTLLAMA_PROGRESS", "1")
+		s.progressSet = true
+	}
+	if !on && s.progressSet {
+		os.Unsetenv("LIGHTLLAMA_PROGRESS")
+		s.progressSet = false
+	}
 }
 
 func (s *chatSession) plan() ContextPlan {
@@ -205,30 +331,55 @@ func (s *chatSession) turn() error {
 			plan = s.plan()
 		}
 	}
-	if s.opts.verbose {
+	if s.debug {
 		fmt.Fprintf(s.errOut, "run model=%s kind=%s engine=%s context=%d kv=%s max_new=%d history=%d\n",
-			s.opts.model.Name, s.opts.model.Kind, s.deps.mode, plan.ContextTokens, plan.KVType, maxNew, len(s.history))
+			s.opts.model.Name, s.opts.model.Kind, s.plannedEngine(), plan.ContextTokens, plan.KVType, maxNew, len(s.history))
 	}
+	// Stats instrumentation (chat_stats.go): measured around the
+	// whole turn, whichever engine ends up producing the reply.
+	if s.deps.nativeStats != nil {
+		s.deps.nativeStats() // clear stale counts
+	}
+	if s.deps.backendStats != nil {
+		s.deps.backendStats()
+	}
+	promptEst := estimateTokens(transcriptPrompt(s.history))
+	cacheBefore := expertFetchCacheMetrics()
+	tracker := startExpertTracking()
+	ioTracker := startIOWaitTracking()
+	rss := startRSSSampler(20 * time.Millisecond)
+	turnStart := time.Now()
+	var firstChunkAt time.Duration
 	streamed := 0
 	lastStreamed := byte(0)
 	var interrupted atomic.Bool
 	stop := watchInterrupt(&interrupted)
 	onText := func(chunk string) bool {
 		if chunk != "" {
+			if streamed == 0 {
+				firstChunkAt = time.Since(turnStart)
+			}
 			fmt.Fprint(s.out, chunk)
 			streamed += len(chunk)
 			lastStreamed = chunk[len(chunk)-1]
 		}
 		return !interrupted.Load()
 	}
+	engine := s.plannedEngine()
 	var text string
 	var err error
-	if s.deps.mode == "llama" || !s.nativeOK {
-		if s.deps.fallback == nil {
-			s.history = s.history[:len(s.history)-1]
-			return fmt.Errorf("run: model %s has no llama.cpp backend (kind=%s); use the native engine: LIGHTLLAMA_ENGINE=native lightllama run %s", s.opts.model.Name, s.opts.model.Kind, s.opts.model.Name)
+	if s.deps.mode == "mlx" {
+		if s.deps.mlx == nil {
+			err = fmt.Errorf("run: MLX engine unavailable for %s", s.opts.model.Name)
+		} else {
+			text, err = s.deps.mlx(s.history, maxNew, plan, onText)
 		}
-		text, err = s.deps.fallback(s.history, maxNew, plan, onText)
+	} else if s.deps.mode == "llama" || !s.nativeOK {
+		if s.deps.fallback == nil {
+			err = fmt.Errorf("run: model %s has no llama.cpp backend (kind=%s); use the native engine: LIGHTLLAMA_ENGINE=native lightllama run %s", s.opts.model.Name, s.opts.model.Kind, s.opts.model.Name)
+		} else {
+			text, err = s.deps.fallback(s.history, maxNew, plan, onText)
+		}
 		if err != nil && s.deps.autoLlama && s.deps.native != nil && streamed == 0 && strings.TrimSpace(text) == "" {
 			// Auto routing picked llama.cpp for speed; if it cannot
 			// even start (llama-cli download failed, no network), the
@@ -236,6 +387,7 @@ func (s *chatSession) turn() error {
 			// is already local — is the answer, not a dead end.
 			// Explicit LIGHTLLAMA_ENGINE=llama stays strict.
 			fmt.Fprintf(s.errOut, "run: llama.cpp backend failed (%v); falling back to LightLlama native engine for %s\n", err, s.opts.model.Name)
+			engine = "LightLlama native (fallback from llama.cpp auto)"
 			text, err = s.deps.native(s.history, maxNew, plan, onText)
 			if err != nil {
 				err = fmt.Errorf("llama.cpp backend and native engine both failed: %w", err)
@@ -246,6 +398,7 @@ func (s *chatSession) turn() error {
 		if err != nil && streamed == 0 && strings.TrimSpace(text) == "" && s.deps.fallback != nil {
 			fmt.Fprintf(s.errOut, "run: native engine failed (%v); falling back to llama.cpp backend for %s (LIGHTLLAMA_FALLBACK=none disables this)\n", err, s.opts.model.Name)
 			s.nativeOK = false
+			engine = "llama.cpp (fallback)"
 			text, err = s.deps.fallback(s.history, maxNew, plan, onText)
 			if err != nil {
 				err = fmt.Errorf("native engine and llama.cpp fallback both failed: %w", err)
@@ -267,6 +420,7 @@ func (s *chatSession) turn() error {
 	if strings.TrimSpace(text) == "" && err == nil {
 		fmt.Fprintln(s.errOut, "run: model produced no output (immediate EOS?)")
 	}
+	s.recordTurnStats(engine, plan, promptEst, text, err, turnStart, firstChunkAt, streamed > 0, cacheBefore, tracker, ioTracker, rss)
 	if err != nil && strings.TrimSpace(text) == "" {
 		s.history = s.history[:len(s.history)-1] // roll back user turn
 		return err
@@ -279,14 +433,104 @@ func (s *chatSession) turn() error {
 	return err
 }
 
+// recordTurnStats builds the measured per-response statistics,
+// folds them into the session aggregate and, in debug mode, prints
+// the block to errOut (stdout stays the clean reply).
+func (s *chatSession) recordTurnStats(engine string, plan ContextPlan, promptEst int, text string, turnErr error, start time.Time, firstChunkAt time.Duration, streamed bool, cacheBefore fetchCacheMetrics, tracker *expertTracker, ioTracker *ioWaitTracker, rss *rssSampler) {
+	total := time.Since(start)
+	tracker.stop()
+	ioTracker.stop()
+	t := &turnStats{
+		Engine: engine, Model: s.opts.model.Name,
+		ContextTokens: plan.ContextTokens, KVType: plan.KVType,
+		PromptTokens: promptEst, PromptEstimated: true,
+		GeneratedTokens: estimateTokens(text), GeneratedEstimated: true,
+		Total: total, PeakRSSBytes: rss.Peak(), RSSBytes: processRSSBytes(),
+	}
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	t.HeapAlloc = ms.HeapAlloc
+	native := strings.HasPrefix(engine, "LightLlama native")
+	// TTFT only for the token-streamed native engine: a backend
+	// chunk is the whole reply arriving, not a first token.
+	if native && streamed && firstChunkAt > 0 {
+		t.TTFT, t.TTFTKnown = firstChunkAt, true
+	}
+	if native && s.deps.nativeStats != nil {
+		if ns := s.deps.nativeStats(); ns != nil {
+			t.PromptTokens, t.PromptEstimated = ns.PromptTokens, false
+			t.GeneratedTokens, t.GeneratedEstimated = ns.GeneratedTokens, false
+			if ns.ContextTokens > 0 {
+				t.ContextTokens = ns.ContextTokens
+			}
+			if ns.KVType != "" {
+				t.KVType = ns.KVType
+			}
+		}
+	}
+	if !native && s.deps.backendStats != nil {
+		if bs := s.deps.backendStats(); bs != nil {
+			if bs.PromptTokens > 0 {
+				t.PromptTokens, t.PromptEstimated = bs.PromptTokens, false
+			}
+			if bs.GeneratedTokens > 0 {
+				t.GeneratedTokens, t.GeneratedEstimated = bs.GeneratedTokens, false
+			}
+			if bs.PromptTokPerS > 0 {
+				t.PromptTokPerS, t.PromptTokPerSKnown = bs.PromptTokPerS, true
+			}
+			if bs.DecodeTokPerS > 0 {
+				t.DecodeTokPerS, t.DecodeKnown = bs.DecodeTokPerS, true
+			}
+			t.BackendPeakBytes = bs.PeakMemoryBytes
+		}
+	}
+	if native && !t.DecodeKnown && t.TTFTKnown && t.GeneratedTokens >= 2 && total > t.TTFT {
+		t.DecodeTokPerS = float64(t.GeneratedTokens-1) / (total - t.TTFT).Seconds()
+		t.DecodeKnown = true
+		t.DecodeEstimated = t.GeneratedEstimated
+	}
+	t.Cache = diffCache(cacheBefore, expertFetchCacheMetrics())
+	t.CacheKnown = native || t.Cache.moved()
+	// Time split: measured for native turns; a llama.cpp fallback
+	// after a failed native attempt keeps the native IO part (the
+	// backend's own network/SSD/compute stays n/d, see format).
+	ioTracker.mu.Lock()
+	t.IOWall = ioTracker.ioWall
+	t.NetworkWait = ioTracker.waits[ioNetwork]
+	t.SSDWait = ioTracker.waits[ioSSD]
+	t.LocalWait = ioTracker.waits[ioLocal]
+	ioTracker.mu.Unlock()
+	t.GateWait = time.Duration(t.Cache.GateWaitDemandMs) * time.Millisecond
+	t.IOKnown = native || t.IOWall > 0 || t.NetworkWait+t.SSDWait+t.LocalWait > 0
+	tracker.mu.Lock()
+	t.ExpertsRouted = tracker.routed
+	t.ExpertsUnique = len(tracker.set)
+	t.expertSet = tracker.set
+	tracker.mu.Unlock()
+	t.ExpertsKnown = t.ExpertsRouted > 0
+	if turnErr != nil {
+		t.Err = turnErr.Error()
+	}
+	s.stats.add(t)
+	if s.debug {
+		fmt.Fprint(s.errOut, formatTurnStats(t))
+	}
+}
+
 const chatHelp = `Available Commands:
   /set system <text>   Set the system message
   /show info           Show model information
   /show system         Show the system message
+  /debug [on|off]      Toggle debug: technical logs + stats after each reply
+  /stats               Last-response and session statistics (TTFT, tok/s,
+                       tokens, RAM, CDN/cache, experts, engine, context/KV)
   /clear               Clear session context (keeps the system message)
   /bye                 Exit
   /?, /help            Help for a command
 
+Normal mode is clean (reply only). Start with --verbose/--debug or
+LIGHTLLAMA_DEBUG=1 for debug from the first reply.
 Use """ to begin a multi-line message.
 Ctrl-C stops generation; /bye exits.
 `
@@ -306,10 +550,20 @@ func runChat(args []string, in io.Reader, out, errOut io.Writer, interactive boo
 	if deps.mode == "llama" && deps.fallback == nil {
 		return fmt.Errorf("run: model %s has no llama.cpp backend (kind=%s); use the native engine: LIGHTLLAMA_ENGINE=native lightllama run %s", opts.model.Name, opts.model.Kind, opts.model.Name)
 	}
-	if deps.mode != "llama" && deps.native == nil {
+	if deps.mode == "mlx" && deps.mlx == nil {
+		return fmt.Errorf("run: MLX engine unavailable for %s", opts.model.Name)
+	}
+	if deps.mode != "llama" && deps.mode != "mlx" && deps.native == nil {
 		return fmt.Errorf("run: native engine unavailable for %s", opts.model.Name)
 	}
 	s := &chatSession{opts: opts, deps: deps, out: out, errOut: errOut, nativeOK: true}
+	// Clean normal mode: technical logs only in debug. Restore the
+	// legacy always-on logging for serve/native-run on exit.
+	s.setDebug(opts.verbose || envTruthy(os.Getenv("LIGHTLLAMA_DEBUG")))
+	defer func() {
+		s.setDebug(false)
+		setTechLogs(true)
+	}()
 	if opts.prompt != "" || !interactive {
 		prompt := opts.prompt
 		if prompt == "" {
@@ -325,11 +579,16 @@ func runChat(args []string, in io.Reader, out, errOut io.Writer, interactive boo
 		s.history = []ChatMessage{{Role: "user", Content: prompt}}
 		return s.turn()
 	}
+	// Name the real engine; never claim native streaming on a
+	// backend that does not stream here.
 	engineNote := "native engine, streaming"
-	if deps.mode == "llama" {
-		// Auto mode routes small dense models to llama.cpp; say so
-		// instead of claiming native token streaming.
+	switch s.plannedEngine() {
+	case "llama.cpp (auto)":
+		engineNote = "llama.cpp engine (auto)"
+	case "llama.cpp", "llama.cpp (fallback)":
 		engineNote = "llama.cpp engine"
+	case "MLX (mlx-lm)":
+		engineNote = "MLX engine (mlx-lm)"
 	}
 	fmt.Fprintf(out, "LightLlama running %s (%s). Type /bye to exit, /? for help.\n", opts.model.Name, engineNote)
 	scanner := bufio.NewScanner(in)
@@ -401,6 +660,30 @@ func (s *chatSession) command(line string) (bool, error) {
 		return true, nil
 	case "/?", "/help":
 		fmt.Fprint(s.out, chatHelp)
+	case "/debug":
+		switch {
+		case len(fields) == 1:
+			s.setDebug(!s.debug)
+		case len(fields) == 2 && (fields[1] == "on" || fields[1] == "off"):
+			s.setDebug(fields[1] == "on")
+		default:
+			return false, fmt.Errorf("unknown /debug command (want: /debug [on|off])")
+		}
+		if s.debug {
+			fmt.Fprintln(s.out, "Debug on: technical logs + stats after each reply (/stats anytime, /debug to turn off).")
+		} else {
+			fmt.Fprintln(s.out, "Debug off: clean replies (/stats still available).")
+		}
+	case "/stats":
+		if len(fields) != 1 {
+			return false, fmt.Errorf("unknown /stats command (want: /stats)")
+		}
+		if s.stats.Turns == 0 {
+			plan := s.plan()
+			fmt.Fprintf(s.out, "model=%s engine=%s context=%d kv=%s debug=%v\n",
+				s.opts.model.Name, s.plannedEngine(), plan.ContextTokens, plan.KVType, s.debug)
+		}
+		fmt.Fprint(s.out, formatSessionStats(&s.stats))
 	case "/clear":
 		var kept []ChatMessage
 		for _, msg := range s.history {
@@ -426,8 +709,8 @@ func (s *chatSession) command(line string) (bool, error) {
 	case "/show":
 		if len(fields) == 2 && fields[1] == "info" {
 			plan := s.plan()
-			fmt.Fprintf(s.out, "model=%s kind=%s size=%.3fGB runnable_llama=%v engine=%s context=%d kv=%s history=%d\n",
-				s.opts.model.Name, s.opts.model.Kind, s.opts.model.SizeGB, s.opts.model.Runnable, s.deps.mode, plan.ContextTokens, plan.KVType, len(s.history))
+			fmt.Fprintf(s.out, "model=%s kind=%s size=%.3fGB runnable_llama=%v engine=%s context=%d kv=%s history=%d debug=%v\n",
+				s.opts.model.Name, s.opts.model.Kind, s.opts.model.SizeGB, s.opts.model.Runnable, s.plannedEngine(), plan.ContextTokens, plan.KVType, len(s.history), s.debug)
 		} else if len(fields) == 2 && fields[1] == "system" {
 			for _, msg := range s.history {
 				if msg.Role == "system" {

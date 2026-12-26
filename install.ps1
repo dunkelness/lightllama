@@ -1,4 +1,13 @@
-# LightLlama installer (Windows amd64). Routes, in order:
+# LightLlama installer (Windows amd64), all-in-one:
+#   irm https://raw.githubusercontent.com/dunkelness/lightllama/main/install.ps1 | iex
+# No git/Go needed when a GitHub Release exists: resolves the
+# latest release, downloads the prebuilt binary, verifies its
+# SHA-256, installs to %LOCALAPPDATA%\Programs\LightLlama
+# (previous kept as lightllama.exe.bak), adds it to the user PATH
+# once, and finishes with version + doctor. Later upgrades:
+# `lightllama update` / `lightllama update --check`.
+# $env:LIGHTLLAMA_DRY_RUN='1' prints the plan and writes nothing.
+# Routes, in order:
 #   1. $env:LIGHTLLAMA_ZIP=C:\path\lightllama-binaries.zip (local zip)
 #      $env:LIGHTLLAMA_BINARY=C:\path\lightllama-windows-amd64.exe
 #   2. Release archive lightllama_<version>_windows_amd64.zip
@@ -11,22 +20,49 @@
 # checksums.txt.minisig + minisign.exe. Not Microsoft code-signed
 # (SmartScreen: More info -> Run anyway).
 $ErrorActionPreference = 'Stop'
-$Version = if ($env:LIGHTLLAMA_VERSION) { $env:LIGHTLLAMA_VERSION } else { 'v1.9.0' }
-if ($Version -match '^[0-9]') { $Version = "v$Version" }
-$Base = if ($env:LIGHTLLAMA_DOWNLOAD_BASE) { $env:LIGHTLLAMA_DOWNLOAD_BASE } else { "https://github.com/dunkelness/lightllama/releases/download/$Version" }
 $Dir = if ($env:LIGHTLLAMA_INSTALL_DIR) { $env:LIGHTLLAMA_INSTALL_DIR } else { "$env:LOCALAPPDATA\Programs\LightLlama" }
-$Asset = "lightllama_${Version}_windows_amd64.zip"
 $Raw = 'lightllama-windows-amd64.exe'
+# Version: explicit override, else latest GitHub Release, else
+# the pinned next release (404s until published; zip/source
+# fallbacks below take over, never a fake success).
+$Version = $env:LIGHTLLAMA_VERSION
+if ($Version) {
+  if ($Version -match '^[0-9]') { $Version = "v$Version" }
+} elseif (-not $env:LIGHTLLAMA_DOWNLOAD_BASE -and -not $env:LIGHTLLAMA_ZIP -and -not $env:LIGHTLLAMA_BINARY -and $env:LIGHTLLAMA_DRY_RUN -ne '1') {
+  try {
+    $rel = Invoke-RestMethod 'https://api.github.com/repos/dunkelness/lightllama/releases/latest' -Headers @{ 'User-Agent' = 'lightllama-installer' }
+    if ($rel.tag_name -match '^v[0-9]') { $Version = $rel.tag_name; Write-Host "Latest release: $Version" }
+  } catch { }
+  if (-not $Version) { $Version = 'v1.9.0'; Write-Host "No published GitHub Release found (or offline); trying $Version, then zip/source fallbacks" }
+} else { $Version = 'v1.9.0' }
+$Base = if ($env:LIGHTLLAMA_DOWNLOAD_BASE) { $env:LIGHTLLAMA_DOWNLOAD_BASE } else { "https://github.com/dunkelness/lightllama/releases/download/$Version" }
+$Asset = "lightllama_${Version}_windows_amd64.zip"
+if ($env:LIGHTLLAMA_DRY_RUN -eq '1') {
+  Write-Host 'LightLlama install plan (dry run, nothing written):'
+  Write-Host "  download:  $Base/$Asset (fallback: $Base/$Raw; SHA-256 vs checksums.txt, fail-closed)"
+  Write-Host "  install:   $Dir\lightllama.exe (previous kept as lightllama.exe.bak)"
+  Write-Host "  PATH:      add $Dir to the user PATH once"
+  Write-Host '  finish:    lightllama version; lightllama doctor'
+  exit 0
+}
 New-Item -ItemType Directory -Force $Dir | Out-Null
 $Tmp = Join-Path $env:TEMP ("lightllama-" + [guid]::NewGuid())
 New-Item -ItemType Directory $Tmp | Out-Null
 
 function Finish($Exe) {
+  if (Test-Path "$Dir\lightllama.exe") { Copy-Item "$Dir\lightllama.exe" "$Dir\lightllama.exe.bak" -Force }
   Copy-Item $Exe "$Dir\lightllama.exe" -Force
   & "$Dir\lightllama.exe" version
-  if ($LASTEXITCODE -ne 0) { throw "Installed $Dir\lightllama.exe but it does not run on this machine; install FAILED" }
+  if ($LASTEXITCODE -ne 0) {
+    if (Test-Path "$Dir\lightllama.exe.bak") { Copy-Item "$Dir\lightllama.exe.bak" "$Dir\lightllama.exe" -Force; Write-Host 'New binary does not run here; previous binary restored from lightllama.exe.bak' }
+    throw "Installed $Dir\lightllama.exe but it does not run on this machine; install FAILED"
+  }
   $path = [Environment]::GetEnvironmentVariable('Path', 'User')
-  if ([string]::IsNullOrEmpty($path)) { [Environment]::SetEnvironmentVariable('Path', $Dir, 'User') } elseif ($path -notlike "*$Dir*") { [Environment]::SetEnvironmentVariable('Path', ($path.TrimEnd(';') + ';' + $Dir), 'User') }
+  $segments = if ([string]::IsNullOrEmpty($path)) { @() } else { $path -split ';' }
+  if ($segments -notcontains $Dir) {
+    [Environment]::SetEnvironmentVariable('Path', (($segments + $Dir) -join ';'), 'User')
+    Write-Host "PATH: added $Dir to the user PATH (open a new terminal)"
+  }
   & "$Dir\lightllama.exe" doctor
   Write-Host 'Open a new terminal. Next: lightllama search qwen3'
   Write-Host '      lightllama run qwen2.5:0.5b "Hola en una frase"'

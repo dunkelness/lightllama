@@ -57,24 +57,40 @@ func (w expertFFNWeights) quantized() bool {
 
 // run executes the expert SwiGLU FFN in whichever form the weights are.
 func (w expertFFNWeights) run(x []float32) ([]float32, error) {
+	return w.runW(x, 0)
+}
+
+// runW is run with a compute-worker budget for its projections:
+// experts already compute concurrently with each other, so each
+// expert's matvec pool must be capped or pools multiply
+// (8 experts x GOMAXPROCS workers on an 8-core M1).
+func (w expertFFNWeights) runW(x []float32, maxWorkers int) ([]float32, error) {
 	if w.quantized() {
-		return ffnWeightMatrices(x, *w.QGate, *w.QUp, *w.QDown, w.Hidden, w.Inter)
+		return ffnWeightMatricesW(x, *w.QGate, *w.QUp, *w.QDown, w.Hidden, w.Inter, maxWorkers)
 	}
-	return ffn(x, w.Gate, w.Up, w.Down, w.Hidden, w.Inter), nil
+	return ffnWeightMatricesW(x,
+		weightMatrix{f32: w.Gate, rows: w.Inter, cols: w.Hidden},
+		weightMatrix{f32: w.Up, rows: w.Inter, cols: w.Hidden},
+		weightMatrix{f32: w.Down, rows: w.Hidden, cols: w.Inter},
+		w.Hidden, w.Inter, maxWorkers)
 }
 
 // runBatch executes the expert SwiGLU FFN for every position that
 // routed to this expert, sharing one pass over the weights (matmat).
 // Per-position results are bit-identical to run.
 func (w expertFFNWeights) runBatch(xs [][]float32) ([][]float32, error) {
+	return w.runBatchW(xs, 0)
+}
+
+func (w expertFFNWeights) runBatchW(xs [][]float32, maxWorkers int) ([][]float32, error) {
 	if w.quantized() {
-		return ffnWeightMatricesBatch(xs, *w.QGate, *w.QUp, *w.QDown, w.Hidden, w.Inter)
+		return ffnWeightMatricesBatchW(xs, *w.QGate, *w.QUp, *w.QDown, w.Hidden, w.Inter, maxWorkers)
 	}
-	return ffnWeightMatricesBatch(xs,
+	return ffnWeightMatricesBatchW(xs,
 		weightMatrix{f32: w.Gate, rows: w.Inter, cols: w.Hidden},
 		weightMatrix{f32: w.Up, rows: w.Inter, cols: w.Hidden},
 		weightMatrix{f32: w.Down, rows: w.Hidden, cols: w.Inter},
-		w.Hidden, w.Inter)
+		w.Hidden, w.Inter, maxWorkers)
 }
 
 // shapesOK validates matrix shapes against Hidden/Inter for either form.
@@ -154,6 +170,7 @@ func moeForwardLogitsOnRoute(x, logits []float32, topK, layer int, cfg routerCon
 		err   error
 	}
 	results := make([]result, len(choices))
+	perExpert := max(1, computeWorkers()/max(1, len(choices)))
 	var wg sync.WaitGroup
 	for i, c := range choices {
 		wg.Add(1)
@@ -170,7 +187,7 @@ func moeForwardLogitsOnRoute(x, logits []float32, topK, layer int, cfg routerCon
 					layer, c.Expert, len(w.Gate), len(w.Up), len(w.Down), w.quantized(), w.Hidden, w.Inter)
 				return
 			}
-			out, err := w.run(x)
+			out, err := w.runW(x, perExpert)
 			if err != nil {
 				results[i].err = fmt.Errorf("layer %d expert %d: %w", layer, c.Expert, err)
 				return
@@ -260,6 +277,12 @@ func moeForwardLogitsBatchOnRoute(xs, logitsAll [][]float32, topK, layer int, cf
 	if workers > len(distinct) {
 		workers = len(distinct)
 	}
+	// Compute budget split across the expert pool: fetch workers
+	// bound IO concurrency, but each expert's projections draw
+	// from the same cores. Decode (8 distinct, 8 workers) gives
+	// each expert 1 worker = serial NEON matvec per expert, 8
+	// experts across 8 cores, instead of 64 competing goroutines.
+	perExpert := max(1, computeWorkers()/max(1, workers))
 	jobs := make(chan int)
 	var wg sync.WaitGroup
 	for i := 0; i < workers; i++ {
@@ -284,7 +307,7 @@ func moeForwardLogitsBatchOnRoute(xs, logitsAll [][]float32, topK, layer int, cf
 				for j, a := range assign {
 					sub[j] = xs[a.pos]
 				}
-				res, err := w.runBatch(sub)
+				res, err := w.runBatchW(sub, perExpert)
 				if err != nil {
 					perErr[di] = fmt.Errorf("layer %d expert %d: %w", layer, expert, err)
 					continue

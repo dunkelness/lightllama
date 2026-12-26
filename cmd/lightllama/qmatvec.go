@@ -31,6 +31,8 @@ import (
 	"fmt"
 	"math"
 	"sync"
+	"sync/atomic"
+	"time"
 	"unsafe"
 )
 
@@ -283,12 +285,145 @@ func (q *quantMatrix) rowDot(row int, x, scratch []float32) float32 {
 	return a.sum()
 }
 
+// rowPairDot dots two rows interleaved block by block. The dotAcc
+// f64 accumulator chain is latency-bound (NEON VFMLA / AVX addpd
+// latency per 4 columns, bit-identity forbids reassociating one
+// row's sum), so a single row leaves the FP pipes idle between
+// dependent adds; two independent rows hide that latency and the
+// dequant latency behind each other. Each row's accumulation order
+// is untouched: results are bit-identical to two rowDot calls.
+func (q *quantMatrix) rowPairDot(r0, r1 int, x []float32, scratch0, scratch1 []float32) (float32, float32) {
+	if q.scalar {
+		v0, v1 := q.f32RowView(r0), q.f32RowView(r1)
+		if v0 != nil && v1 != nil {
+			var a0, a1 dotAcc
+			for c := 0; c < q.cols; c += scalarChunkElems {
+				n := scalarChunkElems
+				if c+n > q.cols {
+					n = q.cols - c
+				}
+				a0 = a0.add(v0[c:c+n], x[c:c+n])
+				a1 = a1.add(v1[c:c+n], x[c:c+n])
+			}
+			return a0.sum(), a1.sum()
+		}
+		var a0, a1 dotAcc
+		for c := 0; c < q.cols; c += scalarChunkElems {
+			n := scalarChunkElems
+			if c+n > q.cols {
+				n = q.cols - c
+			}
+			decodeScalarChunk(q.typ, q.data, r0*q.cols+c, scratch0[:n])
+			a0 = a0.add(scratch0[:n], x[c:c+n])
+			decodeScalarChunk(q.typ, q.data, r1*q.cols+c, scratch1[:n])
+			a1 = a1.add(scratch1[:n], x[c:c+n])
+		}
+		return a0.sum(), a1.sum()
+	}
+	info := q.info
+	blocksPerRow := q.cols / info.blockElems
+	rowBytes := blocksPerRow * info.blockBytes
+	d0 := q.data[r0*rowBytes : (r0+1)*rowBytes]
+	d1 := q.data[r1*rowBytes : (r1+1)*rowBytes]
+	s0 := scratch0[:info.blockElems]
+	s1 := scratch1[:info.blockElems]
+	var a0, a1 dotAcc
+	for b := 0; b < blocksPerRow; b++ {
+		xs := x[b*info.blockElems : (b+1)*info.blockElems]
+		q.decode(d0[b*info.blockBytes:(b+1)*info.blockBytes], s0)
+		a0 = a0.add(s0, xs)
+		q.decode(d1[b*info.blockBytes:(b+1)*info.blockBytes], s1)
+		a1 = a1.add(s1, xs)
+	}
+	return a0.sum(), a1.sum()
+}
+
+// rowRangeDot dots rows [start,end) into out, two rows at a time,
+// reusing the worker's scratch pair across grabs.
+func (q *quantMatrix) rowRangeDot(start, end int, x, out, scratch0, scratch1 []float32) {
+	r := start
+	for ; r+2 <= end; r += 2 {
+		out[r], out[r+1] = q.rowPairDot(r, r+1, x, scratch0, scratch1)
+	}
+	if r < end {
+		out[r] = q.rowDot(r, x, scratch0)
+	}
+}
+
+// grabRows is the dynamic-scheduling quantum: ~64K elements per
+// grab, so a fast P-core takes more grabs than a slow E-core
+// (static equal chunks straggle on the slowest cluster on M1)
+// while atomic contention stays negligible.
+func grabRows(cols int) int {
+	g := (1 << 16) / max(cols, 1)
+	if g < 2 {
+		g = 2
+	}
+	if g > 64 {
+		g = 64
+	}
+	return g
+}
+
+// parallelRowRanges runs fn(worker,start,end) over [0,rows) on up
+// to workers goroutines with dynamic row grabs. worker identifies
+// the goroutine so callers keep scratch buffers per worker (not
+// per grab). fn must write only its own range. Serial when
+// workers<=1 (worker=0).
+func parallelRowRanges(rows, cols, workers int, fn func(worker, start, end int)) {
+	if workers <= 1 || rows <= 1 {
+		fn(0, 0, rows)
+		return
+	}
+	if workers > rows {
+		workers = rows
+	}
+	grab := grabRows(cols)
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for {
+				start := int(next.Add(int64(grab))) - grab
+				if start >= rows {
+					return
+				}
+				end := start + grab
+				if end > rows {
+					end = rows
+				}
+				fn(w, start, end)
+			}
+		}(w)
+	}
+	wg.Wait()
+}
+
+// workersFor caps parallelWorkers by an explicit budget (<=0 = the
+// global computeWorkers budget). Nested callers (8 routed experts
+// computing concurrently) pass a small budget so pools do not
+// multiply: 8 experts x 8 matvec workers on 8 cores was 64
+// runnable goroutines thrashing caches.
+func workersFor(rows, work, maxWorkers int) int {
+	workers := parallelWorkers(rows, work)
+	if maxWorkers > 0 && workers > maxWorkers {
+		workers = maxWorkers
+	}
+	return workers
+}
+
 // matvec computes q @ x, parallel over rows like matvecParallel. Each
 // worker owns one block-sized scratch; nothing rows*cols-sized is ever
 // allocated. len(x) must be exactly cols: unlike the legacy matvec it
 // does not silently truncate, because a short x here is a shape bug in
 // the caller, not a partial dot product anyone wants.
 func (q *quantMatrix) matvec(x []float32) ([]float32, error) {
+	return q.matvecW(x, 0)
+}
+
+func (q *quantMatrix) matvecW(x []float32, maxWorkers int) ([]float32, error) {
 	if len(x) != q.cols {
 		return nil, fmt.Errorf("quantMatrix %s %dx%d: x has %d values", ggmlTypes[q.typ].name, q.rows, q.cols, len(x))
 	}
@@ -296,31 +431,19 @@ func (q *quantMatrix) matvec(x []float32) ([]float32, error) {
 	if q.rows == 0 {
 		return out, nil
 	}
-	workers := parallelWorkers(q.rows, q.rows*q.cols)
-	if workers <= 1 {
-		scratch := make([]float32, max(q.info.blockElems, scalarChunkElems))
-		for r := 0; r < q.rows; r++ {
-			out[r] = q.rowDot(r, x, scratch)
-		}
-		return out, nil
+	start := time.Now()
+	defer func() { recordCompute(time.Since(start), int64(q.rows)*int64(q.cols)) }()
+	workers := workersFor(q.rows, q.rows*q.cols, maxWorkers)
+	scratchLen := max(q.info.blockElems, scalarChunkElems)
+	scratchBuf := make([]float32, max(workers, 1)*2*scratchLen)
+	scratches := make([][2][]float32, max(workers, 1))
+	for i := range scratches {
+		scratches[i][0] = scratchBuf[i*2*scratchLen : (i*2+1)*scratchLen]
+		scratches[i][1] = scratchBuf[(i*2+1)*scratchLen : (i*2+2)*scratchLen]
 	}
-	var wg sync.WaitGroup
-	chunk := (q.rows + workers - 1) / workers
-	for start := 0; start < q.rows; start += chunk {
-		end := start + chunk
-		if end > q.rows {
-			end = q.rows
-		}
-		wg.Add(1)
-		go func(start, end int) {
-			defer wg.Done()
-			scratch := make([]float32, max(q.info.blockElems, scalarChunkElems))
-			for r := start; r < end; r++ {
-				out[r] = q.rowDot(r, x, scratch)
-			}
-		}(start, end)
-	}
-	wg.Wait()
+	parallelRowRanges(q.rows, q.cols, workers, func(w, s, e int) {
+		q.rowRangeDot(s, e, x, out, scratches[w][0], scratches[w][1])
+	})
 	return out, nil
 }
 
@@ -452,6 +575,28 @@ func matmatFinishStride(sums []float64, stride, n, r int, out [][]float32) {
 }
 
 func (q *quantMatrix) matmat(xs [][]float32) ([][]float32, error) {
+	return q.matmatW(xs, 0)
+}
+
+func (q *quantMatrix) matmatW(xs [][]float32, maxWorkers int) ([][]float32, error) {
+	// Decode is a batch of one (hcMix/qsaStep/moeStep all route
+	// through their Batch forms): matmatAxpy over n<4 positions has
+	// main=n&^3=0, i.e. scalar Go with a function call per weight
+	// element and no NEON/AVX at all — measured 8-17x slower than
+	// matvec on Qwen4 shapes in the VM. Repeated matvec re-decodes
+	// each block n times but dots with SIMD; it wins for n<4 and is
+	// bit-identical by the matmat contract.
+	if len(xs) < 4 {
+		out := make([][]float32, len(xs))
+		for i, x := range xs {
+			v, err := q.matvecW(x, maxWorkers)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = v
+		}
+		return out, nil
+	}
 	if len(xs) > matmatChunk {
 		out := make([][]float32, 0, len(xs))
 		for start := 0; start < len(xs); start += matmatChunk {
@@ -459,7 +604,7 @@ func (q *quantMatrix) matmat(xs [][]float32) ([][]float32, error) {
 			if end > len(xs) {
 				end = len(xs)
 			}
-			part, err := q.matmat(xs[start:end])
+			part, err := q.matmatW(xs[start:end], maxWorkers)
 			if err != nil {
 				return nil, err
 			}
@@ -479,23 +624,35 @@ func (q *quantMatrix) matmat(xs [][]float32) ([][]float32, error) {
 	if n == 0 || q.rows == 0 {
 		return out, nil
 	}
+	start := time.Now()
+	defer func() { recordCompute(time.Since(start), int64(q.rows)*int64(q.cols)*int64(n)) }()
 	stride := matmatPad(n)
 	xt := transposeBatchStride(xs, q.cols, stride)
 	info := q.info
 	blocksPerRow := q.cols / info.blockElems
 	rowBytes := blocksPerRow * info.blockBytes
 	mainCols := q.cols &^ 3
-	rowRange := func(start, end int) {
-		segLen := info.blockElems
-		if q.scalar {
-			segLen = q.cols // scalar rows decode whole, segment = row
+	workers := workersFor(q.rows, q.rows*q.cols*n, maxWorkers)
+	segLen := info.blockElems
+	if q.scalar {
+		segLen = q.cols // scalar rows decode whole, segment = row
+	}
+	type matmatBufs struct {
+		scratches [][]float32
+		sums      [][]float64
+	}
+	bufs := make([]matmatBufs, max(workers, 1))
+	for i := range bufs {
+		bufs[i].scratches = make([][]float32, matmatRowBlock)
+		bufs[i].sums = make([][]float64, matmatRowBlock)
+		for r := range bufs[i].scratches {
+			bufs[i].scratches[r] = make([]float32, segLen)
+			bufs[i].sums[r] = make([]float64, 4*stride)
 		}
-		scratches := make([][]float32, matmatRowBlock)
-		sums := make([][]float64, matmatRowBlock)
-		for r := range scratches {
-			scratches[r] = make([]float32, segLen)
-			sums[r] = make([]float64, 4*stride)
-		}
+	}
+	rowRange := func(worker, start, end int) {
+		scratches := bufs[worker].scratches
+		sums := bufs[worker].sums
 		for rs := start; rs < end; rs += matmatRowBlock {
 			rows := matmatRowBlock
 			if rs+rows > end {
@@ -523,25 +680,7 @@ func (q *quantMatrix) matmat(xs [][]float32) ([][]float32, error) {
 			}
 		}
 	}
-	workers := parallelWorkers(q.rows, q.rows*q.cols*n)
-	if workers <= 1 {
-		rowRange(0, q.rows)
-		return out, nil
-	}
-	var wg sync.WaitGroup
-	chunk := (q.rows + workers - 1) / workers
-	for start := 0; start < q.rows; start += chunk {
-		end := start + chunk
-		if end > q.rows {
-			end = q.rows
-		}
-		wg.Add(1)
-		go func(start, end int) {
-			defer wg.Done()
-			rowRange(start, end)
-		}(start, end)
-	}
-	wg.Wait()
+	parallelRowRanges(q.rows, q.cols*n, workers, rowRange)
 	return out, nil
 }
 
@@ -600,12 +739,16 @@ func (w weightMatrix) residentBytes() int {
 // float32 kernel. rows/cols are the caller's expected shape and are
 // checked against the stored shape when known.
 func (w weightMatrix) matvec(x []float32, rows, cols int) ([]float32, error) {
+	return w.matvecW(x, rows, cols, 0)
+}
+
+func (w weightMatrix) matvecW(x []float32, rows, cols, maxWorkers int) ([]float32, error) {
 	if w.q != nil {
 		if w.q.rows != rows || w.q.cols != cols {
 			return nil, fmt.Errorf("weightMatrix %s stored %dx%d, caller wants %dx%d",
 				ggmlTypes[w.q.typ].name, w.q.rows, w.q.cols, rows, cols)
 		}
-		return w.q.matvec(x)
+		return w.q.matvecW(x, maxWorkers)
 	}
 	if w.f32 == nil {
 		return nil, fmt.Errorf("weightMatrix: absent matrix used as %dx%d", rows, cols)
@@ -613,7 +756,9 @@ func (w weightMatrix) matvec(x []float32, rows, cols int) ([]float32, error) {
 	if len(w.f32) < rows*cols {
 		return nil, fmt.Errorf("weightMatrix: %d float32 values, want %dx%d", len(w.f32), rows, cols)
 	}
-	return matvecParallel(w.f32, x, rows, cols), nil
+	start := time.Now()
+	defer func() { recordCompute(time.Since(start), int64(rows)*int64(cols)) }()
+	return matvecParallelW(w.f32, x, rows, cols, maxWorkers), nil
 }
 
 // matmat is matvec for a batch of input vectors (prefill positions):
@@ -623,12 +768,30 @@ func (w weightMatrix) matvec(x []float32, rows, cols int) ([]float32, error) {
 // weight row once against the transposed batch instead of re-reading
 // the matrix per position.
 func (w weightMatrix) matmat(xs [][]float32, rows, cols int) ([][]float32, error) {
+	return w.matmatW(xs, rows, cols, 0)
+}
+
+func (w weightMatrix) matmatW(xs [][]float32, rows, cols, maxWorkers int) ([][]float32, error) {
 	if w.q != nil {
 		if w.q.rows != rows || w.q.cols != cols {
 			return nil, fmt.Errorf("weightMatrix %s stored %dx%d, caller wants %dx%d",
 				ggmlTypes[w.q.typ].name, w.q.rows, w.q.cols, rows, cols)
 		}
-		return w.q.matmat(xs)
+		return w.q.matmatW(xs, maxWorkers)
+	}
+	if len(xs) < 4 { // scalar-axpy trap, see quantMatrix.matmatW
+		out := make([][]float32, len(xs))
+		for i, x := range xs {
+			if len(x) != cols {
+				return nil, fmt.Errorf("weightMatrix %dx%d: xs[%d] has %d values", rows, cols, i, len(x))
+			}
+			v, err := w.matvecW(x, rows, cols, maxWorkers)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = v
+		}
+		return out, nil
 	}
 	if w.f32 == nil {
 		return nil, fmt.Errorf("weightMatrix: absent matrix used as %dx%d", rows, cols)
@@ -643,7 +806,7 @@ func (w weightMatrix) matmat(xs [][]float32, rows, cols int) ([][]float32, error
 			if end > len(xs) {
 				end = len(xs)
 			}
-			part, err := w.matmat(xs[start:end], rows, cols)
+			part, err := w.matmatW(xs[start:end], rows, cols, maxWorkers)
 			if err != nil {
 				return nil, err
 			}
@@ -662,15 +825,27 @@ func (w weightMatrix) matmat(xs [][]float32, rows, cols int) ([][]float32, error
 	if n == 0 || rows == 0 {
 		return out, nil
 	}
+	start := time.Now()
+	defer func() { recordCompute(time.Since(start), int64(rows)*int64(cols)*int64(n)) }()
 	stride := matmatPad(n)
 	xt := transposeBatchStride(xs, cols, stride)
 	mainCols := cols &^ 3
-	rowRange := func(start, end int) {
-		sums := make([][]float64, matmatRowBlock)
-		ws := make([][]float32, matmatRowBlock)
-		for r := range sums {
-			sums[r] = make([]float64, 4*stride)
+	workers := workersFor(rows, rows*cols*n, maxWorkers)
+	type f32Bufs struct {
+		sums [][]float64
+		ws   [][]float32
+	}
+	bufs := make([]f32Bufs, max(workers, 1))
+	for i := range bufs {
+		bufs[i].sums = make([][]float64, matmatRowBlock)
+		bufs[i].ws = make([][]float32, matmatRowBlock)
+		for r := range bufs[i].sums {
+			bufs[i].sums[r] = make([]float64, 4*stride)
 		}
+	}
+	rowRange := func(worker, start, end int) {
+		sums := bufs[worker].sums
+		ws := bufs[worker].ws
 		for rs := start; rs < end; rs += matmatRowBlock {
 			rows := matmatRowBlock
 			if rs+rows > end {
@@ -686,36 +861,22 @@ func (w weightMatrix) matmat(xs [][]float32, rows, cols int) ([][]float32, error
 			}
 		}
 	}
-	workers := parallelWorkers(rows, rows*cols*n)
-	if workers <= 1 {
-		rowRange(0, rows)
-		return out, nil
-	}
-	var wg sync.WaitGroup
-	chunk := (rows + workers - 1) / workers
-	for start := 0; start < rows; start += chunk {
-		end := start + chunk
-		if end > rows {
-			end = rows
-		}
-		wg.Add(1)
-		go func(start, end int) {
-			defer wg.Done()
-			rowRange(start, end)
-		}(start, end)
-	}
-	wg.Wait()
+	parallelRowRanges(rows, cols*n, workers, rowRange)
 	return out, nil
 }
 
 // ffnWeightMatrices is ffn() over weightMatrix gate/up/down:
 // silu(gate@x) * (up@x) then down@mid, same arithmetic order as ffn.
 func ffnWeightMatrices(x []float32, gate, up, down weightMatrix, hidden, inter int) ([]float32, error) {
-	g, err := gate.matvec(x, inter, hidden)
+	return ffnWeightMatricesW(x, gate, up, down, hidden, inter, 0)
+}
+
+func ffnWeightMatricesW(x []float32, gate, up, down weightMatrix, hidden, inter, maxWorkers int) ([]float32, error) {
+	g, err := gate.matvecW(x, inter, hidden, maxWorkers)
 	if err != nil {
 		return nil, fmt.Errorf("ffn gate: %w", err)
 	}
-	u, err := up.matvec(x, inter, hidden)
+	u, err := up.matvecW(x, inter, hidden, maxWorkers)
 	if err != nil {
 		return nil, fmt.Errorf("ffn up: %w", err)
 	}
@@ -723,7 +884,7 @@ func ffnWeightMatrices(x []float32, gate, up, down weightMatrix, hidden, inter i
 	for i := range mid {
 		mid[i] = silu(g[i]) * u[i]
 	}
-	out, err := down.matvec(mid, hidden, inter)
+	out, err := down.matvecW(mid, hidden, inter, maxWorkers)
 	if err != nil {
 		return nil, fmt.Errorf("ffn down: %w", err)
 	}
@@ -735,11 +896,15 @@ func ffnWeightMatrices(x []float32, gate, up, down weightMatrix, hidden, inter i
 // every prefill position that chose it): each matrix is read/decoded
 // once for the batch via matmat, results bit-identical per position.
 func ffnWeightMatricesBatch(xs [][]float32, gate, up, down weightMatrix, hidden, inter int) ([][]float32, error) {
-	g, err := gate.matmat(xs, inter, hidden)
+	return ffnWeightMatricesBatchW(xs, gate, up, down, hidden, inter, 0)
+}
+
+func ffnWeightMatricesBatchW(xs [][]float32, gate, up, down weightMatrix, hidden, inter, maxWorkers int) ([][]float32, error) {
+	g, err := gate.matmatW(xs, inter, hidden, maxWorkers)
 	if err != nil {
 		return nil, fmt.Errorf("ffn gate: %w", err)
 	}
-	u, err := up.matmat(xs, inter, hidden)
+	u, err := up.matmatW(xs, inter, hidden, maxWorkers)
 	if err != nil {
 		return nil, fmt.Errorf("ffn up: %w", err)
 	}
@@ -750,7 +915,7 @@ func ffnWeightMatricesBatch(xs [][]float32, gate, up, down weightMatrix, hidden,
 			mid[p][i] = silu(g[p][i]) * u[p][i]
 		}
 	}
-	out, err := down.matmat(mid, hidden, inter)
+	out, err := down.matmatW(mid, hidden, inter, maxWorkers)
 	if err != nil {
 		return nil, fmt.Errorf("ffn down: %w", err)
 	}

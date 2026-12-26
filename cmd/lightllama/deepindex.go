@@ -1,32 +1,49 @@
 package main
 
-// Optional deep/dense model index: a bounded in-RAM materialisation of
-// everything the shallow SSD index (modelindex.go) deliberately derives
-// or caps — per-row usage for row-addressable tables, per-quant-block
-// heat/presence, dense expert coactivation and layer->layer transition
-// matrices, per-topic expert profiles, and cached coalesced fetch
-// plans. Design, cost/benefit and honest limits: docs/model-index-deep.md.
+// Deep/dense model index: a bounded in-RAM materialisation of what
+// the shallow SSD index (modelindex.go) deliberately derives or
+// caps — dense expert transition and previous-token persistence
+// matrices, per-topic expert profiles and per-conversation expert
+// EMA, all learned online from actual routings. Design, cost/benefit
+// and honest limits: docs/model-index-deep.md.
 //
-// Contract:
-//   - OPT-IN, kill switch first. Unset/0/off/false/no (or an unparsable
-//     value: fail closed) means buildDeepIndex allocates nothing and
-//     returns nil. Nothing in decode calls this yet; wiring is the
-//     integrator's decision, and LIGHTLLAMA_DEEP_INDEX=0 must always
-//     restore exactly today's behaviour.
-//   - Hard RAM budget: LIGHTLLAMA_DEEP_INDEX_MB, default 200 MiB,
-//     clamped to [0,200]. Accounting (deepIndex.Bytes) counts slice
-//     capacities, and allocation is planned before it happens: a
-//     component that does not fit is degraded or dropped (recorded in
-//     the build report), never allocated over budget. RAM is for
-//     context/KV first (HormigaAI); this index only spends what the
-//     user explicitly grants it, and only what the model shape needs —
-//     a small model does not get padded up to the budget.
-//   - Read-only over *modelIndex: no modelindex.go change was needed.
-//     Learned data already in the shallow index (UseCount, Coactive,
-//     Prob, Topic) seeds the dense matrices at build.
-//   - Policy hint only, like heat classes: a wrong prediction wastes
-//     prefetch bytes, it can never change output. Presence bits are
-//     advisory cache state, not proof bytes are on SSD.
+// Contract (Santos, 2026-12-26: useful by default, not a poor
+// opt-in):
+//   - DEFAULT ON, adaptive, kill switch first. Unset or
+//     1/on/true/yes enables it; 0/off/false/no (or an unparsable
+//     value: fail closed) disables it and buildDeepIndex allocates
+//     nothing. LIGHTLLAMA_DEEP_INDEX=0 restores exactly the
+//     no-deep-evidence route; LIGHTLLAMA_INDEX=0 disables the whole
+//     index wiring, deep included. Built lazily on first
+//     generation/record/predict, never on pull.
+//   - Hard RAM ceiling 200 MiB (LIGHTLLAMA_DEEP_INDEX_MB, clamped to
+//     [0,200], 0 = kill switch), further capped adaptively by
+//     adaptDeepIndexConfig: at most RAM/32 on machines whose RAM is
+//     known, and off entirely for dense models (no routed experts =>
+//     deep evidence cannot feed prediction; RAM stays with KV).
+//     The ceiling is not a target: accounting counts slice
+//     capacities, allocation is planned before it happens, and a
+//     component that does not fit is degraded or dropped (recorded
+//     in the build report), never allocated over budget. A small
+//     model is never padded up to the budget.
+//   - Useful bytes only. The default (route) profile materialises
+//     only components that feed the single prediction route in
+//     index_wiring.go: fire/geometry, transitions, previous-token
+//     persistence, topics, conversation EMA and the mixer state.
+//     Components the route does not feed — quant-block heat/
+//     presence, row tables, coactivation (needs already-known
+//     experts of the target layer), hashed token counts (token id
+//     is not threaded to the wiring layer), plan-cache reserve and
+//     all-matrix rows — consume ZERO bytes by default and are
+//     listed as skipped in the report. Each is an explicit opt-in
+//     (LIGHTLLAMA_DEEP_INDEX_BLOCKS/ROWS/COACT/PLANS/ALL_ROWS=1,
+//     LIGHTLLAMA_DEEP_INDEX_TOKEN_BUCKETS=n) for library use.
+//   - Read-only over *modelIndex. Learned data already in the
+//     shallow index (UseCount, Coactive, Prob, Topic) seeds the
+//     dense matrices at build.
+//   - Policy hint only, like heat classes: a wrong prediction
+//     wastes prefetch bytes, it can never change output. Presence
+//     bits are advisory cache state, not proof bytes are on SSD.
 
 import (
 	"fmt"
@@ -45,43 +62,59 @@ const deepIndexMaxBudgetBytes = 200 << 20
 
 const deepIndexDefaultTopics = 32
 
-// Token-id buckets for the online token->expert counts: the token id is
-// hashed into this many buckets (collisions blur, by design: a full
-// vocab x layer x expert table would be gigabytes). 1024 buckets on a
-// 40-layer/256-expert MoE is ~10 MiB of uint8 counts.
+// Token-id buckets for the online token->expert counts when a caller
+// explicitly enables them: the token id is hashed into this many
+// buckets (collisions blur, by design: a full vocab x layer x expert
+// table would be gigabytes). 1024 buckets on a 40-layer/256-expert
+// MoE is ~10 MiB of uint8 counts — exactly why the route profile,
+// which never receives a token id, allocates none of it.
 const deepIndexDefaultTokenBuckets = 1024
 
 // Conversation states kept (LRU): per-session expert EMA per layer.
 const deepIndexMaxConversations = 8
 
-// deepIndexConfig is the resolved opt-in + budget. Enabled=false is
-// the kill switch; Reason says why, for logs/doctor-style output.
+// deepIndexConfig is the resolved enable + budget + component
+// profile. Enabled=false is the kill switch; Reason says why, for
+// logs/doctor-style output. The zero value is disabled with no
+// components (library callers opt in explicitly, field by field);
+// deepIndexConfigFromEnv resolves the default-on route profile.
 type deepIndexConfig struct {
 	Enabled      bool
-	BudgetBytes  int64
-	Topics       int  // topic buckets (hashed); 0 = no topic profiles
-	TokenBuckets int  // hashed token-id buckets; 0 = no token learning
-	AllRows      bool // also materialise rows of non-row-addressable matrices
+	BudgetBytes  int64 // ceiling, never a target; clamped to 200 MiB
+	Topics       int   // topic buckets (hashed); 0 = no topic profiles
+	TokenBuckets int   // hashed token-id buckets; 0 = no token learning (route default: token id not threaded)
+	Persist      bool  // previous-token same-layer persistence matrix (route-fed)
+	Coact        bool  // within-layer coactivation (library opt-in: route has no known target experts)
+	Rows         bool  // row-addressable row tables (library opt-in)
+	AllRows      bool  // also rows of non-row-addressable matrices (library opt-in)
+	Blocks       bool  // quant-block heat/presence (library opt-in)
+	PlanCache    bool  // cached-plan reserve (library opt-in; prompt plan is transient)
 	Reason       string
 }
 
-// deepIndexConfigFromEnv resolves LIGHTLLAMA_DEEP_INDEX /
-// LIGHTLLAMA_DEEP_INDEX_MB / LIGHTLLAMA_DEEP_INDEX_TOPICS /
-// LIGHTLLAMA_DEEP_INDEX_ALL_ROWS. Fail closed: any value we do not
-// recognise disables the deep index rather than guessing.
+// deepIndexConfigFromEnv resolves LIGHTLLAMA_DEEP_INDEX (default
+// ON; 0/off/false/no is the kill switch) and its budget/component
+// overrides. Fail closed: any value we do not recognise disables
+// the deep index rather than guessing.
 func deepIndexConfigFromEnv() deepIndexConfig {
 	return deepIndexConfigFrom(os.Getenv)
 }
 
 func deepIndexConfigFrom(getenv func(string) string) deepIndexConfig {
-	cfg := deepIndexConfig{BudgetBytes: deepIndexMaxBudgetBytes, Topics: deepIndexDefaultTopics, TokenBuckets: deepIndexDefaultTokenBuckets}
+	// Route profile: only components index_wiring.go actually feeds
+	// and reads. TokenBuckets stays 0 until a token id reaches the
+	// wiring layer; allocating it now would be filler.
+	cfg := deepIndexConfig{Enabled: true, BudgetBytes: deepIndexMaxBudgetBytes,
+		Topics: deepIndexDefaultTopics, Persist: true,
+		Reason: "default-on adaptive (LIGHTLLAMA_DEEP_INDEX=0 to disable)"}
 	switch v := strings.ToLower(strings.TrimSpace(getenv("LIGHTLLAMA_DEEP_INDEX"))); v {
-	case "1", "on", "true", "yes":
-		cfg.Enabled = true
-	case "", "0", "off", "false", "no":
-		cfg.Reason = "LIGHTLLAMA_DEEP_INDEX not enabled (opt-in; set =1)"
+	case "", "1", "on", "true", "yes":
+	case "0", "off", "false", "no":
+		cfg.Enabled = false
+		cfg.Reason = "LIGHTLLAMA_DEEP_INDEX=0 (kill switch)"
 		return cfg
 	default:
+		cfg.Enabled = false
 		cfg.Reason = fmt.Sprintf("LIGHTLLAMA_DEEP_INDEX=%q not recognised, deep index disabled", v)
 		return cfg
 	}
@@ -121,13 +154,31 @@ func deepIndexConfigFrom(getenv func(string) string) deepIndexConfig {
 		}
 		cfg.TokenBuckets = n
 	}
-	switch v := strings.ToLower(strings.TrimSpace(getenv("LIGHTLLAMA_DEEP_INDEX_ALL_ROWS"))); v {
-	case "", "0", "off", "false", "no":
-	case "1", "on", "true", "yes":
-		cfg.AllRows = true
-	default:
-		cfg.Enabled = false
-		cfg.Reason = fmt.Sprintf("LIGHTLLAMA_DEEP_INDEX_ALL_ROWS=%q not recognised, deep index disabled", v)
+	// Explicit component opt-ins (library materialisation the route
+	// does not feed) and the persistence opt-out. Any unrecognised
+	// value fails closed, like the master switch.
+	for _, opt := range []struct {
+		env string
+		dst *bool
+	}{
+		{"LIGHTLLAMA_DEEP_INDEX_PERSIST", &cfg.Persist},
+		{"LIGHTLLAMA_DEEP_INDEX_COACT", &cfg.Coact},
+		{"LIGHTLLAMA_DEEP_INDEX_ROWS", &cfg.Rows},
+		{"LIGHTLLAMA_DEEP_INDEX_ALL_ROWS", &cfg.AllRows},
+		{"LIGHTLLAMA_DEEP_INDEX_BLOCKS", &cfg.Blocks},
+		{"LIGHTLLAMA_DEEP_INDEX_PLANS", &cfg.PlanCache},
+	} {
+		switch v := strings.ToLower(strings.TrimSpace(getenv(opt.env))); v {
+		case "":
+		case "1", "on", "true", "yes":
+			*opt.dst = true
+		case "0", "off", "false", "no":
+			*opt.dst = false
+		default:
+			cfg.Enabled = false
+			cfg.Reason = fmt.Sprintf("%s=%q not recognised, deep index disabled", opt.env, v)
+			return cfg
+		}
 	}
 	return cfg
 }
@@ -145,6 +196,8 @@ type deepLayer struct {
 	CoactTotals []uint32 // per-expert coactivation row sum
 	Trans       []uint16 // Experts(prev layer)*Experts, into this layer; nil for first/dropped
 	TransTotals []uint32 // per prev-expert transition row sum
+	Persist     []uint16 // Experts*Experts, prev token same layer -> this token; nil if dropped/not enabled
+	PersistTot  []uint32 // per prev-token-expert persistence row sum
 	ExpertBytes []int64  // exact gate+up+down bytes per expert
 	ExpertParts [][]int  // entry indices per expert (plan building)
 }
@@ -240,6 +293,7 @@ type deepIndexReport struct {
 	Bytes       int64
 	Components  []deepComponentCost
 	Degraded    []string
+	Skipped     []string // not materialised: does not feed the route (zero bytes)
 }
 
 type deepComponentCost struct {
@@ -260,6 +314,9 @@ func (r deepIndexReport) String() string {
 	}
 	for _, d := range r.Degraded {
 		fmt.Fprintf(&b, "\n  degraded: %s", d)
+	}
+	for _, d := range r.Skipped {
+		fmt.Fprintf(&b, "\n  skipped: %s", d)
 	}
 	return b.String()
 }
@@ -373,6 +430,17 @@ func deepCoactBytes(sh deepShape) int64 {
 	}
 	return n
 }
+
+// deepPersistBytes prices the previous-token persistence matrices
+// (same shape as coactivation, but route-fed: the wiring layer knows
+// the previous token's experts for the target layer).
+func deepPersistBytes(sh deepShape) int64 {
+	var n int64
+	for _, e := range sh.experts {
+		n = deepSatAdd(n, deepSatAdd(deepSatMul(deepSatMul(int64(e), int64(e)), 2), int64(e)*4))
+	}
+	return n
+}
 func deepTransBytes(sh deepShape) int64 {
 	var n int64
 	for i := 1; i < len(sh.experts); i++ {
@@ -449,13 +517,43 @@ func deepBlockBytesFor(units int64) int64 {
 	return deepSatMul(deepSatAdd((deepSatMul(units, 2)+63)/64, (units+63)/64), 8)
 }
 
+// deepSkippedComponents lists materialisation the profile does not
+// pay for because nothing in the route feeds or reads it. Shared by
+// build and estimate so the report can never claim filler was free
+// or useful bytes were skipped.
+func deepSkippedComponents(idx *modelIndex, sh deepShape, cfg deepIndexConfig) []string {
+	var out []string
+	if !cfg.Coact && len(sh.layerNums) > 0 {
+		out = append(out, "coactivation: 0 B (route has no known target-layer experts; LIGHTLLAMA_DEEP_INDEX_COACT=1)")
+	}
+	if cfg.TokenBuckets <= 0 && len(sh.layerNums) > 0 {
+		out = append(out, "token: 0 B (token id not threaded to wiring; LIGHTLLAMA_DEEP_INDEX_TOKEN_BUCKETS=n)")
+	}
+	if !cfg.Rows && len(sh.rowEntries) > 0 {
+		out = append(out, "rows: 0 B (row fetchers do not feed recordRows; LIGHTLLAMA_DEEP_INDEX_ROWS=1)")
+	}
+	if !cfg.AllRows && len(sh.allRowExtra) > 0 {
+		out = append(out, "rows-all: 0 B (LIGHTLLAMA_DEEP_INDEX_ALL_ROWS=1)")
+	}
+	if !cfg.PlanCache && idx != nil && len(idx.Entries) > 0 {
+		out = append(out, "plans: 0 B reserve (prompt plan is transient; LIGHTLLAMA_DEEP_INDEX_PLANS=1)")
+	}
+	if !cfg.Blocks && sh.totalBlocks > 0 {
+		out = append(out, "blocks: 0 B (block heat/presence not fed by route; LIGHTLLAMA_DEEP_INDEX_BLOCKS=1)")
+	}
+	return out
+}
+
 // buildDeepIndex materialises the dense layer for idx under cfg.
 // Returns (nil, report) when disabled or when even the irreducible
-// core (fire counts + transitions) exceeds the budget. Allocation
-// priority = value density: transitions/fire, coactivation, topics,
-// row-addressable rows, plan cache reserve, all-rows (opt-in), then
-// blocks with whatever remains (capped at 40% of budget, granularity
-// coarsened to fit — block heat is the least valuable byte here).
+// core (fire counts + expert geometry) exceeds the budget.
+// Allocation priority = value density for the route: fire/geometry,
+// transitions, previous-token persistence, topics, mixer state,
+// conversation EMA; then only the explicit library opt-ins
+// (coactivation, token, rows, plan reserve, all-rows, blocks last
+// capped at 40% of budget with granularity coarsened). Components
+// the profile does not enable are skipped at zero bytes and listed
+// in rep.Skipped — the budget is a ceiling, never filled.
 func buildDeepIndex(idx *modelIndex, cfg deepIndexConfig) (*deepIndex, deepIndexReport) {
 	rep := deepIndexReport{BudgetBytes: cfg.BudgetBytes, Reason: cfg.Reason}
 	if !cfg.Enabled {
@@ -474,6 +572,7 @@ func buildDeepIndex(idx *modelIndex, cfg deepIndexConfig) (*deepIndex, deepIndex
 		rep.BudgetBytes = cfg.BudgetBytes
 	}
 	sh := censusDeepShape(idx)
+	rep.Skipped = deepSkippedComponents(idx, sh, cfg)
 	d := &deepIndex{
 		cfg:           cfg,
 		idx:           idx,
@@ -523,8 +622,22 @@ func buildDeepIndex(idx *modelIndex, cfg deepIndexConfig) (*deepIndex, deepIndex
 			rep.Degraded = append(rep.Degraded, "transitions dropped: over budget")
 		}
 	}
-	// Coactivation within layer.
-	if cb := deepCoactBytes(sh); cb > 0 {
+	// Previous-token persistence (route-fed: prev token's experts
+	// for this layer are known when predicting it).
+	if cfg.Persist {
+		if pb := deepPersistBytes(sh); pb > 0 {
+			if spend("persistence", pb/2, pb, "dense prev-token same-layer expert matrix, uint16") {
+				for _, l := range d.layers {
+					l.Persist = make([]uint16, l.Experts*l.Experts)
+					l.PersistTot = make([]uint32, l.Experts)
+				}
+			} else {
+				rep.Degraded = append(rep.Degraded, "persistence dropped: over budget")
+			}
+		}
+	}
+	// Coactivation within layer (explicit library opt-in only).
+	if cb := deepCoactBytes(sh); cfg.Coact && cb > 0 {
 		if spend("coactivation", cb/2, cb, "dense within-layer expert matrix, uint16") {
 			for _, l := range d.layers {
 				l.Coact = make([]uint16, l.Experts*l.Experts)
@@ -649,10 +762,14 @@ func buildDeepIndex(idx *modelIndex, cfg deepIndexConfig) (*deepIndex, deepIndex
 			rep.Degraded = append(rep.Degraded, "conversation state dropped: over budget")
 		}
 	}
-	addRows(sh.rowEntries, "rows", "row-addressable tables, 9 B/row (4 slim)")
+	if cfg.Rows {
+		addRows(sh.rowEntries, "rows", "row-addressable tables, 9 B/row (4 slim)")
+	}
 	// Plan cache reserve: capped, and only reserved (bytes counted so
 	// cached plans can never push the total over budget later).
-	d.planCap = deepPlanReserveBytes(idx, cfg.BudgetBytes)
+	if cfg.PlanCache {
+		d.planCap = deepPlanReserveBytes(idx, cfg.BudgetBytes)
+	}
 	if d.planCap > remaining {
 		d.planCap = remaining
 	}
@@ -662,8 +779,9 @@ func buildDeepIndex(idx *modelIndex, cfg deepIndexConfig) (*deepIndex, deepIndex
 	if cfg.AllRows {
 		addRows(sh.allRowExtra, "rows-all", "every matrix tensor's rows (opt-in)")
 	}
-	// Blocks last, capped at 40% of budget, granularity coarsened.
-	if sh.totalBlocks > 0 {
+	// Blocks last (explicit opt-in), capped at 40% of budget,
+	// granularity coarsened.
+	if cfg.Blocks && sh.totalBlocks > 0 {
 		capBytes := cfg.BudgetBytes * 2 / 5
 		if capBytes > remaining {
 			capBytes = remaining
@@ -849,12 +967,24 @@ func (d *deepIndex) topicBucket(topic string) int {
 	return int(h.Sum32() % uint32(d.topics))
 }
 
-// recordRoute folds one token's full route (experts per layer number)
-// into fire/coactivation/transition/topic state. Layers may be given
-// in any subset; transitions only link consecutive MoE layers present
-// in the map. Cost: O(layers*k^2) saturating increments, no allocs.
+// recordRoute folds one token's full route (experts per layer
+// number) into fire/transition/persistence/topic state. Layers may
+// be given in any subset; transitions only link consecutive MoE
+// layers present in the map. Cost: O(layers*k^2) saturating
+// increments, no allocs.
 func (d *deepIndex) recordRoute(route map[int][]int, topic string) {
-	if d == nil {
+	d.recordRouteCtx(route, nil, topic, "", -1)
+}
+
+// recordRouteCtx is recordRoute with the full context the wiring
+// layer actually has: the previous token's route (persistence
+// feature), the prompt topic and the conversation id (EMA feature).
+// tokenID stays -1 in the route (not threaded there); a caller that
+// knows it and enabled token buckets may pass it. Counts only: no
+// scoring, no Hedge update — the route already has exactly one ML
+// learner, and this must never become a second one.
+func (d *deepIndex) recordRouteCtx(route, prevRoute map[int][]int, topic, conversation string, tokenID int64) {
+	if d == nil || len(route) == 0 {
 		return
 	}
 	d.mu.Lock()
@@ -867,6 +997,10 @@ func (d *deepIndex) recordRoute(route map[int][]int, topic string) {
 	if topic != "" && d.topics > 0 {
 		d.topicTot[d.topicBucket(topic)]++
 	}
+	conv := d.convStateLocked(conversation, true)
+	if conv != nil {
+		conv.tokens++
+	}
 	var prevExperts []int
 	for p, l := range d.layers {
 		experts, ok := route[l.Layer]
@@ -874,7 +1008,7 @@ func (d *deepIndex) recordRoute(route map[int][]int, topic string) {
 			prevExperts = nil
 			continue
 		}
-		d.updateLayerCountsLocked(p, experts, prevExperts, topic, -1, nil)
+		d.updateLayerCountsLocked(p, experts, prevExperts, prevRoute[l.Layer], topic, tokenID, conv)
 		prevExperts = experts
 	}
 }
@@ -895,6 +1029,14 @@ func (d *deepIndex) halveTransLocked(l *deepLayer) {
 	}
 	for i := range l.TransTotals {
 		l.TransTotals[i] >>= 1
+	}
+}
+func (d *deepIndex) halvePersistLocked(l *deepLayer) {
+	for i := range l.Persist {
+		l.Persist[i] >>= 1
+	}
+	for i := range l.PersistTot {
+		l.PersistTot[i] >>= 1
 	}
 }
 func (d *deepIndex) halveTopicsLocked() {

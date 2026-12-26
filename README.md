@@ -94,6 +94,19 @@ and MoE): one-shot with a prompt argument, interactive REPL on a TTY
 Ctrl-C stops generation), piped stdin read as a single prompt. Replies
 stream token by token; the model session stays loaded across turns and the
 full history is re-encoded with the model's chat template each turn.
+Normal mode is clean (reply only; errors and important fallbacks still
+speak). In the REPL, `/debug` toggles technical logs plus a stats block
+after each reply, and `/stats` shows last-response + session statistics
+anytime: real engine (LightLlama native vs llama.cpp auto/fallback vs MLX
+via `LIGHTLLAMA_ENGINE=mlx` on Apple Silicon), model/context/KV, TTFT,
+decode and overall tok/s, prompt/generated tokens, RAM RSS/peak, a
+network/SSD/compute time split (demand weight-IO wall union vs the
+compute+other residual; per-source parallel waits labelled), CDN
+bytes/fetches, cache hit/miss/rate with RAM/SSD/local hits, prefetch
+used/wasted, and unique/routed experts. Unknowns are `n/d`, estimates
+labelled `(est.)` — llama.cpp/MLX tok/s come from the backend's own
+timing footer when present. Start in debug with `--verbose`/`--debug` or
+`LIGHTLLAMA_DEBUG=1`.
 Fallback is explicit, never a fake answer: if the native engine fails
 before emitting text on a small runnable dense alias, `run` says so on
 stderr and falls back to llama.cpp (`LIGHTLLAMA_FALLBACK=none` disables;
@@ -225,10 +238,20 @@ published yet, so today installs are checksums-only.
    `curl -fsSL https://raw.githubusercontent.com/dunkelness/lightllama/main/install.sh | sh`
    (Windows PowerShell:
    `irm https://raw.githubusercontent.com/dunkelness/lightllama/main/install.ps1 | iex`)
-   downloads `lightllama_v1.9.0_<os>_<arch>.tar.gz` (Windows:
-   `lightllama_v1.9.0_windows_amd64.zip`), falling back to the raw
-   `lightllama-<os>-<arch>` asset. Until the release exists this route
-   404s and the installer moves on to route 3 — it does not fake success.
+   resolves the **latest** release, downloads
+   `lightllama_<version>_<os>_<arch>.tar.gz` for macOS arm64/amd64
+   (Rosetta shells get the native arm64 binary) or Linux
+   amd64/arm64 (Windows: `lightllama_<version>_windows_amd64.zip`),
+   falling back to the raw `lightllama-<os>-<arch>` asset, verifies
+   the SHA-256, installs atomically to `~/.local/bin` (previous
+   binary kept as `lightllama.bak`), adds that dir to PATH in
+   `~/.zshrc`/`~/.bashrc`/`~/.bash_profile` exactly once
+   (`LIGHTLLAMA_NO_MODIFY_PATH=1` skips; Windows: user PATH), and
+   finishes with `lightllama version` + `lightllama doctor`.
+   `LIGHTLLAMA_DRY_RUN=1 sh install.sh` prints the plan and writes
+   nothing. Until the first release exists the latest lookup fails,
+   the pinned `v1.9.0` assets 404, and the installer moves on to
+   route 3 — it does not fake success.
 3. **Source build** (Go 1.23+; the installer does this automatically if
    Go is present, `LIGHTLLAMA_NO_SOURCE=1` skips it):
    ```bash
@@ -237,7 +260,35 @@ published yet, so today installs are checksums-only.
    make build && ./lightllama doctor
    ```
 Install dir: `~/.local/bin` (Windows `%LOCALAPPDATA%\Programs\LightLlama`),
-override `LIGHTLLAMA_INSTALL_DIR`; version override `LIGHTLLAMA_VERSION`.
+override `LIGHTLLAMA_INSTALL_DIR`; version override `LIGHTLLAMA_VERSION`
+(default: latest release).
+
+### Updating
+
+```bash
+lightllama update --check   # report only; writes nothing
+lightllama update           # download + verify + replace in place
+lightllama update --version v1.9.0   # a specific release
+lightllama update --force   # reinstall / downgrade
+```
+
+`update` queries the latest GitHub Release of
+`dunkelness/lightllama`, picks the prebuilt asset for this OS/arch
+(per-platform archive, else raw binary, else the all-platforms
+`lightllama-binaries.zip` with its inner checksums verified),
+downloads it over HTTPS from GitHub hosts only, and requires its
+SHA-256 to match the release `checksums.txt` — missing checksums,
+a missing entry or a mismatch refuses the update with the current
+binary untouched (fail-closed, same policy as the installers).
+The downloaded binary is never executed during the update; the
+swap is an atomic rename in the executable's own directory and
+the previous binary stays as `lightllama.bak` next to it for
+rollback (`mv lightllama.bak lightllama`). A dev build
+(`dev+<rev>`) updates to the latest release with a warning (it
+could be newer than the release), unless it was built from that
+release's own commit. If no release is published yet, or the
+release has no asset for your platform, `update` says so and
+prints the zip/source routes above instead of guessing.
 Binaries are **not code-signed** (no Apple notarisation, no Microsoft
 Authenticode — both need paid accounts) and no minisign key is published
 yet. macOS Gatekeeper: right-click → Open, or
@@ -516,7 +567,7 @@ shared/noisy, 7.8 GiB RAM, CPU only; method in `docs/benchmark.md`):
   Santos's idea): tensor/layer/expert gate-up-down ranges,
   critical/hot/cold, coalesced useful-part fetch plan; measured
   Qwen4 32,400 entries/5.7 MiB, DeepSeek 47,123/8.5 MiB, Glimmer
-  731/239.9 KiB. The index is now wired as the primary decode/fetch/predictor source, with pre-generated signed-checksum bundles in `indices/` (696 KiB total), online ML learning, EV download admission and RAM/SSD retention; deep index and ML predictor are opt-in (`LIGHTLLAMA_DEEP_INDEX=1`, `LIGHTLLAMA_ML_PREDICTOR=1`). See `docs/model-index.md`, `docs/model-index-deep.md`, `docs/ml-predictor.md`, `docs/experiments.md`.
+  731/239.9 KiB. The index is now wired as the primary decode/fetch/predictor source, with pre-generated signed-checksum bundles in `indices/` (696 KiB total), online ML learning, EV download admission and RAM/SSD retention; the deep index is default-on adaptive (200 MiB ceiling, RAM/32 cap, useful route-fed components only; kill switch `LIGHTLLAMA_DEEP_INDEX=0`) and the ML predictor is opt-in (`LIGHTLLAMA_ML_PREDICTOR=1`). See `docs/model-index.md`, `docs/model-index-deep.md`, `docs/ml-predictor.md`, `docs/experiments.md`.
 - `go vet ./...` clean; `go test ./... -count=1`: **482 PASS, 3 SKIP**
   (env-gated), incl. the tool-call parser corpus. `doctor` exits 0.
 

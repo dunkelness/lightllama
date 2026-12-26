@@ -298,3 +298,131 @@ func TestRunChatBannerHonestEngineAndSetSystemSpacing(t *testing.T) {
 		t.Fatalf("/set system with extra spaces leaked command into prompt: %q", out.String())
 	}
 }
+
+func TestRunChatDebugStatsCommands(t *testing.T) {
+	cliTestEnv(t)
+	native := &fakeChatEngine{chunks: []string{"Ho", "la"}}
+	var out, errOut bytes.Buffer
+	in := strings.NewReader("/stats\n/help\nhola\n/stats\n/debug\nsegundo\n/debug off\ntercero\n/stats\n/bye\n")
+	err := runChat([]string{"qwen4:35b-a3b"}, in, &out, &errOut, true, chatDepsFor(native, nil, "native"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := out.String()
+	for _, want := range []string{
+		"no responses yet", "/debug [on|off]", "/stats",
+		"last response:", "engine=LightLlama native", "session: turns=1",
+		"Debug on:", "Debug off:", "session: turns=3",
+		"time split: io_wall=", "compute+other=",
+	} {
+		if !strings.Contains(o, want) {
+			t.Fatalf("out missing %q:\n%s", want, o)
+		}
+	}
+	// Debug auto-stats only for the debug turn (segundo), on stderr.
+	if n := strings.Count(errOut.String(), "stats: engine="); n != 1 {
+		t.Fatalf("debug auto-stats count=%d, want 1; errOut=%q", n, errOut.String())
+	}
+	// /debug with a bogus argument is a clear error, session survives.
+	out.Reset()
+	errOut.Reset()
+	in = strings.NewReader("/debug quizas\n/stats extra\n/bye\n")
+	if err := runChat([]string{"qwen4:35b-a3b"}, in, &out, &errOut, true, chatDepsFor(native, nil, "native")); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(errOut.String(), "unknown /debug command") || !strings.Contains(errOut.String(), "unknown /stats command") {
+		t.Fatalf("errOut=%q", errOut.String())
+	}
+}
+
+func TestRunChatNormalCleanVerboseStats(t *testing.T) {
+	cliTestEnv(t)
+	native := &fakeChatEngine{chunks: []string{"respuesta"}}
+	var out, errOut bytes.Buffer
+	// Normal one-shot: reply only, nothing technical on stderr.
+	if err := runChat([]string{"qwen4:35b-a3b", "hola"}, strings.NewReader(""), &out, &errOut, false, chatDepsFor(native, nil, "native")); err != nil {
+		t.Fatal(err)
+	}
+	if out.String() != "respuesta\n" || errOut.Len() != 0 {
+		t.Fatalf("normal: out=%q errOut=%q", out.String(), errOut.String())
+	}
+	// --verbose/--debug: stats block on stderr, stdout stays clean.
+	for _, flag := range []string{"--verbose", "--debug"} {
+		out.Reset()
+		errOut.Reset()
+		if err := runChat([]string{flag, "qwen4:35b-a3b", "hola"}, strings.NewReader(""), &out, &errOut, false, chatDepsFor(native, nil, "native")); err != nil {
+			t.Fatal(err)
+		}
+		if out.String() != "respuesta\n" {
+			t.Fatalf("%s stdout polluted: %q", flag, out.String())
+		}
+		for _, want := range []string{"stats: engine=LightLlama native", "ttft=", "time split:"} {
+			if !strings.Contains(errOut.String(), want) {
+				t.Fatalf("%s errOut missing %q: %q", flag, want, errOut.String())
+			}
+		}
+	}
+}
+
+func TestRunChatStatsEngineLabels(t *testing.T) {
+	cliTestEnv(t)
+	// Auto-routed llama.cpp is labelled auto, with backend n/d split.
+	fallback := &fakeChatEngine{chunks: []string{"desde llama"}}
+	depsFor := func(m Model) (chatDeps, error) {
+		return chatDeps{mode: "llama", autoLlama: true, fallback: fallback.turn}, nil
+	}
+	var out, errOut bytes.Buffer
+	in := strings.NewReader("hola\n/stats\n/bye\n")
+	if err := runChat([]string{"qwen2.5:0.5b"}, in, &out, &errOut, true, depsFor); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"llama.cpp engine (auto)", "engine=llama.cpp (auto)", "ttft=n/d", "time split: n/d", "(est.)"} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("auto llama out missing %q:\n%s", want, out.String())
+		}
+	}
+	// MLX mode: labelled MLX, backend footer counts win over estimates.
+	mlx := &fakeChatEngine{chunks: []string{"desde mlx"}}
+	backendStats := func() *backendGenStats {
+		return &backendGenStats{PromptTokens: 12, GeneratedTokens: 34, DecodeTokPerS: 56.789, PeakMemoryBytes: 1 << 30}
+	}
+	depsFor = func(m Model) (chatDeps, error) {
+		return chatDeps{mode: "mlx", mlx: mlx.turn, backendStats: backendStats}, nil
+	}
+	out.Reset()
+	in = strings.NewReader("hola\n/stats\n/bye\n")
+	if err := runChat([]string{"qwen2.5:0.5b"}, in, &out, &errOut, true, depsFor); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"MLX engine (mlx-lm)", "engine=MLX (mlx-lm)", "prompt=12 generated=34", "decode=56.79 tok/s", "backend peak_memory="} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("mlx out missing %q:\n%s", want, out.String())
+		}
+	}
+	// Native failure -> llama.cpp labelled fallback in stats.
+	native := &fakeChatEngine{err: errors.New("boom")}
+	fallback = &fakeChatEngine{chunks: []string{"rescate"}}
+	out.Reset()
+	errOut.Reset()
+	in = strings.NewReader("hola\n/stats\n/bye\n")
+	if err := runChat([]string{"qwen2.5:0.5b"}, in, &out, &errOut, true, chatDepsFor(native, fallback, "native")); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "engine=llama.cpp (fallback)") {
+		t.Fatalf("fallback stats label missing:\n%s", out.String())
+	}
+	if !strings.Contains(errOut.String(), "falling back to llama.cpp") {
+		t.Fatalf("fallback note must stay visible in normal mode: %q", errOut.String())
+	}
+}
+
+func TestEngineModeMLXAndDebugFlag(t *testing.T) {
+	cliTestEnv(t)
+	if mode, err := engineMode(func(string) string { return "mlx" }); err != nil || mode != "mlx" {
+		t.Fatalf("engineMode(mlx)=%q,%v", mode, err)
+	}
+	opts, err := parseRunArgs([]string{"--debug", "qwen2.5:0.5b", "hola"})
+	if err != nil || !opts.verbose || opts.prompt != "hola" {
+		t.Fatalf("opts=%+v err=%v", opts, err)
+	}
+}

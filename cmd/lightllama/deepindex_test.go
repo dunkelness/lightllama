@@ -74,9 +74,13 @@ func deepSyntheticDense(layers int, vocab int64, tensorBytes int64) *modelIndex 
 	return idx
 }
 
+// deepTestCfg is the full library profile: every component
+// materialised, including the ones the default route profile
+// deliberately leaves unallocated (coact/token/rows/blocks/plans).
 func deepTestCfg() deepIndexConfig {
 	return deepIndexConfig{Enabled: true, BudgetBytes: deepIndexMaxBudgetBytes,
-		Topics: deepIndexDefaultTopics, TokenBuckets: deepIndexDefaultTokenBuckets}
+		Topics: deepIndexDefaultTopics, TokenBuckets: deepIndexDefaultTokenBuckets,
+		Persist: true, Coact: true, Rows: true, Blocks: true, PlanCache: true}
 }
 
 func TestDeepIndexKillSwitchConfig(t *testing.T) {
@@ -85,16 +89,20 @@ func TestDeepIndexKillSwitchConfig(t *testing.T) {
 		enabled bool
 		budget  int64
 	}{
-		{map[string]string{}, false, 0},
+		// Default ON (Santos): unset enables, ceiling 200 MiB.
+		{map[string]string{}, true, deepIndexMaxBudgetBytes},
+		{map[string]string{"LIGHTLLAMA_DEEP_INDEX": ""}, true, deepIndexMaxBudgetBytes},
 		{map[string]string{"LIGHTLLAMA_DEEP_INDEX": "0"}, false, 0},
 		{map[string]string{"LIGHTLLAMA_DEEP_INDEX": "off"}, false, 0},
+		{map[string]string{"LIGHTLLAMA_DEEP_INDEX": "false"}, false, 0},
 		{map[string]string{"LIGHTLLAMA_DEEP_INDEX": "banana"}, false, 0},
 		{map[string]string{"LIGHTLLAMA_DEEP_INDEX": "1"}, true, deepIndexMaxBudgetBytes},
-		{map[string]string{"LIGHTLLAMA_DEEP_INDEX": "1", "LIGHTLLAMA_DEEP_INDEX_MB": "64"}, true, 64 << 20},
+		{map[string]string{"LIGHTLLAMA_DEEP_INDEX_MB": "64"}, true, 64 << 20},
 		{map[string]string{"LIGHTLLAMA_DEEP_INDEX": "1", "LIGHTLLAMA_DEEP_INDEX_MB": "9999"}, true, deepIndexMaxBudgetBytes},
-		{map[string]string{"LIGHTLLAMA_DEEP_INDEX": "1", "LIGHTLLAMA_DEEP_INDEX_MB": "0"}, false, 0},
+		{map[string]string{"LIGHTLLAMA_DEEP_INDEX_MB": "0"}, false, 0},
 		{map[string]string{"LIGHTLLAMA_DEEP_INDEX": "1", "LIGHTLLAMA_DEEP_INDEX_MB": "-5"}, false, 0},
-		{map[string]string{"LIGHTLLAMA_DEEP_INDEX": "1", "LIGHTLLAMA_DEEP_INDEX_TOPICS": "x"}, false, 0},
+		{map[string]string{"LIGHTLLAMA_DEEP_INDEX_TOPICS": "x"}, false, 0},
+		{map[string]string{"LIGHTLLAMA_DEEP_INDEX_BLOCKS": "banana"}, false, 0},
 	}
 	for i, c := range cases {
 		cfg := deepIndexConfigFrom(func(k string) string { return c.env[k] })

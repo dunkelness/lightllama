@@ -30,7 +30,12 @@ import (
 	"strings"
 )
 
-const deepIndexStoreVersion = 1
+// v2 adds the previous-token persistence matrices (and the route
+// profile changed shape: no token/coact/rows/blocks by default).
+// A v1 file is rejected on load and the seeded counts are kept;
+// the next flush overwrites it in v2. Learned counts are a cache,
+// never the only copy of anything.
+const deepIndexStoreVersion = 2
 
 // deepIndexPathFor is the deep-state file for a model identity:
 // sibling of the shallow index, same identity hash.
@@ -83,8 +88,9 @@ func f64Bytes(xs []float64) []byte {
 
 // saveDeepIndex writes learned state atomically (tmp+rename). No-op
 // (nil error) when disabled: the kill switch must not leave files
-// that a later enable would silently resurrect... except the file is
-// only ever read after an explicit enable, and fingerprint-checked.
+// that a later enable would silently resurrect; the file is only
+// read when the deep index is enabled (default or explicit) and is
+// fingerprint- and shape-checked before anything is trusted.
 func (d *deepIndex) saveDeepIndex(path string) error {
 	if d == nil {
 		return nil
@@ -154,6 +160,13 @@ func (d *deepIndex) saveDeepIndex(path string) error {
 			w.uvarint(1)
 			w.section(u16Bytes(l.Trans))
 			w.section(u32Bytes(l.TransTotals))
+		} else {
+			w.uvarint(0)
+		}
+		if l.Persist != nil {
+			w.uvarint(1)
+			w.section(u16Bytes(l.Persist))
+			w.section(u32Bytes(l.PersistTot))
 		} else {
 			w.uvarint(0)
 		}
@@ -418,6 +431,8 @@ func (d *deepIndex) loadDeepIndex(path string) error {
 		coactTot []uint32
 		trans    []uint16
 		transTot []uint32
+		persist  []uint16
+		persTot  []uint32
 	}
 	states := make([]layerState, len(d.layers))
 	for p, l := range d.layers {
@@ -454,6 +469,20 @@ func (d *deepIndex) loadDeepIndex(path string) error {
 			readU16(st.trans, r.section(len(l.Trans)*2))
 			st.transTot = make([]uint32, len(l.TransTotals))
 			readU32(st.transTot, r.section(len(l.TransTotals)*4))
+		}
+		persistFlag := r.uvarint()
+		if persistFlag > 1 {
+			return fmt.Errorf("deep index store: persistence flag invalid")
+		}
+		hasPersist := persistFlag == 1
+		if hasPersist != (l.Persist != nil) {
+			return fmt.Errorf("deep index store: persistence shape mismatch")
+		}
+		if hasPersist {
+			st.persist = make([]uint16, len(l.Persist))
+			readU16(st.persist, r.section(len(l.Persist)*2))
+			st.persTot = make([]uint32, len(l.PersistTot))
+			readU32(st.persTot, r.section(len(l.PersistTot)*4))
 		}
 		if r.err != nil {
 			return r.err
@@ -652,6 +681,10 @@ func (d *deepIndex) loadDeepIndex(path string) error {
 		if st.trans != nil {
 			copy(l.Trans, st.trans)
 			copy(l.TransTotals, st.transTot)
+		}
+		if st.persist != nil {
+			copy(l.Persist, st.persist)
+			copy(l.PersistTot, st.persTot)
 		}
 		if p < len(d.mixW) {
 			copy(d.mixW[p][:], mix[p*deepFeatures:(p+1)*deepFeatures])

@@ -90,6 +90,7 @@ type fetchCacheConfig struct {
 type fetchCacheMetrics struct {
 	Hits                 int64 `json:"hits"`      // demand served from RAM/SSD
 	MemHits              int64 `json:"mem_hits"`  // subset of Hits served from RAM
+	SSDHits              int64 `json:"ssd_hits"`  // subset of Hits served from the SSD chunk cache
 	Misses               int64 `json:"misses"`    // demand leader fetches
 	Deduped              int64 `json:"deduped"`   // waiters on an in-flight fetch
 	HitBytes             int64 `json:"hit_bytes"` // demand bytes served from cache
@@ -774,7 +775,16 @@ func (c *expertFetchCache) get(key string, want int64, fetch func() ([]byte, boo
 		// for a second CDN pull of the same slice.
 		if call, ok := c.inflight[key]; ok {
 			c.mu.Unlock()
+			endWait := func(ioCategory) {}
+			if !prefetch {
+				endWait = ioWaitBegin()
+			}
 			<-call.done
+			if call.local {
+				endWait(ioLocal)
+			} else {
+				endWait(ioNetwork)
+			}
 			if call.err != nil {
 				return nil, false, call.err
 			}
@@ -815,7 +825,9 @@ func (c *expertFetchCache) get(key string, want int64, fetch func() ([]byte, boo
 			c.adjustPrefetchContribLocked(e, before)
 			path, size, mtime := e.path, e.size, e.mtime
 			c.mu.Unlock()
+			endWait := ioWaitBegin()
 			data, err := os.ReadFile(path)
+			endWait(ioSSD)
 			c.mu.Lock()
 			before = prefetchContrib(e)
 			e.pins--
@@ -830,6 +842,7 @@ func (c *expertFetchCache) get(key string, want int64, fetch func() ([]byte, boo
 			c.markUsedLocked(e)
 			c.memAdmitLocked(key, data)
 			c.metrics.Hits++
+			c.metrics.SSDHits++
 			c.metrics.HitBytes += int64(len(data))
 			c.metrics.ServedBytes += int64(len(data))
 			touch := c.cfg.TouchInterval >= 0 && time.Since(mtime) > c.cfg.TouchInterval
@@ -855,7 +868,16 @@ func (c *expertFetchCache) get(key string, want int64, fetch func() ([]byte, boo
 		c.inflight[key] = call
 		c.mu.Unlock()
 
+		endFetchWait := func(ioCategory) {}
+		if !prefetch {
+			endFetchWait = ioWaitBegin()
+		}
 		data, local, err := fetch()
+		if local {
+			endFetchWait(ioLocal)
+		} else {
+			endFetchWait(ioNetwork)
+		}
 		if err == nil && want > 0 && int64(len(data)) != want {
 			err = fmt.Errorf("chunk %s: fetched %d bytes, want %d", key, len(data), want)
 		}
@@ -941,7 +963,13 @@ func (c *expertFetchCache) get(key string, want int64, fetch func() ([]byte, boo
 		c.mu.Unlock()
 
 		if entry != nil {
-			if werr := writeChunkAtomic(c.cfg.Dir, entry.path, data); werr != nil {
+			endStoreWait := func(ioCategory) {}
+			if !prefetch {
+				endStoreWait = ioWaitBegin()
+			}
+			werr := writeChunkAtomic(c.cfg.Dir, entry.path, data)
+			endStoreWait(ioSSD)
+			if werr != nil {
 				c.mu.Lock()
 				c.metrics.StoreErrors++
 				c.removeEntryLocked(entry, true)
@@ -1174,6 +1202,10 @@ func (c *expertFetchCache) FetchLayerExperts(m Model, info *GGUFInfo, layer int,
 // into predict_hits/predict_total, so prediction quality is measured
 // on every real run.
 func (c *expertFetchCache) RecordChoices(layer int, choices []ExpertChoice) {
+	// Chat /stats expert accounting (chat_stats.go); no-op unless a
+	// chat turn installed a tracker. Untruncated choices: unique /
+	// routed must reflect the real route, not the predictor cap.
+	noteRoutedExperts(layer, choices)
 	if len(choices) > maxHistoryExpertsPerLayer {
 		choices = choices[:maxHistoryExpertsPerLayer]
 	}
@@ -1380,8 +1412,10 @@ func fetchCacheEnvMB(name string, fallback int64) int64 {
 // defaultExpertFetchCache returns the shared cache for the current
 // home()/cache/chunks, building it from the environment on first use:
 // LIGHTLLAMA_CACHE_BUDGET_MB (SSD, default 32768; negative = unlimited),
-// LIGHTLLAMA_EXPERT_RAM_CACHE_MB (RAM tier, default 0 = off; set it at
-// or above the per-token working set or LRU thrashes uselessly),
+// LIGHTLLAMA_EXPERT_RAM_CACHE_MB (RAM tier; default RAM-adaptive —
+// 2048 MiB on 16 GB Apple Silicon so the lm-head + hot slices stay
+// resident, 0 elsewhere; set it at or above the per-token working
+// set or LRU thrashes uselessly, 0/-1 = off),
 // LIGHTLLAMA_PREFETCH_CONCURRENT (default 4),
 // LIGHTLLAMA_PREFETCH_INFLIGHT_MB (network budget for queued+fetching
 // prefetch, default 256; <=0 = unlimited),
@@ -1397,7 +1431,7 @@ func defaultExpertFetchCache() *expertFetchCache {
 	cfg := fetchCacheConfig{
 		Dir:                   dir,
 		BudgetBytes:           fetchCacheEnvMB("LIGHTLLAMA_CACHE_BUDGET_MB", defaultFetchCacheBudgetBytes),
-		MemBudgetBytes:        fetchCacheEnvMB("LIGHTLLAMA_EXPERT_RAM_CACHE_MB", 0),
+		MemBudgetBytes:        fetchCacheEnvMB("LIGHTLLAMA_EXPERT_RAM_CACHE_MB", defaultRAMCaches().FetchMB<<20),
 		PrefetchInflightBytes: hybridEnvMB("LIGHTLLAMA_PREFETCH_INFLIGHT_MB", defaultPrefetchInflightBytes),
 	}
 	if v := strings.TrimSpace(os.Getenv("LIGHTLLAMA_PREFETCH_CONCURRENT")); v != "" {

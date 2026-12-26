@@ -96,6 +96,7 @@ type nativeSession struct {
 	encoder  *encoderModel // bert/nomic-bert embedding sessions (arch nil)
 	index    *indexWiring  // persistent index: ranges + predictor (nil = fallback)
 	rng      *rand.Rand
+	lastGen  *nativeGenStats // last generateText real counts (chat /stats)
 	generate func(ids []int, maxNew int, cfg SamplerConfig, eos []int, rng *rand.Rand, onToken func(int) error) ([]int, fetchStats, bool, error)
 }
 
@@ -104,7 +105,7 @@ type nativeSession struct {
 // unsupported architectures/tensors; it never fabricates text.
 func openNativeSession(m Model) (*nativeSession, error) {
 	if limit := applyNativeMemoryLimit(); limit > 0 {
-		fmt.Fprintf(os.Stderr, "native-decode: memory limit %d MiB (LIGHTLLAMA_MEM_LIMIT_MB)\n", limit>>20)
+		techLogf("native-decode: memory limit %d MiB (LIGHTLLAMA_MEM_LIMIT_MB)\n", limit>>20)
 	}
 	set, err := inspectShardModel(m)
 	if err != nil {
@@ -115,7 +116,7 @@ func openNativeSession(m Model) (*nativeSession, error) {
 	// these same headers if missing/stale, zero extra network.
 	// Headers still supply metadata/tokenizer (not in the index).
 	idxW := attachModelIndex(set)
-	fmt.Fprintf(os.Stderr, "native-decode: %s\n", idxW.summary())
+	techLogf("native-decode: %s\n", idxW.summary())
 	info := set.Merged
 	if err := detectModelCapabilities(info).unsupportedError(); err != nil {
 		return nil, err
@@ -194,7 +195,7 @@ func openNativeSession(m Model) (*nativeSession, error) {
 // verbatim with no template at all.
 func (s *nativeSession) encodeMessages(messages []ChatMessage) ([]int, error) {
 	if os.Getenv("LIGHTLLAMA_RAW_PROMPT") != "" && len(messages) == 1 && messages[0].Role == "user" {
-		fmt.Fprintf(os.Stderr, "native-decode: raw prompt (LIGHTLLAMA_RAW_PROMPT), no chat template\n")
+		techLogf("native-decode: raw prompt (LIGHTLLAMA_RAW_PROMPT), no chat template\n")
 		return s.tok.Encode(messages[0].Content, EncodeOptions{})
 	}
 	ids, err := s.tok.EncodeChat(messages, ChatOptions{AddGenerationPrompt: true})
@@ -262,9 +263,9 @@ func (s *nativeSession) generateText(messages []ChatMessage, maxNew int, plan Co
 		// Printed context/KV, applied: quantized KV capped at the
 		// plan window (sliding layers keep their smaller window).
 		applyContextPlan(s.arch, plan)
-		fmt.Fprintf(os.Stderr, "native-decode: %s prompt_tokens=%d max_new=%d context=%d kv=%s kv_max=%d\n", s.describe, len(ids), maxNew, plan.ContextTokens, s.arch.KVQuant, s.arch.KVMax)
+		techLogf("native-decode: %s prompt_tokens=%d max_new=%d context=%d kv=%s kv_max=%d\n", s.describe, len(ids), maxNew, plan.ContextTokens, s.arch.KVQuant, s.arch.KVMax)
 	} else {
-		fmt.Fprintf(os.Stderr, "native-decode: %s prompt_tokens=%d max_new=%d context=%d kv=%s\n", s.describe, len(ids), maxNew, plan.ContextTokens, plan.KVType)
+		techLogf("native-decode: %s prompt_tokens=%d max_new=%d context=%d kv=%s\n", s.describe, len(ids), maxNew, plan.ContextTokens, plan.KVType)
 	}
 	dec := s.tok.NewIncrementalDecoder(true)
 	var full strings.Builder
@@ -292,24 +293,37 @@ func (s *nativeSession) generateText(messages []ChatMessage, maxNew int, plan Co
 			onText(tail) // completes a split UTF-8 char, even on Ctrl-C
 		}
 	}
+	// Real counts for chat /stats (also on partial/error turns).
+	kvApplied := plan.KVType
+	if s.arch != nil && s.arch.KVQuant != "" {
+		kvApplied = s.arch.KVQuant
+	}
+	s.lastGen = &nativeGenStats{
+		PromptTokens: len(ids), GeneratedTokens: len(out),
+		ContextTokens: plan.ContextTokens, KVType: kvApplied, Describe: s.describe,
+	}
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
 	elapsed := time.Since(start).Seconds()
-	fmt.Fprintf(os.Stderr, "native-decode: generated=%d elapsed=%.3fs heap_alloc=%d heap_sys=%d fetch_slices=%d fetch_bytes=%d cache_hits=%d cache_misses=%d err=%v\n",
+	techLogf("native-decode: generated=%d elapsed=%.3fs heap_alloc=%d heap_sys=%d fetch_slices=%d fetch_bytes=%d cache_hits=%d cache_misses=%d err=%v\n",
 		len(out), elapsed, ms.HeapAlloc, ms.HeapSys,
 		stats.Slices, stats.Bytes, stats.CacheHits, stats.CacheMisses, err)
 	// Ground truth for fetch economics: CDN bytes actually pulled,
 	// deduped waiters, prefetch used vs wasted (fetch_cache.go).
 	// Prefetches still in flight at exit are not flushed: waiting for
 	// them would delay the answer, and their writes are atomic.
-	fmt.Fprintf(os.Stderr, "native-decode: %s prompt_tokens=%d gen_tok_s=%.3f\n",
+	techLogf("native-decode: %s prompt_tokens=%d gen_tok_s=%.3f\n",
 		expertFetchCacheMetrics(), len(ids),
 		float64(len(out))/max(elapsed, 1e-9))
+	// Cumulative phase counters (speed.go): compute worker-seconds
+	// vs network/SSD, prompt-cache reuse, speculative acceptance.
+	// Chat /stats diffs the same counters per turn.
+	techLogf("native-decode: %s\n", phaseStatsSnapshot())
 	if s.index != nil {
 		// Persist learning (index learned layer + usage + ML) and
 		// report prediction accuracy/waste for this run.
 		s.index.flush()
-		fmt.Fprintf(os.Stderr, "native-decode: %s\n", s.index.metricsString())
+		techLogf("native-decode: %s\n", s.index.metricsString())
 	}
 	text := strings.TrimSpace(full.String())
 	if decErr != nil {

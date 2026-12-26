@@ -164,9 +164,10 @@ that they never train in parallel on the same routing:
   of the continuous persistence above. Stderr shows
   `ml_route=index|mlpredictor` (summary + metrics line).
 - **Context actually supplied:** layer, numExperts, topK, token
-  position, topic label, conversation hash, previous-layer and
-  previous-token routings. Token id is not threaded to the wiring
-  layer, so the token feature is off in this route, and
+  position, topic label, conversation hash, previous-layer,
+  previous-token and prev-prev-token routings. Token id is not
+  threaded to the wiring layer, so the token feature is off in
+  this route (and unallocated in the deep profile), and
   prompt-vs-decode is not distinguished.
 - **Cold rule preserved:** a layer with zero observations in this
   predictor contributes no ML evidence, so cold suppression (no
@@ -179,7 +180,7 @@ The `mlpredictor_plan.go` adapters — `predictBlended`,
 `applyToModelIndex`, `downloadCandidatesFromModelIndex`,
 `residentsFromModelIndex` — are **experimental and not called by
 the route**. The route already blends (with usage stats, the
-index learned layer, optional deep counts and the global
+index learned layer, default-on deep counts and the global
 predictor), already prices downloads (`evFilterExperts` /
 `decideIndexDownloads`) and already retains/evicts
 (`applyIndexRetention`); wiring a second blend/EV/retention rule

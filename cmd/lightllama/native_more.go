@@ -10,9 +10,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
-	"runtime"
 	"strings"
-	"sync"
 	"unsafe"
 )
 
@@ -142,15 +140,15 @@ func sampleTopKTopP(logits []float32, temp float64, topK int, topP float64, rng 
 }
 
 // parallelWorkers picks a worker count for rows*cols (times batch)
-// elements of matvec/matmat work: GOMAXPROCS (not NumCPU, so a CPU
-// quota or an explicit GOMAXPROCS setting is honoured), capped so each
-// worker gets at least minParallelChunk elements — below that,
-// goroutine spawn and cache-cold x cost more than the work saved.
-// Returns 1 for serial execution.
+// elements of matvec/matmat work: computeWorkers() (GOMAXPROCS, or
+// LIGHTLLAMA_WORKERS; not NumCPU, so a CPU quota is honoured),
+// capped so each worker gets at least minParallelChunk elements —
+// below that, goroutine spawn and cache-cold x cost more than the
+// work saved. Returns 1 for serial execution.
 const minParallelChunk = 1 << 16
 
 func parallelWorkers(rows, work int) int {
-	workers := runtime.GOMAXPROCS(0)
+	workers := computeWorkers()
 	if workers > rows {
 		workers = rows
 	}
@@ -164,38 +162,65 @@ func parallelWorkers(rows, work int) int {
 }
 
 func matvecParallel(w []float32, x []float32, rows, cols int) []float32 {
-	workers := parallelWorkers(rows, rows*cols)
-	if workers <= 1 {
-		return matvec(w, x, rows, cols)
-	}
+	return matvecParallelW(w, x, rows, cols, 0)
+}
+
+// matvecParallelW is matvecParallel with an explicit worker budget
+// (nested-pool cap, see workersFor) and dynamic row grabs so fast
+// cores take more rows than slow ones (M1 P/E clusters). Two rows
+// are dotted interleaved in 256-column segments to hide the dotAcc
+// f64 latency chain; per-row grouping is unchanged (bit-identical).
+func matvecParallelW(w []float32, x []float32, rows, cols, maxWorkers int) []float32 {
+	workers := workersFor(rows, rows*cols, maxWorkers)
 	out := make([]float32, rows)
 	n := cols
 	if len(x) < n {
 		n = len(x)
 	}
-	var wg sync.WaitGroup
-	chunk := (rows + workers - 1) / workers
-	for start := 0; start < rows; start += chunk {
-		end := start + chunk
-		if end > rows {
-			end = rows
+	rowDot := func(r int) float32 {
+		base := r * cols
+		m := n
+		if avail := len(w) - base; avail < m {
+			m = avail
 		}
-		wg.Add(1)
-		go func(start, end int) {
-			defer wg.Done()
-			for r := start; r < end; r++ {
-				base := r * cols
-				m := n
-				if avail := len(w) - base; avail < m {
-					m = avail
-				}
-				if m > 0 {
-					out[r] = dotF32(w[base:base+m], x[:m])
-				}
-			}
-		}(start, end)
+		if m <= 0 {
+			return 0
+		}
+		return dotF32(w[base:base+m], x[:m])
 	}
-	wg.Wait()
+	parallelRowRanges(rows, cols, workers, func(_, start, end int) {
+		r := start
+		for ; r+2 <= end; r += 2 {
+			b0, b1 := r*cols, (r+1)*cols
+			m0, m1 := n, n
+			if avail := len(w) - b0; avail < m0 {
+				m0 = avail
+			}
+			if avail := len(w) - b1; avail < m1 {
+				m1 = avail
+			}
+			if m0 <= 0 || m1 <= 0 || m0 != m1 {
+				out[r], out[r+1] = rowDot(r), rowDot(r+1)
+				continue
+			}
+			var a0, a1 dotAcc
+			for c := 0; c < m0; c += 256 {
+				seg := 256
+				if c+seg > m0 {
+					seg = m0 - c
+				}
+				// Segments must start at a multiple of 4 for the
+				// dotAcc grouping; 256 is, and only the last
+				// segment may carry the tail.
+				a0 = a0.add(w[b0+c:b0+c+seg], x[c:c+seg])
+				a1 = a1.add(w[b1+c:b1+c+seg], x[c:c+seg])
+			}
+			out[r], out[r+1] = a0.sum(), a1.sum()
+		}
+		if r < end {
+			out[r] = rowDot(r)
+		}
+	})
 	return out
 }
 

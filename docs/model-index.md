@@ -8,16 +8,20 @@ on fetch *only the useful part*, by HTTP Range, coalesced and prefetched
 using what previous tokens actually used. The model itself is never
 downloaded whole.
 
-**Status: design specification, not implemented.** LightLlama already has
-the building blocks this design composes — GGUF header parsing, Range
-fetches of whole tensors and expert slices (`fetchTensorRawRemote`,
-`fetchExpertSlice` in `loader.go`), the budgeted SSD chunk cache with
-singleflight dedup and prefetch admission (`fetch_cache.go`), next-layer
-expert prediction with a persistent route profile (`predictor.go`), and
-`analyze` / `plan` / `prewarm`. What does not exist yet is the persistent,
-multilevel, per-model index described here that ties them together, nor
-the `lightllama index` command. Nothing in this document should be read as
-a claim that it works today.
+**Status: implemented and wired** (2026-12-26). The persistent index
+exists (`modelindex.go`, `index_usage.go`, `index_cli.go`,
+`index_bundle.go`), the `lightllama index` command exists, and
+`index_wiring.go` makes the index the principal source of
+tensor/expert/row byte ranges and expert prediction for pull / run /
+serve / native decode: one ML learner (index ML, or the opt-in
+`LIGHTLLAMA_ML_PREDICTOR=1` replacement), usage stats with
+cross-layer transitions, and the **default-on adaptive deep index**
+(`docs/model-index-deep.md`, kill switch `LIGHTLLAMA_DEEP_INDEX=0`)
+as bounded counts evidence, all feeding a single EV download gate
+and retention pass with one hit/waste ledger. `LIGHTLLAMA_INDEX=0`
+restores header-derived ranges/predictor. Sections below that read
+as design rationale are kept for the why; where they say "should",
+the code is the authority. Measured index sizes are at the end.
 
 ## The idea in one paragraph
 
@@ -312,12 +316,13 @@ layer, `predictor.go` remains the probabilistic brain (the index gives it
 durable coactivation data instead of only a route profile), `prewarm`
 becomes "fetch the critical class, then hot, in plan order", and
 `analyze`/`plan` read the same index instead of re-walking headers.
-Implementation, when it happens, should land in that order — build/revalidate
-and `index` command first (read-only, verifiable against known models),
-then planner coalescing, then statistics-driven classification — with each
-step proven by tests (header walk fetches zero weight bytes; a changed
-ETag invalidates; `--plan` bytes match a real cold fetch) before any
-speed claim is made from it.
+That composition is what landed: build/revalidate and the `index`
+command, planner coalescing, statistics-driven classification and
+prediction, each covered by tests in `cmd/lightllama/*_test.go`
+(index wiring, deep index default/adaptive/benefit, EV gate,
+retention). No speed claim is made from the index alone: the route
+ledger (precision/coverage/wasted bytes in the metrics line) is the
+measured evidence, per model and link.
 
 ## Measured on the test VM (2026-12-26)
 

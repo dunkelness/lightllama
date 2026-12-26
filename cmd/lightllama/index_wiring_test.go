@@ -489,7 +489,7 @@ func TestIndexWiringMLPredictorCorruptProfileFallsBack(t *testing.T) {
 	}
 }
 
-func TestIndexWiringDeepIndexOptInCountsEvidencePersists(t *testing.T) {
+func TestIndexWiringDeepIndexDefaultCountsEvidencePersists(t *testing.T) {
 	homeDir := t.TempDir()
 	t.Setenv("LIGHTLLAMA_HOME", homeDir)
 	t.Setenv("LIGHTLLAMA_DEEP_INDEX", "1")
@@ -499,7 +499,7 @@ func TestIndexWiringDeepIndexOptInCountsEvidencePersists(t *testing.T) {
 	if w == nil {
 		t.Fatal("attach failed")
 	}
-	if w.deep != nil || !strings.Contains(w.summary(), "deep=opt-in,pending") {
+	if w.deep != nil || !strings.Contains(w.summary(), "deep=default,pending") {
 		t.Fatalf("pre-generation deep=%v summary=%q", w.deep, w.summary())
 	}
 	msgs := []ChatMessage{{Role: "user", Content: "Escribe una función en Python"}}
@@ -510,7 +510,7 @@ func TestIndexWiringDeepIndexOptInCountsEvidencePersists(t *testing.T) {
 	if b := w.deep.Bytes(); b <= 0 || b > 16<<20 {
 		t.Fatalf("deep bytes=%d outside (0,16MiB]", b)
 	}
-	// Cold suppression survives the opt-in: no counts, no prediction.
+	// Cold suppression survives default-on: no counts, no prediction.
 	if preds := set.predictNextExperts(0, []ExpertChoice{{Expert: 1}}, 3, nil); preds != nil {
 		t.Fatalf("cold deep prediction=%+v want nil", preds)
 	}
@@ -544,6 +544,39 @@ func TestIndexWiringDeepIndexOptInCountsEvidencePersists(t *testing.T) {
 	if l1.Trans == nil || l1.Trans[1*l1.Experts+2] == 0 {
 		t.Fatalf("deep transition 1->2 not counted: experts=%d trans=%v", l1.Experts, l1.Trans)
 	}
+	// Conversation EMA and persistence were fed by the route:
+	// conv state exists for this conversation and the layer-1
+	// persistence matrix counted expert 2 -> 2 across tokens.
+	if len(w.deep.convs) == 0 {
+		t.Fatal("conversation EMA not fed by route")
+	}
+	if l1.Persist == nil || l1.Persist[2*l1.Experts+2] == 0 {
+		t.Fatalf("persistence matrix not fed: persist=%v", l1.Persist)
+	}
+	// Route profile: unconnected components consume zero bytes.
+	if w.deep.tokenFire != nil || len(w.deep.blockTables) != 0 ||
+		len(w.deep.rowTables) != 0 || w.deep.planCap != 0 {
+		t.Fatal("route profile materialised unconnected components")
+	}
+	for _, l := range w.deep.layers {
+		if l.Coact != nil {
+			t.Fatal("route profile materialised coactivation")
+		}
+	}
+	// Second generation: prompt plan priced from deep evidence.
+	w.beginGeneration(msgs)
+	if w.promptPlanBytes <= 0 || len(w.deepPrompt) == 0 {
+		t.Fatalf("prompt plan empty: bytes=%d layers=%v note=%q",
+			w.promptPlanBytes, w.deepPrompt, w.deepNote)
+	}
+	if ms := w.metricsString(); !strings.Contains(ms, "deep_ram_bytes=") ||
+		!strings.Contains(ms, "deep_ssd_state_bytes=") ||
+		!strings.Contains(ms, "cache_ssd_bytes=") ||
+		!strings.Contains(ms, "cache_inflight_bytes=") ||
+		!strings.Contains(ms, "route_coverage=") ||
+		!strings.Contains(ms, "route_waste_ratio=") {
+		t.Fatalf("metricsString missing residency/cost state: %q", ms)
+	}
 	// Reattach: deep state loads and carries evidence by itself.
 	set2 := modelIndexFixtureSet(t)
 	w2 := attachModelIndex(set2)
@@ -565,29 +598,51 @@ func TestIndexWiringDeepIndexOptInCountsEvidencePersists(t *testing.T) {
 	}
 }
 
-func TestIndexWiringOptInsOffByDefaultAndIndexKillSwitch(t *testing.T) {
+func TestIndexWiringDeepDefaultOnKillSwitches(t *testing.T) {
 	t.Setenv("LIGHTLLAMA_HOME", t.TempDir())
 	t.Setenv("LIGHTLLAMA_ML_PREDICTOR", "")
-	t.Setenv("LIGHTLLAMA_DEEP_INDEX", "")
+	t.Setenv("LIGHTLLAMA_DEEP_INDEX", "") // unset: default ON
 	set := modelIndexFixtureSet(t)
 	w := attachModelIndex(set)
 	if w == nil {
 		t.Fatal("attach failed")
 	}
-	w.beginGeneration([]ChatMessage{{Role: "user", Content: "hola"}})
-	if w.mlAlt != nil || w.deep != nil {
-		t.Fatalf("opt-ins active by default: mlAlt=%v deep=%v", w.mlAlt, w.deep)
+	if s := w.summary(); !strings.Contains(s, "deep=default,pending") {
+		t.Fatalf("pre-generation summary=%q", s)
 	}
-	if s := w.summary(); !strings.Contains(s, "ml_route=index") || !strings.Contains(s, "deep=off") {
+	w.beginGeneration([]ChatMessage{{Role: "user", Content: "hola"}})
+	if w.mlAlt != nil {
+		t.Fatalf("mlPredictor active by default: %v", w.mlAlt)
+	}
+	if w.deep == nil {
+		t.Fatalf("deep index not default-on: note=%q", w.deepNote)
+	}
+	if s := w.summary(); !strings.Contains(s, "ml_route=index") || !strings.Contains(s, "deep=on") {
 		t.Fatalf("default summary=%q", s)
 	}
-	// LIGHTLLAMA_INDEX=0 kills the whole wiring, opt-ins included.
+	// LIGHTLLAMA_DEEP_INDEX=0 is the kill switch: no deep, route
+	// otherwise unchanged.
+	t.Setenv("LIGHTLLAMA_DEEP_INDEX", "0")
+	set2 := modelIndexFixtureSet(t)
+	w2 := attachModelIndex(set2)
+	if w2 == nil {
+		t.Fatal("attach failed (kill switch)")
+	}
+	w2.beginGeneration([]ChatMessage{{Role: "user", Content: "hola"}})
+	if w2.deep != nil {
+		t.Fatalf("kill switch ignored: deep=%v", w2.deep)
+	}
+	if s := w2.summary(); !strings.Contains(s, "deep=off") ||
+		!strings.Contains(s, "kill switch") {
+		t.Fatalf("kill-switch summary=%q", s)
+	}
+	// LIGHTLLAMA_INDEX=0 kills the whole wiring, deep included.
 	t.Setenv("LIGHTLLAMA_INDEX", "0")
 	t.Setenv("LIGHTLLAMA_ML_PREDICTOR", "1")
 	t.Setenv("LIGHTLLAMA_DEEP_INDEX", "1")
-	set2 := modelIndexFixtureSet(t)
-	if w2 := attachModelIndex(set2); w2 != nil || set2.index != nil {
-		t.Fatalf("kill switch attach returned %+v", w2)
+	set3 := modelIndexFixtureSet(t)
+	if w3 := attachModelIndex(set3); w3 != nil || set3.index != nil {
+		t.Fatalf("index kill switch attach returned %+v", w3)
 	}
 }
 

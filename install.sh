@@ -1,14 +1,26 @@
 #!/bin/sh
-# LightLlama installer (macOS/Linux). No git/Go needed when a GitHub
-# Release asset exists. Routes, in order:
+# LightLlama installer (macOS/Linux), all-in-one:
+#   curl -fsSL https://raw.githubusercontent.com/dunkelness/lightllama/main/install.sh | sh
+# No git/Go needed when a GitHub Release asset exists: it resolves
+# the latest release, downloads the prebuilt binary for this
+# OS/arch (macOS arm64/amd64 incl. Rosetta detection, Linux
+# amd64/arm64), verifies its SHA-256, installs atomically to
+# ~/.local/bin (previous binary kept as lightllama.bak), adds that
+# dir to PATH in ~/.zshrc / ~/.bashrc / ~/.bash_profile exactly
+# once (LIGHTLLAMA_NO_MODIFY_PATH=1 skips), and finishes with
+# `lightllama version` + `lightllama doctor`. Later upgrades:
+# `lightllama update` (or `lightllama update --check`).
+# Routes, in order:
 #   1. LIGHTLLAMA_ZIP=/path/lightllama-binaries.zip  (local zip)
 #      LIGHTLLAMA_BINARY=/path/lightllama-<os>-<arch> (local binary)
 #   2. Release archive lightllama_<version>_<os>_<arch>.tar.gz
 #   3. Release raw binary lightllama-<os>-<arch> (older-style release)
 #   4. Source build: this checkout if run inside the repo, else
 #      git clone + go build (needs git+Go; LIGHTLLAMA_NO_SOURCE=1 skips)
-# Overrides: LIGHTLLAMA_VERSION=v1.9.0 LIGHTLLAMA_INSTALL_DIR=$HOME/.local/bin
+# Overrides: LIGHTLLAMA_VERSION=v1.9.0 (default: latest release,
+#            falling back to v1.9.0) LIGHTLLAMA_INSTALL_DIR=$HOME/.local/bin
 #            LIGHTLLAMA_DOWNLOAD_BASE=https://.../releases/download/v1.9.0
+#            LIGHTLLAMA_DRY_RUN=1 (print the plan, write nothing)
 # Checksums are fail-closed for zip/release routes (missing checksums.txt
 # or missing entry = refuse); LIGHTLLAMA_ALLOW_UNVERIFIED=1 overrides.
 # Optional authenticity: LIGHTLLAMA_MINISIGN_PUBKEY=<public key from README>
@@ -18,20 +30,59 @@ set -eu
 OS=$(uname -s); ARCH=$(uname -m)
 case "$OS" in Darwin) OS=darwin;; Linux) OS=linux;; *) echo "Unsupported OS: $OS (Windows: use install.ps1/install.bat)" >&2; exit 1;; esac
 case "$ARCH" in arm64|aarch64) ARCH=arm64;; x86_64|amd64) ARCH=amd64;; *) echo "Unsupported arch: $ARCH (build from source: git clone https://github.com/dunkelness/lightllama.git && cd lightllama && make build)" >&2; exit 1;; esac
-VERSION="${LIGHTLLAMA_VERSION:-v1.9.0}"
-case "$VERSION" in [0-9]*) VERSION="v$VERSION";; esac
-BASE="${LIGHTLLAMA_DOWNLOAD_BASE:-https://github.com/dunkelness/lightllama/releases/download/$VERSION}"
+# A shell under Rosetta on Apple Silicon reports x86_64; install
+# the native arm64 binary instead of the translated one.
+if [ "$OS" = darwin ] && [ "$ARCH" = amd64 ] && [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || echo 0)" = "1" ]; then
+  ARCH=arm64; echo "Rosetta shell detected; installing native darwin/arm64"
+fi
 DIR="${LIGHTLLAMA_INSTALL_DIR:-$HOME/.local/bin}"
-ASSET="lightllama_${VERSION}_${OS}_${ARCH}.tar.gz"
 RAW="lightllama-${OS}-${ARCH}"
-mkdir -p "$DIR"
-TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT INT TERM
 
 fetch() { # fetch URL DEST -> 0 on success
   if command -v curl >/dev/null 2>&1; then curl -fL --retry 2 -o "$2" "$1" 2>/dev/null
   elif command -v wget >/dev/null 2>&1; then wget -q -O "$2" "$1"
   else echo "Need curl or wget to download; or set LIGHTLLAMA_ZIP=/path/to/lightllama-binaries.zip" >&2; return 1; fi
 }
+fetch_stdout() { # fetch_stdout URL -> body on stdout, 0 on success
+  if command -v curl >/dev/null 2>&1; then curl -fsSL --retry 2 "$1" 2>/dev/null
+  elif command -v wget >/dev/null 2>&1; then wget -qO- "$1"
+  else return 1; fi
+}
+
+# Version: explicit override, else latest GitHub Release, else
+# the pinned next release (its assets 404 until published and the
+# zip/source fallbacks below take over — never a fake success).
+VERSION="${LIGHTLLAMA_VERSION:-}"
+if [ -n "$VERSION" ]; then
+  case "$VERSION" in [0-9]*) VERSION="v$VERSION";; esac
+elif [ -z "${LIGHTLLAMA_DOWNLOAD_BASE:-}" ] && [ -z "${LIGHTLLAMA_ZIP:-}" ] && [ -z "${LIGHTLLAMA_BINARY:-}" ] && [ "${LIGHTLLAMA_DRY_RUN:-}" != "1" ]; then
+  LATEST=$(fetch_stdout "https://api.github.com/repos/dunkelness/lightllama/releases/latest" \
+    | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)
+  case "$LATEST" in
+    v[0-9]*) VERSION="$LATEST"; echo "Latest release: $VERSION";;
+    *) VERSION="v1.9.0"; echo "No published GitHub Release found (or offline); trying $VERSION, then zip/source fallbacks";;
+  esac
+else
+  VERSION="v1.9.0"
+fi
+BASE="${LIGHTLLAMA_DOWNLOAD_BASE:-https://github.com/dunkelness/lightllama/releases/download/$VERSION}"
+ASSET="lightllama_${VERSION}_${OS}_${ARCH}.tar.gz"
+
+if [ "${LIGHTLLAMA_DRY_RUN:-}" = "1" ]; then
+  echo "LightLlama install plan (dry run, nothing written):"
+  echo "  platform:  $OS/$ARCH"
+  if [ -n "${LIGHTLLAMA_VERSION:-}" ]; then echo "  version:   $VERSION (LIGHTLLAMA_VERSION)"
+  elif [ -n "${LIGHTLLAMA_ZIP:-}" ]; then echo "  source:    local zip $LIGHTLLAMA_ZIP (asset $RAW, checksum-verified)"
+  elif [ -n "${LIGHTLLAMA_BINARY:-}" ]; then echo "  source:    local binary $LIGHTLLAMA_BINARY"
+  else echo "  version:   latest GitHub Release (fallback $VERSION)"; fi
+  echo "  download:  $BASE/$ASSET (fallback: $BASE/$RAW; SHA-256 vs checksums.txt, fail-closed)"
+  echo "  install:   $DIR/lightllama (atomic, previous kept as lightllama.bak)"
+  echo "  PATH:      add $DIR to ~/.zshrc or ~/.bashrc once (LIGHTLLAMA_NO_MODIFY_PATH=1 skips)"
+  echo "  finish:    lightllama version && lightllama doctor"
+  exit 0
+fi
+mkdir -p "$DIR"
+TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT INT TERM
 verify() { # verify FILE CHECKSUMS_FILE BASENAME ; fail-closed
   if [ ! -f "$2" ]; then
     [ "${LIGHTLLAMA_ALLOW_UNVERIFIED:-}" = "1" ] && { echo "WARNING: no checksums.txt; installing $3 UNVERIFIED (LIGHTLLAMA_ALLOW_UNVERIFIED=1)" >&2; return 0; }
@@ -55,12 +106,41 @@ verify() { # verify FILE CHECKSUMS_FILE BASENAME ; fail-closed
   [ "$want" = "$got" ] || { echo "Checksum verification FAILED for $3 (want $want, got $got); refusing to install" >&2; exit 1; }
   echo "Checksum OK: $3"
 }
+ensure_path() { # add $DIR to the shell rc exactly once (idempotent)
+  case ":$PATH:" in *":$DIR:"*) return 0;; esac
+  line="export PATH=\"$DIR:\$PATH\""
+  if [ "${LIGHTLLAMA_NO_MODIFY_PATH:-}" = "1" ]; then
+    echo "Add to PATH: $line"; return 0
+  fi
+  case "${SHELL:-}" in
+    */zsh) rc="$HOME/.zshrc";;
+    */bash) if [ "$OS" = darwin ]; then rc="$HOME/.bash_profile"; else rc="$HOME/.bashrc"; fi;;
+    *) echo "Add to PATH: $line  (in your shell's rc file to keep it)"; return 0;;
+  esac
+  if [ -f "$rc" ] && grep -Fq "$line" "$rc"; then
+    echo "PATH: $DIR already in $rc (open a new terminal, or run: $line)"; return 0
+  fi
+  printf '\n# LightLlama\n%s\n' "$line" >> "$rc"
+  echo "PATH: added $DIR to $rc (open a new terminal, or run: $line)"
+}
 finish() { # finish BINARY_PATH
-  install -m 0755 "$1" "$DIR/lightllama"
-  # Smoke test: never report success for a binary that cannot run here
-  # (wrong arch, truncated download). doctor itself stays advisory.
-  "$DIR/lightllama" version || { echo "Installed $DIR/lightllama but it does not run on this machine; install FAILED" >&2; exit 1; }
-  case ":$PATH:" in *":$DIR:"*) ;; *) echo "Add to PATH: export PATH=\"$DIR:\$PATH\"  (add it to ~/.zshrc or ~/.bashrc to keep it)";; esac
+  # Atomic install: stage in the target dir, keep the previous
+  # binary as lightllama.bak, rename over. A binary that cannot
+  # run here (wrong arch, truncated) rolls back to the backup.
+  staged="$DIR/.lightllama.tmp.$$"
+  install -m 0755 "$1" "$staged" || { rm -f "$staged"; echo "Could not stage binary in $DIR; install FAILED" >&2; exit 1; }
+  if [ -f "$DIR/lightllama" ]; then cp -p "$DIR/lightllama" "$DIR/lightllama.bak" 2>/dev/null || true; fi
+  mv -f "$staged" "$DIR/lightllama"
+  # Smoke test: never report success for a binary that cannot run here.
+  # doctor itself stays advisory.
+  if ! "$DIR/lightllama" version; then
+    if [ -f "$DIR/lightllama.bak" ]; then
+      mv -f "$DIR/lightllama.bak" "$DIR/lightllama"
+      echo "New binary does not run here; previous binary restored from lightllama.bak" >&2
+    fi
+    echo "Installed $DIR/lightllama but it does not run on this machine; install FAILED" >&2; exit 1
+  fi
+  ensure_path
   "$DIR/lightllama" doctor || echo "WARNING: doctor reported problems (see above); binary itself runs" >&2
   [ "$OS" = darwin ] && echo "Note: binary is not Apple-signed/notarised; if Gatekeeper blocks it: xattr -d com.apple.quarantine $DIR/lightllama"
   echo "Next: lightllama search qwen3"

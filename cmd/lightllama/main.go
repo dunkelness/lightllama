@@ -920,7 +920,7 @@ func runModel(m Model, prompt string) (string, error) {
 		shard.File = file
 		dest := filepath.Join(dir, filepath.Base(file))
 		if local, ok := localModelPath(shard); ok {
-			fmt.Fprintf(os.Stderr, "fallback: reusing local %s (no download)\n", local)
+			techLogf("fallback: reusing local %s (no download)\n", local)
 		} else {
 			fmt.Fprintf(os.Stderr, "fallback: downloading %s (%.3f GB total model, budget %.1f GB) to %s\n", file, m.SizeGB, fallbackMaxGB(), dir)
 		}
@@ -953,6 +953,7 @@ func runModel(m Model, prompt string) (string, error) {
 		return "", fmt.Errorf("%s", out.String())
 	}
 	text := out.String()
+	recordLlamaTiming(text) // chat /stats: llama.cpp's own tok/s footer
 	if idx := strings.LastIndex(text, "\n> "); idx >= 0 {
 		text = text[idx+3:]
 		if nl := strings.Index(text, "\n"); nl >= 0 {
@@ -1038,7 +1039,8 @@ func usage() { usageTo(os.Stdout) }
 
 func usageTo(w io.Writer) {
 	fmt.Fprintln(w, "Usage: lightllama [command]")
-	fmt.Fprintln(w, "Commands: run list pull show rm cp create serve ps stop search analyze fit capabilities fetch-experts engine inspect index index-bundle cache prewarm plan bench selftest context load-test fetch-decode memory compact search-memory native index-project project-search context-auto agent write-file doctor arch-map native-run hello hello-compare tokenize metrics validate benchmark mlx version")
+	fmt.Fprintln(w, "Commands: run list pull show rm cp create serve ps stop search analyze fit capabilities fetch-experts engine inspect index index-bundle cache prewarm plan bench selftest context load-test fetch-decode memory compact search-memory native index-project project-search context-auto agent write-file doctor arch-map native-run hello hello-compare tokenize metrics validate benchmark mlx update version")
+	fmt.Fprintln(w, "Chat: lightllama run [--verbose|--debug] <model> [prompt...]  (clean replies; in the REPL /debug toggles technical logs + per-reply stats, /stats shows TTFT, tok/s, tokens, RAM, network/SSD/compute split, CDN/cache, experts, engine, context/KV; LIGHTLLAMA_ENGINE=native|llama|mlx)")
 }
 
 func main() {
@@ -1062,7 +1064,7 @@ func main() {
 	// `prewarm --help` has its own detailed help; every other
 	// command's leading --help/-h shows the general usage.
 	if len(args) > 0 && (args[0] == "--help" || args[0] == "-h") &&
-		cmd != "prewarm" && cmd != "warm-cache" && cmd != "benchmark" && cmd != "metrics" && cmd != "index" && cmd != "index-bundle" {
+		cmd != "prewarm" && cmd != "warm-cache" && cmd != "benchmark" && cmd != "metrics" && cmd != "index" && cmd != "index-bundle" && cmd != "update" {
 		usage()
 		return
 	}
@@ -1070,6 +1072,8 @@ func main() {
 	case "--version", "-v", "version":
 		must(requireExactArgs("lightllama version", args, 0))
 		fmt.Println("lightllama version is", buildVersion())
+	case "update":
+		must(runUpdateCommand(args, os.Stdout))
 	case "list":
 		if len(args) > 1 || (len(args) == 1 && args[0] != "--remote") {
 			must(fmt.Errorf("usage: lightllama list [--remote]"))

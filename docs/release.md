@@ -14,8 +14,23 @@
   timestamps normalised so rebuilds are byte-identical where the
   toolchain allows; publish `checksums.txt` (sha256) for every asset.
 - Targets: darwin-arm64/amd64, linux-amd64/arm64, windows-amd64.
-  Asset names are a contract with install.sh/install.ps1 — changing
-  them requires changing both installers in the same commit.
+  Asset names are a contract with install.sh/install.ps1 and with
+  `lightllama update` (`cmd/lightllama/update.go`) — changing them
+  requires changing all three in the same commit. Update resolves
+  `releases/latest` (or `--version vX.Y.Z`), prefers
+  `lightllama_<tag>_<os>_<arch>.tar.gz`/`.zip`, falls back to the
+  raw `lightllama-<os>-<arch>[.exe]`, then to
+  `lightllama-binaries.zip` (inner checksums verified too), and
+  refuses to install anything not listed in the release
+  `checksums.txt` — so every one of those assets plus
+  `checksums.txt` must be uploaded, or update fails closed with
+  manual-install instructions. `update --check` only reads release
+  metadata and writes nothing; a successful update keeps the old
+  binary as `<exe>.bak`. The curl/irm installers resolve the
+  latest release the same way (pinned `v1.9.0` fallback until the
+  first release exists), need no Go/git on the release route, add
+  the install dir to PATH once (zsh/bash rc, Windows user PATH),
+  and support `LIGHTLLAMA_DRY_RUN=1` / `make check-installers`.
 - Gate before tagging: `gofmt -l` clean, `go vet ./...`,
   `go test ./... -count=1`, independent verifier, `doctor`/`selftest`
   smoke on the built binary, `make verify-release` hash re-check.

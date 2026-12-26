@@ -42,6 +42,15 @@ build:
 test:
 	$(GO) test ./...
 
+# Installer syntax + dry-run plan (no writes, no network).
+# Asset names below are also the `lightllama update` contract
+# (cmd/lightllama/update.go): per-platform archive, raw binary,
+# lightllama-binaries.zip and checksums.txt must all be uploaded
+# to the GitHub Release for update/install to verify fail-closed.
+check-installers:
+	sh -n install.sh
+	LIGHTLLAMA_DRY_RUN=1 sh install.sh
+
 release:
 	@command -v zip >/dev/null 2>&1 || { echo "make release needs 'zip' (Windows archive + lightllama-binaries.zip)"; exit 1; }
 	rm -rf dist

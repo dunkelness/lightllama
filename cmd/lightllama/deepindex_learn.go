@@ -2,7 +2,8 @@ package main
 
 // Online ML over the deep index: per-layer mixing of feature experts
 // (fire prior, layer->layer transitions, within-layer coactivation,
-// topic profile, hashed token-id counts, conversation EMA), learned
+// topic profile, hashed token-id counts, conversation EMA,
+// previous-token persistence), learned
 // prequentially — predict layer L from what is known before L routes,
 // score against the actual route, then update. That ordering is the
 // honesty rule: metrics below are never scored on data already folded
@@ -33,14 +34,18 @@ const (
 	deepFeatTopic
 	deepFeatToken
 	deepFeatConv
+	deepFeatPersist
 	deepFeatures
 )
 
-var deepFeatureNames = [deepFeatures]string{"fire", "transition", "coactivation", "topic", "token", "conversation"}
+var deepFeatureNames = [deepFeatures]string{"fire", "transition", "coactivation", "topic", "token", "conversation", "persistence"}
 
-// Prior mixing weights before any observation: transitions and the
-// conversation carry most signal in routed models; fire is the floor.
-var deepDefaultMix = [deepFeatures]float64{0.15, 0.35, 0.10, 0.15, 0.10, 0.15}
+// Prior mixing weights before any observation: transitions,
+// persistence and the conversation carry most signal in routed
+// models; fire is the floor. In the default route profile the
+// coactivation/token features are absent (not materialised), so
+// their weight renormalises onto the present features.
+var deepDefaultMix = [deepFeatures]float64{0.10, 0.30, 0.05, 0.15, 0.10, 0.15, 0.15}
 
 // deepConversation is one session's expert EMA: ema[layerOff[p]+e],
 // decayed per routed token, so recent turns of THIS conversation
@@ -269,11 +274,12 @@ func (d *deepIndex) recordPrefetchOutcome(issuedBytes, hitBytes int64, predicted
 
 // deepPredictContext is everything known before a layer routes.
 type deepPredictContext struct {
-	PrevExperts  []int  // previous MoE layer's actual experts (same token)
-	KnownExperts []int  // already-known experts of THIS layer (partial route)
-	Topic        string // prompt topic tag, "" = unknown
-	TokenID      int64  // current token id, -1 = unknown
-	Conversation string // session id, "" = none
+	PrevExperts      []int  // previous MoE layer's actual experts (same token)
+	PrevTokenExperts []int  // THIS layer's actual experts on the previous token
+	KnownExperts     []int  // already-known experts of THIS layer (partial route)
+	Topic            string // prompt topic tag, "" = unknown
+	TokenID          int64  // current token id, -1 = unknown
+	Conversation     string // session id, "" = none
 }
 
 // deepPrediction is one expert's firing probability + exact byte cost.
@@ -289,6 +295,7 @@ type deepPrediction struct {
 // counts-only fast path with no scoring/mixing update).
 type deepObservation struct {
 	Route        map[int][]int
+	PrevRoute    map[int][]int // previous token's route (persistence), may be nil
 	Topic        string
 	TokenID      int64 // -1 unknown
 	Conversation string
@@ -504,6 +511,30 @@ func (d *deepIndex) featureDistsLocked(p int, ctx deepPredictContext) ([deepFeat
 		dists[deepFeatToken] = smooth(d.scratchDists[deepFeatToken], func(e int) float64 { return float64(d.tokenFire[base+e]) }, tot, 16)
 		present[deepFeatToken] = dists[deepFeatToken] != nil
 	}
+	if l.Persist != nil && len(ctx.PrevTokenExperts) > 0 {
+		acc := d.scratchAcc[:E]
+		for e := range acc {
+			acc[e] = 0
+		}
+		var tot float64
+		for _, pe := range ctx.PrevTokenExperts {
+			if pe < 0 || pe >= E || l.PersistTot[pe] == 0 {
+				continue
+			}
+			w := 1.0 / float64(l.PersistTot[pe])
+			for e := 0; e < E; e++ {
+				acc[e] += float64(l.Persist[pe*E+e]) * w
+			}
+			tot++
+		}
+		if tot > 0 {
+			for e := range acc {
+				acc[e] /= tot
+			}
+			dists[deepFeatPersist] = smooth(d.scratchDists[deepFeatPersist], func(e int) float64 { return acc[e] * 100 }, 100, 4)
+			present[deepFeatPersist] = dists[deepFeatPersist] != nil
+		}
+	}
 	if c := d.convStateLocked(ctx.Conversation, false); c != nil && c.tokens > 0 {
 		off := d.convOffset(p)
 		var tot float64
@@ -615,7 +646,7 @@ func (d *deepIndex) predictExperts(layer int, ctx deepPredictContext, k int) []d
 // updateLayerCountsLocked folds one layer's actual route into every
 // count structure. Shared by recordRoute (counts only) and
 // recordObservation (after scoring that layer).
-func (d *deepIndex) updateLayerCountsLocked(p int, experts, prevExperts []int, topic string, tokenID int64, conv *deepConversation) {
+func (d *deepIndex) updateLayerCountsLocked(p int, experts, prevExperts, prevTokenExperts []int, topic string, tokenID int64, conv *deepConversation) {
 	l := d.layers[p]
 	l.Routings++
 	tb := -1
@@ -661,6 +692,19 @@ func (d *deepIndex) updateLayerCountsLocked(p int, experts, prevExperts []int, t
 				}
 				(*cell)++
 				l.CoactTotals[e]++
+			}
+		}
+		if l.Persist != nil {
+			for _, pe := range prevTokenExperts {
+				if pe < 0 || pe >= l.Experts {
+					continue
+				}
+				cell := &l.Persist[pe*l.Experts+e]
+				if *cell == 65535 {
+					d.halvePersistLocked(l)
+				}
+				(*cell)++
+				l.PersistTot[pe]++
 			}
 		}
 		if p > 0 && l.Trans != nil {
@@ -740,8 +784,8 @@ func (d *deepIndex) recordObservation(obs deepObservation) deepObservationResult
 			prevExperts = nil
 			continue
 		}
-		ctx := deepPredictContext{PrevExperts: prevExperts, Topic: obs.Topic,
-			TokenID: obs.TokenID, Conversation: obs.Conversation}
+		ctx := deepPredictContext{PrevExperts: prevExperts, PrevTokenExperts: obs.PrevRoute[l.Layer],
+			Topic: obs.Topic, TokenID: obs.TokenID, Conversation: obs.Conversation}
 		dists, present := d.featureDistsLocked(p, ctx)
 		probs := d.mixedProbsLocked(p, dists, present)
 		// Score: top-k hits (k=len(actual)), log-loss, Brier.
@@ -848,7 +892,7 @@ func (d *deepIndex) recordObservation(obs deepObservation) deepObservationResult
 			}
 			d.learnSteps[p]++
 		}
-		d.updateLayerCountsLocked(p, valid, prevExperts, obs.Topic, obs.TokenID, conv)
+		d.updateLayerCountsLocked(p, valid, prevExperts, obs.PrevRoute[l.Layer], obs.Topic, obs.TokenID, conv)
 		for _, e := range valid {
 			actual[e] = false
 		}

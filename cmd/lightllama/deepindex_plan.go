@@ -230,13 +230,20 @@ func (d *deepIndex) layerPlan(layer int, ctx deepPredictContext, k int, maxGap i
 	return finishDeepPlan("layer", "", d.gen, d.expertRangesLocked(preds), maxGap)
 }
 
-// topicPlan chains predictions across layers for a topic/token/
-// conversation context: each layer's top-k predicted experts become
-// the next layer's PrevExperts, so transition structure shapes the
-// whole plan. This is the "what will this prompt probably need" plan.
-func (d *deepIndex) topicPlan(ctx deepPredictContext, kPerLayer int, maxGap int64) *deepPlan {
+// promptPlan chains predictions across layers for a prompt context
+// (topic/token/conversation): each layer's top-k predicted experts
+// become the next layer's PrevExperts, so transition structure
+// shapes the whole plan. Returns the per-layer predictions (for
+// retention pricing) and the coalesced range plan (bytes, gap bytes,
+// expected hit bytes). Transient: built per generation, never
+// cached unless the caller enabled the plan reserve for other
+// plans. This is the "what will this prompt probably need" plan;
+// it prices and retains, it does not fetch — fetching stays with
+// the single per-layer EV gate in index_wiring.go, so prompt-plan
+// bytes are never double-counted as prefetch.
+func (d *deepIndex) promptPlan(ctx deepPredictContext, kPerLayer int, maxGap int64) ([]deepPrediction, *deepPlan) {
 	if d == nil {
-		return nil
+		return nil, nil
 	}
 	d.mu.RLock()
 	layers := make([]int, len(d.layers))
@@ -246,7 +253,7 @@ func (d *deepIndex) topicPlan(ctx deepPredictContext, kPerLayer int, maxGap int6
 	disabled := d.disabled
 	d.mu.RUnlock()
 	if disabled || len(layers) == 0 {
-		return nil
+		return nil, nil
 	}
 	var allPreds []deepPrediction
 	prev := ctx.PrevExperts
@@ -263,9 +270,18 @@ func (d *deepIndex) topicPlan(ctx deepPredictContext, kPerLayer int, maxGap int6
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.disabled || d.idx == nil {
-		return nil
+		return nil, nil
 	}
-	return finishDeepPlan("topic", "", d.gen, d.expertRangesLocked(allPreds), maxGap)
+	return allPreds, finishDeepPlan("prompt", "", d.gen, d.expertRangesLocked(allPreds), maxGap)
+}
+
+// topicPlan is promptPlan's range set only (library callers).
+func (d *deepIndex) topicPlan(ctx deepPredictContext, kPerLayer int, maxGap int64) *deepPlan {
+	_, plan := d.promptPlan(ctx, kPerLayer, maxGap)
+	if plan != nil {
+		plan.Kind = "topic"
+	}
+	return plan
 }
 
 // hotRowRanges returns coalesced ranges of rows used at least minUses
@@ -643,6 +659,7 @@ func estimateDeepIndexReport(idx *modelIndex, cfg deepIndexConfig) deepIndexRepo
 		rep.BudgetBytes = cfg.BudgetBytes
 	}
 	sh := censusDeepShape(idx)
+	rep.Skipped = deepSkippedComponents(idx, sh, cfg)
 	remaining := cfg.BudgetBytes
 	spend := func(name string, units, bytes int64, note string) bool {
 		if bytes < 0 || bytes > remaining {
@@ -662,7 +679,14 @@ func estimateDeepIndexReport(idx *modelIndex, cfg deepIndexConfig) deepIndexRepo
 			rep.Degraded = append(rep.Degraded, "transitions dropped: over budget")
 		}
 	}
-	if cb := deepCoactBytes(sh); cb > 0 {
+	if cfg.Persist {
+		if pb := deepPersistBytes(sh); pb > 0 {
+			if !spend("persistence", pb/2, pb, "dense prev-token same-layer expert matrix, uint16") {
+				rep.Degraded = append(rep.Degraded, "persistence dropped: over budget")
+			}
+		}
+	}
+	if cb := deepCoactBytes(sh); cfg.Coact && cb > 0 {
 		if !spend("coactivation", cb/2, cb, "dense within-layer expert matrix, uint16") {
 			rep.Degraded = append(rep.Degraded, "coactivation dropped: over budget")
 		}
@@ -727,8 +751,13 @@ func estimateDeepIndexReport(idx *modelIndex, cfg deepIndexConfig) deepIndexRepo
 		}
 		spend(name, rows, deepRowBytes(idx, entries, slim), note)
 	}
-	addRows(sh.rowEntries, "rows", "row-addressable tables, 9 B/row (4 slim)")
-	planCap := deepPlanReserveBytes(idx, cfg.BudgetBytes)
+	if cfg.Rows {
+		addRows(sh.rowEntries, "rows", "row-addressable tables, 9 B/row (4 slim)")
+	}
+	var planCap int64
+	if cfg.PlanCache {
+		planCap = deepPlanReserveBytes(idx, cfg.BudgetBytes)
+	}
 	if planCap > remaining {
 		planCap = remaining
 	}
@@ -738,7 +767,7 @@ func estimateDeepIndexReport(idx *modelIndex, cfg deepIndexConfig) deepIndexRepo
 	if cfg.AllRows {
 		addRows(sh.allRowExtra, "rows-all", "every matrix tensor's rows (opt-in)")
 	}
-	if sh.totalBlocks > 0 {
+	if cfg.Blocks && sh.totalBlocks > 0 {
 		capBytes := cfg.BudgetBytes * 2 / 5
 		if capBytes > remaining {
 			capBytes = remaining
@@ -769,6 +798,50 @@ func estimateDeepIndexReport(idx *modelIndex, cfg deepIndexConfig) deepIndexRepo
 	}
 	rep.Enabled = true
 	return rep
+}
+
+// adaptDeepIndexConfig makes the default-on profile adaptive to
+// the machine and the model, without ever raising the user's
+// ceiling:
+//   - dense model (no routed experts) and no explicit library
+//     materialisation requested: disabled. Deep evidence cannot
+//     feed expert prediction there, so every byte would be filler;
+//     RAM stays with KV/resident trunk.
+//   - known RAM: budget capped at RAM/32 (KV may use RAM/4; the
+//     deep index gets an eighth of that), floored at 1 MiB so a
+//     tiny machine degrades components instead of vanishing, and
+//     never above the 200 MiB hard ceiling. Unknown RAM (non-Linux
+//     totalRAMBytes) keeps the configured ceiling; useful-component
+//     sizing still bounds actual allocation far below it on
+//     typical MoE shapes.
+//
+// The returned note is for stderr diagnostics.
+func adaptDeepIndexConfig(idx *modelIndex, cfg deepIndexConfig, ramBytes int64) (deepIndexConfig, string) {
+	if !cfg.Enabled || idx == nil {
+		return cfg, cfg.Reason
+	}
+	sh := censusDeepShape(idx)
+	if !sh.routed && !cfg.Coact && !cfg.Rows && !cfg.AllRows && !cfg.Blocks && !cfg.PlanCache && cfg.TokenBuckets <= 0 {
+		cfg.Enabled = false
+		cfg.Reason = "dense model: no routed experts, deep evidence cannot feed prediction (RAM left to KV; LIGHTLLAMA_DEEP_INDEX_BLOCKS/ROWS=1 for library materialisation)"
+		return cfg, cfg.Reason
+	}
+	if cfg.BudgetBytes > deepIndexMaxBudgetBytes {
+		cfg.BudgetBytes = deepIndexMaxBudgetBytes
+	}
+	note := cfg.Reason
+	if ramBytes > 0 {
+		capBytes := ramBytes / 32
+		if capBytes < 1<<20 {
+			capBytes = 1 << 20
+		}
+		if cfg.BudgetBytes > capBytes {
+			cfg.BudgetBytes = capBytes
+			note = fmt.Sprintf("adaptive budget %d B (RAM/32 cap, ceiling 200 MiB; LIGHTLLAMA_DEEP_INDEX=0 to disable)", capBytes)
+			cfg.Reason = note
+		}
+	}
+	return cfg, note
 }
 
 // deepIndexCostBenefit answers "is the deep index worth its RAM for
@@ -811,8 +884,8 @@ func deepIndexCostBenefit(idx *modelIndex, cfg deepIndexConfig, link deepLink) d
 	}
 	if !cb.Routed {
 		cb.Reasons = append(cb.Reasons,
-			"dense model: no routed experts, so transitions/coactivation/topic/token/conversation learning have nothing to predict",
-			"only rows (embed/head hot rows), block presence and the deterministic plan remain — usually worth a small budget, not 200 MiB; RAM is better spent on KV/resident trunk")
+			"dense model: no routed experts, so transitions/persistence/topic/conversation learning have nothing to predict; the adaptive default disables the deep index here",
+			"only explicit library materialisation (rows, block presence, deterministic plan) remains — usually worth a small budget, not 200 MiB; RAM is better spent on KV/resident trunk")
 		if cb.RowAddressableBytes > 2<<30 {
 			cb.Recommend = true
 			cb.Reasons = append(cb.Reasons, "row-addressable tables exceed 2 GiB: hot-row materialisation alone can justify a modest budget")
@@ -823,13 +896,16 @@ func deepIndexCostBenefit(idx *modelIndex, cfg deepIndexConfig, link deepLink) d
 	for _, c := range cb.Report.Components {
 		has[c.Name] = true
 	}
-	if has["transitions"] && has["topics"] && has["token"] {
+	if has["transitions"] && has["topics"] {
 		cb.Recommend = true
 		cb.Reasons = append(cb.Reasons, fmt.Sprintf(
-			"routed model (%d layers, %d experts): full learning state fits in %d of %d budget bytes; prediction, EV prefetch and retention become priceable per expert",
+			"routed model (%d layers, %d experts): route-fed learning state fits in %d of %d budget bytes (ceiling, not target); prediction, EV prefetch and retention become priceable per expert",
 			cb.Layers, cb.ExpertsTotal, cb.Report.Bytes, cb.Report.BudgetBytes))
 	} else {
-		cb.Reasons = append(cb.Reasons, "budget too small for transitions+topics+token together: raise LIGHTLLAMA_DEEP_INDEX_MB or accept degraded prediction")
+		cb.Reasons = append(cb.Reasons, "budget too small for transitions+topics together: raise LIGHTLLAMA_DEEP_INDEX_MB or accept degraded prediction")
+	}
+	for _, skipped := range cb.Report.Skipped {
+		cb.Reasons = append(cb.Reasons, "not materialised (does not feed the route): "+skipped)
 	}
 	if cb.BreakEvenProb > 0 {
 		cb.Reasons = append(cb.Reasons, fmt.Sprintf(
@@ -837,7 +913,7 @@ func deepIndexCostBenefit(idx *modelIndex, cfg deepIndexConfig, link deepLink) d
 			cb.TypicalExpertBytes, cb.BreakEvenProb))
 	}
 	cb.Reasons = append(cb.Reasons,
-		"opportunity cost: these bytes are not KV/context; enable only where prediction quality (Metrics precision@k, waste ratio) proves it pays",
-		"block heat/presence is the least valuable component and is capped/coarsened first under pressure")
+		"opportunity cost: these bytes are not KV/context; the kill criterion is measured prediction quality (route precision/recall and wasted-byte ledger in metricsString), and LIGHTLLAMA_DEEP_INDEX=0 is the switch",
+		"block heat/presence is the least valuable component: not materialised by default, capped/coarsened first when explicitly enabled")
 	return cb
 }

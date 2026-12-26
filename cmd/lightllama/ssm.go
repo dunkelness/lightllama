@@ -41,7 +41,6 @@ package main
 import (
 	"fmt"
 	"math"
-	"runtime"
 	"strings"
 	"sync"
 )
@@ -511,7 +510,7 @@ func ssmDeltaStep(cfg ssmConfig, state *ssmState, q, k, v, beta, gate []float32)
 		}
 	}
 
-	workers := runtime.NumCPU()
+	workers := computeWorkers() // LIGHTLLAMA_WORKERS budget, not raw NumCPU
 	if workers > Hv {
 		workers = Hv
 	}

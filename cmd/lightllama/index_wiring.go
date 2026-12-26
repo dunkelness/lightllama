@@ -50,36 +50,53 @@ package main
 // for architecture config and tokenizer. The index is the principal
 // source for weight ranges and prediction, not a header replacement.
 //
-// One prediction route, two opt-ins (decision, 2026-12-26): there are
-// three learned components in tree — this file's indexMLState,
-// mlpredictor.go's mlPredictor and deepindex_learn.go's Hedge mixer —
-// and exactly one route feeds prefetch: fetch_cache.go
+// One prediction route (decision, 2026-12-26): there are three
+// learned components in tree — this file's indexMLState,
+// mlpredictor.go's mlPredictor and deepindex_learn.go's Hedge
+// mixer — and exactly one route feeds prefetch: fetch_cache.go
 // prefetchNextLayer -> predictNextExperts (blend) -> applyIndex-
-// Retention -> evFilterExperts (the only EV gate). The opt-ins plug
-// into that route, they never add a parallel one:
-//   - LIGHTLLAMA_ML_PREDICTOR=1: mlPredictor REPLACES indexMLState as
-//     the ML learner (observe instead of train, predict instead of
-//     predictProbsML, same blend weight). Both are never trained on
-//     the same routing. indexMLState then only carries the shared
-//     metrics ledger (pending scoring / EV / retention counters).
-//     A corrupt/foreign ml profile falls back to indexMLState.
-//   - LIGHTLLAMA_DEEP_INDEX=1: the deep index is built lazily (first
-//     generation/record/predict, never on pull) and fed counts only
-//     (recordRoute per completed token route). Its dense transition/
-//     coactivation/topic distributions join the blend as one bounded
-//     evidence term. recordObservation (Hedge training) is NOT
-//     called: that would be a second ML learner on the same data.
-//   - The mlpredictor_plan.go adapters (predictBlended, observeBoth,
-//     planDownloads, planRetention, applyToModelIndex, candidate/
-//     resident builders) and the deep plan/EV/retention planners
-//     (planPrefetchEV, retentionPlan, layerPlan, ...) are experimental
-//     and disabled: the route above already blends, prices EV and
-//     retains, and wiring a second EV/retention rule would double-
-//     count bytes. See docs/ml-predictor.md and
-//     docs/model-index-deep.md ("Integration decision").
-// LIGHTLLAMA_INDEX=0 disables the whole wiring, opt-ins included.
-// Token id is not threaded to this layer, so the ml token feature and
-// the deep token/conversation features stay off in this route.
+// Retention -> evFilterExperts (the only EV gate, the only
+// hit/waste/EV ledger). Everything else plugs into that route, it
+// never adds a parallel one:
+//   - LIGHTLLAMA_ML_PREDICTOR=1 (opt-in): mlPredictor REPLACES
+//     indexMLState as the ML learner (observe instead of train,
+//     predict instead of predictProbsML, same blend weight). Both
+//     are never trained on the same routing. indexMLState then
+//     only carries the shared metrics ledger.
+//   - Deep index (DEFAULT ON, adaptive; LIGHTLLAMA_DEEP_INDEX=0
+//     is the kill switch): built lazily (first generation/record/
+//     predict, never on pull), budget capped at 200 MiB and
+//     RAM/32, off for dense models, and materialising only
+//     route-fed components (fire/geometry, transitions,
+//     previous-token persistence, topics, conversation EMA, mixer
+//     state — zero bytes for block heat, rows, coactivation, token
+//     counts and plan reserve; see deepindex.go). Fed counts only
+//     (recordRouteCtx per completed token route, with topic,
+//     conversation and previous-token route), its dense
+//     distributions join the blend as one bounded evidence term
+//     (0.15, funded by trimming the other terms). At
+//     beginGeneration a transient prompt plan (deterministic trunk
+//     + topic/conversation expert plan) is priced only on bytes
+//     absent from local file/RAM/SSD cache and merged into the
+//     single retention pass by max(prob), never summed, and never
+//     fetched outside the EV gate. recordObservation (Hedge
+//     training) is NOT called: that would be a second ML learner
+//     on the same data, so mixing weights stay at their priors.
+//   - The mlpredictor_plan.go adapters and the deep library
+//     planners (planPrefetchEV, retentionPlan, layerPlan, ...)
+//     remain experimental and uncalled by the route, except
+//     planPrefetchEV pricing the prompt plan's absent bytes for
+//     the summary (a price, not a fetch decision). A second
+//     blend/EV/retention rule would double-count bytes.
+//   - No Prob feedback: predictNextExperts does not write its
+//     blended probabilities back into the index learned layer and
+//     does not read Prob as evidence (that loop self-reinforced
+//     and persisted). Index evidence is UseCount only.
+// LIGHTLLAMA_INDEX=0 disables the whole wiring, deep included.
+// Token id and prompt-vs-decode phase are not threaded to this
+// layer (decode/fetch call sites are outside this file), so the
+// token features stay off and unallocated in this route;
+// prev-prev-token routing IS threaded to the mlPredictor context.
 
 import (
 	"crypto/sha256"
@@ -102,6 +119,7 @@ func indexWiringEnabled() bool { return speedEnvEnabled("LIGHTLLAMA_INDEX") }
 // lookups are read-only maps, learning/prediction serialise on mu).
 type indexWiring struct {
 	mu        sync.Mutex
+	set       *shardSet // owning set (residency checks for the prompt plan)
 	model     Model
 	path      string // modelIndexPath(model)
 	idx       *modelIndex
@@ -123,23 +141,37 @@ type indexWiring struct {
 	topic string
 	conv  string
 	// Token/layer tracking within a generation.
-	tokenPos       int
-	lastLayer      int
-	prevLayerIDs   []int         // previous layer, same token
-	prevTokenByLay map[int][]int // same layer, previous token
-	pending        map[int][]indexPendingPred
-	lastPredicted  map[int][]int
-	// Opt-ins (see header): lazily initialised once by
-	// ensureOptInsLocked on first generation/record/predict, so
-	// pull and the offline fallback never allocate them.
+	tokenPos         int
+	lastLayer        int
+	prevLayerIDs     []int         // previous layer, same token
+	prevTokenByLay   map[int][]int // same layer, previous token
+	prevPrevTokenLay map[int][]int // same layer, token before that
+	pending          map[int][]indexPendingPred
+	lastPredicted    map[int][]int
+	// Lazily initialised once by ensureOptInsLocked on first
+	// generation/record/predict, so pull and the offline fallback
+	// never allocate them. mlAlt is opt-in; deep is default-on.
 	optInsTried bool
 	mlAlt       *mlPredictor // LIGHTLLAMA_ML_PREDICTOR=1: replaces ml as learner
 	mlNote      string       // why mlAlt is/isn't the learner, for diagnostics
-	deep        *deepIndex   // LIGHTLLAMA_DEEP_INDEX=1: dense counts evidence
+	deep        *deepIndex   // default-on adaptive dense counts evidence
 	deepPath    string       // deepIndexPathFor(model)
 	deepNote    string       // build/load outcome, for diagnostics
+	deepBudget  int64        // adaptive ceiling the deep index was built under
 	deepRoute   map[int][]int
-	deepRoutes  int64 // completed token routes folded into deep
+	deepPrev    map[int][]int // previous completed token route (persistence)
+	deepRoutes  int64         // completed token routes folded into deep
+	// Transient prompt plan for this generation (beginGeneration):
+	// per-layer expert probabilities merged into retention once,
+	// plus the absent-bytes EV price for the summary.
+	deepPrompt       map[int]map[int]float64
+	promptPlanBytes  int64 // deterministic + topic-plan bytes
+	promptAbsentB    int64 // of those, not local/RAM/SSD resident
+	promptExpectedB  float64
+	promptRequests   int
+	promptEVBytes    int64 // absent expert bytes passing the EV price
+	promptEVms       float64
+	promptPlanLayers int // layers with deep evidence behind the plan
 }
 
 type indexExpertRef struct {
@@ -167,14 +199,16 @@ func attachModelIndex(set *shardSet) *indexWiring {
 	}
 	m := set.Model
 	w := &indexWiring{
-		model:          m,
-		path:           modelIndexPath(m),
-		statsKey:       indexStatsKeyFor(m),
-		mlPath:         indexMLPath(m),
-		lastLayer:      -1,
-		prevTokenByLay: map[int][]int{},
-		pending:        map[int][]indexPendingPred{},
-		lastPredicted:  map[int][]int{},
+		set:              set,
+		model:            m,
+		path:             modelIndexPath(m),
+		statsKey:         indexStatsKeyFor(m),
+		mlPath:           indexMLPath(m),
+		lastLayer:        -1,
+		prevTokenByLay:   map[int][]int{},
+		prevPrevTokenLay: map[int][]int{},
+		pending:          map[int][]indexPendingPred{},
+		lastPredicted:    map[int][]int{},
 	}
 	var old *modelIndex
 	if cached, err := loadModelIndex(m); err == nil {
@@ -241,9 +275,10 @@ func (w *indexWiring) summary() string {
 		w.note, len(w.idx.Entries), w.path, w.ml.Records, w.routeStatusLocked())
 }
 
-// routeStatusLocked is the one-line opt-in state for stderr: which ML
-// learner owns the route and whether the deep index is live. Before
-// the lazy init it reports the configured opt-in as pending without
+// routeStatusLocked is the one-line route state for stderr: which
+// ML learner owns the route and whether the deep index is live,
+// with its RAM cost against the adaptive budget. Before the lazy
+// init it reports the default-on deep index as pending without
 // allocating anything. Caller holds mu.
 func (w *indexWiring) routeStatusLocked() string {
 	ml := "ml_route=index"
@@ -260,18 +295,24 @@ func (w *indexWiring) routeStatusLocked() string {
 	deep := "deep=off"
 	switch {
 	case w.deep != nil:
-		deep = fmt.Sprintf("deep=on bytes=%d routes=%d", w.deep.Bytes(), w.deepRoutes)
+		rep := w.deep.Report()
+		deep = fmt.Sprintf("deep=on bytes=%d ram_bytes=%d budget=%d routes=%d components=%d skipped=%d",
+			w.deep.Bytes(), w.deep.Bytes(), rep.BudgetBytes, w.deepRoutes,
+			len(rep.Components), len(rep.Skipped))
 	case w.optInsTried && w.deepNote != "":
 		deep = "deep=off(" + w.deepNote + ")"
 	default:
-		if deepIndexConfigFromEnv().Enabled {
-			deep = "deep=opt-in,pending"
+		if cfg := deepIndexConfigFromEnv(); cfg.Enabled {
+			deep = "deep=default,pending"
+		} else if cfg.Reason != "" {
+			deep = "deep=off(" + cfg.Reason + ")"
 		}
 	}
 	return ml + " " + deep
 }
 
-// ensureOptInsLocked initialises the two opt-ins exactly once.
+// ensureOptInsLocked initialises the mlPredictor opt-in and the
+// default-on deep index exactly once.
 // Caller holds mu. Failures degrade to the default route (indexML
 // learner, no deep evidence) and are recorded in mlNote/deepNote;
 // they never fail decode.
@@ -297,27 +338,32 @@ func (w *indexWiring) ensureOptInsLocked() {
 			w.mlNote = fmt.Sprintf("mlpredictor profile rejected, index ML kept: %v", err)
 		}
 	}
-	// Deep index: dense counts evidence, counts-only feeding.
-	if cfg := deepIndexConfigFromEnv(); cfg.Enabled {
+	// Deep index: default-on adaptive dense counts evidence,
+	// counts-only feeding. adaptDeepIndexConfig caps the budget
+	// by RAM and disables it for dense models (no routed experts
+	// => no route-fed component could earn its bytes).
+	cfg, _ := adaptDeepIndexConfig(w.idx, deepIndexConfigFromEnv(), totalRAMBytes())
+	w.deepBudget = cfg.BudgetBytes
+	if cfg.Enabled {
 		w.deepPath = deepIndexPathFor(w.model)
 		deep, rep := buildDeepIndex(w.idx, cfg)
 		if deep == nil {
 			w.deepNote = rep.Reason
 		} else {
 			w.deep = deep
-			w.deepNote = fmt.Sprintf("built bytes=%d budget=%d", rep.Bytes, rep.BudgetBytes)
+			w.deepNote = fmt.Sprintf("built ram_bytes=%d budget=%d components=%d skipped=%d (%s)",
+				rep.Bytes, rep.BudgetBytes, len(rep.Components), len(rep.Skipped), cfg.Reason)
 			if err := deep.loadDeepIndex(w.deepPath); err == nil {
 				w.deepNote += ", state loaded"
 			} else if !os.IsNotExist(err) {
 				// Seeded-from-index counts remain; a stale deep
-				// file is never trusted into wrong shapes.
+				// file (e.g. v1 shape) is never trusted into
+				// wrong shapes.
 				w.deepNote += fmt.Sprintf(", state load failed (seeded counts kept): %v", err)
 			}
 		}
-	} else if cfg.Reason != "" && os.Getenv("LIGHTLLAMA_DEEP_INDEX") != "" {
-		// Only surface the reason when the user actually set the
-		// opt-in (invalid value / kill switch); the plain default
-		// stays a clean deep=off.
+	} else {
+		// Kill switch, invalid env or dense model: always say why.
 		w.deepNote = cfg.Reason
 	}
 }
@@ -335,29 +381,141 @@ func choicesFromIDs(ids []int) []ExpertChoice {
 	return out
 }
 
-// mlContextFor builds the mlpredictor context from wiring state.
-// TokenID is unknown at this layer (TokenKnown=false) and Prompt is
-// not distinguished, so those two features stay off in this route.
+// mlContextFor builds the mlpredictor context from wiring state,
+// including prev-prev-token routing for this layer. TokenID is
+// unknown at this layer (TokenKnown=false) and prompt-vs-decode
+// phase is not distinguished, so those two features stay off in
+// this route (and unallocated in the deep profile).
 func (w *indexWiring) mlContextFor(layer, topK int, prevLayer, prevToken []ExpertChoice) mlContext {
 	return mlContext{
 		Layer: layer, NumExperts: w.numExpert[layer], TopK: topK,
 		TokenPos: int64(w.tokenPos), Topic: w.topic, Conversation: w.conv,
 		PrevLayer: prevLayer, PrevToken: prevToken,
+		PrevPrevToken: choicesFromIDs(w.prevPrevTokenLay[layer]),
 	}
 }
 
 // flushDeepRouteLocked folds the accumulated token route into the
-// deep index (counts only: fire/transition/coactivation/topic) and
-// clears it. Caller holds mu.
+// deep index (counts only: fire/transition/persistence/topic/
+// conversation) and clears it, keeping it as the previous route
+// for the next token's persistence feature. Caller holds mu.
 func (w *indexWiring) flushDeepRouteLocked() {
 	if w.deep == nil || len(w.deepRoute) == 0 {
 		w.deepRoute = nil
 		return
 	}
-	w.deep.recordRoute(w.deepRoute, w.topic)
+	w.deep.recordRouteCtx(w.deepRoute, w.deepPrev, w.topic, w.conv, -1)
+	w.deepPrev = w.deepRoute
 	w.deepRoute = nil
 	w.deepRoutes++
 	w.dirty++
+}
+
+// buildPromptPlanLocked computes this generation's transient prompt
+// plan: deterministic trunk (critical/hot, row-addressable
+// excluded) plus the topic/conversation expert plan, priced only
+// on bytes absent from a local file or the RAM/SSD chunk cache.
+// It fetches nothing: absent expert bytes are EV-priced for the
+// summary (planPrefetchEV on measured CDN throughput; no measured
+// throughput => no EV price, never a guessed one) and the actual
+// fetching stays with the per-layer EV gate, so no byte is
+// counted or fetched twice. Per-layer expert probabilities are
+// kept for the single retention pass (merged by max there).
+// Caller holds mu.
+func (w *indexWiring) buildPromptPlanLocked() {
+	w.deepPrompt = nil
+	w.promptPlanBytes, w.promptAbsentB, w.promptRequests = 0, 0, 0
+	w.promptExpectedB, w.promptEVBytes, w.promptEVms, w.promptPlanLayers = 0, 0, 0, 0
+	if w.deep == nil || w.set == nil {
+		return
+	}
+	cache := defaultExpertFetchCache()
+	// Deterministic trunk: absent bytes are demand bytes this
+	// generation will need; resident ones cost nothing.
+	if det := w.deep.deterministicPlan(0); det != nil {
+		w.promptPlanBytes += det.Bytes
+		w.promptRequests += det.Requests
+		w.promptExpectedB += det.ExpectedHitBytes
+		for _, e := range w.idx.Entries {
+			if e.Expert >= 0 && e.Class == tensorClassExpertRoute {
+				continue
+			}
+			if e.RowAddressable || e.Length <= 0 || e.Shard < 0 || e.Shard >= len(w.set.Files) {
+				continue
+			}
+			if e.Heat != indexHeatCritical && e.Heat != indexHeatHot {
+				continue
+			}
+			sm := w.set.shardModel(e.Shard)
+			if localRangeAvailable(sm, e.Start, e.Length) {
+				continue
+			}
+			key := fmt.Sprintf("%s/%s:%s:%d:%d", sm.cacheID(), sm.File, e.Name, e.Start, e.Length)
+			if !cache.hasStored(key, e.Length) {
+				w.promptAbsentB += e.Length
+			}
+		}
+	}
+	// Topic/conversation expert plan, only with real deep evidence
+	// somewhere (a prior-shaped plan must not price speculation).
+	evidence := false
+	for layer := range w.numExpert {
+		if w.deepLayerEvidence(layer) {
+			evidence = true
+			w.promptPlanLayers++
+		}
+	}
+	if !evidence {
+		return
+	}
+	preds, plan := w.deep.promptPlan(deepPredictContext{
+		Topic: w.topic, Conversation: w.conv, TokenID: -1,
+	}, 8, 0)
+	if plan == nil || len(preds) == 0 {
+		return
+	}
+	w.promptPlanBytes += plan.Bytes
+	w.promptRequests += plan.Requests
+	w.promptExpectedB += plan.ExpectedHitBytes
+	w.deepPrompt = map[int]map[int]float64{}
+	var absentPreds []deepPrediction
+	for _, pr := range preds {
+		if w.deepPrompt[pr.Layer] == nil {
+			w.deepPrompt[pr.Layer] = map[int]float64{}
+		}
+		if pr.Prob > w.deepPrompt[pr.Layer][pr.Expert] {
+			w.deepPrompt[pr.Layer][pr.Expert] = pr.Prob
+		}
+		// Absent bytes per expert: slices neither local nor cached.
+		var absent int64
+		for _, part := range []string{"gate", "up", "down", "gate_up"} {
+			name := fmt.Sprintf("blk.%d.ffn_%s_exps.weight", pr.Layer, part)
+			sm, t, start, slice, ok := w.set.indexExpertSliceRange(name, pr.Expert)
+			if !ok || localRangeAvailable(sm, start, slice) {
+				continue
+			}
+			if !cache.hasStored(expertCacheKey(sm, t, pr.Expert, start, slice), slice) {
+				absent += slice
+			}
+		}
+		if absent > 0 {
+			w.promptAbsentB += absent
+			absentPreds = append(absentPreds, deepPrediction{
+				Layer: pr.Layer, Expert: pr.Expert, Prob: pr.Prob, Bytes: absent})
+		}
+	}
+	// EV price on absent bytes only, measured link only, RTT 0
+	// (no guessed round trip; conservative). This is a price for
+	// the summary, not a fetch decision: evFilterExperts remains
+	// the single gate that can schedule bytes.
+	if bps := globalCDNThroughput.snapshot(); bps > 0 && len(absentPreds) > 0 {
+		for _, dec := range planPrefetchEV(absentPreds, deepEVOptions{
+			BandwidthBPS: float64(bps), RTTms: 0,
+		}) {
+			w.promptEVBytes += dec.FetchBytes
+			w.promptEVms += dec.EVms
+		}
+	}
 }
 
 // deepLayerEvidence reports whether the deep index has any counts
@@ -669,14 +827,19 @@ func (w *indexWiring) beginGeneration(messages []ChatMessage) {
 	topic, conv := deriveIndexContext(messages)
 	w.mu.Lock()
 	// Close the previous generation's deep route under its own
-	// topic before the context changes, then build the opt-ins
-	// (first generation only; pull never allocates them).
+	// topic/conversation before the context changes, then build
+	// the mlPredictor opt-in and the default-on deep index (first
+	// generation only; pull never allocates them) and price this
+	// prompt's plan on absent bytes only.
 	w.flushDeepRouteLocked()
 	w.topic, w.conv = topic, conv
 	w.tokenPos, w.lastLayer = 0, -1
 	w.prevLayerIDs = nil
 	w.prevTokenByLay = map[int][]int{}
+	w.prevPrevTokenLay = map[int][]int{}
+	w.deepPrev = nil
 	w.ensureOptInsLocked()
+	w.buildPromptPlanLocked()
 	w.mu.Unlock()
 }
 
@@ -1362,6 +1525,31 @@ func (s *shardSet) recordIndexChoices(layer int, choices []ExpertChoice) {
 	}
 	if w.stats != nil {
 		w.stats.recordWithTopic(layer, ids, w.topic)
+		// Cross-layer transitions: recordWithTopic alone never
+		// fills stats.Transitions (only stats.recordRoute does,
+		// and calling it here would double-count the per-layer
+		// counts/coactivation/topic just recorded). Record the
+		// consecutive-layer transition directly: prevLayerIDs is
+		// this token's layer-1 routing exactly when lastLayer is
+		// layer-1 (layer 0 has ctx.prevLayer=nil, so token wraps
+		// never create a spurious last->first transition).
+		if layer > 0 && w.lastLayer == layer-1 && len(ctx.prevLayer) > 0 {
+			w.stats.ensure()
+			for _, a := range ctx.prevLayer {
+				if a < 0 {
+					continue
+				}
+				key := indexExpertKey(layer-1, a)
+				next := w.stats.Transitions[key]
+				if next == nil {
+					next = map[int]int64{}
+					w.stats.Transitions[key] = next
+				}
+				for _, b := range ids {
+					next[b]++
+				}
+			}
+		}
 	}
 	w.idx.recordExpertUse(layer, ids, w.topic, time.Now().Unix())
 	// Exactly one ML learner trains on this routing: the opt-in
@@ -1384,6 +1572,10 @@ func (s *shardSet) recordIndexChoices(layer int, choices []ExpertChoice) {
 			}
 		}
 	}
+	if w.prevPrevTokenLay == nil {
+		w.prevPrevTokenLay = map[int][]int{}
+	}
+	w.prevPrevTokenLay[layer] = w.prevTokenByLay[layer]
 	w.prevTokenByLay[layer] = ids
 	w.prevLayerIDs = ids
 	w.lastLayer = layer
@@ -1400,8 +1592,8 @@ func (s *shardSet) recordChoices(layer int, choices []ExpertChoice) {
 
 // predictNextExperts is the single prediction route: it ranks
 // layer+1 experts from the one ML learner (indexML, or the opt-in
-// mlPredictor replacing it) + usage stats + index learned layer +
-// opt-in deep dense counts, blended with the global predictor's
+// mlPredictor replacing it) + usage stats + index use counts +
+// default-on deep dense counts, blended with the global predictor's
 // ranked ids. Returns ranked experts with calibrated
 // probabilities, or nil when there is no evidence anywhere (cold
 // suppression: no speculative bytes on a guess). When only the
@@ -1436,10 +1628,15 @@ func (s *shardSet) predictNextExperts(layer int, choices []ExpertChoice, limit i
 	}
 	// Deep evidence: dense counts only, and only with real counts
 	// behind them (seeded/loaded/recorded), never a bare prior.
+	// Context is everything the wiring layer actually knows:
+	// previous layer (transitions), previous token same layer
+	// (persistence), topic and conversation. TokenID stays -1:
+	// not threaded here, and its table is unallocated.
 	var deepPreds []deepPrediction
 	if w.deepLayerEvidence(target) {
 		deepPreds = w.deep.predictExperts(target, deepPredictContext{
-			PrevExperts: ids, Topic: w.topic, TokenID: -1,
+			PrevExperts: ids, PrevTokenExperts: ctx.prevToken,
+			Topic: w.topic, Conversation: w.conv, TokenID: -1,
 		}, 0)
 	}
 	deepEvidence := len(deepPreds) > 0
@@ -1452,10 +1649,15 @@ func (s *shardSet) predictNextExperts(layer int, choices []ExpertChoice, limit i
 		statsEvidence = w.stats.layerRoutings(target) > 0 || len(statsPreds) > 0 &&
 			(w.stats.count(target, statsPreds[0].Expert) > 0 || statsPreds[0].Transition > 0)
 	}
+	// Index evidence is UseCount only. Prob is NOT read: it was
+	// this route's own previous output written back into the
+	// index, a self-reinforcing feedback loop that also
+	// persisted across runs. Stale Prob values in old index
+	// files are ignored here and never refreshed.
 	indexEvidence := false
 	candidates := w.idx.topExpertCandidates(target, 0)
 	for _, c := range candidates {
-		if c.Prob > 0 || c.UseCount > 0 {
+		if c.UseCount > 0 {
 			indexEvidence = true
 			break
 		}
@@ -1470,12 +1672,12 @@ func (s *shardSet) predictNextExperts(layer int, choices []ExpertChoice, limit i
 		}
 		return out
 	}
-	// Blend weights: default route unchanged. With deep evidence
-	// the dense term is funded by trimming ML/stats/index, not by
-	// inflating the total (calibration to topK happens below).
-	mlW, statsW, indexProbW, indexUseW := 0.55, 0.25, 0.10, 0.05
+	// Blend weights. With deep evidence the dense term (0.15) is
+	// funded by trimming ML/stats/index, not by inflating the
+	// total (calibration to topK happens below).
+	mlW, statsW, indexUseW := 0.55, 0.25, 0.05
 	if deepEvidence {
-		mlW, statsW, indexProbW, indexUseW = 0.50, 0.20, 0.07, 0.03
+		mlW, statsW, indexUseW = 0.50, 0.20, 0.03
 	}
 	prob := map[int]float64{}
 	if mlEvidence {
@@ -1520,12 +1722,10 @@ func (s *shardSet) predictNextExperts(layer int, choices []ExpertChoice, limit i
 				maxUse = c.UseCount
 			}
 		}
-		for _, c := range candidates {
-			v := indexProbW * c.Prob
-			if maxUse > 0 {
-				v += indexUseW * float64(c.UseCount) / float64(maxUse)
+		if maxUse > 0 {
+			for _, c := range candidates {
+				prob[c.Expert] += indexUseW * float64(c.UseCount) / float64(maxUse)
 			}
-			prob[c.Expert] += v
 		}
 	}
 	for rank, id := range global {
@@ -1545,12 +1745,12 @@ func (s *shardSet) predictNextExperts(layer int, choices []ExpertChoice, limit i
 	if len(out) > limit {
 		out = out[:limit]
 	}
-	// Persist predicted probabilities into the index learned layer
-	// and remember the pending prediction for scoring/retention.
+	// Remember the pending prediction for scoring/retention.
+	// Deliberately NOT written back into the index learned layer
+	// (no Prob feedback; see indexEvidence above).
 	pend := make([]indexPendingPred, 0, len(out))
 	predictedIDs := make([]int, 0, len(out))
 	for _, p := range out {
-		w.idx.setExpertProb(target, p.Expert, p.Prob)
 		pend = append(pend, indexPendingPred{expert: p.Expert, prob: p.Prob, bytes: w.expertBytes(target, p.Expert)})
 		predictedIDs = append(predictedIDs, p.Expert)
 	}
@@ -1636,7 +1836,10 @@ func (s *shardSet) evFilterExperts(layer int, preds []predictedExpert, topK int)
 // RAM/SSD cache and demotes/evicts improbable prefetched-unused
 // ones, for the predicted layer. Sweep set: newly predicted experts
 // plus the previous prediction for the layer (the ones whose reuse
-// probability just collapsed).
+// probability just collapsed). The generation's prompt-plan
+// probabilities for this layer merge in once, by max — the same
+// deep evidence must not be summed into a second retention
+// decision or counted twice in the ledger.
 func (s *shardSet) applyIndexRetention(layer int, preds []predictedExpert) {
 	w := s.index
 	if w == nil {
@@ -1653,7 +1856,14 @@ func (s *shardSet) applyIndexRetention(layer int, preds []predictedExpert) {
 	}
 	w.mu.Lock()
 	prev := append([]int(nil), w.lastPredicted[layer]...)
+	prompt := w.deepPrompt[layer]
+	delete(w.deepPrompt, layer) // merged once per layer per generation
 	w.mu.Unlock()
+	for expert, pp := range prompt {
+		if pp > prob[expert] {
+			prob[expert] = pp
+		}
+	}
 	for _, expert := range prev {
 		if _, ok := prob[expert]; !ok {
 			prob[expert] = 0.01 // no longer predicted: improbable reuse
@@ -1690,15 +1900,55 @@ func (s *shardSet) applyIndexRetention(layer int, preds []predictedExpert) {
 	}
 }
 
-// metricsString is the persisted learning quality line for stderr.
+// metricsString is the learning-quality + residency/cost line for
+// stderr: route precision/recall/waste (the single ledger), deep
+// RAM against its adaptive budget, deep SSD state size, prompt
+// plan coverage and absent/EV bytes, and a chunk-cache residency
+// snapshot (RAM/SSD/CDN/inflight). Coverage is recall (share of
+// actually-routed experts that were predicted) plus prompt-plan
+// expected-hit share and layers with deep evidence.
 func (w *indexWiring) metricsString() string {
 	if w == nil {
 		return ""
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	out := w.ml.Metrics.String() +
+	m := w.ml.Metrics
+	out := m.String() +
 		fmt.Sprintf(" ml_records=%d topic=%s %s", w.ml.Records, w.topic, w.routeStatusLocked())
+	coverage := 0.0
+	if m.Actual > 0 {
+		coverage = float64(m.Hits) / float64(m.Actual)
+	}
+	wasteRatio := 0.0
+	if m.SavedBytesEst+m.WastedBytesEst > 0 {
+		wasteRatio = float64(m.WastedBytesEst) / float64(m.SavedBytesEst+m.WastedBytesEst)
+	}
+	out += fmt.Sprintf(" route_coverage=%.3f route_waste_ratio=%.3f", coverage, wasteRatio)
+	if w.deep != nil {
+		var ssdState int64
+		if fi, err := os.Stat(w.deepPath); err == nil {
+			ssdState = fi.Size()
+		}
+		planCoverage := 0.0
+		if w.promptPlanBytes > 0 {
+			planCoverage = w.promptExpectedB / float64(w.promptPlanBytes)
+		}
+		out += fmt.Sprintf(" deep_ram_bytes=%d deep_budget_bytes=%d deep_ssd_state_bytes=%d deep_routes=%d"+
+			" deep_evidence_layers=%d/%d prompt_plan_bytes=%d prompt_absent_bytes=%d prompt_expected_hit_bytes=%.0f"+
+			" prompt_plan_coverage=%.3f prompt_requests=%d prompt_ev_bytes=%d prompt_ev_ms=%.1f cdn_throughput_bps=%d",
+			w.deep.Bytes(), w.deepBudget, ssdState, w.deepRoutes,
+			w.promptPlanLayers, len(w.numExpert), w.promptPlanBytes, w.promptAbsentB,
+			w.promptExpectedB, planCoverage, w.promptRequests, w.promptEVBytes,
+			w.promptEVms, globalCDNThroughput.snapshot())
+	}
+	// Residency snapshot of the shared chunk cache (not deep-only
+	// bytes; labelled cache_* so it is never summed with deep RAM).
+	cm := defaultExpertFetchCache().Metrics()
+	out += fmt.Sprintf(" cache_ram_bytes=%d cache_ram_budget=%d cache_ssd_bytes=%d cache_ssd_budget=%d"+
+		" cache_cdn_bytes=%d cache_prefetch_bytes=%d cache_prefetch_wasted_bytes=%d cache_inflight_bytes=%d",
+		cm.MemStoredBytes, cm.MemBudgetBytes, cm.StoredBytes, cm.BudgetBytes,
+		cm.CDNBytes, cm.PrefetchBytes, cm.PrefetchWastedBytes, cm.PrefetchInflight)
 	if w.mlAlt != nil {
 		out += " " + w.mlAlt.metricsSnapshot().String()
 	}
