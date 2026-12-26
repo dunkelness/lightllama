@@ -338,7 +338,18 @@ type deepShape struct {
 func censusDeepShape(idx *modelIndex) deepShape {
 	var sh deepShape
 	pos := map[int]int{}
+	// Stacked routed tensors (blk.N.ffn_*_exps.weight, Expert=-1)
+	// whose per-expert sub-entries were never expanded (expansion
+	// cap, non-tiling slice geometry, or an index saved before
+	// expansion): collected here and folded in below for layers
+	// with no sub-entries, so a MoE model is never censused as
+	// dense (which disabled the default-on deep index: deep=off).
+	var stacked []indexEntry
 	for i, e := range idx.Entries {
+		if e.Class == tensorClassExpertRoute && e.Expert == -1 && e.Layer >= 0 &&
+			len(e.Dims) == 3 && e.Dims[2] > 0 && e.Dims[2] <= 1<<16 {
+			stacked = append(stacked, e)
+		}
 		if e.Class == tensorClassExpertRoute && e.Expert >= 0 && e.Layer >= 0 {
 			sh.routed = true
 			p, ok := pos[e.Layer]
@@ -374,6 +385,39 @@ func censusDeepShape(idx *modelIndex) deepShape {
 		if e.BlockBytes > 0 && e.Length%int64(e.BlockBytes) == 0 {
 			sh.blockEntry = append(sh.blockEntry, i)
 			sh.totalBlocks = deepSatAdd(sh.totalBlocks, e.Length/int64(e.BlockBytes))
+		}
+	}
+	// Fold stacked routed tensors into layers that have no
+	// per-expert sub-entries: expert count from Dims[2] (the same
+	// source indexEntriesLocked uses for numExpert), per-expert
+	// bytes = tensor bytes / experts summed over gate/up/down
+	// parts. ExpertParts stay empty for these layers: plan ranges
+	// cannot address slices the index never expanded, but route
+	// counts/prediction (the deep default) work exactly as with
+	// sub-entries. Layers already censused from sub-entries are
+	// untouched, so nothing is double-counted.
+	stackedLayer := map[int]bool{}
+	for _, e := range stacked {
+		n := int(e.Dims[2])
+		p, ok := pos[e.Layer]
+		if !ok {
+			p = len(sh.layerNums)
+			pos[e.Layer] = p
+			sh.layerNums = append(sh.layerNums, e.Layer)
+			sh.experts = append(sh.experts, n)
+			sh.expertBytes = append(sh.expertBytes, make([]int64, n))
+			sh.expertParts = append(sh.expertParts, make([][]int, n))
+			sh.routed = true
+			stackedLayer[e.Layer] = true
+		}
+		if !stackedLayer[e.Layer] || sh.experts[p] != n {
+			continue // sub-entry layer (already counted) or inconsistent part
+		}
+		if e.Length > 0 {
+			per := e.Length / int64(n)
+			for x := range sh.expertBytes[p] {
+				sh.expertBytes[p][x] = deepSatAdd(sh.expertBytes[p][x], per)
+			}
 		}
 	}
 	// Sort layers ascending, carrying per-layer slices.

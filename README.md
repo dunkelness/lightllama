@@ -87,6 +87,7 @@ lightllama rm mi-modelo
 lightllama ps
 lightllama stop qwen2.5:0.5b
 lightllama serve                              # Ollama + OpenAI APIs on :11434
+lightllama top                                # live view of a running run/serve, from another terminal
 lightllama doctor
 lightllama version
 ```
@@ -123,6 +124,36 @@ sampling are controlled by env
 (auto|cpu|metal|mlx|cuda|vulkan; native GPU kernels do not exist yet, GPU
 requests fall back to CPU SIMD with an explicit note — see `doctor`),
 `LIGHTLLAMA_PREFILL_BATCH=0`, `LIGHTLLAMA_MEM_LIMIT_MB`).
+
+Disk safety: the SSD chunk-cache budget (`LIGHTLLAMA_CACHE_BUDGET_MB`,
+default 32 GiB) is a cap, not an entitlement — the effective budget
+also folds in free disk and a reserve (`LIGHTLLAMA_DISK_RESERVE_MB`,
+default 1 GiB, scaled down on small volumes), so the cache shrinks
+instead of filling the disk; index saves reclaim oldest chunks
+rather than failing on a full disk. `doctor` warns when disk is low.
+Cleanup is safe by default: `lightllama cache prune` prints a dry-run
+plan and deletes nothing without `--yes` (`--free 5GB` frees until
+5 GB is available, `--target <size>` caps kept chunks, `cache clean`
+empties the chunk cache; models/indexes are never touched).
+
+`lightllama top` is an htop-style live view for a second terminal
+while `run`/`serve`/`native-run`/`prewarm` works: model, phase
+(loading/prefill/decode/idle), current layer, prompt/generated
+tokens, tok/s and ETA, CDN MB/s + bytes/requests/queue, cache
+hit rate (RAM/SSD/local), prefetch used/wasted, predictor
+precision/recall, index size/RAM, process RSS/heap/swap, system
+CPU/RAM/swap, and disk free/cache/needed-upper-bound. Publishers
+write a counters-only JSON snapshot once a second to
+`~/.lightllama/telemetry/<pid>.json` (0600; never prompt/generated
+text, token ids, URLs or paths; `LIGHTLLAMA_TOP=0` disables,
+`LIGHTLLAMA_TOP_INTERVAL_MS` tunes). `top --once` prints one frame,
+`top --once --json` one JSON object for scripts, `top --json`
+streams NDJSON, `--interval 500ms` and `--pid N` filter/refresh.
+In the TUI, `q`+Enter or Ctrl-C quits; with no publisher running
+it waits and says how to start one. Fields that cannot be measured
+on the OS (e.g. RSS/system CPU on macOS/Windows) are `n/d`, never
+invented; with concurrent serve requests the detail line describes
+the most recent generation and `active_requests` stays exact.
 
 More commands: `search`, `fetch-experts`, `fetch-decode`, `engine`, `cache`,
 `plan`, `bench`, `selftest`, `context`, `context-auto`, `load-test`,

@@ -1943,7 +1943,7 @@ func (m *ds41Model) layerForward(layer int, streams, preMix []float32, pos int, 
 		return nil, nil, stats, fmt.Errorf("layer %d moe: %w", layer, err)
 	}
 	streams = hcPost(moeOut, streams, ffnMix.post, ffnMix.comb, cfg.HC, cfg.Hidden)
-	if m.progress {
+	if m.progress && !techLogsSuppressed.Load() {
 		srcStats := ""
 		if s, ok := m.src.(*shardDS41Source); ok {
 			fs := s.fetchStats()
@@ -2000,6 +2000,7 @@ func (m *ds41Model) forwardTokenLogits(token, pos int, st *ds41State, needLogits
 	preMix[0] = 1 // identity first read
 	st.selection, st.candidates = nil, nil
 	for layer := 0; layer < cfg.Layers; layer++ {
+		telemetrySetLayer(layer, cfg.Layers)
 		// Stream layer+1 (deterministic matrices + predicted experts)
 		// while this layer computes.
 		m.prefetchLayer(layer + 1)
@@ -2125,6 +2126,7 @@ func (m *ds41Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig, 
 	m.prefetchLayer(0)
 	var logits []float32
 	for pos, token := range prompt {
+		telemetrySetPrefill(pos, 1)
 		st.history = append(st.history, token)
 		var err error
 		var fstats fetchStats
@@ -2133,7 +2135,7 @@ func (m *ds41Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig, 
 		if err != nil {
 			return nil, stats, hitEOS, fmt.Errorf("prefill pos %d: %w", pos, err)
 		}
-		if m.progress {
+		if m.progress && !techLogsSuppressed.Load() {
 			fmt.Fprintf(os.Stderr, "ds41 prefill %d/%d done expert_bytes=%d hits=%d misses=%d\n",
 				pos+1, len(prompt), stats.Bytes, stats.CacheHits, stats.CacheMisses)
 		}

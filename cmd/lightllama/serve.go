@@ -139,6 +139,8 @@ func (b legacyBackend) Generate(_ context.Context, req serveGenRequest, emit fun
 		prompt = req.System + "\n\n" + prompt
 	}
 	start := time.Now()
+	defer telemetryBeginGeneration(req.Model, "llama.cpp/colibri (external)", estimateTokens(prompt), req.MaxTokens, 0)()
+	telemetrySetPhase("generating")
 	answer, err := b.run(req.Model, prompt)
 	if err != nil {
 		return serveGenResult{}, err

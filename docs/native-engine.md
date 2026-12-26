@@ -11,7 +11,11 @@ for cold weights. Models are never downloaded whole.
   weights fetched by Range → sampler/EOS → detokenizer. Control is by env:
   `LIGHTLLAMA_MAX_NEW`, `LIGHTLLAMA_RAW_PROMPT`, `LIGHTLLAMA_PROGRESS`,
   `LIGHTLLAMA_TEMP/TOP_K/TOP_P/...`, `LIGHTLLAMA_FETCH_PARALLEL`,
-  `LIGHTLLAMA_CACHE_BUDGET_MB` (default 32 GiB), `LIGHTLLAMA_PREFETCH=0`,
+  `LIGHTLLAMA_CACHE_BUDGET_MB` (default 32 GiB cap; effective budget
+  folds in free disk + `LIGHTLLAMA_DISK_RESERVE_MB` reserve, default
+  1 GiB scaled on small volumes — `lightllama cache prune` is the
+  dry-run-by-default cleanup, `doctor` warns on low disk),
+  `LIGHTLLAMA_PREFETCH=0`,
   `LIGHTLLAMA_PREFILL_BATCH=0`, `LIGHTLLAMA_MEM_LIMIT_MB`.
 - `run`/`serve` generate on the native engine for dense and huge MoE
   alike; auto mode keeps a llama.cpp fallback only for small dense

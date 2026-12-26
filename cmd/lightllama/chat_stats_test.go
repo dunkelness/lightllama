@@ -213,3 +213,31 @@ func TestDiffCacheHitRateAndGate(t *testing.T) {
 		t.Fatalf("hitRate=%v ok=%v, want 0.8", rate, ok)
 	}
 }
+
+// Normal `run` stays clean even with LIGHTLLAMA_PROGRESS set in the
+// shell: progress lines follow the tech-log gate (/debug), and the
+// deep route state is visible in the stats block (/stats, /debug)
+// instead of leaking native-decode lines into normal output.
+func TestProgressGateAndRouteStatusInStats(t *testing.T) {
+	t.Setenv("LIGHTLLAMA_PROGRESS", "1")
+	defer setTechLogs(true)
+	setTechLogs(false) // normal run: debug off
+	if progressEnabled() {
+		t.Fatal("progress enabled in normal run despite debug off")
+	}
+	setTechLogs(true) // /debug on (also serve/native-run default)
+	if !progressEnabled() {
+		t.Fatal("progress disabled with tech logs on")
+	}
+	t.Setenv("LIGHTLLAMA_PROGRESS", "")
+	if progressEnabled() {
+		t.Fatal("progress enabled without LIGHTLLAMA_PROGRESS")
+	}
+	out := formatTurnStats(&turnStats{
+		Engine: "LightLlama native", Model: "qwen4:35b-a3b",
+		RouteStatus: "ml_route=index deep=on bytes=123 ram_bytes=123 budget=456 routes=7 components=6 skipped=5",
+	})
+	if !strings.Contains(out, "index: ml_route=index deep=on bytes=123") {
+		t.Fatalf("stats missing deep route state:\n%s", out)
+	}
+}

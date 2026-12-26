@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -469,6 +470,12 @@ func TestUpdateValidateURL(t *testing.T) {
 		"https://github.com/dunkelness/lightllama/releases/download/v2.0.0/x.tar.gz",
 		"https://objects.githubusercontent.com/github-production-release-asset/x",
 		"https://release-assets.githubusercontent.com/x",
+		// Main channel: GitHub serves the branch tarball from
+		// codeload.github.com; the exact production URL must pass.
+		updateMainTarballURL,
+		"https://codeload.github.com/dunkelness/lightllama/tar.gz/refs/heads/main",
+		"https://CODELOAD.GITHUB.COM/dunkelness/lightllama/tar.gz/refs/heads/main",
+		"https://codeload.github.com:443/dunkelness/lightllama/tar.gz/refs/heads/main",
 	} {
 		if err := prod.validateURL(ok); err != nil {
 			t.Errorf("validateURL(%q) = %v, want ok", ok, err)
@@ -479,6 +486,14 @@ func TestUpdateValidateURL(t *testing.T) {
 		"https://evil.example.com/x",
 		"https://github.com.evil.example.com/x",
 		"file:///etc/passwd",
+		// codeload is one exact HTTPS host, not a wildcard:
+		"http://codeload.github.com/dunkelness/lightllama/tar.gz/refs/heads/main",
+		"https://sub.codeload.github.com/x",
+		"https://notcodeload.github.com/x",
+		"https://codeload.github.com.evil.example.com/x",
+		"https://codeload.github.com@evil.example.com/x",
+		"https://user@codeload.github.com/x",
+		"https://codeload.github.com:8443/x",
 	} {
 		if err := prod.validateURL(bad); err == nil {
 			t.Errorf("validateURL(%q) = nil, want refusal", bad)
@@ -490,6 +505,96 @@ func TestUpdateValidateURL(t *testing.T) {
 	}
 	if err := loop.validateURL("https://github.com/x"); err == nil {
 		t.Errorf("loopback mode must refuse non-loopback URLs")
+	}
+	if err := loop.validateURL(updateMainTarballURL); err == nil {
+		t.Errorf("loopback mode must refuse the codeload main tarball URL")
+	}
+}
+
+type updateRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f updateRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func updateStubResponse(r *http.Request, status int, location, body string) *http.Response {
+	h := make(http.Header)
+	if location != "" {
+		h.Set("Location", location)
+	}
+	return &http.Response{
+		StatusCode:    status,
+		Status:        fmt.Sprintf("%d %s", status, http.StatusText(status)),
+		Header:        h,
+		Body:          io.NopCloser(strings.NewReader(body)),
+		ContentLength: int64(len(body)),
+		Request:       r,
+	}
+}
+
+// Redirect hops go through the same allowlist as the initial URL:
+// github.com -> codeload.github.com (the main tarball route) is
+// followed, anything leaving the allowlist or downgrading to HTTP
+// is refused before the redirected request is ever sent.
+func TestUpdateGetRedirectHostValidation(t *testing.T) {
+	prodWith := func(transport http.RoundTripper) *updater {
+		return &updater{apiBase: updateAPIDefault, client: &http.Client{Transport: transport}}
+	}
+
+	t.Run("direct codeload main tarball", func(t *testing.T) {
+		u := prodWith(updateRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.String() != updateMainTarballURL {
+				t.Errorf("request URL = %q, want %q", r.URL, updateMainTarballURL)
+			}
+			return updateStubResponse(r, http.StatusOK, "", "tarball"), nil
+		}))
+		body, status, err := u.get(context.Background(), updateMainTarballURL, updateMaxMetaBytes)
+		if err != nil || status != http.StatusOK || string(body) != "tarball" {
+			t.Fatalf("get(main tarball) = %q, %d, %v", body, status, err)
+		}
+	})
+
+	t.Run("redirect github to codeload followed", func(t *testing.T) {
+		var hosts []string
+		u := prodWith(updateRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+			hosts = append(hosts, r.URL.Hostname())
+			if r.URL.Hostname() == "github.com" {
+				return updateStubResponse(r, http.StatusFound, updateMainTarballURL, ""), nil
+			}
+			return updateStubResponse(r, http.StatusOK, "", "tarball"), nil
+		}))
+		body, status, err := u.get(context.Background(),
+			"https://github.com/dunkelness/lightllama/archive/refs/heads/main.tar.gz", updateMaxMetaBytes)
+		if err != nil || status != http.StatusOK || string(body) != "tarball" {
+			t.Fatalf("get(redirect to codeload) = %q, %d, %v", body, status, err)
+		}
+		if got := strings.Join(hosts, ","); got != "github.com,codeload.github.com" {
+			t.Errorf("request hosts = %s, want github.com,codeload.github.com", got)
+		}
+	})
+
+	for _, location := range []string{
+		"http://codeload.github.com/dunkelness/lightllama/tar.gz/refs/heads/main", // downgrade
+		"https://sub.codeload.github.com/x",
+		"https://codeload.github.com.evil.example.com/x",
+		"https://codeload.github.com@evil.example.com/x",
+		"https://evil.example.com/x",
+	} {
+		t.Run("redirect refused "+location, func(t *testing.T) {
+			requests := 0
+			u := prodWith(updateRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				requests++
+				return updateStubResponse(r, http.StatusFound, location, ""), nil
+			}))
+			_, _, err := u.get(context.Background(),
+				"https://github.com/dunkelness/lightllama/archive/refs/heads/main.tar.gz", updateMaxMetaBytes)
+			if err == nil || !strings.Contains(err.Error(), "refusing") {
+				t.Fatalf("get(redirect to %q) err = %v, want refusal", location, err)
+			}
+			if requests != 1 {
+				t.Errorf("redirected request was sent (%d requests); want refusal before sending", requests)
+			}
+		})
 	}
 }
 

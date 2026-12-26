@@ -11,7 +11,9 @@ package main
 //	                            with an explicit note (backend.go)
 //	LIGHTLLAMA_PREFETCH=0       no next-layer expert prefetch
 //	LIGHTLLAMA_PREFILL_BATCH=0  token-by-token prefill (old path)
-//	LIGHTLLAMA_CACHE_BUDGET_MB  SSD chunk budget (fetch_cache.go)
+//	LIGHTLLAMA_CACHE_BUDGET_MB  SSD chunk budget cap (fetch_cache.go;
+//	                            effective budget also folds in free
+//	                            disk + reserve, cache_disk.go)
 //	LIGHTLLAMA_EXPERT_RAM_CACHE_MB  RAM tier for demanded slices
 //	LIGHTLLAMA_FETCH_PARALLEL   per-layer trunk/expert fetch workers
 //	LIGHTLLAMA_RANGE_PARALLEL   subrange workers per large fetch (8)
@@ -34,7 +36,9 @@ package main
 //	LIGHTLLAMA_PREFETCH_INFLIGHT_MB  queued+fetching prefetch cap (256)
 //	LIGHTLLAMA_PREFETCH_BUDGET_MB    per-layer prefetch CDN cap (unlimited)
 //	LIGHTLLAMA_PREFETCH_EXTRA   speculative experts beyond topK (2)
-//	LIGHTLLAMA_DISK_RESERVE_MB  free space chunk cache must not eat (64)
+//	LIGHTLLAMA_DISK_RESERVE_MB  free space chunk cache must not eat
+//	                            (default 1024, scaled to 5% of total
+//	                            on small volumes; <=0 disables)
 //	LIGHTLLAMA_EXPERT_TRACE_PRIOR    seed predictor from a previous trace
 
 import (

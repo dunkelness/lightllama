@@ -350,12 +350,17 @@ func (q *quantMatrix) rowRangeDot(start, end int, x, out, scratch0, scratch1 []f
 	}
 }
 
-// grabRows is the dynamic-scheduling quantum: ~64K elements per
+// grabRows is the dynamic-scheduling quantum: ~16K elements per
 // grab, so a fast P-core takes more grabs than a slow E-core
-// (static equal chunks straggle on the slowest cluster on M1)
-// while atomic contention stays negligible.
+// (static equal chunks straggle on the slowest cluster on M1).
+// At the old 64K quantum a 512x2048 expert gate had 16 grabs for
+// 8 workers and a 256x2048 router exactly 8: one grab per worker,
+// so the slowest (E) core set the barrier time for the whole
+// matvec. 16K elements is still ~25us of kernel work per grab
+// against a ~20ns atomic, so contention stays negligible while
+// the tail shrinks 4x.
 func grabRows(cols int) int {
-	g := (1 << 16) / max(cols, 1)
+	g := (1 << 14) / max(cols, 1)
 	if g < 2 {
 		g = 2
 	}
@@ -414,6 +419,45 @@ func workersFor(rows, work, maxWorkers int) int {
 	return workers
 }
 
+// scratchSet is one matvec call's per-worker dequant scratch:
+// buf holds 2*scratchLen floats per worker, sc indexes it.
+type scratchSet struct {
+	buf []float32
+	sc  [][2][]float32
+}
+
+// scratchPool recycles scratchSets across matvec calls. Sizes vary
+// with worker count and block geometry, so getScratchSet grows the
+// pooled set when needed and putScratchSet keeps it only if it is
+// not absurdly large for the common case.
+var scratchPool sync.Pool
+
+func getScratchSet(workers, scratchLen int) *scratchSet {
+	var set *scratchSet
+	if v := scratchPool.Get(); v != nil {
+		set = v.(*scratchSet)
+	} else {
+		set = &scratchSet{}
+	}
+	if need := workers * 2 * scratchLen; cap(set.buf) < need {
+		set.buf = make([]float32, need)
+	} else {
+		set.buf = set.buf[:need]
+	}
+	if cap(set.sc) < workers {
+		set.sc = make([][2][]float32, workers)
+	} else {
+		set.sc = set.sc[:workers]
+	}
+	return set
+}
+
+func putScratchSet(set *scratchSet) {
+	if cap(set.buf) <= 1<<16 {
+		scratchPool.Put(set)
+	}
+}
+
 // matvec computes q @ x, parallel over rows like matvecParallel. Each
 // worker owns one block-sized scratch; nothing rows*cols-sized is ever
 // allocated. len(x) must be exactly cols: unlike the legacy matvec it
@@ -435,14 +479,21 @@ func (q *quantMatrix) matvecW(x []float32, maxWorkers int) ([]float32, error) {
 	defer func() { recordCompute(time.Since(start), int64(q.rows)*int64(q.cols)) }()
 	workers := workersFor(q.rows, q.rows*q.cols, maxWorkers)
 	scratchLen := max(q.info.blockElems, scalarChunkElems)
-	scratchBuf := make([]float32, max(workers, 1)*2*scratchLen)
-	scratches := make([][2][]float32, max(workers, 1))
-	for i := range scratches {
-		scratches[i][0] = scratchBuf[i*2*scratchLen : (i*2+1)*scratchLen]
-		scratches[i][1] = scratchBuf[(i*2+1)*scratchLen : (i*2+2)*scratchLen]
+	// Scratch comes from a pool: decode issues ~800 matvecs/token
+	// and the per-call scratch allocations were pure GC churn (the
+	// output slice is the only allocation the caller owns).
+	// Buffers are fully overwritten per block, so reuse changes no
+	// arithmetic.
+	nw := max(workers, 1)
+	set := getScratchSet(nw, scratchLen)
+	defer putScratchSet(set)
+	for i := 0; i < nw; i++ {
+		set.sc[i][0] = set.buf[i*2*scratchLen : (i*2+1)*scratchLen]
+		set.sc[i][1] = set.buf[(i*2+1)*scratchLen : (i*2+2)*scratchLen]
 	}
+	sc := set.sc
 	parallelRowRanges(q.rows, q.cols, workers, func(w, s, e int) {
-		q.rowRangeDot(s, e, x, out, scratches[w][0], scratches[w][1])
+		q.rowRangeDot(s, e, x, out, sc[w][0], sc[w][1])
 	})
 	return out, nil
 }

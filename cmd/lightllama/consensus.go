@@ -130,15 +130,21 @@ func ramBytes() int64 {
 }
 
 func hardware() hardwareProfile {
-	budget := 32.0
-	if v := os.Getenv("LIGHTLLAMA_CACHE_BUDGET_MB"); v != "" {
-		if n, err := strconv.ParseFloat(v, 64); err == nil && n > 0 {
-			budget = n / 1024
-		}
+	// CacheGB is the *effective* budget (configured cap folded
+	// with free disk + reserve, cache_disk.go), not the flat
+	// 32 GiB cap: fit/analyze verdicts must not promise cache
+	// room a nearly full disk cannot honour. Unlimited with
+	// unmeasurable free space reports the configured cap.
+	st := cacheDiskStatusNow()
+	budget := float64(defaultFetchCacheBudgetBytes) / (1 << 30)
+	if st.EffectiveBudget >= 0 {
+		budget = float64(st.EffectiveBudget) / (1 << 30)
+	} else if st.ConfiguredBudget > 0 {
+		budget = float64(st.ConfiguredBudget) / (1 << 30)
 	}
 	return hardwareProfile{OS: runtime.GOOS, Arch: runtime.GOARCH, CPUs: runtime.NumCPU(),
-		RAMBytes: ramBytes(), DiskFree: diskFreeBytes(home()), Home: home(),
-		Cache: cacheStats(), CacheGB: budget}
+		RAMBytes: ramBytes(), DiskFree: st.FreeBytes, Home: home(),
+		Cache: cacheStatsFrom(st), CacheGB: budget}
 }
 
 func fitVerdict(m Model, hw hardwareProfile) string {

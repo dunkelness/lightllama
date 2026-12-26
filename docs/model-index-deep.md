@@ -128,7 +128,7 @@ recent behaviour outweighs ancient), fire is uint32.
 
 ## Metrics and summary state
 
-Stderr summary: `deep=default,pending` before first generation,
+Stderr summary: `deep=default-on,pending` before first generation,
 `deep=on bytes=… ram_bytes=… budget=… routes=… components=… skipped=…`
 when live, `deep=off(<reason>)` for kill switch / invalid env / dense
 model. The metrics line adds the single route ledger

@@ -16,7 +16,7 @@ package main
 //     locally present slice is skipped entirely: zero network, zero
 //     duplicate disk.
 //   - Budgets: disk = chunk-cache LRU budget (fetch_cache.go) plus a
-//     free-space reserve (LIGHTLLAMA_DISK_RESERVE_MB, default 64 MiB:
+//     free-space reserve (LIGHTLLAMA_DISK_RESERVE_MB, default 1 GiB:
 //     a store that would eat the reserve is bypassed, served from
 //     RAM). Network = prefetch is the only discretionary traffic, so
 //     it is capped in flight (LIGHTLLAMA_PREFETCH_INFLIGHT_MB,
@@ -259,9 +259,15 @@ func localModelBytes(m Model) (bytes int64, shardsPresent, shardsTotal int) {
 
 const (
 	defaultPrefetchInflightBytes = 256 << 20
-	// 64 MiB: enough to never fill the disk with chunk copies,
-	// small enough not to disable caching on modest/tmpfs volumes.
-	defaultDiskReserveBytes = 64 << 20
+	// 1 GiB cap: the old flat 64 MiB reserve let the chunk cache
+	// take a Mac to zero free bytes, after which even the
+	// model-index save failed with ENOSPC and the OS had no
+	// swap/log room. 1 GiB keeps index saves, logs and the OS
+	// alive; the effective budget (cache_disk.go) shrinks the
+	// cache to honour it, and the default scales down to 5% of
+	// total on small/tmpfs volumes so caching still works there.
+	// LIGHTLLAMA_DISK_RESERVE_MB overrides (<=0 disables).
+	defaultDiskReserveBytes = 1 << 30
 )
 
 // hybridEnvMB reads a MiB budget: unset/invalid = fallback, <=0 =
@@ -302,7 +308,10 @@ func prefetchExtraExperts() int {
 	return 2
 }
 
-// diskReserveBytes is free space the chunk cache must not eat.
+// diskReserveBytes is the configured reserve cap (env or the
+// 1 GiB default). The reserve actually honoured for a volume is
+// diskReserveBytesFor (cache_disk.go), which scales the default
+// down on small/tmpfs volumes.
 func diskReserveBytes() int64 {
 	return hybridEnvMB("LIGHTLLAMA_DISK_RESERVE_MB", defaultDiskReserveBytes)
 }

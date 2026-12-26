@@ -31,17 +31,26 @@ func dequantQ4_KInto(block []byte, out []float32) {
 		d1, m1 := d*float32(sc), dmin*float32(mn)
 		sc, mn = getScaleMinK4(is+1, scales)
 		d2, m2 := d*float32(sc), dmin*float32(mn)
-		for l := 0; l < 32; l += 4 {
-			out[j+l] = d1*float32(qs[l]&0x0f) - m1
-			out[j+l+1] = d1*float32(qs[l+1]&0x0f) - m1
-			out[j+l+2] = d1*float32(qs[l+2]&0x0f) - m1
-			out[j+l+3] = d1*float32(qs[l+3]&0x0f) - m1
+		// A nibble has only 16 values per 32-value group: tabulate
+		// d*float32(q)-m once per group (the identical expression,
+		// so every entry is bit-identical to computing it inline)
+		// and load instead of convert+multiply+subtract per element.
+		// Q4_K is ~53% of Qwen4 decode parameters; dequant is the
+		// scalar bottleneck in front of the SIMD dot.
+		var t1, t2 [16]float32
+		for q := 0; q < 16; q++ {
+			t1[q] = d1*float32(q) - m1
+			t2[q] = d2*float32(q) - m2
 		}
 		for l := 0; l < 32; l += 4 {
-			out[j+32+l] = d2*float32(qs[l]>>4) - m2
-			out[j+33+l] = d2*float32(qs[l+1]>>4) - m2
-			out[j+34+l] = d2*float32(qs[l+2]>>4) - m2
-			out[j+35+l] = d2*float32(qs[l+3]>>4) - m2
+			out[j+l] = t1[qs[l]&0x0f]
+			out[j+l+1] = t1[qs[l+1]&0x0f]
+			out[j+l+2] = t1[qs[l+2]&0x0f]
+			out[j+l+3] = t1[qs[l+3]&0x0f]
+			out[j+32+l] = t2[qs[l]>>4]
+			out[j+33+l] = t2[qs[l+1]>>4]
+			out[j+34+l] = t2[qs[l+2]>>4]
+			out[j+35+l] = t2[qs[l+3]>>4]
 		}
 		qs = qs[32:]
 		is += 2

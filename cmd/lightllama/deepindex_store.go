@@ -26,7 +26,6 @@ import (
 	"hash/crc32"
 	"math"
 	"os"
-	"path/filepath"
 	"strings"
 )
 
@@ -249,14 +248,9 @@ func (d *deepIndex) saveDeepIndex(path string) error {
 	var tail [4]byte
 	binary.LittleEndian.PutUint32(tail[:], crc)
 	w.buf.Write(tail[:])
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, w.buf.Bytes(), 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	// Graceful atomic save: reclaim oldest chunks on a full disk
+	// instead of failing (cache_disk.go).
+	return writeFileAtomicGraceful(path, w.buf.Bytes(), 0o600, ".deep-*.tmp")
 }
 
 type deepStoreReader struct {

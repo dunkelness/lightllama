@@ -499,7 +499,7 @@ func TestIndexWiringDeepIndexDefaultCountsEvidencePersists(t *testing.T) {
 	if w == nil {
 		t.Fatal("attach failed")
 	}
-	if w.deep != nil || !strings.Contains(w.summary(), "deep=default,pending") {
+	if w.deep != nil || !strings.Contains(w.summary(), "deep=default-on,pending") {
 		t.Fatalf("pre-generation deep=%v summary=%q", w.deep, w.summary())
 	}
 	msgs := []ChatMessage{{Role: "user", Content: "Escribe una función en Python"}}
@@ -607,7 +607,7 @@ func TestIndexWiringDeepDefaultOnKillSwitches(t *testing.T) {
 	if w == nil {
 		t.Fatal("attach failed")
 	}
-	if s := w.summary(); !strings.Contains(s, "deep=default,pending") {
+	if s := w.summary(); !strings.Contains(s, "deep=default-on,pending") {
 		t.Fatalf("pre-generation summary=%q", s)
 	}
 	w.beginGeneration([]ChatMessage{{Role: "user", Content: "hola"}})

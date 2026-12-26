@@ -59,6 +59,17 @@ func techLogf(format string, args ...any) {
 
 func setTechLogs(on bool) { techLogsSuppressed.Store(!on) }
 
+// progressEnabled gates the per-layer/per-token progress lines
+// (architecture.go, qwen4exp.go, deepseek41.go). LIGHTLLAMA_PROGRESS
+// alone is not enough: in a normal `run` (debug off) progress must
+// stay silent even if the variable is set in the user's shell or
+// was captured when a model was assembled during a debug turn.
+// /debug turns tech logs on, which re-enables it; serve/native-run
+// keep the legacy env-only behaviour (never suppressed there).
+func progressEnabled() bool {
+	return os.Getenv("LIGHTLLAMA_PROGRESS") != "" && !techLogsSuppressed.Load()
+}
+
 // ---- per-turn statistics ---------------------------------------------
 
 // nativeGenStats is what one native generation really did, captured
@@ -184,6 +195,12 @@ type turnStats struct {
 	ExpertsRouted int64 // recorded routes (see header note)
 	ExpertsKnown  bool
 	expertSet     map[[2]int]bool // for the session union
+
+	// RouteStatus is the index route state after the turn
+	// (ml_route=... deep=on bytes=... / deep=off(reason)), so
+	// /stats and the /debug block show whether the default-on
+	// deep index is actually live. "" = backend without index.
+	RouteStatus string
 
 	Err string // generation error, if the turn failed
 }
@@ -579,6 +596,9 @@ func formatTurnStats(t *turnStats) string {
 		fmt.Fprintf(&b, "  experts: unique=%d routed_recorded=%d\n", t.ExpertsUnique, t.ExpertsRouted)
 	} else {
 		b.WriteString("  experts: n/d (no MoE routes recorded)\n")
+	}
+	if t.RouteStatus != "" {
+		fmt.Fprintf(&b, "  index: %s\n", t.RouteStatus)
 	}
 	if t.Err != "" {
 		fmt.Fprintf(&b, "  error: %s\n", t.Err)

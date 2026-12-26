@@ -1039,8 +1039,10 @@ func usage() { usageTo(os.Stdout) }
 
 func usageTo(w io.Writer) {
 	fmt.Fprintln(w, "Usage: lightllama [command]")
-	fmt.Fprintln(w, "Commands: run list pull show rm cp create serve ps stop search analyze fit capabilities fetch-experts engine inspect index index-bundle cache prewarm plan bench selftest context load-test fetch-decode memory compact search-memory native index-project project-search context-auto agent write-file doctor arch-map native-run hello hello-compare tokenize metrics validate benchmark mlx update version")
+	fmt.Fprintln(w, "Commands: run list pull show rm cp create serve ps stop top search analyze fit capabilities fetch-experts engine inspect index index-bundle cache prewarm plan bench selftest context load-test fetch-decode memory compact search-memory native index-project project-search context-auto agent write-file doctor arch-map native-run hello hello-compare tokenize metrics validate benchmark mlx update version")
 	fmt.Fprintln(w, "Chat: lightllama run [--verbose|--debug] <model> [prompt...]  (clean replies; in the REPL /debug toggles technical logs + per-reply stats, /stats shows TTFT, tok/s, tokens, RAM, network/SSD/compute split, CDN/cache, experts, engine, context/KV; LIGHTLLAMA_ENGINE=native|llama|mlx)")
+	fmt.Fprintln(w, "Top: lightllama top [--once] [--json] [--interval 1s] [--pid N]  (htop-like live view of a running run/serve from another terminal: model/phase/layer/token, CDN MB/s+queue, cache hit/prefetch/predictor, index, RSS/heap/swap, disk free/cache/needed, CPU, ETA; LIGHTLLAMA_TOP=0 disables publishing)")
+	fmt.Fprintln(w, "Cache: lightllama cache | lightllama cache prune [--free 5GB] [--yes] | lightllama cache clean [--yes]  (prune/clean are dry-run without --yes; cache budget folds in free disk + reserve)")
 }
 
 func main() {
@@ -1052,6 +1054,7 @@ func main() {
 		fmt.Println("  lightllama analyze qwen4:35b-a3b")
 		fmt.Println("  lightllama run qwen2.5:0.5b \"Hola en una frase\"")
 		fmt.Println("  lightllama serve   # Ollama/OpenAI APIs on http://127.0.0.1:11434")
+		fmt.Println("  lightllama top     # live view of a running run/serve, from another terminal")
 		fmt.Println("All commands: lightllama help")
 		return
 	}
@@ -1064,10 +1067,14 @@ func main() {
 	// `prewarm --help` has its own detailed help; every other
 	// command's leading --help/-h shows the general usage.
 	if len(args) > 0 && (args[0] == "--help" || args[0] == "-h") &&
-		cmd != "prewarm" && cmd != "warm-cache" && cmd != "benchmark" && cmd != "metrics" && cmd != "index" && cmd != "index-bundle" && cmd != "update" {
+		cmd != "prewarm" && cmd != "warm-cache" && cmd != "benchmark" && cmd != "metrics" && cmd != "index" && cmd != "index-bundle" && cmd != "update" && cmd != "cache" && cmd != "top" {
 		usage()
 		return
 	}
+	// Live telemetry for `lightllama top` in another terminal
+	// (top.go): long-running commands publish a counters-only
+	// snapshot once a second; short commands never do.
+	defer startTelemetryPublisher(cmd)()
 	switch cmd {
 	case "--version", "-v", "version":
 		must(requireExactArgs("lightllama version", args, 0))
@@ -1158,8 +1165,9 @@ func main() {
 		// manifest embedded in the binary.
 		must(runIndexBundleCommand(args, os.Stdout))
 	case "cache":
-		must(requireExactArgs("lightllama cache", args, 0))
-		fmt.Println(cacheStats())
+		// Status, plus safe cleanup: prune/clean are dry-run
+		// unless --yes (cache_disk.go).
+		must(runCacheCommand(args, os.Stdout))
 	case "prewarm", "warm-cache":
 		// Offline deterministic + LM-head cache warming, resumable
 		// and byte-capped; see prewarm.go / `prewarm --help`.
@@ -1379,6 +1387,10 @@ func main() {
 		must(runRunCommand(args))
 	case "serve":
 		must(serve(args))
+	case "top":
+		// htop-like live view of run/serve/... from another
+		// terminal (top.go); --once/--json for scripts.
+		must(runTopCommand(args, os.Stdout, os.Stdin))
 	default:
 		fmt.Fprintf(os.Stderr, "Error: unknown command %q\n", cmd)
 		usageTo(os.Stderr)

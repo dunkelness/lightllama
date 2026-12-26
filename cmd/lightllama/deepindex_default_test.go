@@ -328,3 +328,74 @@ func TestIndexWiringStatsTransitionsRecorded(t *testing.T) {
 		t.Fatalf("mlContext prevPrev=%v tokenKnown=%v", ctx.PrevPrevToken, ctx.TokenKnown)
 	}
 }
+
+// Regression: a MoE index whose stacked routed tensors have no
+// per-expert sub-entries (expansion cap, non-tiling geometry, or an
+// index saved before expansion) must still census as routed, so the
+// default-on deep index builds instead of reporting deep=off as if
+// the model were dense. With sub-entries present, stacked tensors
+// must not double-count expert bytes.
+func TestDeepIndexStackedRoutedWithoutSubEntries(t *testing.T) {
+	const layers, experts, partBytes = 4, 16, 144 * 228
+	full := deepSyntheticMoE(layers, experts, 2000, partBytes)
+	for i := range full.Entries {
+		if full.Entries[i].Class == tensorClassExpertRoute && full.Entries[i].Expert == -1 {
+			full.Entries[i].Dims = []uint64{512, 256, experts}
+		}
+	}
+	// Sub-entries present: bytes counted once (3 parts), not twice.
+	sh := censusDeepShape(full)
+	if !sh.routed || len(sh.layerNums) != layers || sh.experts[0] != experts ||
+		sh.expertBytes[0][0] != 3*partBytes {
+		t.Fatalf("with sub-entries: routed=%v layers=%v experts=%v bytes=%d",
+			sh.routed, sh.layerNums, sh.experts, sh.expertBytes[0][0])
+	}
+	// Strip every sub-entry: same census from stacked tensors alone.
+	stackedOnly := &modelIndex{Version: 1, ModelName: "stacked-moe",
+		Shards: full.Shards}
+	for _, e := range full.Entries {
+		if e.Expert < 0 {
+			stackedOnly.Entries = append(stackedOnly.Entries, e)
+		}
+	}
+	sh = censusDeepShape(stackedOnly)
+	if !sh.routed || len(sh.layerNums) != layers || sh.experts[0] != experts ||
+		sh.expertBytes[0][0] != 3*partBytes {
+		t.Fatalf("stacked only: routed=%v layers=%v experts=%v bytes=%v",
+			sh.routed, sh.layerNums, sh.experts, sh.expertBytes)
+	}
+	cfg, note := adaptDeepIndexConfig(stackedOnly, deepRouteCfg(), 16<<30)
+	if !cfg.Enabled {
+		t.Fatalf("stacked MoE adapted to deep off: %q", note)
+	}
+	d, rep := buildDeepIndex(stackedOnly, cfg)
+	if d == nil {
+		t.Fatalf("stacked MoE deep not built: %s", rep.Reason)
+	}
+	defer d.Disable()
+	if len(d.layers) != layers || d.layers[0].Experts != experts {
+		t.Fatalf("deep layers=%d experts=%v", len(d.layers), d.layers[0].Experts)
+	}
+	// Visible pre-generation state: default-on pending, never off.
+	t.Setenv("LIGHTLLAMA_DEEP_INDEX", "")
+	w := &indexWiring{idx: stackedOnly, ml: &indexMLState{}}
+	if s := w.routeStatus(); !strings.Contains(s, "deep=default-on,pending") ||
+		strings.Contains(s, "deep=off") {
+		t.Fatalf("pre-generation MoE route status=%q", s)
+	}
+	// Dense stays honestly off, with the dense reason.
+	wDense := &indexWiring{idx: deepSyntheticDense(2, 2000, 144*4660), ml: &indexMLState{}}
+	if s := wDense.routeStatus(); !strings.Contains(s, "deep=off(dense model") {
+		t.Fatalf("dense route status=%q", s)
+	}
+	// ensureOptIns (session open) makes it actual: deep=on + bytes.
+	t.Setenv("LIGHTLLAMA_HOME", t.TempDir())
+	w.model = Model{Name: "stacked-moe"}
+	w.ensureOptIns()
+	if w.deep == nil {
+		t.Fatalf("ensureOptIns did not build deep: %q", w.deepNote)
+	}
+	if s := w.routeStatus(); !strings.Contains(s, "deep=on bytes=") {
+		t.Fatalf("post-ensure route status=%q", s)
+	}
+}

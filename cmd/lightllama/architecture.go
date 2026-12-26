@@ -1304,10 +1304,15 @@ func chunkedLMHeadQuantized(h []float32, vocab, hidden, chunkRows int, typ uint3
 					failed.Store(true)
 					continue
 				}
-				scratch := make([]float32, max(q.info.blockElems, scalarChunkElems))
-				for row := 0; row < r.count; row++ {
-					logits[r.start+row] = q.rowDot(row, h, scratch)
-				}
+				// Two rows interleaved (rowRangeDot), like every other
+				// matvec: the head is ~15% of decode parameters and was
+				// the one large projection still dotting single rows,
+				// leaving the f64 accumulator latency chain unhidden.
+				// Per-row grouping is unchanged: bit-identical logits.
+				scratchLen := max(q.info.blockElems, scalarChunkElems)
+				scratch := make([]float32, 2*scratchLen)
+				q.rowRangeDot(0, r.count, h, logits[r.start:r.start+r.count],
+					scratch[:scratchLen], scratch[scratchLen:])
 			}
 		}()
 	}
@@ -1567,6 +1572,7 @@ func (m *archModel) forward(token, pos int, kv []*KVCache, wantLogits bool) (arc
 	}
 	step.Choices = make([][]ExpertChoice, len(m.Layers))
 	for i, l := range m.Layers {
+		telemetrySetLayer(i, len(m.Layers))
 		if prefetch != nil {
 			if err := <-prefetch; err != nil {
 				return step, fmt.Errorf("layer %d: %w", i, err)
@@ -1704,8 +1710,10 @@ func (m *archModel) prefillBatch(prompt []int, kv []*KVCache, progress bool, gen
 			states[pos] = x
 		}
 	}
+	telemetrySetPrefill(0, len(prompt))
 	step.Choices = make([][]ExpertChoice, len(m.Layers))
 	for i, l := range m.Layers {
+		telemetrySetLayer(i, len(m.Layers))
 		if prefetch != nil {
 			if err := <-prefetch; err != nil {
 				return step, fmt.Errorf("prefill layer %d: %w", i, err)
@@ -2186,7 +2194,7 @@ func (m *archModel) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig, 
 	// LIGHTLLAMA_PROGRESS=1: per-token stderr progress. A 30B dense
 	// prefill on a small VM is minutes per token; without this the run
 	// is indistinguishable from a hang/OOM.
-	progress := os.Getenv("LIGHTLLAMA_PROGRESS") != ""
+	progress := progressEnabled()
 	genStart := time.Now()
 	if len(prompt) > 1 && prefillBatchEnabled() {
 		step, err = m.prefillBatch(prompt, kv, progress, genStart)
@@ -2196,6 +2204,7 @@ func (m *archModel) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig, 
 		}
 	} else {
 		for pos, token := range prompt {
+			telemetrySetPrefill(pos, 1)
 			// Logits only at the last prompt position: earlier
 			// positions never sample, so their lm-head is waste.
 			step, err = m.forward(token, pos, kv, pos == len(prompt)-1)

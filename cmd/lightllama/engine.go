@@ -18,8 +18,6 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"os"
-	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -692,19 +690,7 @@ func inspectHeader(fetch func(start, length int64) ([]byte, error), step int64) 
 	return parseGGUF(chunks)
 }
 
-func cacheStats() string {
-	root := filepath.Join(home(), "cache")
-	var files int
-	var bytesTotal int64
-	_ = filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
-		if err == nil && !info.IsDir() {
-			files++
-			bytesTotal += info.Size()
-		}
-		return nil
-	})
-	return fmt.Sprintf("cache files=%d bytes=%d dir=%s", files, bytesTotal, root)
-}
+// cacheStats lives in cache_disk.go (disk-aware budget arithmetic).
 
 func enginePlan(m Model) string {
 	lines := []string{

@@ -1666,8 +1666,21 @@ func (m *qwen4Model) moeBatch(layer int, xs [][]float32, w qwen4MoEWeights) ([][
 		err  error
 	}
 	sharedCh := make(chan sharedResult, 1)
+	// Decode (one position): the routed pool already fields one
+	// serial expert per core (8 experts, 8 cores on M1); giving
+	// the shared expert computeWorkers()/4=2 more workers made 10
+	// runnable compute goroutines for 8 cores, so routed experts
+	// queued behind shared grabs and thrashed caches. One worker
+	// makes the shared expert a ninth equal job — same total work,
+	// no oversubscription. Prefill batches keep the wider budget:
+	// there the shared matmat is chunk-wide and routed experts are
+	// grouped, so parallelism is not already saturated per core.
+	sharedWorkers := max(1, computeWorkers()/4)
+	if len(xs) == 1 {
+		sharedWorkers = 1
+	}
 	go func() {
-		outs, err := ffnWeightMatricesBatchW(xs, w.gate, w.up, w.down, cfg.Hidden, cfg.SharedInter, max(1, computeWorkers()/4))
+		outs, err := ffnWeightMatricesBatchW(xs, w.gate, w.up, w.down, cfg.Hidden, cfg.SharedInter, sharedWorkers)
 		sharedCh <- sharedResult{outs, err}
 	}()
 	// Fire next-layer expert prediction at route time (last
@@ -1729,6 +1742,7 @@ func (m *qwen4Model) Forward(token int, st *qwen4State) (qwen4Step, error) {
 	}
 	step.Choices = make([][]ExpertChoice, cfg.Layers)
 	for layer := 0; layer < cfg.Layers; layer++ {
+		telemetrySetLayer(layer, cfg.Layers)
 		m.prefetchLayer(layer + 1) // stream next trunk under this layer
 		p := fmt.Sprintf("blk.%d.", layer)
 		if cfg.PLE != nil && cfg.PLE.Layer == layer {
@@ -1924,7 +1938,11 @@ func (m *qwen4Model) prefillBatchCollect(prompt []int, st *qwen4State, progress 
 			}
 		}
 
+		if !collect {
+			telemetrySetPrefill(chunkStart, len(chunk))
+		}
 		for layer := 0; layer < cfg.Layers; layer++ {
+			telemetrySetLayer(layer, cfg.Layers)
 			m.prefetchLayer(layer + 1) // stream next trunk under this layer
 			p := fmt.Sprintf("blk.%d.", layer)
 			// Load the layer's whole trunk once for the chunk.
@@ -2271,7 +2289,7 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 	reused := 0
 	var step qwen4Step
 	var err error
-	progress := os.Getenv("LIGHTLLAMA_PROGRESS") != ""
+	progress := progressEnabled()
 	genStart := time.Now()
 	history := append([]int(nil), prompt...)
 	prefill := prompt
@@ -2307,6 +2325,7 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 			}
 		} else {
 			for pos, token := range prefill {
+				telemetrySetPrefill(reused+pos, 1)
 				step, err = m.Forward(token, st)
 				stats.add(step.Stats)
 				if err != nil {
@@ -2447,7 +2466,7 @@ func assembleQwen4(info *GGUFInfo, src qwen4Sources) (*qwen4Model, error) {
 // Assembly performs no weight I/O beyond dequantizability checks.
 func loadQwen4ModelShards(set *shardSet) (*qwen4Model, error) {
 	if limit := applyAppleMemoryDefaults(); limit > 0 {
-		fmt.Fprintf(os.Stderr, "qwen4exp: resident RAM caches (trunk=%dMiB expert=%dMiB fetch=%dMiB defaults) + Go soft memory limit %d MiB\n",
+		techLogf("qwen4exp: resident RAM caches (trunk=%dMiB expert=%dMiB fetch=%dMiB defaults) + Go soft memory limit %d MiB\n",
 			defaultRAMCaches().TrunkMB, defaultRAMCaches().ExpertMB, defaultRAMCaches().FetchMB, limit>>20)
 	}
 	if set == nil || set.Merged == nil {

@@ -58,6 +58,11 @@ import (
 const (
 	updateRepo       = "dunkelness/lightllama"
 	updateAPIDefault = "https://api.github.com/repos/" + updateRepo
+	// Main-channel source tarball. GitHub serves branch tarballs
+	// from codeload.github.com (not github.com), so validateURL
+	// must allow that exact host or `update --channel main`
+	// refuses its own download.
+	updateMainTarballURL = "https://codeload.github.com/" + updateRepo + "/tar.gz/refs/heads/main"
 	// Generous caps: release archives are a few MB today; the
 	// all-platforms zip is tens of MB. Caps stop a hostile or
 	// broken endpoint from filling the disk.
@@ -478,12 +483,25 @@ func (u *updater) get(ctx context.Context, rawURL string, maxBytes int64) ([]byt
 // validateURL allows HTTPS to GitHub hosts only. The one
 // exception is a loopback API base (tests / local mirror), where
 // plain HTTP to that same loopback host is allowed.
+//
+// Allowed hosts are exact names, never a *.github.com wildcard:
+// github.com and api.github.com (release metadata/assets),
+// *.githubusercontent.com (asset redirect targets), and
+// codeload.github.com (the main-channel source tarball). A
+// subdomain of codeload.github.com, or codeload.github.com as a
+// subdomain of some other domain, is refused. Every redirect hop
+// is re-validated through this same function (see get), so a
+// redirect may land on codeload.github.com but cannot leave the
+// allowlist or downgrade to HTTP.
 func (u *updater) validateURL(rawURL string) error {
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
 		return fmt.Errorf("invalid URL %q: %w", rawURL, err)
 	}
-	host := parsed.Hostname()
+	// Hostnames are case-insensitive; compare in lower case so
+	// CODELOAD.GITHUB.COM is the same exact host, not a bypass
+	// or a spurious refusal.
+	host := strings.ToLower(parsed.Hostname())
 	if u.apiIsLoopback() {
 		if (parsed.Scheme == "http" || parsed.Scheme == "https") && isLoopbackHost(host) {
 			return nil
@@ -493,12 +511,24 @@ func (u *updater) validateURL(rawURL string) error {
 	if parsed.Scheme != "https" {
 		return fmt.Errorf("refusing non-HTTPS update URL %q", rawURL)
 	}
+	// No embedded credentials and no non-standard port: neither
+	// is ever needed for a GitHub download, and both are classic
+	// ways to make a URL look like an allowed host while going
+	// somewhere else (https://codeload.github.com@evil.example/,
+	// https://codeload.github.com:8443/).
+	if parsed.User != nil {
+		return fmt.Errorf("refusing update URL with embedded credentials %q", rawURL)
+	}
+	if port := parsed.Port(); port != "" && port != "443" {
+		return fmt.Errorf("refusing update URL with non-HTTPS port %q", rawURL)
+	}
 	if host == "github.com" || host == "api.github.com" ||
+		host == "codeload.github.com" ||
 		host == "objects.githubusercontent.com" ||
 		strings.HasSuffix(host, ".githubusercontent.com") {
 		return nil
 	}
-	return fmt.Errorf("refusing update URL on unexpected host %q (want github.com / *.githubusercontent.com)", host)
+	return fmt.Errorf("refusing update URL on unexpected host %q (want github.com / api.github.com / codeload.github.com / *.githubusercontent.com)", host)
 }
 
 func (u *updater) apiIsLoopback() bool {
@@ -821,7 +851,7 @@ func (u *updater) updateFromMain(ctx context.Context, opts updateOptions) error 
 	}
 	srcURL := os.Getenv("LIGHTLLAMA_UPDATE_MAIN_URL")
 	if srcURL == "" {
-		srcURL = "https://codeload.github.com/" + updateRepo + "/tar.gz/refs/heads/main"
+		srcURL = updateMainTarballURL
 	}
 	fmt.Fprintf(u.out, "downloading main source tarball ...\n")
 	data, status, err := u.get(ctx, srcURL, 64<<20)

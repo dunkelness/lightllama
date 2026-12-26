@@ -93,6 +93,8 @@ func (b *nativeServeBackend) session(m Model) (*nativeSession, time.Duration, er
 	b.mu.Unlock()
 
 	start := time.Now()
+	telemetrySetModel(m, "native")
+	telemetrySetPhase("loading")
 	s, err := openNativeSession(m)
 
 	b.mu.Lock()
@@ -171,7 +173,11 @@ func (b *nativeServeBackend) Unload(m Model) {
 	if load, ok := b.loading[m.Name]; ok {
 		load.discarded = true // do not cache when assembly finishes
 	}
+	empty := len(b.sessions) == 0
 	b.mu.Unlock()
+	if empty {
+		telemetryClearModel()
+	}
 }
 
 func (b *nativeServeBackend) Generate(ctx context.Context, req serveGenRequest, emit func(string) error) (serveGenResult, error) {
@@ -355,7 +361,9 @@ func (s *nativeSession) generateServe(ctx context.Context, req serveGenRequest, 
 			return serveGenResult{Text: full.String()}, emitErr
 		}
 	}
+	defer telemetryBeginGeneration(s.m, "native", len(ids), maxNew, plan.ContextTokens)()
 	out, _, hitEOS, genErr := s.generate(ids, maxNew, req.Sampler, s.stop, rng, func(id int) error {
+		telemetryToken()
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}

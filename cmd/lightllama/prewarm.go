@@ -899,7 +899,7 @@ func runPrewarm(plan *prewarmPlan, cache *expertFetchCache, opts prewarmOptions,
 		}
 		fillColdEstimate(&sum, plan, missing, opts)
 		finishSummary(&sum, done, start, cache)
-		return sum, fmt.Errorf("prewarm: plan %d bytes + %d other cached bytes exceeds cache budget %d; raise LIGHTLLAMA_CACHE_BUDGET_MB, narrow --only/--layers, or pass --force (LRU will evict warmed chunks)",
+		return sum, fmt.Errorf("prewarm: plan %d bytes + %d other cached bytes exceeds effective cache budget %d (configured cap folded with free disk + reserve); free disk (lightllama cache prune), raise LIGHTLLAMA_CACHE_BUDGET_MB, narrow --only/--layers, or pass --force (LRU will evict warmed chunks)",
 			plan.TotalBytes, metrics.StoredBytes-sum.CachedBytes, metrics.BudgetBytes)
 	}
 
@@ -1659,6 +1659,16 @@ func runPrewarmCommand(args []string, stdout, stderr io.Writer) error {
 	var progMu sync.Mutex
 	lastPrint := time.Time{}
 	progress := func(p prewarmProgress) {
+		// Live `lightllama top` progress (bytes + rough ETA at the
+		// measured fetch rate; cached bytes make it an upper bound).
+		eta := 0.0
+		if p.Elapsed > 0 && p.FetchedBytes > 0 && p.PlanBytes > p.DoneBytes {
+			eta = float64(p.PlanBytes-p.DoneBytes) /
+				(float64(p.FetchedBytes) / p.Elapsed.Seconds())
+		}
+		telemetrySetModel(plan.Model, "")
+		telemetrySetPhase("prewarm")
+		telemetrySetProgress(p.DoneBytes, p.PlanBytes, "bytes", eta)
 		progMu.Lock()
 		defer progMu.Unlock()
 		if asJSON {

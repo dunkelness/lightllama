@@ -135,6 +135,8 @@ type indexWiring struct {
 	numExpert map[int]int                   // layer -> expert count (from index)
 	dirty     int                           // records since last save
 	lastSave  time.Time
+	saveErr   error     // last persistence failure (e.g. ENOSPC); dirty is kept for retry
+	saveRetry time.Time // earliest throttled retry after a failed save
 	// Conversation context for prediction/learning. Topic is a coarse
 	// label (never raw text); conv is a hash of system+first user
 	// turn, stable across turns of one conversation.
@@ -261,6 +263,29 @@ func indexStatsKeyFor(m Model) string {
 	return m.Name
 }
 
+// telemetryIndex is the `lightllama top` index block: entries,
+// index file size on SSD, deep-index bytes (exact) and a RAM
+// estimate (entries x ~256 B for the struct+strings+map slots,
+// plus deep arrays). Labelled estimate in the UI; never a path.
+func (w *indexWiring) telemetryIndex() telemetryIndex {
+	if w == nil {
+		status := "unavailable"
+		if !indexWiringEnabled() {
+			status = "disabled"
+		}
+		return telemetryIndex{Status: status}
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	out := telemetryIndex{Known: true, Status: w.note, Entries: len(w.idx.Entries)}
+	if fi, err := os.Stat(w.path); err == nil {
+		out.FileBytes = fi.Size()
+	}
+	out.DeepBytes = w.deep.Bytes()
+	out.RAMBytesEst = int64(out.Entries)*256 + out.DeepBytes
+	return out
+}
+
 // summary is the one-line stderr diagnostic for attach.
 func (w *indexWiring) summary() string {
 	if w == nil {
@@ -302,13 +327,48 @@ func (w *indexWiring) routeStatusLocked() string {
 	case w.optInsTried && w.deepNote != "":
 		deep = "deep=off(" + w.deepNote + ")"
 	default:
-		if cfg := deepIndexConfigFromEnv(); cfg.Enabled {
-			deep = "deep=default,pending"
-		} else if cfg.Reason != "" {
+		// Not built yet (pull / pre-generation): report the
+		// actual default for THIS model, never a bare deep=off
+		// on a MoE. adaptDeepIndexConfig is the same decision
+		// ensureOptInsLocked will make: MoE = default-on
+		// pending, dense = off with the dense reason, kill
+		// switch / invalid env = off with its reason.
+		cfg, _ := adaptDeepIndexConfig(w.idx, deepIndexConfigFromEnv(), totalRAMBytes())
+		switch {
+		case cfg.Enabled:
+			deep = "deep=default-on,pending"
+		case cfg.Reason != "":
 			deep = "deep=off(" + cfg.Reason + ")"
 		}
 	}
 	return ml + " " + deep
+}
+
+// routeStatus is routeStatusLocked for callers outside the wiring
+// (chat /stats, /show info): the visible deep/ml state.
+func (w *indexWiring) routeStatus() string {
+	if w == nil {
+		if !indexWiringEnabled() {
+			return "ml_route=none deep=off (LIGHTLLAMA_INDEX=0)"
+		}
+		return "ml_route=none deep=off (index unavailable)"
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.routeStatusLocked()
+}
+
+// ensureOptIns builds the default-on deep index (MoE) and the
+// mlPredictor opt-in now instead of at first generation, so a
+// native session reports deep=on with real bytes from the start
+// rather than pending. Idempotent; pull never calls it.
+func (w *indexWiring) ensureOptIns() {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.ensureOptInsLocked()
 }
 
 // ensureOptInsLocked initialises the mlPredictor opt-in and the
@@ -841,6 +901,7 @@ func (w *indexWiring) beginGeneration(messages []ChatMessage) {
 	w.ensureOptInsLocked()
 	w.buildPromptPlanLocked()
 	w.mu.Unlock()
+	telemetrySetIndex(w.telemetryIndex()) // deep index may now exist
 }
 
 // deriveIndexContext classifies a coarse topic from message text and
@@ -1106,32 +1167,7 @@ func (st *indexMLState) save(path string) error {
 	if err != nil {
 		return err
 	}
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(dir, ".ml-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	defer os.Remove(tmpName)
-	if err := tmp.Chmod(0o600); err != nil {
-		tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(append(data, '\n')); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmpName, path)
+	return writeFileAtomicGraceful(path, append(data, '\n'), 0o600, ".ml-*.tmp")
 }
 
 const (
@@ -1563,12 +1599,35 @@ func (s *shardSet) recordIndexChoices(layer int, choices []ExpertChoice) {
 		w.ml.train(layer, ids, ctx)
 	}
 	// Heat promotion from usage: probable experts become hot in the
-	// persisted index (critical stays critical).
+	// persisted index (critical stays critical). Only the experts
+	// that just fired are re-scored: the previous form re-scored
+	// every routed entry of the layer on every token (768 entries
+	// x 40 layers, each heatFor scanning that expert's whole
+	// coactivation map, 3x per expert for gate/up/down) on the
+	// decode critical path at route time. An unchosen expert's
+	// heat now refreshes when it next fires, which is when the
+	// promotion matters; counts/coactivation recording above is
+	// unchanged, so no evidence is lost.
 	if w.stats != nil {
+		chosen := make(map[int]bool, len(ids))
+		for _, id := range ids {
+			chosen[id] = true
+		}
+		type heatKey struct {
+			expert  int
+			current string
+		}
+		scored := make(map[heatKey]string, len(ids))
 		for i := range w.idx.Entries {
 			e := &w.idx.Entries[i]
-			if e.Layer == layer && e.Class == tensorClassExpertRoute && e.Expert >= 0 {
-				e.Heat = w.stats.heatFor(layer, e.Expert, e.Heat, defaultIndexHeatThresholds)
+			if e.Layer == layer && e.Class == tensorClassExpertRoute && chosen[e.Expert] {
+				key := heatKey{e.Expert, e.Heat}
+				heat, ok := scored[key]
+				if !ok {
+					heat = w.stats.heatFor(layer, e.Expert, e.Heat, defaultIndexHeatThresholds)
+					scored[key] = heat
+				}
+				e.Heat = heat
 			}
 		}
 	}
@@ -1949,6 +2008,9 @@ func (w *indexWiring) metricsString() string {
 		" cache_cdn_bytes=%d cache_prefetch_bytes=%d cache_prefetch_wasted_bytes=%d cache_inflight_bytes=%d",
 		cm.MemStoredBytes, cm.MemBudgetBytes, cm.StoredBytes, cm.BudgetBytes,
 		cm.CDNBytes, cm.PrefetchBytes, cm.PrefetchWastedBytes, cm.PrefetchInflight)
+	if w.saveErr != nil {
+		out += fmt.Sprintf(" index_save_error=%q (kept in memory, retrying; free disk: lightllama cache prune --free 5GB --yes)", w.saveErr.Error())
+	}
 	if w.mlAlt != nil {
 		out += " " + w.mlAlt.metricsSnapshot().String()
 	}
@@ -1958,7 +2020,16 @@ func (w *indexWiring) metricsString() string {
 // maybeSaveLocked throttles persistence during decode: every 128
 // records or 30s, whichever first. Caller holds mu.
 func (w *indexWiring) maybeSaveLocked() {
-	if w.dirty >= 128 || time.Since(w.lastSave) > 30*time.Second {
+	if time.Now().Before(w.saveRetry) {
+		return // a failed save (full disk) retries throttled, not per record
+	}
+	// Throttle hard: dirty counts layer records (40/token on
+	// Qwen4), so the old 128-record / 30s trigger saved the whole
+	// index+stats+ML state synchronously at route time every
+	// ~3 tokens of decode. flush() at generation end persists
+	// everything anyway; mid-decode saves only bound crash loss
+	// of learned statistics, so ~200 tokens / 10 minutes is ample.
+	if w.dirty >= 8192 || time.Since(w.lastSave) > 10*time.Minute {
 		w.saveLocked()
 	}
 }
@@ -1968,14 +2039,34 @@ func (w *indexWiring) saveLocked() {
 		return
 	}
 	// Best-effort: a save failure keeps learning in memory and is
-	// retried at the next throttle/flush; decode never fails on it.
-	_ = saveModelIndexAt(w.path, w.idx)
-	if w.stats != nil {
-		_ = w.stats.save(w.statsKey)
+	// retried at the next throttle/flush; decode never fails on
+	// it. Dirty is only cleared when every sidecar persisted —
+	// previously a full-disk failure silently dropped the retry,
+	// so learned state was lost even after space was freed. The
+	// saves themselves reclaim oldest chunks first (cache_disk.go).
+	var firstErr error
+	if err := saveModelIndexAt(w.path, w.idx); err != nil && firstErr == nil {
+		firstErr = err
 	}
-	_ = w.ml.save(w.mlPath)
-	w.dirty = 0
+	if w.stats != nil {
+		if err := w.stats.save(w.statsKey); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if w.ml != nil {
+		if err := w.ml.save(w.mlPath); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
 	w.lastSave = time.Now()
+	if firstErr != nil {
+		w.saveErr = firstErr
+		w.saveRetry = w.lastSave.Add(30 * time.Second)
+		return
+	}
+	w.saveErr = nil
+	w.saveRetry = time.Time{}
+	w.dirty = 0
 }
 
 // flush persists index learned layer + usage stats + ML state now

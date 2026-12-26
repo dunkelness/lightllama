@@ -464,10 +464,6 @@ func loadIndexUseStats(model string) (*indexUseStats, error) {
 // either the old or the new file, never a torn one.
 func (s *indexUseStats) save(model string) error {
 	path := indexUseStatsPath(model)
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return fmt.Errorf("index usage: %w", err)
-	}
 	snapshot := newIndexUseStats()
 	if s != nil {
 		*snapshot = *s
@@ -477,28 +473,9 @@ func (s *indexUseStats) save(model string) error {
 	if err != nil {
 		return fmt.Errorf("index usage: %w", err)
 	}
-	tmp, err := os.CreateTemp(dir, ".usage-*.tmp")
-	if err != nil {
-		return fmt.Errorf("index usage: %w", err)
-	}
-	tmpName := tmp.Name()
-	defer os.Remove(tmpName) // no-op once renamed
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
-		return fmt.Errorf("index usage: %w", err)
-	}
-	if err := tmp.Chmod(0o600); err != nil { // usage/topics are private, like the index
-		tmp.Close()
-		return fmt.Errorf("index usage: %w", err)
-	}
-	if err := tmp.Sync(); err != nil {
-		tmp.Close()
-		return fmt.Errorf("index usage: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("index usage: %w", err)
-	}
-	if err := os.Rename(tmpName, path); err != nil {
+	// 0600: usage/topics are private, like the index. Graceful
+	// on a full disk (cache_disk.go).
+	if err := writeFileAtomicGraceful(path, data, 0o600, ".usage-*.tmp"); err != nil {
 		return fmt.Errorf("index usage: %w", err)
 	}
 	return nil

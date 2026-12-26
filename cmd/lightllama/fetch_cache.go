@@ -55,7 +55,11 @@ const (
 	// would evict still-hot slices between tokens and destroy the
 	// persistent hot cache this exists to keep. LRU order (demand hits
 	// promote) means eviction still takes cold experts before trunk.
-	// Override with LIGHTLLAMA_CACHE_BUDGET_MB (negative = unlimited).
+	// Override with LIGHTLLAMA_CACHE_BUDGET_MB (negative = unlimited
+	// apart from the disk reserve). This is a cap, not an
+	// entitlement: the effective budget also folds in free disk
+	// and the reserve (cache_disk.go), so a nearly full volume
+	// shrinks the cache instead of being filled by it.
 	defaultFetchCacheBudgetBytes = 32 << 30
 	defaultPrefetchConcurrent    = 4
 	defaultFetchCacheTouch       = time.Hour
@@ -65,7 +69,11 @@ const (
 type fetchCacheConfig struct {
 	Dir string // default home()/cache/chunks (shared with cacheChunkSized)
 	// BudgetBytes is the hard SSD budget. 0 = env/default, <0 = unlimited.
-	BudgetBytes int64
+	// budgetExplicit distinguishes a computed effective budget of
+	// exactly 0 (full disk: store nothing, evict to the reserve)
+	// from "unset".
+	BudgetBytes    int64
+	budgetExplicit bool
 	// MemBudgetBytes enables the RAM tier when > 0. Default 0 (off).
 	MemBudgetBytes int64
 	// MaxPrefetchConcurrent bounds async prefetch fetches. 0 = default 4.
@@ -233,7 +241,7 @@ func newExpertFetchCache(cfg fetchCacheConfig) *expertFetchCache {
 	if cfg.Dir == "" {
 		cfg.Dir = filepath.Join(home(), "cache", "chunks")
 	}
-	if cfg.BudgetBytes == 0 {
+	if cfg.BudgetBytes == 0 && !cfg.budgetExplicit {
 		cfg.BudgetBytes = defaultFetchCacheBudgetBytes
 	}
 	if cfg.MaxPrefetchConcurrent <= 0 {
@@ -885,11 +893,12 @@ func (c *expertFetchCache) get(key string, want int64, fetch func() ([]byte, boo
 		// slice is still served; it just is not persisted (and a
 		// prefetch that cannot persist is counted skipped, since
 		// warming RAM nobody asked for is pure waste). Unknown free
-		// space (0, e.g. Windows) keeps the old store-always path.
+		// space keeps the old store-always path; a measured zero
+		// (full disk) bypasses, it is not "unknown".
 		diskOK := true
 		if err == nil && !local {
-			if reserve := diskReserveBytes(); reserve > 0 {
-				if free := diskFreeBytes(c.cfg.Dir); free > 0 && free < reserve+int64(len(data)) {
+			if reserve := diskReserveBytesFor(c.cfg.Dir); reserve > 0 {
+				if free, known := diskFreeBytesKnown(c.cfg.Dir); known && free < reserve+int64(len(data)) {
 					diskOK = false
 				}
 			}
@@ -1061,9 +1070,41 @@ func (c *expertFetchCache) Resize(budgetBytes int64) fetchCacheMetrics {
 	c.mu.Lock()
 	c.ensureScannedLocked()
 	c.cfg.BudgetBytes = budgetBytes
+	c.cfg.budgetExplicit = true
 	c.evictLocked(0, false)
 	c.mu.Unlock()
 	return c.Metrics()
+}
+
+// evictOldestBytes frees at least need bytes of coldest ready,
+// unpinned chunks (unused prefetches first, then LRU order),
+// keeping this instance's accounting exact. Used by `cache prune`
+// and by index-save reclaim on a full disk (cache_disk.go).
+// Returns bytes actually freed and files removed; pinned entries
+// are never touched, so it may free less than need.
+func (c *expertFetchCache) evictOldestBytes(need int64) (freed int64, removed int) {
+	if need <= 0 {
+		return 0, 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.ensureScannedLocked()
+	for freed < need {
+		v := c.victimLocked(false)
+		if v == nil {
+			break
+		}
+		c.metrics.Evictions++
+		c.metrics.EvictedBytes += v.size
+		if v.prefetched && !v.used {
+			c.metrics.PrefetchWasted++
+			c.metrics.PrefetchWastedBytes += v.size
+		}
+		freed += v.size
+		removed++
+		c.removeEntryLocked(v, true)
+	}
+	return freed, removed
 }
 
 // --- Expert slices and next-layer prefetch --------------------------------
@@ -1409,9 +1450,24 @@ func fetchCacheEnvMB(name string, fallback int64) int64 {
 	return fallback
 }
 
+// existingDefaultFetchCache returns the shared cache for dir only
+// if this process already built one; prune/reclaim use it to keep
+// accounting exact without forcing a scan (and its budget
+// eviction) as a side effect of an unrelated save.
+func existingDefaultFetchCache(dir string) *expertFetchCache {
+	defaultFetchCachesMu.Lock()
+	defer defaultFetchCachesMu.Unlock()
+	return defaultFetchCaches[dir]
+}
+
 // defaultExpertFetchCache returns the shared cache for the current
 // home()/cache/chunks, building it from the environment on first use:
-// LIGHTLLAMA_CACHE_BUDGET_MB (SSD, default 32768; negative = unlimited),
+// LIGHTLLAMA_CACHE_BUDGET_MB (SSD cap, default 32768; negative =
+// unlimited apart from the disk reserve). The enforced budget is
+// the effective one: cap folded with stored bytes, free disk and
+// LIGHTLLAMA_DISK_RESERVE_MB (cache_disk.go), so scan-time eviction
+// restores the reserve on a nearly full volume instead of the
+// cache keeping a 32 GiB entitlement it cannot honour.
 // LIGHTLLAMA_EXPERT_RAM_CACHE_MB (RAM tier; default RAM-adaptive —
 // 2048 MiB on 16 GB Apple Silicon so the lm-head + hot slices stay
 // resident, 0 elsewhere; set it at or above the per-token working
@@ -1428,9 +1484,13 @@ func defaultExpertFetchCache() *expertFetchCache {
 	if c, ok := defaultFetchCaches[dir]; ok {
 		return c
 	}
+	stored, _ := chunkBytesOnDisk(dir)
+	free, freeKnown := diskFreeBytesKnown(dir)
 	cfg := fetchCacheConfig{
-		Dir:                   dir,
-		BudgetBytes:           fetchCacheEnvMB("LIGHTLLAMA_CACHE_BUDGET_MB", defaultFetchCacheBudgetBytes),
+		Dir: dir,
+		BudgetBytes: effectiveCacheBudgetBytes(configuredCacheBudgetBytes(),
+			stored, free, freeKnown, diskReserveBytesFor(dir)),
+		budgetExplicit:        true,
 		MemBudgetBytes:        fetchCacheEnvMB("LIGHTLLAMA_EXPERT_RAM_CACHE_MB", defaultRAMCaches().FetchMB<<20),
 		PrefetchInflightBytes: hybridEnvMB("LIGHTLLAMA_PREFETCH_INFLIGHT_MB", defaultPrefetchInflightBytes),
 	}

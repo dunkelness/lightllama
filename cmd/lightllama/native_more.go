@@ -145,7 +145,14 @@ func sampleTopKTopP(logits []float32, temp float64, topK int, topP float64, rng 
 // capped so each worker gets at least minParallelChunk elements —
 // below that, goroutine spawn and cache-cold x cost more than the
 // work saved. Returns 1 for serial execution.
-const minParallelChunk = 1 << 16
+// 32K elements/worker: at 64K a 256x2048 router (524K elements)
+// capped at 8 workers only by luck of arithmetic and smaller
+// projections (HC up 8192x256 is 2M, fine; shared gate 512x2048
+// with a 2-worker budget is fine) — the binding constraint was
+// grab granularity (qmatvec.go grabRows), but halving the floor
+// also lets 256-row projections use every core with several
+// grabs each instead of one static-feeling chunk per worker.
+const minParallelChunk = 1 << 15
 
 func parallelWorkers(rows, work int) int {
 	workers := computeWorkers()

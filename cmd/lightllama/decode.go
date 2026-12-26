@@ -104,6 +104,8 @@ type nativeSession struct {
 // and assembles the architecture model. It fails explicitly on
 // unsupported architectures/tensors; it never fabricates text.
 func openNativeSession(m Model) (*nativeSession, error) {
+	telemetrySetModel(m, "native")
+	telemetrySetPhase("loading")
 	if limit := applyNativeMemoryLimit(); limit > 0 {
 		techLogf("native-decode: memory limit %d MiB (LIGHTLLAMA_MEM_LIMIT_MB)\n", limit>>20)
 	}
@@ -116,8 +118,18 @@ func openNativeSession(m Model) (*nativeSession, error) {
 	// these same headers if missing/stale, zero extra network.
 	// Headers still supply metadata/tokenizer (not in the index).
 	idxW := attachModelIndex(set)
+	telemetrySetIndex(idxW.telemetryIndex())
+	// Deep index is default-on for MoE: build it at session open
+	// so the summary (and /stats) shows deep=on with real bytes,
+	// not pending/off. Dense models stay off (adaptive rule).
+	idxW.ensureOptIns()
 	techLogf("native-decode: %s\n", idxW.summary())
 	info := set.Merged
+	if arch := info.Metadata["general.architecture"]; arch != "" {
+		m2 := m
+		m2.Architecture = arch
+		telemetrySetModel(m2, "native")
+	}
 	if err := detectModelCapabilities(info).unsupportedError(); err != nil {
 		return nil, err
 	}
@@ -143,6 +155,7 @@ func openNativeSession(m Model) (*nativeSession, error) {
 		if err != nil {
 			return nil, fmt.Errorf("native deepseek41 assembly: %w", err)
 		}
+		telemetrySetLayers(model.cfg.Layers)
 		s.describe = fmt.Sprintf("deepseek41 hidden=%d layers=%d heads=%d experts=%d topk=%d (position budget; compressed state is architecture-defined)",
 			model.cfg.Hidden, model.cfg.Layers, model.cfg.NHead, model.cfg.Experts, model.cfg.TopK)
 		s.generate = model.GenerateStream
@@ -151,6 +164,7 @@ func openNativeSession(m Model) (*nativeSession, error) {
 		if err != nil {
 			return nil, fmt.Errorf("native qwen4exp assembly: %w", err)
 		}
+		telemetrySetLayers(model.Cfg.Layers)
 		s.describe = fmt.Sprintf("%s (position budget; QSA/SSM state is architecture-defined)", model.Cfg)
 		if model.Cfg.PLE != nil && model.Cfg.PLE.EOS != tok.EOS {
 			s.stop = append(s.stop, model.Cfg.PLE.EOS)
@@ -182,9 +196,11 @@ func openNativeSession(m Model) (*nativeSession, error) {
 			arch.recordChoices = set.recordChoices
 		}
 		s.arch = arch
+		telemetrySetLayers(arch.Cfg.Layers)
 		s.describe = fmt.Sprintf("%s", arch.Cfg)
 		s.generate = arch.GenerateStream
 	}
+	telemetrySetPhase("idle")
 	return s, nil
 }
 
@@ -202,7 +218,7 @@ func (s *nativeSession) encodeMessages(messages []ChatMessage) ([]int, error) {
 	if err == nil {
 		return ids, nil
 	}
-	fmt.Fprintf(os.Stderr, "native-decode: chat template failed (%v); falling back to plain transcript prompt\n", err)
+	techLogf("native-decode: chat template failed (%v); falling back to plain transcript prompt\n", err)
 	return s.tok.Encode(transcriptPrompt(messages), EncodeOptions{})
 }
 
@@ -252,7 +268,7 @@ func (s *nativeSession) generateText(messages []ChatMessage, maxNew int, plan Co
 		return "", err
 	}
 	if capped != maxNew {
-		fmt.Fprintf(os.Stderr, "native-decode: max_new capped %d -> %d by context=%d (prompt_tokens=%d)\n", maxNew, capped, plan.ContextTokens, len(ids))
+		techLogf("native-decode: max_new capped %d -> %d by context=%d (prompt_tokens=%d)\n", maxNew, capped, plan.ContextTokens, len(ids))
 		maxNew = capped
 	}
 	sampler := samplerFromEnv()
@@ -271,7 +287,9 @@ func (s *nativeSession) generateText(messages []ChatMessage, maxNew int, plan Co
 	var full strings.Builder
 	var decErr error
 	stopped := false
+	defer telemetryBeginGeneration(s.m, "native", len(ids), maxNew, plan.ContextTokens)()
 	out, stats, _, err := s.generate(ids, maxNew, sampler, s.stop, s.rng, func(id int) error {
+		telemetryToken()
 		chunk, err := dec.Push([]int{id})
 		if err != nil {
 			decErr = err

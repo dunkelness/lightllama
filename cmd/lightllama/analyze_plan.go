@@ -881,7 +881,7 @@ func buildAnalyzePlanFromTensors(info *GGUFInfo, opts analyzePlanOptions) analyz
 		LocalShardsTotal:      opts.LocalShardsTotal,
 		RemoteBytesApprox:     plan.TotalBytes - local,
 		CacheBudgetBytes:      opts.CacheBudgetBytes,
-		DiskReserveBytes:      diskReserveBytes(),
+		DiskReserveBytes:      diskReserveBytesFor(home()),
 		PrefetchInflightBytes: hybridEnvMB("LIGHTLLAMA_PREFETCH_INFLIGHT_MB", defaultPrefetchInflightBytes),
 		PrefetchCallBytes:     prefetchCallBudgetBytes(),
 	}

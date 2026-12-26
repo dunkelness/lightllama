@@ -61,6 +61,10 @@ type chatDeps struct {
 	// last turn's real counts / parsed backend footer, nil = none.
 	nativeStats  func() *nativeGenStats
 	backendStats func() *backendGenStats
+	// routeStatus reports the index route state for /stats and
+	// /show info (ml_route=... deep=on/default-on,pending/off).
+	// nil = no native index behind this chat (llama/MLX/tests).
+	routeStatus func() string
 }
 
 type runOptions struct {
@@ -172,6 +176,25 @@ func productionChatDeps(m Model) (chatDeps, error) {
 		st := session.lastGen
 		session.lastGen = nil
 		return st
+	}
+	deps.routeStatus = func() string {
+		if session != nil {
+			// Actual state: deep=on with bytes on MoE (built at
+			// session open), deep=off(reason) otherwise.
+			return session.index.routeStatus()
+		}
+		// Session not opened yet: the honest default for this
+		// model kind, never a bare deep=off on a MoE.
+		if cfg := deepIndexConfigFromEnv(); !cfg.Enabled {
+			return "deep=off(" + cfg.Reason + ")"
+		}
+		if strings.Contains(m.Kind, "moe") {
+			return "deep=default-on,pending (builds when the model loads)"
+		}
+		if strings.Contains(m.Kind, "dense") {
+			return "deep=off (dense model: no routed experts)"
+		}
+		return "deep=default-on,pending (MoE) / off (dense), decided when the model loads"
 	}
 	if fallbackEligible(m) && !strings.EqualFold(os.Getenv("LIGHTLLAMA_FALLBACK"), "none") {
 		deps.fallback = func(messages []ChatMessage, maxNew int, plan ContextPlan, onText func(string) bool) (string, error) {
@@ -366,6 +389,13 @@ func (s *chatSession) turn() error {
 		return !interrupted.Load()
 	}
 	engine := s.plannedEngine()
+	telemetrySetModel(s.opts.model, engine)
+	if s.deps.mode == "mlx" || s.deps.mode == "llama" || !s.nativeOK {
+		// External backend: no layer/token stream to report,
+		// phase is honestly just "generating".
+		defer telemetryBeginGeneration(s.opts.model, engine, promptEst, maxNew, plan.ContextTokens)()
+		telemetrySetPhase("generating")
+	}
 	var text string
 	var err error
 	if s.deps.mode == "mlx" {
@@ -509,6 +539,9 @@ func (s *chatSession) recordTurnStats(engine string, plan ContextPlan, promptEst
 	t.expertSet = tracker.set
 	tracker.mu.Unlock()
 	t.ExpertsKnown = t.ExpertsRouted > 0
+	if native && s.deps.routeStatus != nil {
+		t.RouteStatus = s.deps.routeStatus()
+	}
 	if turnErr != nil {
 		t.Err = turnErr.Error()
 	}
@@ -682,6 +715,9 @@ func (s *chatSession) command(line string) (bool, error) {
 			plan := s.plan()
 			fmt.Fprintf(s.out, "model=%s engine=%s context=%d kv=%s debug=%v\n",
 				s.opts.model.Name, s.plannedEngine(), plan.ContextTokens, plan.KVType, s.debug)
+			if s.deps.routeStatus != nil {
+				fmt.Fprintf(s.out, "index: %s\n", s.deps.routeStatus())
+			}
 		}
 		fmt.Fprint(s.out, formatSessionStats(&s.stats))
 	case "/clear":
@@ -711,6 +747,9 @@ func (s *chatSession) command(line string) (bool, error) {
 			plan := s.plan()
 			fmt.Fprintf(s.out, "model=%s kind=%s size=%.3fGB runnable_llama=%v engine=%s context=%d kv=%s history=%d debug=%v\n",
 				s.opts.model.Name, s.opts.model.Kind, s.opts.model.SizeGB, s.opts.model.Runnable, s.plannedEngine(), plan.ContextTokens, plan.KVType, len(s.history), s.debug)
+			if s.deps.routeStatus != nil {
+				fmt.Fprintf(s.out, "index: %s\n", s.deps.routeStatus())
+			}
 		} else if len(fields) == 2 && fields[1] == "system" {
 			for _, msg := range s.history {
 				if msg.Role == "system" {

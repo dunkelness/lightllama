@@ -426,3 +426,28 @@ func TestEngineModeMLXAndDebugFlag(t *testing.T) {
 		t.Fatalf("opts=%+v err=%v", opts, err)
 	}
 }
+
+// Deep state is visible where stats belong (/stats, /show info) and
+// nowhere in normal output: a normal MoE turn prints only the reply.
+func TestRunChatStatsShowsDeepNormalClean(t *testing.T) {
+	cliTestEnv(t)
+	native := &fakeChatEngine{chunks: []string{"respuesta"}}
+	depsFor := func(m Model) (chatDeps, error) {
+		return chatDeps{mode: "native", native: native.turn,
+			routeStatus: func() string {
+				return "ml_route=index deep=on bytes=123 ram_bytes=123 budget=456 routes=1 components=6 skipped=5"
+			}}, nil
+	}
+	var out, errOut bytes.Buffer
+	in := strings.NewReader("/stats\nhola\n/stats\n/show info\n/bye\n")
+	if err := runChat([]string{"qwen4:35b-a3b"}, in, &out, &errOut, true, depsFor); err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(out.String(), "deep=on bytes=123"); n != 3 {
+		t.Fatalf("deep=on shown %d times in /stats+/show, want 3:\n%s", n, out.String())
+	}
+	if strings.Contains(errOut.String(), "deep=") || strings.Contains(errOut.String(), "native-decode") ||
+		strings.Contains(errOut.String(), "stats:") {
+		t.Fatalf("normal run leaked technical stats to stderr: %q", errOut.String())
+	}
+}

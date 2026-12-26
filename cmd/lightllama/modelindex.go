@@ -433,32 +433,10 @@ func saveModelIndexAt(path string, idx *modelIndex) error {
 	if err != nil {
 		return fmt.Errorf("model index: %w", err)
 	}
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return fmt.Errorf("model index: %w", err)
-	}
-	tmp, err := os.CreateTemp(dir, ".index-*.tmp")
-	if err != nil {
-		return fmt.Errorf("model index: %w", err)
-	}
-	tmpName := tmp.Name()
-	defer os.Remove(tmpName)
-	if err := tmp.Chmod(0o600); err != nil {
-		tmp.Close()
-		return fmt.Errorf("model index: %w", err)
-	}
-	if _, err := tmp.Write(append(data, '\n')); err != nil {
-		tmp.Close()
-		return fmt.Errorf("model index: %w", err)
-	}
-	if err := tmp.Sync(); err != nil {
-		tmp.Close()
-		return fmt.Errorf("model index: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("model index: %w", err)
-	}
-	if err := os.Rename(tmpName, path); err != nil {
+	// Graceful on a full disk: reclaim oldest disposable chunks
+	// (capped) and retry instead of failing the save outright
+	// (cache_disk.go). Still atomic temp+rename, 0600.
+	if err := writeFileAtomicGraceful(path, append(data, '\n'), 0o600, ".index-*.tmp"); err != nil {
 		return fmt.Errorf("model index: %w", err)
 	}
 	return nil

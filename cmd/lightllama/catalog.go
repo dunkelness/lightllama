@@ -526,8 +526,11 @@ func runPullCommand(args []string, stdout io.Writer, inspect func(Model) (*shard
 		return err
 	}
 	spec := args[0]
-	if _, err := resolve(spec); err != nil {
+	if m, err := resolve(spec); err != nil {
 		return err
+	} else {
+		telemetrySetModel(m, "")
+		telemetrySetPhase("pull")
 	}
 	fmt.Fprintf(stdout, "pulling manifest for %s\n", spec)
 	fmt.Fprintln(stdout, "LightLlama does not download the whole model. Mapping CDN headers only...")
