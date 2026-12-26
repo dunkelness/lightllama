@@ -1,15 +1,13 @@
 package main
 
-// Forward block, Q4_K dequant, TF-IDF embedding and GPU detection.
+// Forward block, Q4_K dequant and TF-IDF embedding. GPU/backend
+// detection lives in backend.go (gpuInfo).
 
 import (
 	"encoding/binary"
 	"fmt"
 	"hash/fnv"
 	"math"
-	"os"
-	"os/exec"
-	"runtime"
 	"strings"
 )
 
@@ -134,19 +132,6 @@ func embedTFIDF(text string, dim int) []float32 {
 		}
 	}
 	return out
-}
-
-func gpuInfo() string {
-	if runtime.GOOS == "darwin" {
-		return "Metal available on Apple Silicon via llama.cpp backend; native Metal kernels pending"
-	}
-	if _, err := exec.LookPath("nvidia-smi"); err == nil {
-		return "NVIDIA detected; CUDA via llama.cpp backend; native CUDA kernels pending"
-	}
-	if _, err := os.Stat("/dev/dri"); err == nil {
-		return "GPU device present; Vulkan via llama.cpp backend; native Vulkan kernels pending"
-	}
-	return "CPU only in this environment"
 }
 
 func forwardSelfTest() string {

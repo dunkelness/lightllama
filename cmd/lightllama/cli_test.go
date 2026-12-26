@@ -294,15 +294,15 @@ func TestLoadPrewarmManifestRejectsUnusable(t *testing.T) {
 		return path
 	}
 	// Short fingerprint used to panic on Fingerprint[:12] at print time.
-	short := write("short.json", `{"version":1,"fingerprint":"abc","items":[{"key":"k","bytes":10}]}`)
+	short := write("short.json", `{"version":2,"fingerprint":"abc","items":[{"key":"k","bytes":10}]}`)
 	if _, err := loadPrewarmManifest(short); err == nil {
 		t.Fatal("short-fingerprint manifest accepted")
 	}
-	neg := write("neg.json", `{"version":1,"fingerprint":"0123456789abcdef","items":[{"key":"k","bytes":-1}]}`)
+	neg := write("neg.json", `{"version":2,"fingerprint":"0123456789abcdef","items":[{"key":"k","bytes":-1}]}`)
 	if _, err := loadPrewarmManifest(neg); err == nil {
 		t.Fatal("negative-bytes manifest accepted")
 	}
-	ok := write("ok.json", `{"version":1,"fingerprint":"0123456789abcdef","items":[{"key":"k","bytes":10}]}`)
+	ok := write("ok.json", `{"version":2,"fingerprint":"0123456789abcdef","items":[{"key":"k","bytes":10}]}`)
 	if _, err := loadPrewarmManifest(ok); err != nil {
 		t.Fatalf("valid manifest rejected: %v", err)
 	}

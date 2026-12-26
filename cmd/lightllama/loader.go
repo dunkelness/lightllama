@@ -8,6 +8,7 @@ import (
 	"os"
 	"strconv"
 	"sync"
+	"sync/atomic"
 )
 
 // Parallel subrange fetch for large tensors. A dense giant's FFN tensor
@@ -15,15 +16,37 @@ import (
 // connection while the CPU sat at ~9%: CDN per-connection throughput,
 // not aggregate bandwidth, is the first-token bottleneck on a cold
 // cache (measured ~2-3 MB/s aggregate for the whole layer pipeline).
-// Splitting a large fetch into 4 MiB subranges over several connections
-// is the hf_transfer shape. A global semaphore bounds total concurrent
-// subrange requests across layer fetch + next-layer prefetch + expert
-// fetch, so parallelism cannot turn into a connection flood (HF 429s
-// are retried by fetchRange, but not provoked on purpose).
+// Splitting a large fetch into adaptive 1-4 MiB subranges over several
+// connections is the hf_transfer shape. A global semaphore inside
+// fetchRangeInto bounds total concurrent Range requests across layer
+// fetch + next-layer prefetch + expert fetch, so parallelism cannot
+// turn into a connection flood (HF 429s are retried by fetchRange,
+// but not provoked on purpose).
 // LIGHTLLAMA_RANGE_PARALLEL sets subrange workers per fetch (default
 // 8, 1 = old single-connection behaviour).
 
-var rangeFetchSem = make(chan struct{}, 16)
+// rangeFetchSem bounds total concurrent CDN Range requests across
+// every caller (layer fetch, expert fetch, prefetch, prewarm). It is
+// acquired inside fetchRangeInto per attempt, so single-range
+// fetches are bounded too — previously only parallel subranges held
+// a slot and a burst of expert slices could flood the CDN.
+// LIGHTLLAMA_RANGE_CONCURRENT overrides (default 16, clamp 1..64).
+var rangeFetchSem = make(chan struct{}, rangeConcurrent())
+
+func rangeConcurrent() int {
+	if v := os.Getenv("LIGHTLLAMA_RANGE_CONCURRENT"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			if n < 1 {
+				n = 1
+			}
+			if n > 64 {
+				n = 64
+			}
+			return n
+		}
+	}
+	return 16
+}
 
 func rangeParallelWorkers() int {
 	if v := os.Getenv("LIGHTLLAMA_RANGE_PARALLEL"); v != "" {
@@ -34,54 +57,94 @@ func rangeParallelWorkers() int {
 	return 8
 }
 
-const rangeFetchChunk = 4 << 20 // 4 MiB subranges
+const (
+	rangeFetchMinChunk = 1 << 20 // below this, one connection is fine
+	rangeFetchMaxChunk = 4 << 20
+)
 
-// fetchRangeParallel fetches [start, start+length) via fetch, splitting
-// into chunk-sized subranges fetched concurrently (bounded by workers
-// and the global semaphore) and assembled in order. Small fetches and
-// workers<=1 keep the single-call path. Any subrange error or short
-// read fails the whole fetch: partial tensor bytes are never returned.
-func fetchRangeParallel(fetch func(start, length int64) ([]byte, error), start, length int64) ([]byte, error) {
-	workers := rangeParallelWorkers()
-	if workers <= 1 || length <= rangeFetchChunk {
-		return fetch(start, length)
+// rangeChunkSize picks a subrange size for one fetch: aim for
+// ~2 subranges per worker (load balance against a slow connection
+// without a request storm), clamped to [1MiB, 4MiB]. The old fixed
+// 4MiB meant a 5MiB expert slice ran as 4+1MiB on 2 connections
+// with a long tail, and an 8MiB tensor never used more than 2 of
+// the 8 workers.
+func rangeChunkSize(length int64, workers int) int64 {
+	chunk := (length + int64(workers*2) - 1) / int64(workers*2)
+	if chunk < rangeFetchMinChunk {
+		chunk = rangeFetchMinChunk
 	}
-	nChunks := int((length + rangeFetchChunk - 1) / rangeFetchChunk)
+	if chunk > rangeFetchMaxChunk {
+		chunk = rangeFetchMaxChunk
+	}
+	return chunk
+}
+
+// fetchRangeParallel fetches [start, start+length) via fetch,
+// splitting into subranges fetched concurrently and assembled in
+// order. Small fetches and workers<=1 keep the single-call path.
+// Any subrange error or short read fails the whole fetch and stops
+// scheduling further subranges: partial tensor bytes are never
+// returned, and a dead CDN is not charged for the remaining chunks.
+func fetchRangeParallel(fetch func(start, length int64) ([]byte, error), start, length int64) ([]byte, error) {
+	return fetchRangeParallelInto(func(s int64, buf []byte) (int, error) {
+		data, err := fetch(s, int64(len(buf)))
+		if err != nil {
+			return 0, err
+		}
+		return copy(buf, data), nil
+	}, start, length)
+}
+
+// fetchRangeParallelInto is fetchRangeParallel writing each subrange
+// directly into its slice of the output buffer: no per-subrange
+// allocation, no assembly copy (a 34MiB tensor previously allocated
+// and copied every byte twice).
+func fetchRangeParallelInto(fetchInto func(start int64, buf []byte) (int, error), start, length int64) ([]byte, error) {
+	workers := rangeParallelWorkers()
+	if workers <= 1 || length <= rangeFetchMinChunk {
+		buf := make([]byte, length)
+		n, err := fetchInto(start, buf)
+		if err != nil {
+			return nil, err
+		}
+		return buf[:n], nil
+	}
+	chunk := rangeChunkSize(length, workers)
+	nChunks := int((length + chunk - 1) / chunk)
 	if workers > nChunks {
 		workers = nChunks
 	}
 	out := make([]byte, length)
 	errs := make([]error, nChunks)
-	jobs := make(chan int)
+	var next atomic.Int64
+	var failed atomic.Bool
 	var wg sync.WaitGroup
 	for w := 0; w < workers; w++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for i := range jobs {
-				off := int64(i) * rangeFetchChunk
-				n := int64(rangeFetchChunk)
+			for !failed.Load() {
+				i := int(next.Add(1) - 1)
+				if i >= nChunks {
+					return
+				}
+				off := int64(i) * chunk
+				n := chunk
 				if off+n > length {
 					n = length - off
 				}
-				rangeFetchSem <- struct{}{}
-				data, err := fetch(start+off, n)
-				<-rangeFetchSem
-				if err == nil && int64(len(data)) != n {
-					err = fmt.Errorf("subrange %d: %d bytes, want %d", i, len(data), n)
+				got, err := fetchInto(start+off, out[off:off+n])
+				if err == nil && int64(got) != n {
+					err = fmt.Errorf("subrange %d: %d bytes, want %d", i, got, n)
 				}
 				if err != nil {
 					errs[i] = err
-					continue
+					failed.Store(true)
+					return
 				}
-				copy(out[off:off+n], data)
 			}
 		}()
 	}
-	for i := 0; i < nChunks; i++ {
-		jobs <- i
-	}
-	close(jobs)
 	wg.Wait()
 	for _, err := range errs {
 		if err != nil {
@@ -91,11 +154,19 @@ func fetchRangeParallel(fetch func(start, length int64) ([]byte, error), start, 
 	return out, nil
 }
 
-// fetchModelRange is fetchRangeParallel against the model's CDN URL.
+// fetchRangeParallelURL is fetchRangeParallelInto against a raw URL
+// (the fetch cache's default FetchRange).
+func fetchRangeParallelURL(url string, start, length int64) ([]byte, error) {
+	return fetchRangeParallelInto(func(s int64, buf []byte) (int, error) {
+		return fetchRangeInto(url, s, buf)
+	}, start, length)
+}
+
+// fetchModelRange is fetchRangeParallelInto against the model's CDN URL.
 func fetchModelRange(m Model, start, length int64) ([]byte, error) {
 	url := hfURL(m)
-	return fetchRangeParallel(func(s, n int64) ([]byte, error) {
-		return fetchRange(url, s, n)
+	return fetchRangeParallelInto(func(s int64, buf []byte) (int, error) {
+		return fetchRangeInto(url, s, buf)
 	}, start, length)
 }
 
@@ -261,11 +332,18 @@ func decodeFetchExperts(m Model, info *GGUFInfo, layer int, choices []ExpertChoi
 	}
 	per := make([]fetchStats, len(jobs))
 	errs := make([]error, len(jobs))
+	// Bound concurrent slice fetches: top-k x gate/up/down is ~24
+	// slices, each held whole in RAM while fetching; the CDN side
+	// is already bounded by rangeFetchSem, this bounds goroutines
+	// and transient RAM. Cache hits still overlap 8-wide.
+	sem := make(chan struct{}, 8)
 	var wg sync.WaitGroup
 	for i, j := range jobs {
+		sem <- struct{}{}
 		wg.Add(1)
 		go func(i int, j job) {
 			defer wg.Done()
+			defer func() { <-sem }()
 			data, hit, err := fetchExpertSlice(m, info, j.t, j.expert)
 			per[i].Bytes = int64(len(data))
 			per[i].Slices = 1

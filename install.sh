@@ -28,7 +28,7 @@ fetch() { # fetch URL DEST -> 0 on success
 }
 verify() { # verify FILE CHECKSUMS_FILE BASENAME ; missing line/file = warn
   [ -f "$2" ] || { echo "WARNING: no checksums.txt available; installing $3 unverified" >&2; return 0; }
-  line=$(grep -E "[[:space:]]\*?$3\$" "$2" || true)
+  line=$(awk -v n="$3" '$2==n || $2=="*"n' "$2" || true)
   [ -n "$line" ] || { echo "WARNING: $3 not listed in checksums.txt; installing unverified" >&2; return 0; }
   want=$(printf '%s' "$line" | awk '{print $1}')
   if command -v sha256sum >/dev/null 2>&1; then got=$(sha256sum "$1" | awk '{print $1}')

@@ -37,7 +37,7 @@ func (s *shardSet) tensorRawRowFetcher(name string, hidden int) (rawRowFetcher, 
 	return func(start, count int) ([]byte, error) {
 		length := int64(count) * rowBytes
 		byteStart := st.absOffset() + int64(start)*rowBytes
-		key := fmt.Sprintf("%s/%s:%s:rows:%d:%d:%d:%d", sm.cacheID(), sm.File, name, start, count, byteStart, length)
+		key := rowChunkCacheKey(sm, name, start, count, byteStart, length)
 		data, _, err := cacheChunkSized(key, length, func() ([]byte, error) {
 			return fetchModelRange(sm, byteStart, length)
 		})
@@ -73,7 +73,7 @@ func (s *shardSet) tensorRowFetcher(name string, hidden int) (func(start, count 
 	return func(start, count int) ([]float32, error) {
 		length := int64(count) * rowBytes
 		byteStart := st.absOffset() + int64(start)*rowBytes
-		key := fmt.Sprintf("%s/%s:%s:rows:%d:%d:%d:%d", sm.cacheID(), sm.File, name, start, count, byteStart, length)
+		key := rowChunkCacheKey(sm, name, start, count, byteStart, length)
 		data, _, err := cacheChunkSized(key, length, func() ([]byte, error) {
 			return fetchModelRange(sm, byteStart, length)
 		})
@@ -135,7 +135,7 @@ func loadArchModelShards(set *shardSet) (*archModel, error) {
 	var lmHead func(h []float32) ([]float32, error)
 	if headRaw, headType, aligned := set.tensorRawRowFetcher(headName, cfg.Hidden); aligned {
 		lmHead = func(h []float32) ([]float32, error) {
-			return chunkedLMHeadQuantized(h, cfg.Vocab, cfg.Hidden, 1024, headType, headRaw)
+			return chunkedLMHeadQuantized(h, cfg.Vocab, cfg.Hidden, lmHeadChunkRows, headType, headRaw)
 		}
 	} else {
 		headRows, err := set.tensorRowFetcher(headName, cfg.Hidden)
@@ -143,7 +143,7 @@ func loadArchModelShards(set *shardSet) (*archModel, error) {
 			return nil, err
 		}
 		lmHead = func(h []float32) ([]float32, error) {
-			return chunkedLMHead(h, cfg.Vocab, cfg.Hidden, 1024, headRows)
+			return chunkedLMHead(h, cfg.Vocab, cfg.Hidden, lmHeadChunkRows, headRows)
 		}
 	}
 	var experts expertSource

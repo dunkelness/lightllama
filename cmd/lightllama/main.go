@@ -55,7 +55,7 @@ var aliases = map[string]Model{
 	"qwen3.5:1.5b":        {Name: "qwen3.5:1.5b", Repo: "unsloth/Qwen3.5-2B-GGUF", File: "Qwen3.5-2B-Q4_K_M.gguf", SizeGB: 1.281, Kind: "dense-closest-2b", Runnable: true, Source: "alias"},
 	"qwen4:35b-a3b":       {Name: "qwen4:35b-a3b", Repo: "unsloth/Qwen4-35B-A3B-GGUF", File: "UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf", SizeGB: 21.27, Kind: "moe", Runnable: false, Source: "alias", Architecture: "qwen4exp"},
 	"qwen3:30b-a3b":       {Name: "qwen3:30b-a3b", Repo: "unsloth/Qwen3-30B-A3B-GGUF", File: "Qwen3-30B-A3B-UD-IQ1_S.gguf", SizeGB: 9.04, Kind: "moe", Runnable: false, Source: "alias", Architecture: "qwen3moe"},
-	"muse-glimmer:30b":    {Name: "muse-glimmer:30b", Repo: "unsloth/Muse-Glimmer-1.5-30B-GGUF", File: "Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf", SizeGB: 10.741, Kind: "moe", Runnable: false, Source: "alias", Architecture: "glimmer"},
+	"muse-glimmer:30b":    {Name: "muse-glimmer:30b", Repo: "unsloth/Muse-Glimmer-1.5-30B-GGUF", File: "Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf", SizeGB: 10.741, Kind: "dense", Runnable: false, Source: "alias", Architecture: "glimmer"},
 	"deepseek-v4.1:flash": {Name: "deepseek-v4.1:flash", Repo: "unsloth/DeepSeek-V4.1-Flash-1214-GGUF", File: "UD-IQ1_S/DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00001-of-00005.gguf", SizeGB: 232.98, Kind: "moe-huge", Runnable: false, Source: "alias", Architecture: "deepseek41"},
 }
 
@@ -249,8 +249,48 @@ func parseContentRange(h string) (start, end, total int64, ok bool) {
 // truncated tokenizer.ggml.merges at the 4MiB boundary. Callers that
 // need an exact length (expert slices, tensor loads) already enforce it
 // via cacheChunkSized, so an EOF-short slice can never pass as weights.
+// cdnClient is shared by every Range fetch. The default transport
+// keeps only 2 idle connections per host, so 16 concurrent subrange
+// fetches against one CDN host paid a fresh TCP+TLS handshake for
+// almost every slice; the pool here matches the fetch concurrency.
+var cdnClient = &http.Client{
+	Timeout: 120 * time.Second,
+	Transport: &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   30 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          64,
+		MaxIdleConnsPerHost:   32,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: time.Second,
+	},
+}
+
 func fetchRange(rawURL string, start, length int64) ([]byte, error) {
-	client := &http.Client{Timeout: 120 * time.Second}
+	if length <= 0 {
+		return nil, fmt.Errorf("CDN range fetch: length %d at %d", length, start)
+	}
+	buf := make([]byte, length)
+	n, err := fetchRangeInto(rawURL, start, buf)
+	if err != nil {
+		return nil, err
+	}
+	return buf[:n], nil
+}
+
+// fetchRangeInto is fetchRange into a caller-owned buffer (the
+// parallel subrange path assembles in place instead of allocating
+// per subrange and copying). Returns bytes read: len(buf), or fewer
+// only for the proven-EOF short read described above. Every attempt
+// holds one rangeFetchSem slot (loader.go), so total concurrent CDN
+// requests stay bounded no matter which caller path — demand,
+// prefetch, prewarm — issued them; backoff sleeps hold no slot.
+func fetchRangeInto(rawURL string, start int64, buf []byte) (int, error) {
+	length := int64(len(buf))
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
 		if attempt > 0 {
@@ -258,33 +298,47 @@ func fetchRange(rawURL string, start, length int64) ([]byte, error) {
 		}
 		req, err := http.NewRequest("GET", rawURL, nil)
 		if err != nil {
-			return nil, err
+			return 0, err
 		}
 		req.Header.Set("User-Agent", "LightLlama/"+version)
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, start+length-1))
-		resp, err := client.Do(req)
+		rangeFetchSem <- struct{}{}
+		resp, err := cdnClient.Do(req)
 		if err != nil {
+			<-rangeFetchSem
 			lastErr = err
 			continue
 		}
 		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
 			lastErr = fmt.Errorf("CDN range fetch status=%s", resp.Status)
+			retryAfter := resp.Header.Get("Retry-After")
 			resp.Body.Close()
+			<-rangeFetchSem
+			// Honour Retry-After (seconds form) up to a cap instead
+			// of hammering a rate-limiting CDN on the fixed backoff.
+			if secs, err := strconv.Atoi(strings.TrimSpace(retryAfter)); err == nil && secs > 0 {
+				if secs > 5 {
+					secs = 5
+				}
+				time.Sleep(time.Duration(secs) * time.Second)
+			}
 			continue
 		}
 		if resp.StatusCode != http.StatusPartialContent {
 			resp.Body.Close()
-			return nil, fmt.Errorf("CDN did not honor HTTP Range; status=%s", resp.Status)
+			<-rangeFetchSem
+			return 0, fmt.Errorf("CDN did not honor HTTP Range; status=%s", resp.Status)
 		}
 		contentRange := resp.Header.Get("Content-Range")
-		data, err := io.ReadAll(io.LimitReader(resp.Body, length))
+		n, rerr := io.ReadFull(resp.Body, buf)
 		resp.Body.Close()
-		if err != nil {
-			lastErr = err
-			continue
+		<-rangeFetchSem
+		if int64(n) == length {
+			return n, nil
 		}
-		if int64(len(data)) == length {
-			return data, nil
+		if rerr != nil && rerr != io.ErrUnexpectedEOF && rerr != io.EOF {
+			lastErr = rerr
+			continue
 		}
 		// Short read: accept only a proven EOF — Content-Range starts
 		// where we asked, the body matches the span exactly, and the
@@ -292,13 +346,13 @@ func fetchRange(rawURL string, start, length int64) ([]byte, error) {
 		// truncated transfer and is retried, never returned.
 		if crStart, crEnd, crTotal, ok := parseContentRange(contentRange); ok &&
 			crStart == start && crTotal > 0 && crEnd == crTotal-1 &&
-			int64(len(data)) == crEnd-crStart+1 && int64(len(data)) < length {
-			return data, nil
+			int64(n) == crEnd-crStart+1 && int64(n) < length {
+			return n, nil
 		}
-		lastErr = fmt.Errorf("CDN range fetch short read: %d of %d bytes at %d (Content-Range %q)", len(data), length, start, contentRange)
+		lastErr = fmt.Errorf("CDN range fetch short read: %d of %d bytes at %d (Content-Range %q)", n, length, start, contentRange)
 		continue
 	}
-	return nil, fmt.Errorf("CDN range fetch bytes=%d-%d failed after retries: %w", start, start+length-1, lastErr)
+	return 0, fmt.Errorf("CDN range fetch bytes=%d-%d failed after retries: %w", start, start+length-1, lastErr)
 }
 
 func remoteHeader(m Model) (int, string, error) {

@@ -169,8 +169,17 @@ type expertFetchCache struct {
 	memIndex  map[string]*fetchMemEntry
 	memStored int64
 	inflight  map[string]*fetchCall
-	metrics   fetchCacheMetrics // counters only; sizes filled on snapshot
-	history   map[int][]int     // layer -> experts routed last token
+	// unusedPrefetchBytes is the evictable-by-prefetch total
+	// (prefetched, unused, ready, unpinned), maintained on every
+	// entry transition so admission is O(1) instead of an LRU scan
+	// per prefetch (24+ per token against thousands of entries).
+	unusedPrefetchBytes int64
+	// prefetchQueued dedups PrefetchAsync while a slice waits for a
+	// pool slot: without it, repeated next-layer predictions queue
+	// duplicate goroutines that each wake, lock and find a hit.
+	prefetchQueued map[string]bool
+	metrics        fetchCacheMetrics // counters only; sizes filled on snapshot
+	history        map[int][]int     // layer -> experts routed last token
 
 	sem        chan struct{}
 	prefetchWG sync.WaitGroup
@@ -190,17 +199,21 @@ func newExpertFetchCache(cfg fetchCacheConfig) *expertFetchCache {
 		cfg.TouchInterval = defaultFetchCacheTouch
 	}
 	if cfg.FetchRange == nil {
-		cfg.FetchRange = fetchRange
+		// Expert slices go through the parallel subrange path too:
+		// a multi-MiB slice on one connection was the cold-decode
+		// tail even though trunk tensors already split.
+		cfg.FetchRange = fetchRangeParallelURL
 	}
 	return &expertFetchCache{
-		cfg:      cfg,
-		lru:      list.New(),
-		index:    map[string]*fetchCacheEntry{},
-		memLRU:   list.New(),
-		memIndex: map[string]*fetchMemEntry{},
-		inflight: map[string]*fetchCall{},
-		history:  map[int][]int{},
-		sem:      make(chan struct{}, cfg.MaxPrefetchConcurrent),
+		cfg:            cfg,
+		lru:            list.New(),
+		index:          map[string]*fetchCacheEntry{},
+		memLRU:         list.New(),
+		memIndex:       map[string]*fetchMemEntry{},
+		inflight:       map[string]*fetchCall{},
+		prefetchQueued: map[string]bool{},
+		history:        map[int][]int{},
+		sem:            make(chan struct{}, cfg.MaxPrefetchConcurrent),
 	}
 }
 
@@ -270,7 +283,22 @@ func (c *expertFetchCache) lookupLocked(key string) *fetchCacheEntry {
 	return nil
 }
 
+// prefetchContrib is e's contribution to unusedPrefetchBytes.
+func prefetchContrib(e *fetchCacheEntry) int64 {
+	if e.prefetched && !e.used && e.ready && e.pins == 0 {
+		return e.size
+	}
+	return 0
+}
+
+// adjustPrefetchContribLocked reconciles the counter after a mutation
+// of e (pin/unpin, markUsed) given its contribution before.
+func (c *expertFetchCache) adjustPrefetchContribLocked(e *fetchCacheEntry, before int64) {
+	c.unusedPrefetchBytes += prefetchContrib(e) - before
+}
+
 func (c *expertFetchCache) removeEntryLocked(e *fetchCacheEntry, deleteFile bool) {
+	c.unusedPrefetchBytes -= prefetchContrib(e)
 	if cur, ok := c.index[e.key]; ok && cur == e {
 		delete(c.index, e.key)
 	}
@@ -288,6 +316,9 @@ func (c *expertFetchCache) removeEntryLocked(e *fetchCacheEntry, deleteFile bool
 // first (they are unproven); when prefetchOnly is set they are the only
 // candidates, so prefetch can never evict demanded data.
 func (c *expertFetchCache) victimLocked(prefetchOnly bool) *fetchCacheEntry {
+	if prefetchOnly && c.unusedPrefetchBytes == 0 {
+		return nil // nothing evictable; do not scan the whole LRU
+	}
 	var firstUsed *fetchCacheEntry
 	for el := c.lru.Front(); el != nil; el = el.Next() {
 		e := el.Value.(*fetchCacheEntry)
@@ -340,14 +371,7 @@ func (c *expertFetchCache) prefetchFitsLocked(want int64) bool {
 	if want > c.cfg.BudgetBytes {
 		return false
 	}
-	var evictable int64
-	for el := c.lru.Front(); el != nil; el = el.Next() {
-		e := el.Value.(*fetchCacheEntry)
-		if e.ready && e.pins == 0 && e.prefetched && !e.used {
-			evictable += e.size
-		}
-	}
-	return c.stored-evictable+want <= c.cfg.BudgetBytes
+	return c.stored-c.unusedPrefetchBytes+want <= c.cfg.BudgetBytes
 }
 
 func (c *expertFetchCache) memAdmitLocked(key string, data []byte) {
@@ -378,11 +402,13 @@ func (c *expertFetchCache) memAdmitLocked(key string, data []byte) {
 // markUsedLocked records a demand on an entry: promote, and credit the
 // prefetch that brought it in exactly once.
 func (c *expertFetchCache) markUsedLocked(e *fetchCacheEntry) {
+	before := prefetchContrib(e)
 	if e.prefetched && !e.used {
 		c.metrics.PrefetchUsed++
 		c.metrics.PrefetchUsedBytes += e.size
 	}
 	e.used = true
+	c.adjustPrefetchContribLocked(e, before)
 	if e.elem != nil {
 		c.lru.MoveToBack(e.elem)
 	}
@@ -406,7 +432,6 @@ func (c *expertFetchCache) Get(key string, want int64, fetch func() ([]byte, err
 // promote it is a pure read-only probe (dry-run / offline verify).
 func (c *expertFetchCache) Has(key string, want int64, promote bool) bool {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.ensureScannedLocked()
 	if e, ok := c.memIndex[key]; ok && (want <= 0 || int64(len(e.data)) == want) {
 		if promote {
@@ -415,15 +440,32 @@ func (c *expertFetchCache) Has(key string, want int64, promote bool) bool {
 				c.markUsedLocked(se)
 			}
 		}
+		c.mu.Unlock()
 		return true
 	}
 	e := c.lookupLocked(key)
 	if e == nil || !e.ready || (want > 0 && e.size != want) {
+		c.mu.Unlock()
 		return false
 	}
-	fi, err := os.Stat(e.path)
-	if err != nil || !fi.Mode().IsRegular() || fi.Size() != e.size {
-		c.removeEntryLocked(e, false) // file gone/shrunk outside the cache
+	// Stat outside the lock (prewarm resume stats every plan item;
+	// holding mu across syscalls stalls concurrent demand). The pin
+	// keeps eviction from removing the entry mid-stat.
+	before := prefetchContrib(e)
+	e.pins++
+	c.adjustPrefetchContribLocked(e, before)
+	path, size := e.path, e.size
+	c.mu.Unlock()
+	fi, err := os.Stat(path)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	before = prefetchContrib(e)
+	e.pins--
+	c.adjustPrefetchContribLocked(e, before)
+	if err != nil || !fi.Mode().IsRegular() || fi.Size() != size {
+		if cur := c.lookupLocked(key); cur == e {
+			c.removeEntryLocked(e, false) // file gone/shrunk outside the cache
+		}
 		return false
 	}
 	if promote {
@@ -451,10 +493,42 @@ func (c *expertFetchCache) Prefetch(key string, want int64, fetch func() ([]byte
 // PrefetchAsync schedules Prefetch on the bounded prefetch pool. Pair with
 // FlushPrefetch; never call FlushPrefetch from inside a fetch function.
 func (c *expertFetchCache) PrefetchAsync(key string, want int64, fetch func() ([]byte, error)) {
+	// Admission/dedup pre-check before queueing: a slice already
+	// cached, in flight, queued, or refused by the budget must not
+	// occupy a pool slot (or a goroutine) just to rediscover that.
+	// Metrics keep the same meaning as the get() path would report.
+	c.mu.Lock()
+	c.ensureScannedLocked()
+	if _, ok := c.memIndex[key]; ok {
+		c.metrics.PrefetchHits++
+		c.mu.Unlock()
+		return
+	}
+	if _, ok := c.inflight[key]; ok || c.prefetchQueued[key] {
+		c.metrics.PrefetchHits++ // in flight/queued: will be cached
+		c.mu.Unlock()
+		return
+	}
+	if e := c.lookupLocked(key); e != nil && e.ready && (want <= 0 || e.size == want) {
+		c.metrics.PrefetchHits++
+		c.mu.Unlock()
+		return
+	}
+	if want > 0 && !c.prefetchFitsLocked(want) {
+		c.metrics.PrefetchSkipped++
+		c.metrics.PrefetchSkippedBytes += want
+		c.mu.Unlock()
+		return
+	}
+	c.prefetchQueued[key] = true
+	c.mu.Unlock()
 	c.prefetchWG.Add(1)
 	go func() {
 		defer c.prefetchWG.Done()
 		c.sem <- struct{}{}
+		c.mu.Lock()
+		delete(c.prefetchQueued, key) // inflight dedup takes over in get
+		c.mu.Unlock()
 		defer func() { <-c.sem }()
 		_, _ = c.Prefetch(key, want, fetch)
 	}()
@@ -537,12 +611,16 @@ func (c *expertFetchCache) get(key string, want int64, fetch func() ([]byte, err
 				c.mu.Unlock()
 				return nil, true, nil
 			}
+			before := prefetchContrib(e)
 			e.pins++
+			c.adjustPrefetchContribLocked(e, before)
 			path, size, mtime := e.path, e.size, e.mtime
 			c.mu.Unlock()
 			data, err := os.ReadFile(path)
 			c.mu.Lock()
+			before = prefetchContrib(e)
 			e.pins--
+			c.adjustPrefetchContribLocked(e, before)
 			if err != nil || (want > 0 && int64(len(data)) != want) || int64(len(data)) != size {
 				if cur := c.lookupLocked(key); cur == e {
 					c.removeEntryLocked(e, true)
@@ -637,6 +715,7 @@ func (c *expertFetchCache) get(key string, want int64, fetch func() ([]byte, err
 				c.mu.Lock()
 				entry.ready = true
 				entry.pins--
+				c.unusedPrefetchBytes += prefetchContrib(entry)
 				c.mu.Unlock()
 			}
 		}
@@ -776,11 +855,18 @@ func (c *expertFetchCache) FetchLayerExperts(m Model, info *GGUFInfo, layer int,
 	}
 	per := make([]fetchStats, len(jobs))
 	errs := make([]error, len(jobs))
+	// Bound concurrent slice fetches: top-k x gate/up/down is ~24
+	// slices, each held whole in RAM while fetching; the CDN side
+	// is already bounded by rangeFetchSem, this bounds goroutines
+	// and transient RAM. Cache hits still overlap 8-wide.
+	sem := make(chan struct{}, 8)
 	var wg sync.WaitGroup
 	for i, j := range jobs {
+		sem <- struct{}{}
 		wg.Add(1)
 		go func(i int, j job) {
 			defer wg.Done()
+			defer func() { <-sem }()
 			data, hit, err := c.FetchExpertSlice(m, info, j.t, j.expert)
 			per[i].Bytes = int64(len(data))
 			per[i].Slices = 1

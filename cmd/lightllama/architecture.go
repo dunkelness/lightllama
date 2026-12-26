@@ -231,9 +231,7 @@ func parseArchConfig(info *GGUFInfo) (archConfig, error) {
 		}
 	}
 	embd, ok := idx["token_embd.weight"]
-	for len(embd.Dims) > 2 && embd.Dims[len(embd.Dims)-1] == 1 {
-		embd.Dims = embd.Dims[:len(embd.Dims)-1]
-	}
+	embd.Dims = matrixDims(embd.Dims) // GGUF 1-padding, as prewarm sees it
 	if !ok || len(embd.Dims) != 2 {
 		return cfg, fmt.Errorf("architecture %s: token_embd.weight missing or dims %v, want [hidden vocab]", cfg.Arch, embd.Dims)
 	}
@@ -950,7 +948,7 @@ func tensorRowFetcher(m Model, info *GGUFInfo, t TensorInfo, hidden int) func(st
 	return func(start, count int) ([]float32, error) {
 		length := int64(count) * rowBytes
 		byteStart := info.DataStart + int64(t.Offset) + int64(start)*rowBytes
-		key := fmt.Sprintf("%s/%s:%s:rows:%d:%d:%d:%d", m.cacheID(), m.File, t.Name, start, count, byteStart, length)
+		key := rowChunkCacheKey(m, t.Name, start, count, byteStart, length)
 		data, _, err := cacheChunkSized(key, length, func() ([]byte, error) {
 			return fetchModelRange(m, byteStart, length)
 		})
@@ -966,15 +964,9 @@ func tensorRowFetcher(m Model, info *GGUFInfo, t TensorInfo, hidden int) func(st
 // peak extra RAM is one chunk, never vocab x hidden.
 func chunkedLMHead(h []float32, vocab, hidden, chunkRows int,
 	fetchRows func(start, count int) ([]float32, error)) ([]float32, error) {
-	if chunkRows <= 0 {
-		chunkRows = 1024
-	}
 	logits := make([]float32, vocab)
-	for start := 0; start < vocab; start += chunkRows {
-		count := chunkRows
-		if start+count > vocab {
-			count = vocab - start
-		}
+	for _, r := range lmHeadChunkRanges(vocab, chunkRows) {
+		start, count := r.start, r.count
 		w, err := fetchRows(start, count)
 		if err != nil {
 			return nil, err
@@ -1003,7 +995,7 @@ func tensorRawRowFetcher(m Model, info *GGUFInfo, t TensorInfo, hidden int) (raw
 		byteStart := info.DataStart + int64(t.Offset) + int64(start)*rowBytes
 		// Same cache key as tensorRowFetcher: raw and dequantized row
 		// loads share SSD chunks.
-		key := fmt.Sprintf("%s/%s:%s:rows:%d:%d:%d:%d", m.cacheID(), m.File, t.Name, start, count, byteStart, length)
+		key := rowChunkCacheKey(m, t.Name, start, count, byteStart, length)
 		data, _, err := cacheChunkSized(key, length, func() ([]byte, error) {
 			return fetchModelRange(m, byteStart, length)
 		})
@@ -1017,7 +1009,7 @@ func tensorRawRowFetcher(m Model, info *GGUFInfo, t TensorInfo, hidden int) (raw
 func chunkedLMHeadQuantized(h []float32, vocab, hidden, chunkRows int, typ uint32,
 	fetchRaw rawRowFetcher) ([]float32, error) {
 	if chunkRows <= 0 {
-		chunkRows = 1024
+		chunkRows = lmHeadChunkRows
 	}
 	if len(h) != hidden {
 		return nil, fmt.Errorf("lm-head: h has %d values, want hidden %d", len(h), hidden)
@@ -1042,15 +1034,16 @@ func chunkedLMHeadQuantized(h []float32, vocab, hidden, chunkRows int, typ uint3
 		}()
 		return ch
 	}
-	next := fetchAsync(0)
-	for start := 0; start < vocab; start += chunkRows {
-		count := chunkRows
-		if start+count > vocab {
-			count = vocab - start
-		}
+	ranges := lmHeadChunkRanges(vocab, chunkRows)
+	var next chan chunkResult
+	if len(ranges) > 0 {
+		next = fetchAsync(ranges[0].start)
+	}
+	for i, r := range ranges {
+		start, count := r.start, r.count
 		res := <-next
-		if start+chunkRows < vocab {
-			next = fetchAsync(start + chunkRows)
+		if i+1 < len(ranges) {
+			next = fetchAsync(ranges[i+1].start)
 		}
 		if res.err != nil {
 			return nil, res.err
@@ -1111,12 +1104,12 @@ func loadArchModel(m Model, info *GGUFInfo) (*archModel, error) {
 	var lmHead func(h []float32) ([]float32, error)
 	if headRaw, aligned := tensorRawRowFetcher(m, info, headTensor, cfg.Hidden); aligned {
 		lmHead = func(h []float32) ([]float32, error) {
-			return chunkedLMHeadQuantized(h, cfg.Vocab, cfg.Hidden, 1024, headTensor.Type, headRaw)
+			return chunkedLMHeadQuantized(h, cfg.Vocab, cfg.Hidden, lmHeadChunkRows, headTensor.Type, headRaw)
 		}
 	} else {
 		headRows := tensorRowFetcher(m, info, headTensor, cfg.Hidden)
 		lmHead = func(h []float32) ([]float32, error) {
-			return chunkedLMHead(h, cfg.Vocab, cfg.Hidden, 1024, headRows)
+			return chunkedLMHead(h, cfg.Vocab, cfg.Hidden, lmHeadChunkRows, headRows)
 		}
 	}
 	var experts expertSource

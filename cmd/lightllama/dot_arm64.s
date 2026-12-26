@@ -1,0 +1,133 @@
+#include "textflag.h"
+
+// arm64 NEON dot/axpy kernels. Go's arm64 assembler has VFMLA but no
+// VFMUL/VFADD/VFCVTL mnemonics, so:
+//   - product vector = FMLA(0, w, x): single rounding of 0+w*x is
+//     exactly round_f32(w*x) (the -0 case lands on +0, matching the
+//     scalar accumulator which also starts at +0);
+//   - acc += prod = FMLA(acc, prod, ones): prod*1 is exact, so the
+//     single rounding is exactly the float64 add;
+//   - FCVTL/FCVTL2 (f32->f64 widening, exact) are WORD encodings:
+//     FCVTL Vd.2D, Vn.2S  = 0x0E617800 | Rn<<5 | Rd
+//     FCVTL2 Vd.2D, Vn.4S = 0x4E617800 | Rn<<5 | Rd
+//     (verified against objdump disassembly of the cross-compiled
+//     binary; see dot_simd_test.go header for the M1 check to run).
+// Grouping is bit-identical to dotAccAddGo: V0=[s0 s1], V1=[s2 s3],
+// products added in per-lane column order. VFMLA operand order in
+// Go asm is VFMLA Vm, Vn, Vd meaning Vd += Vn*Vm.
+
+// func dotAccAddNEON(a dotAcc, w, x []float32) dotAcc
+// len(w) == len(x), multiple of 4, > 0. a at 0(FP), w base 32(FP),
+// w len 40(FP), x base 56(FP), return 80(FP).
+TEXT ·dotAccAddNEON(SB), NOSPLIT, $0-112
+	MOVD w_base+32(FP), R0
+	MOVD w_len+40(FP), R2
+	MOVD x_base+56(FP), R1
+	MOVD $a+0(FP), R3
+	VLD1 (R3), [V0.B16]
+	ADD $16, R3
+	VLD1 (R3), [V1.B16]
+	MOVD $·onesF64(SB), R4
+	VLD1 (R4), [V7.B16]
+loop8:
+	CMP $8, R2
+	BLT loop4check
+	VLD1.P 16(R0), [V2.B16]
+	VLD1.P 16(R1), [V3.B16]
+	VEOR V4.B16, V4.B16, V4.B16
+	VFMLA V2.S4, V3.S4, V4.S4
+	WORD $0x0E617885 // FCVTL V5.2D, V4.2S
+	VFMLA V5.D2, V7.D2, V0.D2
+	WORD $0x4E617885 // FCVTL2 V5.2D, V4.4S
+	VFMLA V5.D2, V7.D2, V1.D2
+	VLD1.P 16(R0), [V2.B16]
+	VLD1.P 16(R1), [V3.B16]
+	VEOR V4.B16, V4.B16, V4.B16
+	VFMLA V2.S4, V3.S4, V4.S4
+	WORD $0x0E617885 // FCVTL V5.2D, V4.2S
+	VFMLA V5.D2, V7.D2, V0.D2
+	WORD $0x4E617885 // FCVTL2 V5.2D, V4.4S
+	VFMLA V5.D2, V7.D2, V1.D2
+	SUB $8, R2
+	B loop8
+loop4check:
+	CMP $4, R2
+	BLT done
+	VLD1.P 16(R0), [V2.B16]
+	VLD1.P 16(R1), [V3.B16]
+	VEOR V4.B16, V4.B16, V4.B16
+	VFMLA V2.S4, V3.S4, V4.S4
+	WORD $0x0E617885 // FCVTL V5.2D, V4.2S
+	VFMLA V5.D2, V7.D2, V0.D2
+	WORD $0x4E617885 // FCVTL2 V5.2D, V4.4S
+	VFMLA V5.D2, V7.D2, V1.D2
+done:
+	MOVD $ret+80(FP), R3
+	VST1 [V0.B16], (R3)
+	ADD $16, R3
+	VST1 [V1.B16], (R3)
+	RET
+
+// func matmatAxpyNEON(acc []float64, wv float32, xc []float32)
+// acc[p] += float64(wv*xc[p]); len(xc) multiple of 4, > 0.
+// acc base 0(FP), wv 24(FP), xc base 32(FP), xc len 40(FP).
+// Unrolled by 8 with interleaved groups (acc[p] independent, so
+// this only hides load/convert latency; per-element arithmetic
+// unchanged). FCVTL V9.2D,V10.2S = 0x0E617800|10<<5|9,
+// FCVTL2 = 0x4E617800|10<<5|9.
+TEXT ·matmatAxpyNEON(SB), NOSPLIT, $0-56
+	MOVD acc_base+0(FP), R0
+	MOVD xc_base+32(FP), R1
+	MOVD xc_len+40(FP), R2
+	FMOVS wv+24(FP), F5
+	VDUP V5.S[0], V5.S4
+	MOVD $·onesF64(SB), R4
+	VLD1 (R4), [V7.B16]
+loop8:
+	CMP $8, R2
+	BLT loop4check
+	VLD1.P 16(R1), [V2.B16]
+	VLD1.P 16(R1), [V6.B16]
+	VEOR V4.B16, V4.B16, V4.B16
+	VFMLA V5.S4, V2.S4, V4.S4
+	VEOR V10.B16, V10.B16, V10.B16
+	VFMLA V5.S4, V6.S4, V10.S4
+	WORD $0x0E617883 // FCVTL V3.2D, V4.2S
+	VLD1 (R0), [V8.B16]
+	VFMLA V3.D2, V7.D2, V8.D2
+	VST1 [V8.B16], (R0)
+	WORD $0x0E617949 // FCVTL V9.2D, V10.2S
+	ADD $32, R0
+	VLD1 (R0), [V8.B16]
+	VFMLA V9.D2, V7.D2, V8.D2
+	VST1 [V8.B16], (R0)
+	WORD $0x4E617883 // FCVTL2 V3.2D, V4.4S
+	SUB $16, R0
+	VLD1 (R0), [V8.B16]
+	VFMLA V3.D2, V7.D2, V8.D2
+	VST1 [V8.B16], (R0)
+	WORD $0x4E617949 // FCVTL2 V9.2D, V10.4S
+	ADD $32, R0
+	VLD1 (R0), [V8.B16]
+	VFMLA V9.D2, V7.D2, V8.D2
+	VST1 [V8.B16], (R0)
+	ADD $16, R0
+	SUB $8, R2
+	B loop8
+loop4check:
+	CMP $4, R2
+	BLT done
+	VLD1.P 16(R1), [V2.B16]
+	VEOR V4.B16, V4.B16, V4.B16
+	VFMLA V5.S4, V2.S4, V4.S4
+	WORD $0x0E617883 // FCVTL V3.2D, V4.2S
+	VLD1 (R0), [V8.B16]
+	VFMLA V3.D2, V7.D2, V8.D2
+	VST1 [V8.B16], (R0)
+	WORD $0x4E617883 // FCVTL2 V3.2D, V4.4S
+	ADD $16, R0
+	VLD1 (R0), [V8.B16]
+	VFMLA V3.D2, V7.D2, V8.D2
+	VST1 [V8.B16], (R0)
+done:
+	RET

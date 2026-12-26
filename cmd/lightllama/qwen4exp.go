@@ -2210,25 +2210,21 @@ func loadQwen4ModelShards(set *shardSet) (*qwen4Model, error) {
 				go func() {
 					sem := make(chan struct{}, fetchParallelWorkers())
 					var wg sync.WaitGroup
-					for start := 0; start < cfg.Vocab; start += 1024 {
-						count := 1024
-						if start+count > cfg.Vocab {
-							count = cfg.Vocab - start
-						}
+					for _, r := range lmHeadChunkRanges(cfg.Vocab, lmHeadChunkRows) {
 						wg.Add(1)
 						go func(start, count int) {
 							defer wg.Done()
 							sem <- struct{}{}
 							defer func() { <-sem }()
 							_, _ = headRaw(start, count)
-						}(start, count)
+						}(r.start, r.count)
 					}
 					wg.Wait()
 				}()
 			})
 		}
 		src.lmHead = func(h []float32) ([]float32, error) {
-			return chunkedLMHeadQuantized(h, cfg.Vocab, cfg.Hidden, 1024, headType, headRaw)
+			return chunkedLMHeadQuantized(h, cfg.Vocab, cfg.Hidden, lmHeadChunkRows, headType, headRaw)
 		}
 	} else {
 		headRows, err := set.tensorRowFetcher("output.weight", cfg.Hidden)
@@ -2236,7 +2232,7 @@ func loadQwen4ModelShards(set *shardSet) (*qwen4Model, error) {
 			return nil, err
 		}
 		src.lmHead = func(h []float32) ([]float32, error) {
-			return chunkedLMHead(h, cfg.Vocab, cfg.Hidden, 1024, headRows)
+			return chunkedLMHead(h, cfg.Vocab, cfg.Hidden, lmHeadChunkRows, headRows)
 		}
 	}
 	if cfg.PLE != nil {

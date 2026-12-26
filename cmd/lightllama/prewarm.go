@@ -17,11 +17,12 @@ package main
 // decode never hits:
 //   - deterministic tensors: whole-tensor chunk, key as in
 //     shardSet.fetchTensorRaw ("%s/%s:%s:%d:%d" repo/file:name:start:len);
-//   - LM head (output.weight, or token_embd.weight when tied): row
-//     chunks of 1024 rows, key as in shardSet.tensorRawRowFetcher
-//     ("%s/%s:%s:rows:%d:%d:%d:%d"), the chunks ds41LMHead /
-//     chunkedLMHeadQuantized actually request. Warming output.weight
-//     whole would be 518 MB decode never reads.
+//   - LM head (output.weight, or token_embd.weight when tied): the
+//     row chunks of lmhead.go (lmHeadChunks: same ranges, geometry
+//     and cache keys every decode path requests, 1-padded GGUF dims
+//     included). Warming output.weight whole would be hundreds of
+//     MB decode never reads (Glimmer: 577857280 bytes vs the 198
+//     row chunks decode actually asks for).
 //   - routed experts (blk.N.ffn_{gate,up,down}_exps.weight) are
 //     excluded by default: router-dependent and ~200 GB of the
 //     model. With --expert-trace (router choices recorded via
@@ -74,10 +75,20 @@ import (
 	"time"
 )
 
-// decodeLMHeadChunkRows must match the row-chunk size decode requests
-// (ds41LMHead / chunkedLMHeadQuantized call sites pass 1024): cache
-// keys embed start+count, so any other size warms unread chunks.
-const decodeLMHeadChunkRows = 1024
+// decodeLMHeadChunkRows is decode's LM-head row-chunk size, shared
+// from lmhead.go: cache keys embed start+count, so warming any other
+// size stores chunks decode never reads.
+const decodeLMHeadChunkRows = lmHeadChunkRows
+
+// prewarmManifestVersion is bumped whenever plan construction changes
+// in a way a stored manifest would otherwise keep serving stale
+// items. v2: LM-head items come from the shared lmhead.go chunking
+// (1-padded dims); v1 manifests could hold a whole-tensor head item
+// (Glimmer output.weight, 577857280 bytes) that decode never reads,
+// and resuming from one would re-warm the wrong key forever. A v1
+// manifest is rejected and the plan rebuilt from shard headers; the
+// SSD chunks themselves stay valid and are re-verified, not refetched.
+const prewarmManifestVersion = 2
 
 const (
 	prewarmKindDeterministic = "deterministic"
@@ -380,8 +391,11 @@ func buildPrewarmPlan(set *shardSet, opts prewarmOptions) (*prewarmPlan, error) 
 }
 
 // lmHeadItems splits the head tensor into the row chunks decode
-// requests. Unaligned rows (hidden not a whole number of quant blocks)
-// fall back to one whole-tensor item, matching tensorRowFetcher's
+// requests, via the shared lmHeadChunks geometry (lmhead.go):
+// 1-padded dims ([hidden vocab 1 1], Glimmer) chunk exactly like
+// [hidden vocab]. Only a head whose rows are not independently
+// fetchable (unaligned quant blocks, non-matrix shape) falls back
+// to one whole-tensor item, matching tensorRowFetcher's
 // whole-tensor fallback key.
 func lmHeadItems(sm Model, st shardTensor, chunkRows int) ([]prewarmItem, error) {
 	t := st.Tensor
@@ -390,43 +404,31 @@ func lmHeadItems(sm Model, st shardTensor, chunkRows int) ([]prewarmItem, error)
 		return nil, fmt.Errorf("prewarm: %s: unknown GGUF tensor type %d, cannot size chunk", t.Name, t.Type)
 	}
 	start := st.absOffset()
-	whole := []prewarmItem{{
-		Key:   fmt.Sprintf("%s/%s:%s:%d:%d", sm.cacheID(), sm.File, t.Name, start, size),
-		Name:  t.Name,
-		Kind:  prewarmKindLMHead,
-		Shard: st.Shard,
-		File:  st.File,
-		Start: start,
-		Bytes: size,
-		model: sm,
-	}}
-	if len(t.Dims) != 2 {
-		return whole, nil
+	chunks, ok := lmHeadChunks(sm, t, start, chunkRows)
+	if !ok {
+		return []prewarmItem{{
+			Key:   fmt.Sprintf("%s/%s:%s:%d:%d", sm.cacheID(), sm.File, t.Name, start, size),
+			Name:  t.Name,
+			Kind:  prewarmKindLMHead,
+			Shard: st.Shard,
+			File:  st.File,
+			Start: start,
+			Bytes: size,
+			model: sm,
+		}}, nil
 	}
-	hidden, vocab := int(t.Dims[0]), int(t.Dims[1])
-	rowBytes, aligned := tensorRowBytes(t, hidden)
-	if !aligned || hidden <= 0 || vocab <= 0 || rowBytes*int64(vocab) != size {
-		return whole, nil
-	}
-	var items []prewarmItem
-	for row := 0; row < vocab; row += chunkRows {
-		count := chunkRows
-		if row+count > vocab {
-			count = vocab - row
-		}
-		length := int64(count) * rowBytes
-		byteStart := start + int64(row)*rowBytes
+	items := make([]prewarmItem, 0, len(chunks))
+	for _, c := range chunks {
 		items = append(items, prewarmItem{
-			Key: fmt.Sprintf("%s/%s:%s:rows:%d:%d:%d:%d",
-				sm.cacheID(), sm.File, t.Name, row, count, byteStart, length),
+			Key:      c.Key,
 			Name:     t.Name,
 			Kind:     prewarmKindLMHead,
 			Shard:    st.Shard,
 			File:     st.File,
-			Start:    byteStart,
-			Bytes:    length,
-			RowStart: row,
-			RowCount: count,
+			Start:    c.ByteStart,
+			Bytes:    c.Bytes,
+			RowStart: c.RowStart,
+			RowCount: c.RowCount,
 			model:    sm,
 		})
 	}
@@ -474,7 +476,7 @@ func loadPrewarmManifest(path string) (*prewarmManifest, error) {
 	// Fingerprint is printed truncated to 12 chars and item sizes feed
 	// byte totals/caps: a hand-edited or truncated manifest must be
 	// rejected here, never panic or plan negative-byte fetches later.
-	if man.Version != 1 || len(man.Items) == 0 || len(man.Fingerprint) < 12 {
+	if man.Version != prewarmManifestVersion || len(man.Items) == 0 || len(man.Fingerprint) < 12 {
 		return nil, fmt.Errorf("prewarm manifest %s unusable (version=%d items=%d); rerun with --refresh", path, man.Version, len(man.Items))
 	}
 	for _, it := range man.Items {
@@ -487,7 +489,10 @@ func loadPrewarmManifest(path string) (*prewarmManifest, error) {
 
 func savePrewarmManifest(path string, man *prewarmManifest) error {
 	man.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-	data, err := json.MarshalIndent(man, "", "  ")
+	// Compact JSON: the manifest embeds the whole plan (thousands of
+	// expert items) and is rewritten as progress lands; indenting it
+	// roughly doubled marshal+write cost for a file only machines read.
+	data, err := json.Marshal(man)
 	if err != nil {
 		return err
 	}
@@ -648,6 +653,42 @@ type prewarmProgress struct {
 	Elapsed      time.Duration
 }
 
+// verifyPresent stat-checks plan items against the cache in parallel
+// (Has stats outside the cache lock), returning presence per item in
+// plan order. Resume scans and final verification are otherwise
+// thousands of serial stat syscalls before/after any fetching.
+// Callers tally sequentially, so progress order stays deterministic.
+func verifyPresent(cache *expertFetchCache, items []prewarmItem, promote bool) []bool {
+	present := make([]bool, len(items))
+	workers := 8
+	if len(items) < 64 {
+		workers = 1
+	}
+	if workers == 1 {
+		for i, it := range items {
+			present[i] = cache.Has(it.Key, it.Bytes, promote)
+		}
+		return present
+	}
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				i := int(next.Add(1) - 1)
+				if i >= len(items) {
+					return
+				}
+				present[i] = cache.Has(items[i].Key, items[i].Bytes, promote)
+			}
+		}()
+	}
+	wg.Wait()
+	return present
+}
+
 // runPrewarm executes a plan against a fetch cache. fetch pulls one
 // item's bytes from the CDN (injectable for tests); nil = HTTP Range
 // against the item's shard file. stop, when non-nil and set, stops
@@ -687,8 +728,9 @@ func runPrewarm(plan *prewarmPlan, cache *expertFetchCache, opts prewarmOptions,
 	// disk is the truth.
 	done := map[string]int64{}
 	var missing []prewarmItem
-	for _, it := range plan.Items {
-		if cache.Has(it.Key, it.Bytes, !readOnly) {
+	present := verifyPresent(cache, plan.Items, !readOnly)
+	for idx, it := range plan.Items {
+		if present[idx] {
 			done[it.Key] = it.Bytes
 			sum.CachedItems++
 			sum.CachedBytes += it.Bytes
@@ -720,7 +762,7 @@ func runPrewarm(plan *prewarmPlan, cache *expertFetchCache, opts prewarmOptions,
 	}
 
 	man := &prewarmManifest{
-		Version: 1, Model: plan.Model.Name, Repo: plan.Model.Repo,
+		Version: prewarmManifestVersion, Model: plan.Model.Name, Repo: plan.Model.Repo,
 		File: plan.Model.File, Revision: plan.Model.Revision, URL: plan.Model.URL,
 		Scope: plan.Scope, Fingerprint: plan.Fingerprint,
 		PlanItems: len(plan.Items), PlanBytes: plan.TotalBytes,
@@ -732,17 +774,29 @@ func runPrewarm(plan *prewarmPlan, cache *expertFetchCache, opts prewarmOptions,
 	var mu sync.Mutex // guards done/sum counters in phase 2
 	var manMu sync.Mutex
 	lastSave := time.Time{}
+	lastSavedDone := -1
 	saveManifest := func(force bool) {
 		if readOnly || manifestPath == "" {
 			return
 		}
 		manMu.Lock()
 		defer manMu.Unlock()
-		if !force && time.Since(lastSave) < 250*time.Millisecond {
+		// The manifest is a progress aid, never truth (resume
+		// re-verifies every item on SSD), so saving at most every
+		// 2s — and only when completion actually changed — loses
+		// nothing on interrupt: the final forced save still runs,
+		// and a hard kill just re-stats a few more items. The old
+		// 250ms cadence re-marshalled the whole plan 4x/second.
+		if !force && time.Since(lastSave) < 2*time.Second {
+			return
+		}
+		mu.Lock()
+		if !force && len(done) == lastSavedDone {
+			mu.Unlock()
 			return
 		}
 		lastSave = time.Now()
-		mu.Lock()
+		lastSavedDone = len(done)
 		snapshot := make(map[string]int64, len(done))
 		for k, v := range done {
 			snapshot[k] = v
@@ -776,10 +830,24 @@ func runPrewarm(plan *prewarmPlan, cache *expertFetchCache, opts prewarmOptions,
 		concurrency = 16
 	}
 	sem := newByteSem(sum.InflightBytes)
-	next := 0
-	var reserved int64 // bytes reserved by scheduled fetches this run
-	scheduled := 0
-	deferred := map[string]bool{}
+	// The schedule is deterministic — reservation only grows, so an
+	// item that does not fit the remaining cap now never fits later
+	// this run — so compute it in one pass instead of rescanning
+	// the missing list under mu on every pick (O(n^2) with a byte
+	// cap over thousands of expert items). Workers pull scheduled
+	// items in plan order; unattempted ones (interrupt) defer.
+	var scheduled []prewarmItem
+	var reserved int64
+	for _, it := range missing {
+		if opts.MaxItems > 0 && len(scheduled) >= opts.MaxItems {
+			break
+		}
+		if opts.MaxBytes > 0 && reserved+it.Bytes > opts.MaxBytes {
+			continue // may fit a later, smaller item
+		}
+		scheduled = append(scheduled, it)
+		reserved += it.Bytes
+	}
 	attempted := map[string]bool{}
 	doneBytes := sum.CachedBytes
 	record := func(it prewarmItem, status string, err error) {
@@ -818,6 +886,7 @@ func runPrewarm(plan *prewarmPlan, cache *expertFetchCache, opts prewarmOptions,
 		}
 		saveManifest(false)
 	}
+	var nextItem atomic.Int64
 	var wg sync.WaitGroup
 	for w := 0; w < concurrency; w++ {
 		wg.Add(1)
@@ -827,34 +896,11 @@ func runPrewarm(plan *prewarmPlan, cache *expertFetchCache, opts prewarmOptions,
 				if stop != nil && stop.Load() {
 					return
 				}
-				mu.Lock()
-				var it *prewarmItem
-				for i := next; i < len(missing); i++ {
-					cand := missing[i]
-					if deferred[cand.Key] {
-						continue
-					}
-					if opts.MaxItems > 0 && scheduled >= opts.MaxItems {
-						break
-					}
-					if opts.MaxBytes > 0 && reserved+cand.Bytes > opts.MaxBytes {
-						continue // may fit a later, smaller item
-					}
-					it = &missing[i]
-					if i == next {
-						next++
-					} else {
-						deferred[cand.Key] = true // taken out of order; mark consumed
-					}
-					reserved += cand.Bytes
-					scheduled++
-					break
-				}
-				mu.Unlock()
-				if it == nil {
+				i := int(nextItem.Add(1) - 1)
+				if i >= len(scheduled) {
 					return
 				}
-				item := *it
+				item := scheduled[i]
 				held := sem.acquire(item.Bytes)
 				if stop != nil && stop.Load() {
 					sem.release(held)
@@ -885,8 +931,9 @@ func runPrewarm(plan *prewarmPlan, cache *expertFetchCache, opts prewarmOptions,
 	// been evicted by later fetches (over-budget --force, or another
 	// writer). Complete must mean "on SSD now", so re-stat every done
 	// item and demote evicted ones before summary/manifest.
-	for _, it := range plan.Items {
-		if _, ok := done[it.Key]; ok && !cache.Has(it.Key, it.Bytes, false) {
+	present = verifyPresent(cache, plan.Items, false)
+	for idx, it := range plan.Items {
+		if _, ok := done[it.Key]; ok && !present[idx] {
 			delete(done, it.Key)
 			sum.EvictedItems++
 			sum.EvictedBytes += it.Bytes

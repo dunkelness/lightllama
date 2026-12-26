@@ -4,16 +4,20 @@ package main
 //
 // Objective: own the math layer instead of delegating everything forever:
 // RMSNorm, RoPE, softmax, matvec, SiLU/FFN, MoE top-k router, KV cache and
-// sampler. Architecture-specific weight loading/dequant and GPU kernels are
-// layered on these primitives.
+// sampler. Architecture-specific weight loading/dequant are layered on
+// these primitives; the dot/axpy inner loops are SIMD (AVX/SSE2/NEON,
+// dot_simd.go) with bit-identical grouping.
 //
-// IQ* dequant and tokenizer BPE live in iq.go/tokenizer.go; GPU kernels pending. MoE routing lives in
+// IQ* dequant and tokenizer BPE live in iq.go/tokenizer.go; native GPU
+// kernels do not exist yet — backend.go detects Metal/CUDA/Vulkan and
+// routes honestly to CPU SIMD. MoE routing lives in
 // moeRoute; router->fetch->FFN execution in moe_forward.go.
 
 import (
 	"fmt"
 	"math"
 	"sort"
+	"sync"
 )
 
 func rmsNorm(x []float32, weight []float32, eps float32) []float32 {
@@ -34,12 +38,56 @@ func rmsNorm(x []float32, weight []float32, eps float32) []float32 {
 	return out
 }
 
+// RoPE cos/sin tables, cached per (dim, base, pos). The
+// uncached form paid math.Pow+Cos+Sin per pair per head per layer
+// (~11us for dim=128 on the VM, thousands of calls per token), yet
+// every head and layer at a given position uses the identical table.
+// Entries are computed with the exact original formula, so results
+// are bit-identical; the map is cleared when it grows past a few
+// positions' worth of tables (positions only move forward).
+type ropeKey struct {
+	dim  int
+	base float64
+	pos  int
+}
+
+var ropeCache = struct {
+	sync.Mutex
+	tables map[ropeKey][]float32 // interleaved cos,sin per pair
+}{tables: map[ropeKey][]float32{}}
+
+func ropeTable(dim, pos int, base float64) []float32 {
+	key := ropeKey{dim, base, pos}
+	ropeCache.Lock()
+	if t, ok := ropeCache.tables[key]; ok {
+		ropeCache.Unlock()
+		return t
+	}
+	if len(ropeCache.tables) >= 64 {
+		clear(ropeCache.tables)
+	}
+	ropeCache.Unlock()
+	pairs := dim / 2
+	t := make([]float32, 2*pairs)
+	for i := 0; i < pairs; i++ {
+		// Both layouts use freq = base^(-2*pair/dim): rope's pair p
+		// sits at i=2p with exponent -i/dim, ropeHalf's at exponent
+		// -2p/dim directly. One table serves both.
+		angle := float64(pos) * math.Pow(base, -float64(2*i)/float64(dim))
+		t[2*i] = float32(math.Cos(angle))
+		t[2*i+1] = float32(math.Sin(angle))
+	}
+	ropeCache.Lock()
+	ropeCache.tables[key] = t
+	ropeCache.Unlock()
+	return t
+}
+
 func rope(x []float32, pos int, base float64) []float32 {
 	out := append([]float32(nil), x...)
+	t := ropeTable(len(x), pos, base)
 	for i := 0; i+1 < len(x); i += 2 {
-		freq := math.Pow(base, -float64(i)/float64(len(x)))
-		angle := float64(pos) * freq
-		c, s := float32(math.Cos(angle)), float32(math.Sin(angle))
+		c, s := t[i], t[i+1]
 		out[i] = x[i]*c - x[i+1]*s
 		out[i+1] = x[i]*s + x[i+1]*c
 	}
@@ -85,26 +133,17 @@ func softmax(x []float32) []float32 {
 type dotAcc struct{ s0, s1, s2, s3 float64 }
 
 // add folds w·x into the accumulators and returns the updated value.
-// Value receiver plus local copies keep the four sums in registers;
-// a pointer receiver left them as memory RMWs and cost most of the
-// gain. len(w) must equal len(x), and for the grouping to match a
+// len(w) must equal len(x), and for the grouping to match a
 // whole-row dot, segments must start at a column that is a multiple
 // of 4 (block sizes 32/256 guarantee this) and only the final
 // segment may have a non-multiple-of-4 length.
+//
+// The work itself is dotAccAdd (dot_simd.go): AVX/SSE2/NEON kernels
+// that keep this exact grouping bit-for-bit, or the scalar reference
+// loop (dotAccAddGo) on other archs / -tags noasm /
+// LIGHTLLAMA_SIMD=0.
 func (a dotAcc) add(w, x []float32) dotAcc {
-	s0, s1, s2, s3 := a.s0, a.s1, a.s2, a.s3
-	n := len(w)
-	i := 0
-	for ; i+4 <= n; i += 4 {
-		s0 += float64(w[i] * x[i])
-		s1 += float64(w[i+1] * x[i+1])
-		s2 += float64(w[i+2] * x[i+2])
-		s3 += float64(w[i+3] * x[i+3])
-	}
-	for ; i < n; i++ {
-		s0 += float64(w[i] * x[i])
-	}
-	return dotAcc{s0, s1, s2, s3}
+	return dotAccAdd(a, w, x)
 }
 
 func (a dotAcc) sum() float32 {
@@ -356,10 +395,13 @@ func attention(q []float32, cache *KVCache) []float32 {
 	weights := softmax(scores)
 	for i := 0; i < cache.Len(); i++ {
 		v := cache.VVec(i)
-		for j := range out {
-			if j < len(v) {
-				out[j] += weights[i] * v[j]
-			}
+		m := len(out)
+		if len(v) < m {
+			m = len(v)
+		}
+		w := weights[i]
+		for j := 0; j < m; j++ {
+			out[j] += w * v[j]
 		}
 	}
 	return out
@@ -376,29 +418,61 @@ func attentionGQA(q []float32, cache *KVCache, nHead, nKVHead, headDim int) []fl
 	}
 	group := nHead / nKVHead
 	scale := float32(1.0 / math.Sqrt(float64(headDim)))
-	for head := 0; head < nHead; head++ {
-		kvHead := head / group
-		qh := q[head*headDim : (head+1)*headDim]
-		scores := make([]float32, cache.Len())
-		for i := 0; i < cache.Len(); i++ {
+	n := cache.Len()
+	// Loop over KV heads outer, query heads of the group inner: with
+	// a quantized KV cache KVec/VVec dequantize on every call, and
+	// the head-outer form paid that group times per position. Each
+	// head's scores/accumulation keep their exact original order.
+	scores := make([][]float32, group)
+	for g := range scores {
+		scores[g] = make([]float32, n)
+	}
+	for kvHead := 0; kvHead < nKVHead; kvHead++ {
+		off := kvHead * headDim
+		for g := range scores {
+			clear(scores[g])
+		}
+		for i := 0; i < n; i++ {
 			k := cache.KVec(i)
-			off := kvHead * headDim
-			n := headDim
-			if len(qh) < n {
-				n = len(qh)
+			m := headDim
+			if avail := len(k) - off; avail < m {
+				m = avail
 			}
-			if avail := len(k) - off; avail < n {
-				n = avail
+			if m <= 0 {
+				continue
 			}
-			if n > 0 {
-				scores[i] = dotF32(qh[:n], k[off:off+n]) * scale
+			ks := k[off : off+m]
+			for g := 0; g < group; g++ {
+				qh := q[(kvHead*group+g)*headDim : (kvHead*group+g+1)*headDim]
+				mm := m
+				if len(qh) < mm {
+					mm = len(qh)
+				}
+				if mm > 0 {
+					scores[g][i] = dotF32(qh[:mm], ks[:mm]) * scale
+				}
 			}
 		}
-		weights := softmax(scores)
-		for i := 0; i < cache.Len(); i++ {
+		weights := make([][]float32, group)
+		for g := range scores {
+			weights[g] = softmax(scores[g])
+		}
+		for i := 0; i < n; i++ {
 			v := cache.VVec(i)
-			for j := 0; j < headDim && kvHead*headDim+j < len(v); j++ {
-				out[head*headDim+j] += weights[i] * v[kvHead*headDim+j]
+			m := headDim
+			if avail := len(v) - off; avail < m {
+				m = avail
+			}
+			if m <= 0 {
+				continue
+			}
+			vs := v[off : off+m]
+			for g := 0; g < group; g++ {
+				w := weights[g][i]
+				dst := out[(kvHead*group+g)*headDim : (kvHead*group+g)*headDim+m]
+				for j, vv := range vs {
+					dst[j] += w * vv
+				}
 			}
 		}
 	}
@@ -411,10 +485,9 @@ func attentionGQA(q []float32, cache *KVCache, nHead, nKVHead, headDim int) []fl
 func ropeHalf(x []float32, pos int, base float64) []float32 {
 	out := append([]float32(nil), x...)
 	half := len(x) / 2
+	t := ropeTable(len(x), pos, base)
 	for i := 0; i < half; i++ {
-		freq := math.Pow(base, -float64(2*i)/float64(len(x)))
-		angle := float64(pos) * freq
-		c, s := float32(math.Cos(angle)), float32(math.Sin(angle))
+		c, s := t[2*i], t[2*i+1]
 		out[i] = x[i]*c - x[i+half]*s
 		out[i+half] = x[i]*s + x[i+half]*c
 	}

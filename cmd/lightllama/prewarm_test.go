@@ -454,3 +454,32 @@ func TestPrewarmCLIParsing(t *testing.T) {
 		t.Fatalf("corrupt manifest err=%v", err)
 	}
 }
+
+// Resume verification over a large cached plan: stat-only, parallel.
+func BenchmarkPrewarmResumeVerify(b *testing.B) {
+	cache := newExpertFetchCache(fetchCacheConfig{
+		Dir: b.TempDir(), BudgetBytes: 1 << 30, TouchInterval: -1,
+	})
+	plan := &prewarmPlan{Model: Model{Name: "bench"}, Scope: "bench", Fingerprint: "bench"}
+	for i := 0; i < 1024; i++ {
+		it := prewarmItem{
+			Name:  fmt.Sprintf("blk.%d.weight", i),
+			Key:   fmt.Sprintf("bench/blk.%d.weight:0:4096", i),
+			Bytes: 4096,
+		}
+		plan.Items = append(plan.Items, it)
+		plan.TotalBytes += it.Bytes
+		if _, _, err := cache.Get(it.Key, it.Bytes, func() ([]byte, error) {
+			return bytes.Repeat([]byte{'x'}, 4096), nil
+		}); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		sum, err := runPrewarm(plan, cache, prewarmOptions{Offline: true}, "", false, nil, nil, nil)
+		if err != nil || !sum.Complete {
+			b.Fatalf("sum=%+v err=%v", sum, err)
+		}
+	}
+}

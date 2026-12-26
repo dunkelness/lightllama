@@ -1,0 +1,98 @@
+package main
+
+import (
+	"errors"
+	"strings"
+	"testing"
+)
+
+func fakeProbe(goos, goarch string, paths map[string]string, files map[string]bool, env map[string]string) gpuProbe {
+	return gpuProbe{
+		goos: goos, goarch: goarch,
+		lookPath: func(name string) (string, error) {
+			if p, ok := paths[name]; ok {
+				return p, nil
+			}
+			return "", errors.New("not found")
+		},
+		stat: func(p string) error {
+			if files[p] {
+				return nil
+			}
+			return errors.New("no such file")
+		},
+		getenv: func(k string) string { return env[k] },
+	}
+}
+
+func TestBackendDetectMetal(t *testing.T) {
+	devs := detectGPUs(fakeProbe("darwin", "arm64", nil, nil, nil))
+	if len(devs) != 1 || devs[0].Kind != "metal" || !devs[0].Detected {
+		t.Fatalf("darwin/arm64 devices=%+v", devs)
+	}
+	route, note, err := backendRoute("metal", devs)
+	if err != nil || route != "cpu" || !strings.Contains(note, "not implemented") {
+		t.Fatalf("metal route=%q note=%q err=%v", route, note, err)
+	}
+}
+
+func TestBackendDetectCUDAVulkan(t *testing.T) {
+	devs := detectGPUs(fakeProbe("linux", "amd64",
+		map[string]string{"nvidia-smi": "/usr/bin/nvidia-smi"},
+		map[string]bool{"/dev/dri/renderD128": true}, nil))
+	got := map[string]bool{}
+	for _, d := range devs {
+		got[d.Kind] = d.Detected
+	}
+	if !got["cuda"] || !got["vulkan"] {
+		t.Fatalf("linux devices=%+v", devs)
+	}
+	// Hidden CUDA devices must not be reported as usable.
+	devs = detectGPUs(fakeProbe("linux", "amd64",
+		map[string]string{"nvidia-smi": "/usr/bin/nvidia-smi"}, nil,
+		map[string]string{"CUDA_VISIBLE_DEVICES": "-1"}))
+	for _, d := range devs {
+		if d.Kind == "cuda" && d.Detected {
+			t.Fatalf("CUDA_VISIBLE_DEVICES=-1 still detected: %+v", d)
+		}
+	}
+	// Windows Vulkan loader.
+	devs = detectGPUs(fakeProbe("windows", "amd64", nil,
+		map[string]bool{`C:\Windows\System32\vulkan-1.dll`: true},
+		map[string]string{"SystemRoot": `C:\Windows`}))
+	found := false
+	for _, d := range devs {
+		if d.Kind == "vulkan" && d.Detected {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("windows vulkan not detected: %+v", devs)
+	}
+}
+
+func TestBackendRouteFallbackHonest(t *testing.T) {
+	none := detectGPUs(fakeProbe("linux", "amd64", nil, nil, nil))
+	for _, req := range []string{"", "auto", "cpu", "cuda", "metal", "vulkan"} {
+		route, note, err := backendRoute(req, none)
+		if err != nil || route != "cpu" || note == "" {
+			t.Fatalf("req=%q route=%q note=%q err=%v", req, route, note, err)
+		}
+		if strings.Contains(note, "executing on GPU") {
+			t.Fatalf("req=%q claims GPU execution: %q", req, note)
+		}
+	}
+	if _, _, err := backendRoute("tpu", none); err == nil {
+		t.Fatal("unknown backend accepted")
+	}
+}
+
+func TestBackendInfoShape(t *testing.T) {
+	info := backendInfo()
+	for _, want := range []string{"simd=", "gpu=[", "route=cpu"} {
+		if !strings.Contains(info, want) {
+			t.Fatalf("backendInfo %q missing %q", info, want)
+		}
+	}
+	t.Log(info)
+}

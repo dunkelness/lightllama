@@ -1091,18 +1091,14 @@ func (s *shardDS41Source) warmRows(name string, vocab, hidden, chunkRows int) {
 	}
 	sem := make(chan struct{}, fetchParallelWorkers())
 	var wg sync.WaitGroup
-	for start := 0; start < vocab; start += chunkRows {
-		count := chunkRows
-		if start+count > vocab {
-			count = vocab - start
-		}
+	for _, r := range lmHeadChunkRanges(vocab, chunkRows) {
 		wg.Add(1)
 		go func(start, count int) {
 			defer wg.Done()
 			sem <- struct{}{}
 			_, _ = fetch(start, count) // errors surface on the real read
 			<-sem
-		}(start, count)
+		}(r.start, r.count)
 	}
 	wg.Wait()
 }
@@ -1970,7 +1966,7 @@ func (m *ds41Model) forwardTokenLogits(token, pos int, st *ds41State, needLogits
 	// singleflight. Later tokens find the head SSD-warm.
 	m.headWarmOnce.Do(func() {
 		if s, ok := m.src.(*shardDS41Source); ok {
-			go s.warmRows("output.weight", cfg.Vocab, cfg.Hidden, 1024)
+			go s.warmRows("output.weight", cfg.Vocab, cfg.Hidden, lmHeadChunkRows)
 		}
 	})
 	emb, err := m.src.rows("token_embd.weight", token, 1, cfg.Hidden)
@@ -2002,7 +1998,7 @@ func (m *ds41Model) forwardTokenLogits(token, pos int, st *ds41State, needLogits
 		return nil, stats, nil
 	}
 	h := rmsNorm(hcPre(streams, preMix, cfg.HC, cfg.Hidden), m.finalNorm, cfg.Eps)
-	logits, err := ds41LMHead(h, cfg.Vocab, cfg.Hidden, 1024,
+	logits, err := ds41LMHead(h, cfg.Vocab, cfg.Hidden, lmHeadChunkRows,
 		func(start, count int) ([]float32, error) {
 			return m.src.rows("output.weight", start, count, cfg.Hidden)
 		})
@@ -2020,7 +2016,7 @@ func (m *ds41Model) forwardTokenLogits(token, pos int, st *ds41State, needLogits
 func ds41LMHead(h []float32, vocab, hidden, chunkRows int,
 	fetchRows func(start, count int) ([]float32, error)) ([]float32, error) {
 	if chunkRows <= 0 {
-		chunkRows = 1024
+		chunkRows = lmHeadChunkRows
 	}
 	if len(h) != hidden {
 		return nil, fmt.Errorf("lm-head: h has %d values, want hidden %d", len(h), hidden)
@@ -2062,12 +2058,8 @@ func ds41LMHead(h []float32, vocab, hidden, chunkRows int,
 			}
 		}()
 	}
-	for start := 0; start < vocab; start += chunkRows {
-		count := chunkRows
-		if start+count > vocab {
-			count = vocab - start
-		}
-		jobs <- job{start, count}
+	for _, r := range lmHeadChunkRanges(vocab, chunkRows) {
+		jobs <- job{r.start, r.count}
 	}
 	close(jobs)
 	wg.Wait()

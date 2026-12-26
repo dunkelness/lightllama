@@ -8,7 +8,8 @@ package main
 //
 // Native tokenizer, dequant, attention/FFN/MoE execution and router-trace
 // expert fetch live in tokenizer.go/dequant.go/architecture.go/moe_forward.go.
-// Remaining: Metal/CUDA/Vulkan kernels.
+// Remaining: native Metal/CUDA/Vulkan kernels (detection + honest CPU
+// fallback in backend.go; CPU SIMD kernels in dot_simd.go).
 
 import (
 	"bytes"

@@ -97,8 +97,11 @@ for cold weights. Models are never downloaded whole.
 
 ## Still to land
 
-- Faster CPU matvec (decode) and matmat for the generic/deepseek41
-  prefills; Metal/CUDA/Vulkan.
+- Native Metal/CUDA/Vulkan kernels. Detection and honest CPU fallback
+  landed (`backend.go`, `LIGHTLLAMA_BACKEND`); CPU dot/axpy are SIMD
+  (AVX 8-wide / SSE2 4-wide / NEON 8-wide, bit-identical grouping,
+  `dot_simd.go`, kill switch `LIGHTLLAMA_SIMD=0`). Still scalar:
+  F16/BF16/F32 resident-row decode in `scalarRowDot`, dequantizers.
 - Native dense small-model generation fast enough to retire llama.cpp in
   `run`/`serve`; fused QKV (qwen3.5) support.
 - Exactness tests token-by-token against llama.cpp per family.

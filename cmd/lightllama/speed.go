@@ -4,11 +4,18 @@ package main
 // explicit kill switch so a regression on a real model can be bisected
 // without a rebuild:
 //
+//	LIGHTLLAMA_SIMD=0           scalar Go dot/axpy (no AVX/SSE2/NEON)
+//	LIGHTLLAMA_BACKEND          auto|cpu|metal|cuda|vulkan request;
+//	                            native GPU kernels do not exist yet,
+//	                            GPU requests fall back to CPU SIMD
+//	                            with an explicit note (backend.go)
 //	LIGHTLLAMA_PREFETCH=0       no next-layer expert prefetch
 //	LIGHTLLAMA_PREFILL_BATCH=0  token-by-token prefill (old path)
 //	LIGHTLLAMA_CACHE_BUDGET_MB  SSD chunk budget (fetch_cache.go)
 //	LIGHTLLAMA_EXPERT_RAM_CACHE_MB  RAM tier for demanded slices
 //	LIGHTLLAMA_FETCH_PARALLEL   per-layer trunk/expert fetch workers
+//	LIGHTLLAMA_RANGE_PARALLEL   subrange workers per large fetch (8)
+//	LIGHTLLAMA_RANGE_CONCURRENT global concurrent CDN Range requests (16)
 //	LIGHTLLAMA_QWEN4_CACHE_MB   qwen4exp trunk RAM cache (default 128, 0=off)
 //	LIGHTLLAMA_QWEN4_EXPERT_CACHE_MB  qwen4exp expert RAM cache (128, 0=off)
 //	LIGHTLLAMA_DS41_CACHE_MB / LIGHTLLAMA_DS41_EXPERT_CACHE_MB  deepseek41

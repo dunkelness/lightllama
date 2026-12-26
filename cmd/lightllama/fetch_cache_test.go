@@ -559,3 +559,91 @@ func BenchmarkExpertFetchCachePrefetchRefused(b *testing.B) {
 		b.Fatalf("refused prefetch fetched: calls=%d", calls.Load())
 	}
 }
+
+// The O(1) admission counter must always equal the scan it replaced,
+// across prefetch admission, demand promotion, eviction and Has.
+func TestFetchCacheUnusedPrefetchCounterInvariant(t *testing.T) {
+	c := testFetchCache(t, 1200, 0)
+	var calls atomic.Int64
+	check := func(step string) {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		var want int64
+		for el := c.lru.Front(); el != nil; el = el.Next() {
+			want += prefetchContrib(el.Value.(*fetchCacheEntry))
+		}
+		if c.unusedPrefetchBytes != want {
+			t.Fatalf("%s: counter=%d scan=%d", step, c.unusedPrefetchBytes, want)
+		}
+	}
+	mustGet(t, c, "a", 300, &calls)
+	check("demand a")
+	for _, k := range []string{"p1", "p2"} {
+		if ok, err := c.Prefetch(k, 300, countingFetch(&calls, 300, k[0])); err != nil || !ok {
+			t.Fatalf("Prefetch(%s) ok=%v err=%v", k, ok, err)
+		}
+		check("prefetch " + k)
+	}
+	mustGet(t, c, "p1", 300, &calls) // promote: leaves the counter
+	check("demand p1")
+	if !c.Has("p2", 300, true) { // promote via Has
+		t.Fatal("Has(p2) must hit")
+	}
+	check("has p2")
+	if ok, err := c.Prefetch("p3", 300, countingFetch(&calls, 300, 'p')); err != nil || !ok {
+		t.Fatalf("Prefetch(p3) ok=%v err=%v", ok, err)
+	}
+	check("prefetch p3")
+	mustGet(t, c, "z", 300, &calls) // evicts unused p3 first
+	check("demand z")
+}
+
+// Duplicate PrefetchAsync for one key queues once: one fetch total,
+// however many next-layer predictions repeat the slice.
+func TestFetchCachePrefetchAsyncDedupQueued(t *testing.T) {
+	c := testFetchCache(t, 1<<20, 0)
+	var calls atomic.Int64
+	release := make(chan struct{})
+	fetch := func() ([]byte, error) {
+		calls.Add(1)
+		<-release
+		return bytes.Repeat([]byte{'p'}, 100), nil
+	}
+	for i := 0; i < 8; i++ {
+		c.PrefetchAsync("p", 100, fetch)
+	}
+	close(release)
+	m := c.FlushPrefetch()
+	if calls.Load() != 1 {
+		t.Fatalf("fetch calls=%d, want 1", calls.Load())
+	}
+	if !c.Has("p", 100, false) {
+		t.Fatal("prefetched slice not cached")
+	}
+	// Already-cached and admission-refused prefetches queue nothing.
+	c.PrefetchAsync("p", 100, fetch)
+	m2 := c.FlushPrefetch()
+	if calls.Load() != 1 || m2.PrefetchHits <= m.PrefetchHits {
+		t.Fatalf("cached prefetch refetched: calls=%d hits %d->%d", calls.Load(), m.PrefetchHits, m2.PrefetchHits)
+	}
+}
+
+// Prefetch admission against a cache with thousands of entries must
+// stay O(1): the counter replaced a full LRU scan per admission.
+func BenchmarkExpertFetchCachePrefetchAdmissionManyEntries(b *testing.B) {
+	c := newExpertFetchCache(fetchCacheConfig{Dir: b.TempDir(), BudgetBytes: 100000, TouchInterval: -1})
+	var calls atomic.Int64
+	for i := 0; i < 2000; i++ {
+		key := fmt.Sprintf("k%d", i)
+		if _, _, err := c.Get(key, 50, countingFetch(&calls, 50, 'x')); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		// Budget full of demanded data: admission refuses, zero IO.
+		if ok, err := c.Prefetch("p", 50, countingFetch(&calls, 50, 'p')); err != nil || ok {
+			b.Fatalf("ok=%v err=%v", ok, err)
+		}
+	}
+}

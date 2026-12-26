@@ -368,8 +368,10 @@ func buildAnalyzePlanFromTensors(info *GGUFInfo, opts analyzePlanOptions) analyz
 			hasLMHead = true
 		case tensorClassEmbed:
 			hasEmbed = true
-			if t.Name == "token_embd.weight" && len(t.Dims) == 2 {
-				plan.Hidden, plan.Vocab = int(t.Dims[0]), int(t.Dims[1])
+			if dims := matrixDims(t.Dims); t.Name == "token_embd.weight" && len(dims) == 2 {
+				// 1-padded GGUF dims ([hidden vocab 1 1], Glimmer)
+				// are the same matrix decode/prewarm chunk.
+				plan.Hidden, plan.Vocab = int(dims[0]), int(dims[1])
 			}
 		case tensorClassExpertRoute:
 			if len(t.Dims) == 3 && int(t.Dims[2]) > shapeExperts {
@@ -473,9 +475,9 @@ func buildAnalyzePlanFromTensors(info *GGUFInfo, opts analyzePlanOptions) analyz
 			case tensorClassEmbed:
 				plan.EmbedBytes += e.bytes
 				row, rowElems := e.bytes, e.elems
-				if len(e.t.Dims) == 2 && e.t.Dims[1] > 0 {
-					row = e.bytes / int64(e.t.Dims[1])
-					rowElems = e.elems / int64(e.t.Dims[1])
+				if dims := matrixDims(e.t.Dims); len(dims) == 2 && dims[1] > 0 {
+					row = e.bytes / int64(dims[1])
+					rowElems = e.elems / int64(dims[1])
 				}
 				active, activeElems, streamed = row, rowElems, e.bytes
 				if plan.TiedLMHead && e.t.Name == "token_embd.weight" {

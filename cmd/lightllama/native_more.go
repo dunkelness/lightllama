@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"unsafe"
 )
 
 // f16ToF32 converts IEEE fp16 to fp32 by bit manipulation (exact for
@@ -21,13 +22,35 @@ import (
 // on the hot path of every block dequantizer and the quantized matvec,
 // where the previous math.Ldexp version dominated F16/Q* scale decoding.
 func f16ToF32(h uint16) float32 {
-	exp := (h >> 10) & 0x1f
-	if exp-1 < 30 {
-		// Normal (the overwhelmingly common case): one unsigned
-		// compare instead of a switch. exp-1 wraps for exp==0.
-		return math.Float32frombits(uint32(h&0x8000)<<16 |
-			uint32(exp+112)<<23 | uint32(h&0x3ff)<<13)
+	// Normal (exp 1..30, the overwhelmingly common case): rebias the
+	// exponent in place — ((exp<<10|frac) + 112<<10) << 13 puts
+	// exp+112 at bit 23 and frac at bit 13, no carry out of frac.
+	// The range check wraps for exp==0 and tops out at exp==31.
+	// Kept tiny so it inlines into dequant loops; cold cases live in
+	// f16ToF32Slow (the fused form cost 174 > inline budget 80 and
+	// every F16 element paid a call).
+	if (h&0x7c00)-0x400 < 0x7800 {
+		return f16NormalToF32(h)
 	}
+	return f16ToF32Slow(h)
+}
+
+// f16NormalToF32 converts a normal fp16 (exp 1..30) by rebiasing the
+// exponent in place: ((exp<<10|frac) + 112<<10) << 13 puts exp+112 at
+// bit 23 and frac at bit 13, no carry out of frac. Split out so it
+// inlines into bulk decode loops, which do the exp range check
+// themselves; f16ToF32 as a whole stays over the inline budget.
+func f16NormalToF32(h uint16) float32 {
+	return math.Float32frombits(uint32(h&0x8000)<<16 |
+		(uint32(h&0x7fff)+0x1c000)<<13)
+}
+
+// f16ToF32Slow handles exp==0 (zero/subnormal) and exp==31 (Inf/NaN).
+// noinline keeps f16ToF32 itself inside the inline budget.
+//
+//go:noinline
+func f16ToF32Slow(h uint16) float32 {
+	exp := (h >> 10) & 0x1f
 	sign := uint32(h>>15) & 1
 	frac := uint32(h & 0x3ff)
 	if exp == 0x1f {
@@ -36,8 +59,9 @@ func f16ToF32(h uint16) float32 {
 	if frac == 0 {
 		return math.Float32frombits(sign << 31)
 	}
-	// Subnormal: frac * 2^-24, exact in fp32.
-	v := float32(frac) * float32(math.Ldexp(1, -24))
+	// Subnormal: frac * 2^-24, exact in fp32 (constant, not
+	// math.Ldexp: that call dominated subnormal-heavy F16 rows).
+	v := float32(frac) * (1.0 / 16777216.0)
 	if sign != 0 {
 		return -v
 	}
@@ -69,13 +93,23 @@ func dequantF16(data []byte) []float32 {
 	out := make([]float32, len(data)/2)
 	data = data[:len(out)*2]
 	for i := range out {
-		out[i] = f16ToF32(uint16(data[2*i]) | uint16(data[2*i+1])<<8)
+		h := uint16(data[2*i]) | uint16(data[2*i+1])<<8
+		if (h&0x7c00)-0x400 < 0x7800 {
+			out[i] = f16NormalToF32(h)
+		} else {
+			out[i] = f16ToF32Slow(h)
+		}
 	}
 	return out
 }
 
 func dequantF32(data []byte) []float32 {
 	out := make([]float32, len(data)/4)
+	if len(out) > 0 && hostLittleEndian && uintptr(unsafe.Pointer(&data[0]))%4 == 0 {
+		// Zero-copy view + memcpy instead of per-element bit assembly.
+		copy(out, unsafe.Slice((*float32)(unsafe.Pointer(&data[0])), len(out)))
+		return out
+	}
 	data = data[:len(out)*4]
 	for i := range out {
 		out[i] = math.Float32frombits(uint32(data[4*i]) | uint32(data[4*i+1])<<8 |

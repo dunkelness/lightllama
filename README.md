@@ -55,8 +55,7 @@ LightLlama keeps the familiar Ollama command surface, but changes the storage mo
 
 > A substitute for Ollama for people whose disk/RAM cannot hold monster models.
 
-Version 1.9.0. Linux amd64 binary is 7,573,764 bytes stripped
-(measured 2026-12-25).
+Version 1.9.0. Linux amd64 binary is about 8 MB stripped.
 
 ## Commands
 
@@ -99,7 +98,10 @@ stderr and falls back to llama.cpp (`LIGHTLLAMA_FALLBACK=none` disables;
 sampling are controlled by env
 (`LIGHTLLAMA_MAX_NEW`, `LIGHTLLAMA_TEMP/TOP_K/TOP_P/MIN_P/REPEAT_PENALTY/SEED`,
 `LIGHTLLAMA_RAW_PROMPT`, `LIGHTLLAMA_PROGRESS`, `LIGHTLLAMA_FETCH_PARALLEL`,
-`LIGHTLLAMA_CACHE_BUDGET_MB`, `LIGHTLLAMA_PREFETCH=0`,
+`LIGHTLLAMA_CACHE_BUDGET_MB`, `LIGHTLLAMA_PREFETCH=0`, `LIGHTLLAMA_SIMD=0`
+(scalar dot/axpy instead of AVX/SSE2/NEON), `LIGHTLLAMA_BACKEND`
+(auto|cpu|metal|cuda|vulkan; native GPU kernels do not exist yet, GPU
+requests fall back to CPU SIMD with an explicit note — see `doctor`),
 `LIGHTLLAMA_PREFILL_BATCH=0`, `LIGHTLLAMA_MEM_LIMIT_MB`).
 
 More commands: `search`, `fetch-experts`, `fetch-decode`, `engine`, `cache`,
@@ -116,7 +118,7 @@ documents prewarm flags.
 | `qwen2.5:0.5b` | 0.398 GB | dense-tiny | `run`/`serve`/`hello`/`native-run` (native) |
 | `qwen3.5:0.8b` / `1.5b` / `2b` / `4b` | 0.533–2.741 GB | dense | `run`/`serve` (native, llama.cpp fallback) |
 | `qwen3:30b-a3b` | 9.04 GB | MoE | `native-run` |
-| `muse-glimmer:30b` | 10.741 GB | MoE | `native-run` |
+| `muse-glimmer:30b` | 10.741 GB | dense gated | `native-run` |
 | `qwen4:35b-a3b` | 21.27 GB | MoE | `native-run` |
 | `deepseek-v4.1:flash` | 232.98 GB | MoE huge | `native-run` + `prewarm` |
 
@@ -185,10 +187,11 @@ make build
 ```
 
 Release binaries for macOS arm64/amd64, Linux amd64/arm64 and Windows amd64
-are built with `make release` (a tag-triggered GitHub Actions workflow also
-builds them as artifacts; they are not signed yet).
+are built with `make release` (they are not signed yet).
 
 ## Install
+
+On Windows, set `LIGHTLLAMA_NO_PAUSE=1` to skip the final pause in `install.bat` (automation).
 
 Routes, in the order the installers try them (`install.sh` macOS/Linux,
 `install.ps1`/`install.bat` Windows amd64; all verify sha256 against

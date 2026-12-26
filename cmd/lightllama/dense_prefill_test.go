@@ -275,7 +275,7 @@ func TestLayerPrefetchForwardMatchesNoPrefetch(t *testing.T) {
 // Parallel subrange fetch: assembly order, short-read and error
 // propagation, and the small-fetch / workers=1 single-call paths.
 func TestFetchRangeParallel(t *testing.T) {
-	const total = 10<<20 + 12345 // 3 subranges, last short
+	const total = 10<<20 + 12345 // adaptive subranges, last short
 	src := make([]byte, total)
 	for i := range src {
 		src[i] = byte(i * 31)
@@ -289,8 +289,10 @@ func TestFetchRangeParallel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != total || calls.Load() != 3 {
-		t.Fatalf("len=%d calls=%d, want %d/3", len(got), calls.Load(), total)
+	wantCalls := int64((total + rangeChunkSize(total, rangeParallelWorkers()) - 1) /
+		rangeChunkSize(total, rangeParallelWorkers()))
+	if len(got) != total || calls.Load() != wantCalls {
+		t.Fatalf("len=%d calls=%d, want %d/%d", len(got), calls.Load(), total, wantCalls)
 	}
 	for i := range src {
 		if got[i] != src[i] {

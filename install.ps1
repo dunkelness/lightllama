@@ -18,7 +18,7 @@ New-Item -ItemType Directory $Tmp | Out-Null
 function Finish($Exe) {
   Copy-Item $Exe "$Dir\lightllama.exe" -Force
   $path = [Environment]::GetEnvironmentVariable('Path', 'User')
-  if ($path -notlike "*$Dir*") { [Environment]::SetEnvironmentVariable('Path', ($path.TrimEnd(';') + ';' + $Dir), 'User') }
+  if ([string]::IsNullOrEmpty($path)) { [Environment]::SetEnvironmentVariable('Path', $Dir, 'User') } elseif ($path -notlike "*$Dir*") { [Environment]::SetEnvironmentVariable('Path', ($path.TrimEnd(';') + ';' + $Dir), 'User') }
   & "$Dir\lightllama.exe" doctor
   Write-Host 'Open a new terminal. Next: lightllama search qwen3'
   Write-Host '      lightllama run qwen2.5:0.5b "Hola en una frase"'
