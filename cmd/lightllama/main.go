@@ -1007,7 +1007,7 @@ func runModel(m Model, prompt string) (string, error) {
 	}
 	plan := autoContextPlan(m, prompt, 0)
 	ctx := fmt.Sprint(plan.ContextTokens)
-	args := []string{"-m", modelPath, "-p", prompt, "-n", "128", "-c", ctx, "-ngl", ngl, "--no-display-prompt", "--single-turn", "--flash-attn", "on", "--cache-type-k", plan.KVType, "--cache-type-v", plan.KVType}
+	args := []string{"-m", modelPath, "-p", prompt, "-n", fmt.Sprint(maxNewFromEnv(128)), "-c", ctx, "-ngl", ngl, "--no-display-prompt", "--single-turn", "--flash-attn", "on", "--cache-type-k", plan.KVType, "--cache-type-v", plan.KVType}
 	args = append(args, llamaSamplerArgs(samplerFromEnv())...)
 	cmd := exec.Command(cli, args...)
 	var out bytes.Buffer
@@ -1106,6 +1106,7 @@ func usageTo(w io.Writer) {
 	fmt.Fprintln(w, "Commands: run list pull show rm cp create serve ps stop top search analyze fit capabilities fetch-experts engine inspect index index-bundle cache prewarm plan bench selftest context load-test fetch-decode memory compact search-memory native index-project project-search context-auto agent write-file doctor gpu-selftest arch-map native-run hello hello-compare tokenize metrics validate benchmark mlx update version")
 	fmt.Fprintln(w, "Chat: lightllama run [--verbose|--debug] <model> [prompt...]  (clean replies; in the REPL /debug toggles technical logs + per-reply stats, /stats shows TTFT, tok/s, tokens, RAM, network/SSD/compute split, CDN/cache, experts, engine, context/KV; LIGHTLLAMA_ENGINE=native|llama|mlx)")
 	fmt.Fprintln(w, "Top: lightllama top [--once] [--json] [--interval 1s] [--pid N] [--width N] [--no-color]  (htop-like live view from another terminal: per-core CPU bars (Linux), RAM/swap/disk/CDN/SSD bars, sessions, model/phase/layer/token/experts, queues, predictor, index, ETA; keys q/r/p/?/+/-/n/N; LIGHTLLAMA_TOP=0 disables publishing)")
+	fmt.Fprintln(w, "Agent: lightllama agent <model> [--files <dir>] [--permission ask|auto|full] [prompt...]  (terminal agent, no DSH: model tools list/read/search/write/edit/shell over the granted dir; in run REPL /files:<dir> [task], /permission, /agent; progress+TTFT on stderr)")
 	fmt.Fprintln(w, "Cache: lightllama cache | lightllama cache prune [--free 5GB] [--yes] | lightllama cache clean [--yes]  (prune/clean are dry-run without --yes; cache budget folds in free disk + reserve)")
 }
 
@@ -1339,10 +1340,14 @@ func main() {
 		plan := autoContextPlan(m, strings.Join(args[1:], " "), 0)
 		fmt.Printf("estimated=%d virtual=%d retrieved=%d context=%d output_reserve=%d kv=%s kv_est_mb=%d kv_budget_mb=%d strategy=%s\n", plan.EstimatedTokens, plan.VirtualTokens, plan.RetrievedTokens, plan.ContextTokens, plan.OutputReserve, plan.KVType, plan.KVBytesEst>>20, plan.KVBudgetBytes>>20, plan.Strategy)
 	case "agent":
-		must(requireArgs("lightllama agent <dir> <prompt...>", args, 1))
-		out, err := runAgent(args[0], strings.Join(args[1:], " "))
-		must(err)
-		fmt.Println(out)
+		if isLegacyAgentArgs(args) {
+			// Legacy plan report: agent <existing-dir> <prompt...>
+			out, err := runAgent(args[0], strings.Join(args[1:], " "))
+			must(err)
+			fmt.Println(out)
+		} else {
+			must(runTerminalAgentCommand(args))
+		}
 	case "write-file":
 		must(requireArgs("lightllama write-file <dir> <path> <content...>", args, 2))
 		must(safeWriteProjectFile(args[0], args[1], strings.Join(args[2:], " ")))

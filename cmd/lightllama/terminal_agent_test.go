@@ -1,0 +1,158 @@
+package main
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/dunkelness/lightllama/cmd/lightllama/toolcall"
+)
+
+func fakeAgentDeps(replies *[]string) func(Model) (chatDeps, error) {
+	return func(m Model) (chatDeps, error) {
+		return chatDeps{mode: "native", native: func(messages []ChatMessage, maxNew int, plan ContextPlan, onText func(string) bool) (string, error) {
+			if len(*replies) == 0 {
+				return "sin más respuestas", nil
+			}
+			r := (*replies)[0]
+			*replies = (*replies)[1:]
+			if onText != nil {
+				onText(r)
+			}
+			return r, nil
+		}}, nil
+	}
+}
+
+func TestTerminalAgentLoopWriteAndShell(t *testing.T) {
+	root := t.TempDir()
+	replies := []string{
+		`<tool_call>{"name":"write_file","arguments":{"path":"hola.txt","content":"hola agente\n"}}</tool_call>`,
+		`<tool_call>{"name":"shell","arguments":{"command":"cat hola.txt && pwd"}}</tool_call>`,
+		"Hecho: creado hola.txt y verificado.",
+	}
+	var out, errOut bytes.Buffer
+	err := runChat([]string{"--files", root, "--permission", "full", "qwen2.5:0.5b", "crea hola.txt"},
+		strings.NewReader(""), &out, &errOut, false, fakeAgentDeps(&replies))
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(root, "hola.txt"))
+	if err != nil || string(data) != "hola agente\n" {
+		t.Fatalf("file=%q err=%v", data, err)
+	}
+	if !strings.Contains(out.String(), "Hecho: creado") {
+		t.Fatalf("out=%q", out.String())
+	}
+	for _, want := range []string{"[agent] step 1/", "first token", "tool write_file", "tool shell done"} {
+		if !strings.Contains(errOut.String(), want) {
+			t.Fatalf("stderr missing %q:\n%s", want, errOut.String())
+		}
+	}
+	if _, err := os.Stat(filepath.Join(root, ".lightllama-agent", "log.jsonl")); err != nil {
+		t.Fatalf("log missing: %v", err)
+	}
+}
+
+func TestTerminalAgentFilesDirectiveAndAskDeny(t *testing.T) {
+	root := t.TempDir()
+	replies := []string{
+		`<tool_call>{"name":"write_file","arguments":{"path":"x.txt","content":"x"}}</tool_call>`,
+		"Entendido, no escribo.",
+	}
+	var out, errOut bytes.Buffer
+	in := strings.NewReader("/files:" + root + " crea x.txt\nn\n/bye\n")
+	err := runChat([]string{"qwen2.5:0.5b"}, in, &out, &errOut, true, fakeAgentDeps(&replies))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "x.txt")); !os.IsNotExist(err) {
+		t.Fatalf("denied write happened, stat err=%v", err)
+	}
+	if !strings.Contains(errOut.String(), "denied") || !strings.Contains(out.String(), "allow write_file") {
+		t.Fatalf("out=%q err=%q", out.String(), errOut.String())
+	}
+}
+
+func TestTerminalAgentSymlinkEscapeAndEditBackup(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outside, "secret.txt"), []byte("secreto"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(root, "link")); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	ws, err := newAgentWorkspace(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ws.resolve("link/secret.txt"); err == nil {
+		t.Fatal("symlink escape not rejected")
+	}
+	if _, err := ws.resolve("../fuera.txt"); err == nil {
+		t.Fatal(".. escape not rejected")
+	}
+	// Edit with backup + diff.
+	if err := os.WriteFile(filepath.Join(root, "a.txt"), []byte("uno\ndos\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	replies := []string{
+		`<tool_call>{"name":"edit_file","arguments":{"path":"a.txt","old":"dos","new":"DOS"}}</tool_call>`,
+		`<tool_call>{"name":"search_files","arguments":{"query":"DOS"}}</tool_call>`,
+		"Editado.",
+	}
+	var out, errOut bytes.Buffer
+	if err := runChat([]string{"--files", root, "--permission", "auto", "qwen2.5:0.5b", "edita"},
+		strings.NewReader(""), &out, &errOut, false, fakeAgentDeps(&replies)); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := os.ReadFile(filepath.Join(root, "a.txt"))
+	if string(data) != "uno\nDOS\n" {
+		t.Fatalf("edited=%q", data)
+	}
+	backups, _ := filepath.Glob(filepath.Join(root, ".lightllama-agent", "backups", "*", "a.txt"))
+	if len(backups) != 1 {
+		t.Fatalf("backups=%v", backups)
+	}
+}
+
+func TestTerminalAgentShellTimeoutAndParse(t *testing.T) {
+	root := t.TempDir()
+	ws, err := newAgentWorkspace(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := ws.execute(mustCall(t, "shell", `{"command":"sleep 5","timeout_seconds":1}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "timeout 1s") {
+		t.Fatalf("out=%q", out)
+	}
+	if path, task, ok := parseFilesDirective("/files:/tmp/x haz algo"); !ok || path != "/tmp/x" || task != "haz algo" {
+		t.Fatalf("parse=%q %q %v", path, task, ok)
+	}
+	if !needsConfirm(permAsk, "write_file") || needsConfirm(permAuto, "write_file") ||
+		!needsConfirm(permAuto, "shell") || needsConfirm(permFull, "shell") || needsConfirm(permAsk, "read_file") {
+		t.Fatal("permission matrix wrong")
+	}
+}
+
+func mustCall(t *testing.T, name, args string) toolcall.Call {
+	t.Helper()
+	return toolcall.Call{Name: name, Arguments: []byte(args)}
+}
+
+func TestParseAgentCommandArgsFlagsAfterModel(t *testing.T) {
+	got, err := parseAgentCommandArgs([]string{"qwen2.5:0.5b", "--files", "/tmp/x", "--permission", "full", "haz", "algo"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "--permission full --files /tmp/x qwen2.5:0.5b haz algo"
+	if strings.Join(got, " ") != want {
+		t.Fatalf("got %q want %q", strings.Join(got, " "), want)
+	}
+}

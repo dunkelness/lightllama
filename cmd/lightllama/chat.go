@@ -42,7 +42,7 @@ import (
 	"time"
 )
 
-const runUsage = "lightllama run [--verbose|--debug] <model> [prompt...]"
+const runUsage = "lightllama run [--verbose|--debug] [--files <dir>] [--permission ask|auto|full] <model> [prompt...]"
 
 // chatTurnFunc generates one assistant reply for the full history,
 // streaming decoded chunks to onText (return false to stop early).
@@ -68,9 +68,11 @@ type chatDeps struct {
 }
 
 type runOptions struct {
-	model   Model
-	prompt  string // "" = interactive / piped stdin
-	verbose bool
+	model      Model
+	prompt     string // "" = interactive / piped stdin
+	verbose    bool
+	files      string // agent root granted via --files ("" = no agent)
+	permission agentPermission
 }
 
 // parseRunArgs parses `run [--verbose] [--nowordwrap] <model>
@@ -86,6 +88,26 @@ func parseRunArgs(args []string) (runOptions, error) {
 			i++
 		case a == "--nowordwrap":
 			i++ // output is never word-wrapped, so this is honoured
+		case a == "--files" && i+1 < len(args):
+			opts.files = args[i+1]
+			i += 2
+		case strings.HasPrefix(a, "--files="):
+			opts.files = strings.TrimPrefix(a, "--files=")
+			i++
+		case a == "--permission" && i+1 < len(args):
+			perm, err := parseAgentPermission(args[i+1])
+			if err != nil {
+				return opts, err
+			}
+			opts.permission = perm
+			i += 2
+		case strings.HasPrefix(a, "--permission="):
+			perm, err := parseAgentPermission(strings.TrimPrefix(a, "--permission="))
+			if err != nil {
+				return opts, err
+			}
+			opts.permission = perm
+			i++
 		case a == "--keepalive" || strings.HasPrefix(a, "--keepalive="):
 			return opts, fmt.Errorf("run: --keepalive is not supported (the model is unloaded when the chat exits; usage: %s)", runUsage)
 		case a == "--format" || strings.HasPrefix(a, "--format="):
@@ -299,6 +321,13 @@ type chatSession struct {
 	// again when debug goes off / the session ends (a user-set
 	// value is never touched).
 	progressSet bool
+	// Terminal agent state (terminal_agent.go); agentWS nil = off.
+	agentWS         *agentWorkspace
+	agentPerm       agentPermission
+	agentFirstChunk atomic.Bool
+	in              io.Reader
+	scanner         *bufio.Scanner
+	interactive     bool
 }
 
 // plannedEngine names the engine the next turn will use, honestly:
@@ -381,6 +410,10 @@ func (s *chatSession) turn() error {
 		if chunk != "" {
 			if streamed == 0 {
 				firstChunkAt = time.Since(turnStart)
+				if s.agentWS != nil {
+					s.agentFirstChunk.Store(true)
+					fmt.Fprintf(s.errOut, "[agent] first token after %s (TTFT), streaming...\n", firstChunkAt.Round(time.Millisecond))
+				}
 			}
 			fmt.Fprint(s.out, chunk)
 			streamed += len(chunk)
@@ -436,6 +469,9 @@ func (s *chatSession) turn() error {
 		}
 	}
 	stop()
+	if s.agentWS != nil && streamed == 0 {
+		text = cleanAgentReply(text)
+	}
 	if interrupted.Load() {
 		fmt.Fprintln(s.errOut, "\nrun: generation interrupted (Ctrl-C); partial reply kept")
 	}
@@ -558,6 +594,10 @@ const chatHelp = `Available Commands:
   /debug [on|off]      Toggle debug: technical logs + stats after each reply
   /stats               Last-response and session statistics (TTFT, tok/s,
                        tokens, RAM, CDN/cache, experts, engine, context/KV)
+  /files:<dir> [task]  Grant agent tools over <dir> (+subdirs): list/read/
+                       search/write/edit/shell. /files off revokes.
+  /permission <mode>   Agent permissions: ask|auto|full
+  /agent               Show agent status
   /clear               Clear session context (keeps the system message)
   /bye                 Exit
   /?, /help            Help for a command
@@ -589,7 +629,15 @@ func runChat(args []string, in io.Reader, out, errOut io.Writer, interactive boo
 	if deps.mode != "llama" && deps.mode != "mlx" && deps.native == nil {
 		return fmt.Errorf("run: native engine unavailable for %s", opts.model.Name)
 	}
-	s := &chatSession{opts: opts, deps: deps, out: out, errOut: errOut, nativeOK: true}
+	s := &chatSession{opts: opts, deps: deps, out: out, errOut: errOut, nativeOK: true, in: in, interactive: interactive, agentPerm: permAsk}
+	if opts.permission != "" {
+		s.agentPerm = opts.permission
+	}
+	if opts.files != "" {
+		if err := s.enableAgent(opts.files, s.agentPerm); err != nil {
+			return err
+		}
+	}
 	// Clean normal mode: technical logs only in debug. Restore the
 	// legacy always-on logging for serve/native-run on exit.
 	s.setDebug(opts.verbose || envTruthy(os.Getenv("LIGHTLLAMA_DEBUG")))
@@ -609,7 +657,22 @@ func runChat(args []string, in io.Reader, out, errOut io.Writer, interactive boo
 				return fmt.Errorf("usage: %s", runUsage)
 			}
 		}
-		s.history = []ChatMessage{{Role: "user", Content: prompt}}
+		if path, task, ok := parseFilesDirective(prompt); ok {
+			if path == "" || path == "off" {
+				return fmt.Errorf("usage: /files:<dir> <task> (or --files <dir>)")
+			}
+			if err := s.enableAgent(path, s.agentPerm); err != nil {
+				return err
+			}
+			prompt = task
+			if prompt == "" {
+				return fmt.Errorf("usage: /files:<dir> <task>")
+			}
+		}
+		s.history = append(s.history, ChatMessage{Role: "user", Content: prompt})
+		if s.agentWS != nil {
+			return s.agentTurn()
+		}
 		return s.turn()
 	}
 	// Name the real engine; never claim native streaming on a
@@ -625,6 +688,7 @@ func runChat(args []string, in io.Reader, out, errOut io.Writer, interactive boo
 	}
 	fmt.Fprintf(out, "LightLlama running %s (%s). Type /bye to exit, /? for help.\n", opts.model.Name, engineNote)
 	scanner := bufio.NewScanner(in)
+	s.scanner = scanner
 	// Default scanner cap is 64KiB/line: a longer pasted prompt used
 	// to end the session silently, as if EOF.
 	scanner.Buffer(make([]byte, 0, 64*1024), 10*1024*1024)
@@ -666,6 +730,17 @@ func runChat(args []string, in io.Reader, out, errOut io.Writer, interactive boo
 			if line == "" {
 				continue
 			}
+		} else if path, task, ok := parseFilesDirective(line); ok && task != "" && path != "off" {
+			if err := s.enableAgent(path, s.agentPerm); err != nil {
+				fmt.Fprintln(errOut, "Error:", err)
+				continue
+			}
+			line = task
+			s.history = append(s.history, ChatMessage{Role: "user", Content: line})
+			if err := s.agentTurn(); err != nil {
+				fmt.Fprintln(errOut, "Error:", err)
+			}
+			continue
 		} else if strings.HasPrefix(line, "/") || line == "exit" || line == "quit" {
 			done, err := s.command(line)
 			if err != nil {
@@ -677,7 +752,11 @@ func runChat(args []string, in io.Reader, out, errOut io.Writer, interactive boo
 			continue
 		}
 		s.history = append(s.history, ChatMessage{Role: "user", Content: line})
-		if err := s.turn(); err != nil {
+		turnFn := s.turn
+		if s.agentWS != nil {
+			turnFn = s.agentTurn
+		}
+		if err := turnFn(); err != nil {
 			// Interactive: report and keep chatting (history already
 			// rolled back / partial kept by turn).
 			fmt.Fprintln(errOut, "Error:", err)
@@ -761,7 +840,12 @@ func (s *chatSession) command(line string) (bool, error) {
 		} else {
 			return false, fmt.Errorf("unknown /show command (want: /show info | /show system)")
 		}
+	case "/files", "/permission", "/agent":
+		return false, s.agentCommand(line, fields)
 	default:
+		if strings.HasPrefix(fields[0], "/files:") {
+			return false, s.agentCommand(line, fields)
+		}
 		return false, fmt.Errorf("unknown command %q (type /? for help)", fields[0])
 	}
 	return false, nil

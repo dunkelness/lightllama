@@ -1,0 +1,1037 @@
+package main
+
+// Terminal agent: `lightllama agent <model> --files <root>` and, inside
+// `lightllama run`, `/files:<root>` grant the model tools over one
+// directory tree. The model proposes tool calls (parsed/validated by
+// the toolcall package, same as serve); LightLlama executes them
+// locally under an explicit permission mode and feeds results back
+// until the model answers normally. No DSH / external harness needed.
+//
+// Permission modes (explicit, shown in the banner and /agent):
+//   ask  - reads/search/list auto; every write/edit/shell confirmed
+//   auto - writes/edits inside root auto; shell confirmed
+//   full - everything auto (shell can still leave root: a command is
+//          a command; cwd is root but nothing sandboxes it)
+// File tools themselves can never leave root, symlink escapes
+// included, in every mode.
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/dunkelness/lightllama/cmd/lightllama/toolcall"
+)
+
+type agentPermission string
+
+const (
+	permAsk  agentPermission = "ask"
+	permAuto agentPermission = "auto"
+	permFull agentPermission = "full"
+)
+
+func parseAgentPermission(s string) (agentPermission, error) {
+	switch agentPermission(strings.ToLower(strings.TrimSpace(s))) {
+	case permAsk, permAuto, permFull:
+		return agentPermission(strings.ToLower(strings.TrimSpace(s))), nil
+	default:
+		return "", fmt.Errorf("permission %q, want ask, auto or full", s)
+	}
+}
+
+const agentUsage = "lightllama agent <model> [--files <dir>] [--permission ask|auto|full] [--verbose] [prompt...]"
+
+const agentSystemMarker = "[LightLlama terminal agent]"
+
+const (
+	agentMaxReadBytes   = 256 << 10
+	agentMaxWriteBytes  = 4 << 20
+	agentMaxResultChars = 24000
+	agentMaxShellOutput = 64 << 10
+)
+
+// agentWorkspace is one granted root. root is absolute and
+// symlink-resolved; every tool path is checked against it after
+// resolving symlinks of the deepest existing ancestor, so neither
+// ".." nor a symlinked dir/file can escape.
+type agentWorkspace struct {
+	root string
+}
+
+func newAgentWorkspace(dir string) (*agentWorkspace, error) {
+	if strings.TrimSpace(dir) == "" {
+		return nil, fmt.Errorf("agent: empty --files path")
+	}
+	if dir == "~" || strings.HasPrefix(dir, "~/") {
+		if h, err := os.UserHomeDir(); err == nil {
+			dir = filepath.Join(h, strings.TrimPrefix(dir, "~/"))
+			if dir == "~" {
+				dir = h
+			}
+		}
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, err
+	}
+	st, err := os.Stat(abs)
+	if err != nil {
+		return nil, fmt.Errorf("agent: --files %s: %w", dir, err)
+	}
+	if !st.IsDir() {
+		return nil, fmt.Errorf("agent: --files %s is not a directory", dir)
+	}
+	return &agentWorkspace{root: canonicalRoot(abs)}, nil
+}
+
+func (w *agentWorkspace) inside(path string) bool {
+	return path == w.root || strings.HasPrefix(path, w.root+string(filepath.Separator))
+}
+
+// resolve maps a model-supplied path (relative to root, or absolute
+// inside root) to a real path guaranteed inside root. For paths that
+// do not exist yet, the deepest existing ancestor is resolved and
+// the remainder appended, so a symlinked parent cannot redirect a
+// write outside.
+func (w *agentWorkspace) resolve(p string) (string, error) {
+	if strings.TrimSpace(p) == "" {
+		p = "."
+	}
+	var joined string
+	if filepath.IsAbs(p) {
+		joined = filepath.Clean(p)
+	} else {
+		joined = filepath.Join(w.root, filepath.Clean(p))
+	}
+	if !w.inside(joined) {
+		return "", fmt.Errorf("path %q escapes the granted root %s", p, w.root)
+	}
+	// Resolve symlinks from the deepest existing ancestor down.
+	rest := []string{}
+	cur := joined
+	for {
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			full := resolved
+			for i := len(rest) - 1; i >= 0; i-- {
+				full = filepath.Join(full, rest[i])
+			}
+			if !w.inside(full) {
+				return "", fmt.Errorf("path %q escapes the granted root %s through a symlink", p, w.root)
+			}
+			return full, nil
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", fmt.Errorf("path %q cannot be resolved inside %s", p, w.root)
+		}
+		rest = append(rest, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+func (w *agentWorkspace) rel(path string) string {
+	if r, err := filepath.Rel(w.root, path); err == nil {
+		return r
+	}
+	return path
+}
+
+// --- audit log + backups, under <root>/.lightllama-agent/ ---
+
+func (w *agentWorkspace) stateDir() string {
+	return filepath.Join(w.root, ".lightllama-agent")
+}
+
+func (w *agentWorkspace) logEvent(event string, fields map[string]any) {
+	dir := w.stateDir()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return
+	}
+	rec := map[string]any{"ts": time.Now().Format(time.RFC3339), "event": event}
+	for k, v := range fields {
+		rec[k] = v
+	}
+	b, err := json.Marshal(rec)
+	if err != nil {
+		return
+	}
+	f, err := os.OpenFile(filepath.Join(dir, "log.jsonl"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	f.Write(append(b, '\n'))
+}
+
+// backup copies the current file (if any) into
+// .lightllama-agent/backups/<timestamp>/<relpath> and returns the
+// backup path ("" when the file did not exist).
+func (w *agentWorkspace) backup(path string) string {
+	old, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	stamp := time.Now().Format("20060102-150405.000")
+	dst := filepath.Join(w.stateDir(), "backups", stamp, w.rel(path))
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return ""
+	}
+	if err := os.WriteFile(dst, old, 0o644); err != nil {
+		return ""
+	}
+	return dst
+}
+
+// simpleDiff renders a compact line diff (common prefix/suffix
+// trimmed, context capped) for write/edit results and confirmations.
+func simpleDiff(oldText, newText string) string {
+	if oldText == newText {
+		return "(no changes)"
+	}
+	oldLines := strings.Split(oldText, "\n")
+	newLines := strings.Split(newText, "\n")
+	prefix := 0
+	for prefix < len(oldLines) && prefix < len(newLines) && oldLines[prefix] == newLines[prefix] {
+		prefix++
+	}
+	suffix := 0
+	for suffix < len(oldLines)-prefix && suffix < len(newLines)-prefix &&
+		oldLines[len(oldLines)-1-suffix] == newLines[len(newLines)-1-suffix] {
+		suffix++
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "@@ -%d,%d +%d,%d @@\n", prefix+1, len(oldLines)-prefix-suffix, prefix+1, len(newLines)-prefix-suffix)
+	emit := func(sign string, lines []string) {
+		const capLines = 60
+		for i, l := range lines {
+			if i == capLines {
+				fmt.Fprintf(&b, "%s... (%d more lines)\n", sign, len(lines)-capLines)
+				break
+			}
+			fmt.Fprintf(&b, "%s%s\n", sign, l)
+		}
+	}
+	emit("-", oldLines[prefix:len(oldLines)-suffix])
+	emit("+", newLines[prefix:len(newLines)-suffix])
+	return strings.TrimRight(b.String(), "\n")
+}
+
+// --- tool definitions ---
+
+func agentTools() []toolcall.Tool {
+	schema := func(props string, required string) json.RawMessage {
+		return json.RawMessage(`{"type":"object","properties":{` + props + `},"required":[` + required + `]}`)
+	}
+	str := func(desc string) string { return `{"type":"string","description":"` + desc + `"}` }
+	num := func(desc string) string { return `{"type":"integer","description":"` + desc + `"}` }
+	return []toolcall.Tool{
+		{Name: "list_files", Description: "List files under a directory inside the granted root (recursive, relative paths).",
+			Parameters: schema(`"path":`+str("directory relative to root, default .")+`,"max":`+num("max entries, default 200"), "")},
+		{Name: "read_file", Description: "Read a text file inside the granted root.",
+			Parameters: schema(`"path":`+str("file relative to root")+`,"offset":`+num("byte offset, default 0")+`,"limit":`+num("max bytes, default 65536"), `"path"`)},
+		{Name: "search_files", Description: "Literal substring search across text files inside the granted root; returns path:line matches.",
+			Parameters: schema(`"query":`+str("literal text to find")+`,"path":`+str("subdirectory relative to root, default .")+`,"max":`+num("max matches, default 50"), `"query"`)},
+		{Name: "write_file", Description: "Create or overwrite a file inside the granted root (backup + diff are recorded).",
+			Parameters: schema(`"path":`+str("file relative to root")+`,"content":`+str("full new content"), `"path","content"`)},
+		{Name: "edit_file", Description: "Replace one exact, unique occurrence of old with new in a file inside the granted root.",
+			Parameters: schema(`"path":`+str("file relative to root")+`,"old":`+str("exact text to replace, must occur once")+`,"new":`+str("replacement text"), `"path","old","new"`)},
+		{Name: "shell", Description: "Run a shell command with cwd = granted root. Any command is allowed subject to the permission mode; output is captured.",
+			Parameters: schema(`"command":`+str("shell command line")+`,"timeout_seconds":`+num("default 120, max 1800"), `"command"`)},
+	}
+}
+
+func agentSystemPrompt(ws *agentWorkspace, perm agentPermission, model Model) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s Granted directory: %s. Use tools to read/search/write/edit files there and run shell (cwd=that dir). "+
+		"File tools cannot leave it. Permission=%s. Inspect before editing, verify when useful, end with a concise summary. "+
+		"If denied/failed, adapt; never repeat a denied call.",
+		agentSystemMarker, ws.root, perm)
+	b.WriteString(toolcall.Instruction(toolcall.DetectFamily("", model.Architecture, model.Name), agentTools(), "auto", true))
+	return b.String()
+}
+
+// --- tool execution ---
+
+type agentToolArgs struct {
+	Path           string `json:"path"`
+	Query          string `json:"query"`
+	Content        string `json:"content"`
+	Old            string `json:"old"`
+	New            string `json:"new"`
+	Command        string `json:"command"`
+	Max            int    `json:"max"`
+	Offset         int64  `json:"offset"`
+	Limit          int64  `json:"limit"`
+	TimeoutSeconds int    `json:"timeout_seconds"`
+}
+
+// needsConfirm reports whether a tool call requires user approval
+// under perm. Reads never do.
+func needsConfirm(perm agentPermission, tool string) bool {
+	switch tool {
+	case "list_files", "read_file", "search_files":
+		return false
+	case "write_file", "edit_file":
+		return perm == permAsk
+	case "shell":
+		return perm != permFull
+	default:
+		return true
+	}
+}
+
+func truncateAgentResult(s string) string {
+	if len(s) <= agentMaxResultChars {
+		return s
+	}
+	return s[:agentMaxResultChars] + fmt.Sprintf("\n... [truncated, %d chars total]", len(s))
+}
+
+func (w *agentWorkspace) execute(call toolcall.Call) (string, error) {
+	var args agentToolArgs
+	if err := json.Unmarshal(call.Arguments, &args); err != nil {
+		return "", fmt.Errorf("invalid arguments: %w", err)
+	}
+	switch call.Name {
+	case "list_files":
+		return w.toolList(args)
+	case "read_file":
+		return w.toolRead(args)
+	case "search_files":
+		return w.toolSearch(args)
+	case "write_file":
+		return w.toolWrite(args)
+	case "edit_file":
+		return w.toolEdit(args)
+	case "shell":
+		return w.toolShell(args)
+	default:
+		return "", fmt.Errorf("unknown tool %q", call.Name)
+	}
+}
+
+func (w *agentWorkspace) toolList(args agentToolArgs) (string, error) {
+	dir, err := w.resolve(args.Path)
+	if err != nil {
+		return "", err
+	}
+	max := args.Max
+	if max <= 0 {
+		max = 200
+	}
+	if max > 2000 {
+		max = 2000
+	}
+	var entries []string
+	err = filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if path == dir {
+			return nil
+		}
+		name := d.Name()
+		if d.IsDir() {
+			if skipDirs[name] || name == ".lightllama-agent" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		// Never list through a symlink that leaves root.
+		if d.Type()&os.ModeSymlink != 0 {
+			if _, err := w.resolve(w.rel(path)); err != nil {
+				return nil
+			}
+		}
+		if info, err := d.Info(); err == nil {
+			entries = append(entries, fmt.Sprintf("%s (%d bytes)", w.rel(path), info.Size()))
+		} else {
+			entries = append(entries, w.rel(path))
+		}
+		if len(entries) >= max {
+			return io.EOF
+		}
+		return nil
+	})
+	if err != nil && err != io.EOF {
+		return "", err
+	}
+	sort.Strings(entries)
+	if len(entries) == 0 {
+		return "(no files)", nil
+	}
+	return truncateAgentResult(strings.Join(entries, "\n")), nil
+}
+
+func (w *agentWorkspace) toolRead(args agentToolArgs) (string, error) {
+	path, err := w.resolve(args.Path)
+	if err != nil {
+		return "", err
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	if st, err := f.Stat(); err == nil && st.IsDir() {
+		return "", fmt.Errorf("%s is a directory; use list_files", args.Path)
+	}
+	limit := args.Limit
+	if limit <= 0 {
+		limit = 65536
+	}
+	if limit > agentMaxReadBytes {
+		limit = agentMaxReadBytes
+	}
+	if args.Offset > 0 {
+		if _, err := f.Seek(args.Offset, io.SeekStart); err != nil {
+			return "", err
+		}
+	}
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return "", err
+	}
+	truncated := int64(len(data)) > limit
+	if truncated {
+		data = data[:limit]
+	}
+	if !utf8.Valid(data) {
+		return "", fmt.Errorf("%s is not valid UTF-8 text (%d bytes read)", args.Path, len(data))
+	}
+	out := string(data)
+	if truncated {
+		out += fmt.Sprintf("\n... [truncated at %d bytes; read again with offset=%d]", limit, args.Offset+limit)
+	}
+	return truncateAgentResult(out), nil
+}
+
+func (w *agentWorkspace) toolSearch(args agentToolArgs) (string, error) {
+	if args.Query == "" {
+		return "", fmt.Errorf("search_files: empty query")
+	}
+	dir, err := w.resolve(args.Path)
+	if err != nil {
+		return "", err
+	}
+	max := args.Max
+	if max <= 0 {
+		max = 50
+	}
+	if max > 500 {
+		max = 500
+	}
+	var matches []string
+	_ = filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
+		if err != nil || len(matches) >= max {
+			if len(matches) >= max {
+				return io.EOF
+			}
+			return nil
+		}
+		if d.IsDir() {
+			if skipDirs[d.Name()] || d.Name() == ".lightllama-agent" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if _, err := w.resolve(w.rel(path)); err != nil {
+			return nil // symlink escape: never search outside
+		}
+		info, err := d.Info()
+		if err != nil || info.Size() > 2<<20 {
+			return nil
+		}
+		data, err := os.ReadFile(path)
+		if err != nil || !utf8.Valid(data) || bytes.IndexByte(data, 0) >= 0 {
+			return nil
+		}
+		for i, line := range strings.Split(string(data), "\n") {
+			if strings.Contains(line, args.Query) {
+				matches = append(matches, fmt.Sprintf("%s:%d: %s", w.rel(path), i+1, strings.TrimSpace(line)))
+				if len(matches) >= max {
+					return io.EOF
+				}
+			}
+		}
+		return nil
+	})
+	if len(matches) == 0 {
+		return fmt.Sprintf("(no matches for %q)", args.Query), nil
+	}
+	return truncateAgentResult(strings.Join(matches, "\n")), nil
+}
+
+func (w *agentWorkspace) writeWithBackup(path, content string) (diff, backup string, err error) {
+	if len(content) > agentMaxWriteBytes {
+		return "", "", fmt.Errorf("content %d bytes exceeds %d limit", len(content), agentMaxWriteBytes)
+	}
+	old, _ := os.ReadFile(path)
+	backup = w.backup(path)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return "", backup, err
+	}
+	// Re-resolve after MkdirAll: a parent created through a symlink
+	// race must still land inside root.
+	real, err := w.resolve(w.rel(path))
+	if err != nil {
+		return "", backup, err
+	}
+	mode := os.FileMode(0o644)
+	if st, err := os.Stat(real); err == nil {
+		mode = st.Mode().Perm()
+	}
+	tmp := real + ".lightllama-tmp"
+	if err := os.WriteFile(tmp, []byte(content), mode); err != nil {
+		return "", backup, err
+	}
+	if err := os.Rename(tmp, real); err != nil {
+		os.Remove(tmp)
+		return "", backup, err
+	}
+	return simpleDiff(string(old), content), backup, nil
+}
+
+func (w *agentWorkspace) toolWrite(args agentToolArgs) (string, error) {
+	path, err := w.resolve(args.Path)
+	if err != nil {
+		return "", err
+	}
+	diff, backup, err := w.writeWithBackup(path, args.Content)
+	if err != nil {
+		return "", err
+	}
+	w.logEvent("write_file", map[string]any{"path": w.rel(path), "bytes": len(args.Content), "backup": backup})
+	return truncateAgentResult(fmt.Sprintf("wrote %s (%d bytes, backup=%s)\n%s", w.rel(path), len(args.Content), orNone(backup), diff)), nil
+}
+
+func (w *agentWorkspace) toolEdit(args agentToolArgs) (string, error) {
+	path, err := w.resolve(args.Path)
+	if err != nil {
+		return "", err
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	text := string(data)
+	n := strings.Count(text, args.Old)
+	if args.Old == "" || n == 0 {
+		return "", fmt.Errorf("edit_file: old text not found in %s", args.Path)
+	}
+	if n > 1 {
+		return "", fmt.Errorf("edit_file: old text occurs %d times in %s; include more context to make it unique", n, args.Path)
+	}
+	updated := strings.Replace(text, args.Old, args.New, 1)
+	diff, backup, err := w.writeWithBackup(path, updated)
+	if err != nil {
+		return "", err
+	}
+	w.logEvent("edit_file", map[string]any{"path": w.rel(path), "backup": backup})
+	return truncateAgentResult(fmt.Sprintf("edited %s (backup=%s)\n%s", w.rel(path), orNone(backup), diff)), nil
+}
+
+func orNone(s string) string {
+	if s == "" {
+		return "none (new file)"
+	}
+	return s
+}
+
+type cappedBuffer struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (c *cappedBuffer) Write(p []byte) (int, error) {
+	if c.buf.Len() < c.max {
+		room := c.max - c.buf.Len()
+		if len(p) > room {
+			c.buf.Write(p[:room])
+		} else {
+			c.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
+func (w *agentWorkspace) toolShell(args agentToolArgs) (string, error) {
+	if strings.TrimSpace(args.Command) == "" {
+		return "", fmt.Errorf("shell: empty command")
+	}
+	timeout := args.TimeoutSeconds
+	if timeout <= 0 {
+		timeout = 120
+	}
+	if timeout > 1800 {
+		timeout = 1800
+	}
+	// Ctrl-C cancels the command (not the whole agent); timeout too.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	ctx, cancel := context.WithTimeout(ctx, time.Duration(timeout)*time.Second)
+	defer cancel()
+	var cmd *exec.Cmd
+	if runtime.GOOS == "windows" {
+		cmd = exec.CommandContext(ctx, "cmd", "/C", args.Command)
+	} else {
+		cmd = exec.CommandContext(ctx, "sh", "-c", args.Command)
+	}
+	cmd.Dir = w.root
+	cmd.Env = os.Environ()
+	out := &cappedBuffer{max: agentMaxShellOutput}
+	cmd.Stdout = out
+	cmd.Stderr = out
+	cmd.WaitDelay = 2 * time.Second
+	start := time.Now()
+	err := cmd.Run()
+	elapsed := time.Since(start)
+	exit := 0
+	if err != nil {
+		if ee, ok := err.(*exec.ExitError); ok {
+			exit = ee.ExitCode()
+		} else {
+			exit = -1
+		}
+	}
+	w.logEvent("shell", map[string]any{"command": args.Command, "exit": exit, "ms": elapsed.Milliseconds()})
+	result := fmt.Sprintf("$ %s\n(exit=%d, %s, cwd=%s)\n%s", args.Command, exit, elapsed.Round(time.Millisecond), w.root, out.buf.String())
+	if ctx.Err() == context.DeadlineExceeded {
+		result += fmt.Sprintf("\n[killed: timeout %ds]", timeout)
+	} else if ctx.Err() != nil {
+		result += "\n[cancelled by user]"
+	}
+	return truncateAgentResult(result), nil
+}
+
+// describeCall is the one-line summary shown for confirmation/progress.
+func describeCall(call toolcall.Call) string {
+	var args agentToolArgs
+	_ = json.Unmarshal(call.Arguments, &args)
+	switch call.Name {
+	case "shell":
+		return "shell: " + args.Command
+	case "search_files":
+		return fmt.Sprintf("search_files %q in %s", args.Query, orDot(args.Path))
+	case "write_file":
+		return fmt.Sprintf("write_file %s (%d bytes)", args.Path, len(args.Content))
+	case "edit_file":
+		return fmt.Sprintf("edit_file %s", args.Path)
+	default:
+		return fmt.Sprintf("%s %s", call.Name, orDot(args.Path))
+	}
+}
+
+func orDot(s string) string {
+	if s == "" {
+		return "."
+	}
+	return s
+}
+
+// --- agent loop on a chatSession ---
+
+func agentMaxSteps() int {
+	if v := os.Getenv("LIGHTLLAMA_AGENT_MAX_STEPS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			if n > 100 {
+				return 100
+			}
+			return n
+		}
+	}
+	return 20
+}
+
+func agentHeartbeatInterval() time.Duration {
+	if v := os.Getenv("LIGHTLLAMA_AGENT_HEARTBEAT"); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			return d
+		}
+	}
+	return 5 * time.Second
+}
+
+// enableAgent grants root to the session and installs/refreshes the
+// agent system prompt.
+func (s *chatSession) enableAgent(root string, perm agentPermission) error {
+	ws, err := newAgentWorkspace(root)
+	if err != nil {
+		return err
+	}
+	s.agentWS = ws
+	s.agentPerm = perm
+	s.refreshAgentSystem()
+	fmt.Fprintf(s.out, "Agent on: files=%s permission=%s (tools: list/read/search/write/edit/shell; /permission ask|auto|full, /files off to revoke)\n", ws.root, perm)
+	return nil
+}
+
+func (s *chatSession) disableAgent() {
+	s.agentWS = nil
+	var kept []ChatMessage
+	for _, m := range s.history {
+		if m.Role == "system" && strings.HasPrefix(m.Content, agentSystemMarker) {
+			continue
+		}
+		kept = append(kept, m)
+	}
+	s.history = kept
+	fmt.Fprintln(s.out, "Agent off: file/shell tools revoked.")
+}
+
+func (s *chatSession) refreshAgentSystem() {
+	if s.agentWS == nil {
+		return
+	}
+	prompt := agentSystemPrompt(s.agentWS, s.agentPerm, s.opts.model)
+	for i, m := range s.history {
+		if m.Role == "system" && strings.HasPrefix(m.Content, agentSystemMarker) {
+			s.history[i].Content = prompt
+			return
+		}
+	}
+	s.history = append([]ChatMessage{{Role: "system", Content: prompt}}, s.history...)
+}
+
+// confirm asks the user on the terminal. Non-interactive sessions
+// deny (never silently approve).
+func (s *chatSession) confirm(what string) bool {
+	if !s.interactive {
+		fmt.Fprintf(s.errOut, "[agent] denied (non-interactive, permission=%s): %s\n", s.agentPerm, what)
+		return false
+	}
+	fmt.Fprintf(s.out, "[agent] allow %s? [y/N] ", what)
+	sc := s.scanner
+	if sc == nil {
+		sc = bufio.NewScanner(s.in)
+		sc.Buffer(make([]byte, 0, 64*1024), 10*1024*1024)
+		s.scanner = sc
+	}
+	if !sc.Scan() {
+		return false
+	}
+	ans := strings.ToLower(strings.TrimSpace(sc.Text()))
+	return ans == "y" || ans == "yes" || ans == "s" || ans == "si" || ans == "sí"
+}
+
+// agentTurn runs the model<->tool loop for the newest user message
+// already appended to history. Progress is always visible on stderr
+// (step, heartbeat with elapsed + TTFT, tool lines) so a slow giant
+// model never looks like a silent hang.
+func (s *chatSession) agentTurn() error {
+	if s.agentWS == nil {
+		return s.turn()
+	}
+	s.refreshAgentSystem()
+	maxSteps := agentMaxSteps()
+	for step := 1; step <= maxSteps; step++ {
+		fmt.Fprintf(s.errOut, "[agent] step %d/%d model=%s engine=%s thinking... (Ctrl-C cancels)\n",
+			step, maxSteps, s.opts.model.Name, s.plannedEngine())
+		s.agentFirstChunk.Store(false)
+		start := time.Now()
+		done := make(chan struct{})
+		go func() {
+			ticker := time.NewTicker(agentHeartbeatInterval())
+			defer ticker.Stop()
+			for {
+				select {
+				case <-done:
+					return
+				case <-ticker.C:
+					phase := "waiting first token"
+					if s.agentFirstChunk.Load() {
+						phase = "generating"
+					}
+					fmt.Fprintf(s.errOut, "[agent] %s, elapsed %s (step %d/%d)\n",
+						phase, time.Since(start).Round(time.Second), step, maxSteps)
+				}
+			}
+		}()
+		err := s.turn()
+		close(done)
+		if err != nil {
+			return err
+		}
+		if len(s.history) == 0 || s.history[len(s.history)-1].Role != "assistant" {
+			return nil
+		}
+		reply := s.history[len(s.history)-1].Content
+		res, perr := toolcall.Parse(reply, agentTools(), toolcall.Options{
+			Family:   toolcall.DetectFamily("", s.opts.model.Architecture, s.opts.model.Name),
+			Parallel: true, MaxCalls: 8, Repair: true,
+		})
+		if perr != nil && res.Attempted {
+			if salvaged, ok := salvageToolCalls(reply, s.opts.model); ok {
+				res, perr = salvaged, nil
+			}
+		}
+		if perr != nil && res.Attempted {
+			fmt.Fprintf(s.errOut, "[agent] invalid tool call: %v; asking model to repair\n", perr)
+			s.history = append(s.history, ChatMessage{Role: "user",
+				Content: "Tool call error: " + perr.Error() + ". Emit a valid tool call or answer normally."})
+			continue
+		}
+		if len(res.Calls) == 0 {
+			return nil // normal final answer, already streamed
+		}
+		var results []string
+		for _, call := range res.Calls {
+			what := describeCall(call)
+			if needsConfirm(s.agentPerm, call.Name) && !s.confirm(what) {
+				fmt.Fprintf(s.errOut, "[agent] denied: %s\n", what)
+				s.agentWS.logEvent("denied", map[string]any{"tool": call.Name, "what": what})
+				results = append(results, fmt.Sprintf("Tool result (%s): DENIED by user (permission=%s). Do not retry this call; adapt or explain.", call.Name, s.agentPerm))
+				continue
+			}
+			fmt.Fprintf(s.errOut, "[agent] tool %s\n", what)
+			t0 := time.Now()
+			out, terr := s.agentWS.execute(call)
+			if terr != nil {
+				fmt.Fprintf(s.errOut, "[agent] tool %s failed: %v\n", call.Name, terr)
+				results = append(results, fmt.Sprintf("Tool result (%s): ERROR: %v", call.Name, terr))
+				continue
+			}
+			fmt.Fprintf(s.errOut, "[agent] tool %s done in %s (%d chars)\n", call.Name, time.Since(t0).Round(time.Millisecond), len(out))
+			results = append(results, fmt.Sprintf("Tool result (%s):\n%s", call.Name, out))
+		}
+		s.history = append(s.history, ChatMessage{Role: "user",
+			Content: strings.Join(results, "\n\n") + "\n\nContinue the task: call more tools if needed, otherwise give the final answer."})
+	}
+	fmt.Fprintf(s.errOut, "[agent] stopped after %d steps (LIGHTLLAMA_AGENT_MAX_STEPS to raise)\n", maxSteps)
+	return nil
+}
+
+// salvageToolCalls rescues a complete JSON tool call whose closing
+// markup was truncated/echoed around (small models do this): find
+// <tool_call>{...} with a balanced JSON object and re-parse it
+// through the same validator. Never invents arguments.
+func salvageToolCalls(reply string, model Model) (toolcall.Result, bool) {
+	idx := strings.Index(reply, "<tool_call>")
+	if idx < 0 {
+		return toolcall.Result{}, false
+	}
+	rest := strings.TrimSpace(reply[idx+len("<tool_call>"):])
+	dec := json.NewDecoder(strings.NewReader(rest))
+	var obj json.RawMessage
+	if err := dec.Decode(&obj); err != nil {
+		return toolcall.Result{}, false
+	}
+	synthetic := "<tool_call>" + string(obj) + "</tool_call>"
+	res, err := toolcall.Parse(synthetic, agentTools(), toolcall.Options{
+		Family:   toolcall.DetectFamily("", model.Architecture, model.Name),
+		Parallel: true, MaxCalls: 8, Repair: true,
+	})
+	if err != nil || len(res.Calls) == 0 {
+		return toolcall.Result{}, false
+	}
+	return res, true
+}
+
+// parseFilesDirective recognises `/files:<path> [task...]` and
+// `/files <path> [task...]` at the start of a line/prompt. The path
+// is the first whitespace-free token after the directive (quote it
+// in --files for paths with spaces).
+func parseFilesDirective(line string) (path, task string, ok bool) {
+	trimmed := strings.TrimSpace(line)
+	var rest string
+	switch {
+	case strings.HasPrefix(trimmed, "/files:"):
+		rest = strings.TrimSpace(strings.TrimPrefix(trimmed, "/files:"))
+	case strings.HasPrefix(trimmed, "/files "):
+		rest = strings.TrimSpace(strings.TrimPrefix(trimmed, "/files "))
+	default:
+		return "", "", false
+	}
+	if rest == "" {
+		return "", "", true
+	}
+	fields := strings.Fields(rest)
+	path = fields[0]
+	task = strings.TrimSpace(strings.TrimPrefix(rest, path))
+	return path, task, true
+}
+
+// parseAgentCommandArgs translates `agent <model> [--files dir]
+// [--permission mode] [prompt...]` (flags may come before or after
+// the model) into run args. Everything after the first prompt word
+// that is not a known flag is prompt text.
+func parseAgentCommandArgs(args []string) ([]string, error) {
+	files := ""
+	perm := string(permAsk)
+	model := ""
+	var prompt []string
+	i := 0
+	for i < len(args) {
+		a := args[i]
+		switch {
+		case a == "--files" && i+1 < len(args):
+			files = args[i+1]
+			i += 2
+		case strings.HasPrefix(a, "--files="):
+			files = strings.TrimPrefix(a, "--files=")
+			i++
+		case a == "--permission" && i+1 < len(args):
+			perm = args[i+1]
+			i += 2
+		case strings.HasPrefix(a, "--permission="):
+			perm = strings.TrimPrefix(a, "--permission=")
+			i++
+		case a == "--model" && i+1 < len(args):
+			model = args[i+1]
+			i += 2
+		case a == "--verbose" || a == "--debug":
+			prompt = append([]string{a}, prompt...) // handled below via runArgs prefix
+			i++
+		case model == "":
+			model = a
+			i++
+		default:
+			prompt = append(prompt, args[i:]...)
+			i = len(args)
+		}
+	}
+	if model == "" {
+		return nil, fmt.Errorf("usage: %s", agentUsage)
+	}
+	if _, err := parseAgentPermission(perm); err != nil {
+		return nil, err
+	}
+	if files == "" {
+		if _, _, ok := parseFilesDirective(strings.Join(prompt, " ")); !ok {
+			cwd, err := os.Getwd()
+			if err != nil {
+				return nil, err
+			}
+			files = cwd
+		}
+	}
+	runArgs := []string{"--permission", perm}
+	if files != "" {
+		runArgs = append(runArgs, "--files", files)
+	}
+	// --verbose/--debug collected at prompt head belong before model.
+	var flags []string
+	for len(prompt) > 0 && (prompt[0] == "--verbose" || prompt[0] == "--debug") {
+		flags = append(flags, prompt[0])
+		prompt = prompt[1:]
+	}
+	runArgs = append(runArgs, flags...)
+	runArgs = append(runArgs, model)
+	runArgs = append(runArgs, prompt...)
+	return runArgs, nil
+}
+
+// runTerminalAgentCommand is `lightllama agent <model> ...`: same
+// REPL/one-shot as run, with the agent granted from the start.
+func runTerminalAgentCommand(args []string) error {
+	runArgs, err := parseAgentCommandArgs(args)
+	if err != nil {
+		return err
+	}
+	interactive := false
+	if st, err := os.Stdin.Stat(); err == nil && st.Mode()&os.ModeCharDevice != 0 {
+		interactive = true
+	}
+	return runChat(runArgs, os.Stdin, os.Stdout, os.Stderr, interactive, productionChatDeps)
+}
+
+// isLegacyAgentArgs preserves `lightllama agent <existing-dir>
+// <prompt...>` (plan report) when the first arg is a real directory
+// and no agent flags/model are present.
+func isLegacyAgentArgs(args []string) bool {
+	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+		return false
+	}
+	for _, a := range args {
+		if a == "--files" || strings.HasPrefix(a, "--files=") || a == "--permission" ||
+			strings.HasPrefix(a, "--permission=") || a == "--model" {
+			return false
+		}
+	}
+	st, err := os.Stat(args[0])
+	return err == nil && st.IsDir()
+}
+
+// agentCommand handles /files, /files:<dir>, /permission and /agent
+// in the REPL (a /files directive with a task is handled earlier in
+// runChat so the task runs in the same turn).
+func (s *chatSession) agentCommand(line string, fields []string) error {
+	switch {
+	case fields[0] == "/agent":
+		if s.agentWS == nil {
+			fmt.Fprintln(s.out, "Agent off. Grant a directory with /files:<dir> [task] or --files <dir>.")
+		} else {
+			fmt.Fprintf(s.out, "Agent on: files=%s permission=%s tools=list/read/search/write/edit/shell max_steps=%d log=%s\n",
+				s.agentWS.root, s.agentPerm, agentMaxSteps(), filepath.Join(s.agentWS.stateDir(), "log.jsonl"))
+		}
+		return nil
+	case fields[0] == "/permission":
+		if len(fields) != 2 {
+			return fmt.Errorf("unknown /permission command (want: /permission ask|auto|full)")
+		}
+		perm, err := parseAgentPermission(fields[1])
+		if err != nil {
+			return err
+		}
+		s.agentPerm = perm
+		s.refreshAgentSystem()
+		fmt.Fprintf(s.out, "Agent permission=%s (ask: confirm writes+shell; auto: writes auto, shell confirmed; full: everything auto)\n", perm)
+		return nil
+	default: // /files or /files:<dir>
+		path, _, ok := parseFilesDirective(line)
+		if !ok || path == "" {
+			if s.agentWS == nil {
+				fmt.Fprintln(s.out, "Agent off. Usage: /files:<dir> [task]")
+			} else {
+				fmt.Fprintf(s.out, "Agent files=%s permission=%s (/files off revokes)\n", s.agentWS.root, s.agentPerm)
+			}
+			return nil
+		}
+		if path == "off" {
+			s.disableAgent()
+			return nil
+		}
+		return s.enableAgent(path, s.agentPerm)
+	}
+}
+
+// cleanAgentReply strips echoed tool-instruction/system text that
+// transcript-prompt backends (llama.cpp fallback) sometimes repeat
+// before the actual tool call or answer.
+func cleanAgentReply(text string) string {
+	if idx := strings.Index(text, "<tool_call>"); idx > 0 {
+		text = text[idx:]
+	}
+	if idx := strings.Index(text, "You can call tools."); idx >= 0 {
+		if end := strings.Index(text, "</tool_call>"); end >= 0 && end < idx {
+			text = text[:end+len("</tool_call>")]
+		} else if idx == 0 || strings.TrimSpace(text[:idx]) == "" {
+			// Pure echo with no call: keep only text after the
+			// instruction block if any recognisable answer follows.
+			if nl := strings.LastIndex(text, "\n\n"); nl >= 0 {
+				tail := strings.TrimSpace(text[nl:])
+				if tail != "" && !strings.Contains(tail, "arguments schema") {
+					return tail
+				}
+			}
+			return text
+		} else {
+			text = strings.TrimSpace(text[:idx])
+		}
+	}
+	return strings.TrimSpace(text)
+}

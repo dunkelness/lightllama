@@ -15,6 +15,8 @@ lightllama pull qwen4:35b-a3b           # map CDN headers, register model
 lightllama run qwen2.5:0.5b "Hola en una frase"
 lightllama run qwen4:35b-a3b            # native MoE chat, experts SSD/CDN
 lightllama serve                        # Ollama + OpenAI APIs :11434 for DSH/OpenCode/agents
+lightllama agent qwen4:35b-a3b --files ~/proyecto --permission ask
+                                        # terminal agent, no DSH: tools over that dir
 ```
 
 Engine rule: **native first** for dense/MoE GGUF it can assemble exactly;
@@ -496,7 +498,9 @@ lightllama index-project .          # incremental; skips .env/secrets, node_modu
 lightllama project-search . sampler top-p
 lightllama memory                   # conversation RAG store (0600, atomic)
 lightllama compact                  # dedup + extractive compaction
-lightllama agent . "mejora el sampler"
+lightllama agent qwen4:35b-a3b --files . --permission ask "mejora el sampler"
+# inside run: /files:/ruta [task], /permission ask|auto|full, /agent, /files off
+# tools list/read/search/write/edit/shell; see docs/agent.md
 ```
 
 Overrides: `LIGHTLLAMA_CONTEXT` (clamped 512..1M), `LIGHTLLAMA_KV_BUDGET_MB`,
