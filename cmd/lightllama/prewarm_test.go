@@ -77,13 +77,36 @@ func TestPrewarmPlanDeterministicPlusLMHead(t *testing.T) {
 			t.Fatalf("plan must not warm %s", it.Name)
 		}
 	}
-	// Order: globals, layer 0, layer 1, LM head last.
-	if plan.Items[0].Name != "output_norm.weight" {
-		t.Fatalf("first=%s want output_norm.weight", plan.Items[0].Name)
+	// Cold order: layer 0 substages first (attn before router before
+	// shared FFN), final norm just before the LM head, head chunks
+	// ascending last. output_norm is needed last, not first.
+	if plan.Items[0].Name != "blk.0.attn_q_a.weight" && plan.Items[0].Name != "blk.0.attn_norm.weight" {
+		t.Fatalf("first=%s want a blk.0 attn tensor", plan.Items[0].Name)
+	}
+	idxOf := func(name string) int {
+		for i, it := range plan.Items {
+			if it.Name == name {
+				return i
+			}
+		}
+		return -1
+	}
+	if !(idxOf("blk.0.attn_q_a.weight") < idxOf("blk.0.ffn_gate_inp.weight") &&
+		idxOf("blk.0.ffn_gate_inp.weight") < idxOf("blk.0.ffn_gate_shexp.weight") &&
+		idxOf("blk.1.ffn_gate_shexp.weight") < idxOf("output_norm.weight")) {
+		t.Fatalf("cold substage order wrong: %v", plan.Items)
 	}
 	last := plan.Items[len(plan.Items)-1]
 	if last.Kind != prewarmKindLMHead || last.RowStart != 2048 || last.RowCount != 952 {
 		t.Fatalf("last=%+v", last)
+	}
+	// Legacy forward order remains available.
+	fwd, err := buildPrewarmPlan(set, prewarmOptions{LayerLo: -1, LayerHi: -1, Order: "forward"})
+	if err != nil || fwd.Items[0].Name != "output_norm.weight" {
+		t.Fatalf("forward order first=%v err=%v", fwd.Items[0].Name, err)
+	}
+	if _, err := buildPrewarmPlan(set, prewarmOptions{LayerLo: -1, Order: "bogus"}); err == nil {
+		t.Fatal("--order bogus must error")
 	}
 	// LM-head chunks: exact decode keys (rows:start:count:byteStart:len)
 	// and bytes sum to the whole tensor. Q6_K row = 210 bytes.

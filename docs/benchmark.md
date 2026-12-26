@@ -30,19 +30,55 @@ lightllama benchmark qwen4:35b-a3b --repeat 3 --max-new 16 --markdown
 lightllama benchmark qwen2.5:0.5b --mode warm     # existing cache, as found
 lightllama benchmark <model> --mode cold --home /tmp/ll-cold   # kept, must start empty
 lightllama benchmark <model> --json               # full manifest + per-run reports
+# Giant model, bounded: few tokens, per-child timeout, pinned mem limit.
+# On timeout the partial report (wall, RSS, cache delta at kill) is
+# still printed and the command exits non-zero.
+lightllama benchmark deepseek-v4.1:flash --mode cold --max-new 4 \
+  --timeout 1800 --env LIGHTLLAMA_MEM_LIMIT_MB=4096 --json
+lightllama benchmark muse-glimmer:30b --mode cold-warm --repeat 3 \
+  --max-new 4 --timeout 1800 --env LIGHTLLAMA_MEM_LIMIT_MB=4096 --markdown
 ```
 
 Every repetition is a fresh process running greedy
 `metrics bench --repeat 1 --logits none` (raw prompt `hello` by
 default, `--chat` for the chat template). Per run: TTFT (generation
-and incl. session load), total, decode/overall tok/s, child peak RSS
-from wait4 rusage (real RSS on Linux and macOS), sampled RSS/heap,
-cache hits/misses/hit-rate, CDN/served/SSD bytes, CDN MB/token
-(decimal MB; MiB/token also in JSON), cache-dir delta. The warm
-median excludes the cold run; the JSON carries version, OS/arch,
-CPUs, backend line, cache home and bytes before, env knobs and start
-time. Cold mode never touches or deletes the real cache: it uses an
-isolated `LIGHTLLAMA_HOME` and refuses a non-empty `--home`.
+and incl. resolve+session load+prompt encode), phase breakdown
+(`resolve` / `session_load` = GGUF header+tokenizer+trunk assembly /
+`prompt_encode` / `prefill_first_token` = trunk+routed
+experts+lm-head+compute / `decode_rest`; header-vs-tokenizer-vs-trunk
+and trunk-vs-experts-vs-lm-head are not separable through the
+session API and are never split by guessing), total, decode/overall
+tok/s, peak RSS (best of wait4 rusage — real RSS on Linux and
+macOS — sampled VmRSS, VmHWM and the load-phase sampler),
+cache hits/misses/deduped/mem/local, hit rate, CDN bytes **and
+leader fetches incl. session load** (generation-only fields keep
+their old meaning; `cdn_*_incl_load` is the headline), CDN MB/token
+(decimal MB; MiB/token also in JSON), SSD/cache-dir delta. The warm
+median+range excludes the cold run (cold is n=1, labelled as such);
+the JSON carries version, OS/arch, CPUs/GOMAXPROCS, loadavg at
+start/end, backend line, cache home and bytes before, pinned env,
+proxy/HF-token presence (names only), warnings and start time.
+
+Cold isolation is enforced, not assumed. The child environment is
+sanitized: inherited `LIGHTLLAMA_*`/`OLLAMA_*`/`COLI_*` knobs are
+stripped (an inherited `LIGHTLLAMA_LOCAL_MODELS` or
+`LIGHTLLAMA_EXPERT_TRACE_PRIOR` would serve/seed weights from
+outside the isolated home and silently warm the "cold" run), and in
+cold modes `HOME`/`XDG_*`/`TMPDIR`/`HF_HOME` point inside the
+isolated home. Knobs to measure are pinned explicitly with
+`--env KEY=VAL` (`LIGHTLLAMA_*`/`GOMEMLIMIT`/`GOMAXPROCS` only;
+isolation breakers refused) and recorded. Cold mode never touches
+or deletes the real cache: it refuses a non-empty `--home`, a
+`--home` equal to the real `LIGHTLLAMA_HOME`, and a local `.gguf`
+model path (unless `--allow-local-model`, which labels the result
+`cold_valid=false`). If a cold run still records local hits,
+`cold_valid=false` with a warning — it is not a pure CDN-cold
+number. Two accounting limits stay explicit: GGUF header Range
+reads bypass the chunk cache, so their CDN bytes are not in
+`cdn_bytes` (`header_bytes_mapped` reports the mapped header size),
+and `cdn_fetches` counts leader fetches, a lower bound on HTTP
+requests when a fetch splits into parallel subranges; prefetches in
+flight at a phase boundary are reported, not dropped.
 `metrics bench --repeat R` remains the in-process validation harness
 (run 1 labelled `first-as-found`, later runs `warm-repeat-same-process`,
 median over warm repeats only).
@@ -54,6 +90,18 @@ TTFT incl. load 3.848/2.826 s, total 8.457/6.612 s, 4 tokens each,
 decode 0.545/0.716 tok/s, child peak RSS 445.4/443.2 MiB, CDN 0 MB
 (0 MB/token), SSD delta 0, cache hit 100%; warm median (n=2) TTFT
 3.337 s, decode 0.631 tok/s, RSS 444.3 MiB.
+
+Cold/warm re-run 2026-12-26 after the cold-CDN pass (same shared VM,
+proxied CDN): `benchmark qwen2.5:0.5b --repeat 1 --max-new 4
+--timeout 180` cold run **timed out at 180 s** with SSD delta
+245.89 MB fetched of the 398 MB model (partial report printed,
+exit non-zero) — the small dense cold path is still whole-model
+bytes over a ~1.4-2.3 MB/s link. Warm-as-found repeat: TTFT incl.
+load 2.398 s, total 4.802 s, 4 tokens, decode 1.123 tok/s, peak RSS
+441.4 MiB, CDN 0, cache hit 100%, 294 local hits (n=1, not a
+publishable median). Giant prewarm offline verification same day:
+Qwen4 1029/1029, DeepSeek 1047/1047, Glimmer 927/927 items cached,
+0 bytes fetched.
 
 ## Verified 2026-12-25
 
@@ -151,6 +199,46 @@ decode 0.545/0.716 tok/s, child peak RSS 445.4/443.2 MiB, CDN 0 MB
    repetitions; publish median and range, not best run.
 6. A claim needs the exact command line next to the number.
    Extrapolations must say "extrapolation" in the same sentence.
+7. Check `cold_valid=true`, `warnings` and loadavg in the report
+   before publishing; a warm run that still fetched CDN bytes is
+   labelled as such and is not a fully-warm number.
+
+### Exact VM commands (cold/warm, small + giants)
+
+Run on an idle VM, one at a time, saving JSON next to the claim.
+Small model first (validates the harness end to end), then giants
+bounded (`--max-new 4`, per-child `--timeout`, pinned mem limit;
+cold giant TTFT on this CDN is minutes-to-hours, so the timeout is
+the bound, and a timed-out partial report is still a result):
+
+```bash
+export PATH=$HOME/workspace/go/bin:$PATH   # VM toolchain location
+cd ~/workspace/lightllama && go build -trimpath -o /tmp/lightllama-bench ./cmd/lightllama
+/tmp/lightllama-bench version; uptime
+
+# Small: 1 cold + 3 warm, isolated empty home (real cache untouched)
+/tmp/lightllama-bench benchmark qwen2.5:0.5b --mode cold-warm --repeat 3 \
+  --max-new 16 --timeout 900 --json > /tmp/bench-qwen25-coldwarm.json
+# Small warm-as-found against the existing cache (separate number)
+/tmp/lightllama-bench benchmark qwen2.5:0.5b --mode warm --repeat 3 \
+  --max-new 16 --timeout 300 --markdown
+
+# Giants, cold only, bounded (each is its own cold sample)
+/tmp/lightllama-bench benchmark qwen4:35b-a3b --mode cold --max-new 4 \
+  --timeout 3600 --env LIGHTLLAMA_MEM_LIMIT_MB=4096 --json > /tmp/bench-qwen4-cold.json
+/tmp/lightllama-bench benchmark muse-glimmer:30b --mode cold --max-new 4 \
+  --timeout 3600 --env LIGHTLLAMA_MEM_LIMIT_MB=4096 --json > /tmp/bench-glimmer-cold.json
+/tmp/lightllama-bench benchmark deepseek-v4.1:flash --mode cold --max-new 4 \
+  --timeout 7200 --env LIGHTLLAMA_MEM_LIMIT_MB=4096 --json > /tmp/bench-deepseek-cold.json
+
+# Giants, warm repeats against a kept home populated by a cold run
+# (prewarm into that home first if trunk+head warm / experts cold is
+# the state being measured — label it prewarmed, not warm):
+/tmp/lightllama-bench benchmark qwen4:35b-a3b --mode cold --max-new 4 \
+  --timeout 3600 --home /tmp/ll-qwen4-home --env LIGHTLLAMA_MEM_LIMIT_MB=4096 --json
+/tmp/lightllama-bench benchmark qwen4:35b-a3b --mode warm --repeat 3 --max-new 4 \
+  --timeout 3600 --home /tmp/ll-qwen4-home --env LIGHTLLAMA_MEM_LIMIT_MB=4096 --markdown
+```
 
 ## Historical (first test, superseded)
 

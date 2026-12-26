@@ -36,6 +36,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // layerSliding reports whether layer uses sliding-window attention.
@@ -175,15 +176,47 @@ func applyLogitScaleSoftcap(logits []float32, scale, softcap float32) {
 // (2i,2i+1), freq base^(-2i/dim)) to x[:dim] in place. This is the
 // layout Glimmer's Q/K projections are stored in; ropeHalf (NeoX) on
 // the same weights rotates the wrong pairs.
+// ropeTrigCache memoises the last (dim, pos, base, scale) cos/sin
+// table: every head of every layer at one position recomputed the
+// same Pow/Cos/Sin per pair (~100k transcendentals per Glimmer
+// token). Single-entry, so memory is one dim/2 table and a position
+// change simply recomputes. Values are computed with the identical
+// formula and stored as float32, so rotation is bit-identical.
+var ropeTrigCache struct {
+	sync.Mutex
+	dim      int
+	pos      int
+	base     float64
+	scale    float64
+	cos, sin []float32
+}
+
 func ropeInterleavedInPlace(x []float32, pos int, base, ropeScale float64) {
 	if ropeScale == 0 {
 		ropeScale = 1
 	}
-	effPos := float64(pos) / ropeScale
-	for i := 0; i+1 < len(x); i += 2 {
-		freq := math.Pow(base, -float64(i)/float64(len(x)))
-		angle := effPos * freq
-		c, s := float32(math.Cos(angle)), float32(math.Sin(angle))
+	ropeTrigCache.Lock()
+	if ropeTrigCache.dim != len(x) || ropeTrigCache.pos != pos ||
+		ropeTrigCache.base != base || ropeTrigCache.scale != ropeScale {
+		effPos := float64(pos) / ropeScale
+		pairs := len(x) / 2
+		cosT := make([]float32, pairs)
+		sinT := make([]float32, pairs)
+		for j := 0; j < pairs; j++ {
+			freq := math.Pow(base, -float64(2*j)/float64(len(x)))
+			angle := effPos * freq
+			cosT[j] = float32(math.Cos(angle))
+			sinT[j] = float32(math.Sin(angle))
+		}
+		ropeTrigCache.dim, ropeTrigCache.pos = len(x), pos
+		ropeTrigCache.base, ropeTrigCache.scale = base, ropeScale
+		ropeTrigCache.cos, ropeTrigCache.sin = cosT, sinT
+	}
+	cosT, sinT := ropeTrigCache.cos, ropeTrigCache.sin
+	ropeTrigCache.Unlock()
+	for j := 0; j < len(cosT); j++ {
+		i := 2 * j
+		c, s := cosT[j], sinT[j]
 		a, b := x[i], x[i+1]
 		x[i] = a*c - b*s
 		x[i+1] = a*s + b*c

@@ -27,6 +27,23 @@ package main
 // plus VmHWM), Go heap, fetch-cache deltas (hits/misses/deduped, hit
 // rate, CDN bytes, served bytes, SSD stored-bytes delta and on-disk
 // cache-dir delta) and MiB/token for CDN / served / SSD-delta.
+//
+// Phase accounting (cold-TTFT audit): fetch-cache counters are
+// snapshotted before resolve, after session load, after prompt
+// encode, at the first generated token and at the end, so every CDN
+// byte/fetch and cache hit is attributed to resolve / session_load
+// (GGUF header + tokenizer + trunk assembly, inseparable through
+// openNativeSession) / prompt_encode / prefill_first_token (trunk +
+// routed experts + lm-head + compute, inseparable through the
+// session generate API) / decode_rest. Generation-only run fields
+// keep their old meaning; incl-load totals are the phase sums.
+// Two honest limits: header Range reads in inspectModel bypass the
+// chunk cache, so their CDN bytes are NOT in cdn_bytes (the mapped
+// header size is reported as header_bytes_mapped instead), and
+// cdn_fetches counts leader fetches (demand misses + prefetch
+// fetches), a lower bound on HTTP requests when a fetch splits into
+// parallel subranges. Prefetches still in flight at a snapshot are
+// reported as prefetch_inflight_bytes, not silently dropped.
 // Repetitions are greedy (temperature 0, no penalties, fixed seed) and
 // compared token-for-token (and logit-for-logit when captured) for
 // determinism. Nothing here downloads a model or starts a server: a
@@ -445,37 +462,173 @@ func cacheDirBytes() int64 {
 // ---- bench run --------------------------------------------------------
 
 type metricsRun struct {
-	CacheState        string  `json:"cache_state,omitempty"` // first-as-found | warm-repeat-same-process
-	PromptTokens      int     `json:"prompt_tokens"`
-	Generated         int     `json:"generated_tokens"`
-	HitEOS            bool    `json:"hit_eos"`
-	TTFTSeconds       float64 `json:"ttft_s,omitempty"`           // generation only, session load excluded; 0 = immediate EOS
-	TTFTInclLoadSecs  float64 `json:"ttft_incl_load_s,omitempty"` // run 0 only: load_s + ttft_s (cold-process first token)
-	TotalSeconds      float64 `json:"total_s"`
-	DecodeTokPerS     float64 `json:"decode_tok_s,omitempty"`  // (n-1)/(last-first)
-	OverallTokPerS    float64 `json:"overall_tok_s,omitempty"` // n/total
-	TokenLatencyP50Ms float64 `json:"token_latency_p50_ms,omitempty"`
-	TokenLatencyP95Ms float64 `json:"token_latency_p95_ms,omitempty"`
-	PeakRSSBytes      int64   `json:"peak_rss_bytes,omitempty"`
-	HWMBytes          int64   `json:"hwm_bytes,omitempty"`
-	HeapAllocBytes    uint64  `json:"heap_alloc_bytes"`
-	HeapSysBytes      uint64  `json:"heap_sys_bytes"`
-	CacheHits         int64   `json:"cache_hits"`
-	CacheMisses       int64   `json:"cache_misses"`
-	CacheDeduped      int64   `json:"cache_deduped"`
-	CacheHitRate      float64 `json:"cache_hit_rate"`
-	CDNBytes          int64   `json:"cdn_bytes"`
-	ServedBytes       int64   `json:"served_bytes"`
-	SSDStoredDelta    int64   `json:"ssd_stored_delta_bytes"`
-	SSDDirDelta       int64   `json:"ssd_dir_delta_bytes"`
-	CDNMBPerToken     float64 `json:"cdn_mb_per_token,omitempty"` // decimal MB (10^6 B), the headline unit
-	ServedMBPerToken  float64 `json:"served_mb_per_token,omitempty"`
-	SSDMBPerToken     float64 `json:"ssd_mb_per_token,omitempty"`
-	CDNMiBPerToken    float64 `json:"cdn_mib_per_token,omitempty"`
-	ServedMiBPerToken float64 `json:"served_mib_per_token,omitempty"`
-	SSDMiBPerToken    float64 `json:"ssd_mib_per_token,omitempty"`
-	Tokens            []int   `json:"tokens"`
-	Text              string  `json:"text,omitempty"`
+	CacheState        string         `json:"cache_state,omitempty"` // first-as-found | warm-repeat-same-process
+	PromptTokens      int            `json:"prompt_tokens"`
+	Generated         int            `json:"generated_tokens"`
+	HitEOS            bool           `json:"hit_eos"`
+	TTFTSeconds       float64        `json:"ttft_s,omitempty"`           // generation only, session load excluded; 0 = immediate EOS
+	TTFTInclLoadSecs  float64        `json:"ttft_incl_load_s,omitempty"` // run 0 only: load_s + ttft_s (cold-process first token)
+	TotalSeconds      float64        `json:"total_s"`
+	DecodeTokPerS     float64        `json:"decode_tok_s,omitempty"`  // (n-1)/(last-first)
+	OverallTokPerS    float64        `json:"overall_tok_s,omitempty"` // n/total
+	TokenLatencyP50Ms float64        `json:"token_latency_p50_ms,omitempty"`
+	TokenLatencyP95Ms float64        `json:"token_latency_p95_ms,omitempty"`
+	PeakRSSBytes      int64          `json:"peak_rss_bytes,omitempty"`
+	HWMBytes          int64          `json:"hwm_bytes,omitempty"`
+	HeapAllocBytes    uint64         `json:"heap_alloc_bytes"`
+	HeapSysBytes      uint64         `json:"heap_sys_bytes"`
+	CacheHits         int64          `json:"cache_hits"`
+	CacheMisses       int64          `json:"cache_misses"`
+	CacheDeduped      int64          `json:"cache_deduped"`
+	MemHits           int64          `json:"mem_hits"`   // subset of CacheHits served from RAM tier
+	LocalHits         int64          `json:"local_hits"` // subset served from a local GGUF/.part, not SSD cache or CDN
+	LocalBytes        int64          `json:"local_bytes"`
+	CacheHitRate      float64        `json:"cache_hit_rate"`
+	CDNBytes          int64          `json:"cdn_bytes"`
+	CDNFetches        int64          `json:"cdn_fetches"` // leader fetches (misses+prefetch); HTTP requests >= this
+	PrefetchBytes     int64          `json:"prefetch_bytes"`
+	PrefetchFetches   int64          `json:"prefetch_fetches"`
+	FetchErrors       int64          `json:"fetch_errors"`
+	Phases            []metricsPhase `json:"phases,omitempty"` // prefill_first_token + decode_rest
+	ServedBytes       int64          `json:"served_bytes"`
+	SSDStoredDelta    int64          `json:"ssd_stored_delta_bytes"`
+	SSDDirDelta       int64          `json:"ssd_dir_delta_bytes"`
+	CDNMBPerToken     float64        `json:"cdn_mb_per_token,omitempty"` // decimal MB (10^6 B), the headline unit
+	ServedMBPerToken  float64        `json:"served_mb_per_token,omitempty"`
+	SSDMBPerToken     float64        `json:"ssd_mb_per_token,omitempty"`
+	CDNMiBPerToken    float64        `json:"cdn_mib_per_token,omitempty"`
+	ServedMiBPerToken float64        `json:"served_mib_per_token,omitempty"`
+	SSDMiBPerToken    float64        `json:"ssd_mib_per_token,omitempty"`
+	Tokens            []int          `json:"tokens"`
+	Text              string         `json:"text,omitempty"`
+}
+
+// metricsPhase is one timed segment with its fetch-cache delta.
+// Names: resolve, session_load (header+tokenizer+trunk assembly),
+// prompt_encode, prefill_first_token (trunk+experts+lm-head+compute
+// to the first sampled token), decode_rest, generation_no_token
+// (immediate EOS / zero tokens: no TTFT exists to attribute).
+type metricsPhase struct {
+	Name                  string  `json:"name"`
+	Seconds               float64 `json:"seconds"`
+	CacheHits             int64   `json:"cache_hits"`
+	CacheMisses           int64   `json:"cache_misses"`
+	CacheDeduped          int64   `json:"cache_deduped"`
+	MemHits               int64   `json:"mem_hits"`
+	LocalHits             int64   `json:"local_hits"`
+	LocalBytes            int64   `json:"local_bytes"`
+	CacheHitRate          float64 `json:"cache_hit_rate"`
+	CDNBytes              int64   `json:"cdn_bytes"`
+	CDNFetches            int64   `json:"cdn_fetches"`
+	PrefetchBytes         int64   `json:"prefetch_bytes"`
+	PrefetchFetches       int64   `json:"prefetch_fetches"`
+	PrefetchInflightBytes int64   `json:"prefetch_inflight_bytes_at_end"`
+	ServedBytes           int64   `json:"served_bytes"`
+	HitBytes              int64   `json:"hit_bytes"`
+	FetchErrors           int64   `json:"fetch_errors"`
+	Evictions             int64   `json:"evictions"`
+	BypassedBytes         int64   `json:"bypassed_bytes"`
+	RSSBytesAtEnd         int64   `json:"rss_bytes_at_end,omitempty"` // sampled VmRSS, Linux only
+}
+
+// metricsPhaseDelta attributes the counter movement between two
+// fetch-cache snapshots to one phase. Pure: fixture-tested.
+func metricsPhaseDelta(name string, seconds float64, before, after fetchCacheMetrics) metricsPhase {
+	p := metricsPhase{
+		Name: name, Seconds: seconds,
+		CacheHits: after.Hits - before.Hits, CacheMisses: after.Misses - before.Misses,
+		CacheDeduped: after.Deduped - before.Deduped, MemHits: after.MemHits - before.MemHits,
+		LocalHits: after.LocalHits - before.LocalHits, LocalBytes: after.LocalBytes - before.LocalBytes,
+		CDNBytes:              after.CDNBytes - before.CDNBytes,
+		PrefetchBytes:         after.PrefetchBytes - before.PrefetchBytes,
+		PrefetchFetches:       after.PrefetchFetches - before.PrefetchFetches,
+		PrefetchInflightBytes: after.PrefetchInflight,
+		ServedBytes:           after.ServedBytes - before.ServedBytes,
+		HitBytes:              after.HitBytes - before.HitBytes,
+		FetchErrors:           after.Errors - before.Errors,
+		Evictions:             after.Evictions - before.Evictions,
+		BypassedBytes:         after.BypassedBytes - before.BypassedBytes,
+		RSSBytesAtEnd:         processRSSBytes(),
+	}
+	// Misses and prefetch fetches are disjoint leader fetches
+	// (fetch_cache.go counts a fetch as one or the other).
+	p.CDNFetches = p.CacheMisses + p.PrefetchFetches
+	if denom := p.CacheHits + p.CacheMisses + p.CacheDeduped; denom > 0 {
+		p.CacheHitRate = float64(p.CacheHits+p.CacheDeduped) / float64(denom)
+	}
+	return p
+}
+
+// sumMetricsPhases totals phases (e.g. load phases + run phases =
+// incl-load cost of the first run). Hit rate is recomputed from the
+// summed counts, never averaged.
+func sumMetricsPhases(phases []metricsPhase) metricsPhase {
+	total := metricsPhase{Name: "total"}
+	for _, p := range phases {
+		total.Seconds += p.Seconds
+		total.CacheHits += p.CacheHits
+		total.CacheMisses += p.CacheMisses
+		total.CacheDeduped += p.CacheDeduped
+		total.MemHits += p.MemHits
+		total.LocalHits += p.LocalHits
+		total.LocalBytes += p.LocalBytes
+		total.CDNBytes += p.CDNBytes
+		total.CDNFetches += p.CDNFetches
+		total.PrefetchBytes += p.PrefetchBytes
+		total.PrefetchFetches += p.PrefetchFetches
+		total.ServedBytes += p.ServedBytes
+		total.HitBytes += p.HitBytes
+		total.FetchErrors += p.FetchErrors
+		total.Evictions += p.Evictions
+		total.BypassedBytes += p.BypassedBytes
+		total.PrefetchInflightBytes = p.PrefetchInflightBytes
+		total.RSSBytesAtEnd = p.RSSBytesAtEnd
+	}
+	if denom := total.CacheHits + total.CacheMisses + total.CacheDeduped; denom > 0 {
+		total.CacheHitRate = float64(total.CacheHits+total.CacheDeduped) / float64(denom)
+	}
+	return total
+}
+
+// spreadFloat returns min/max of v (0,0 when empty): repeatability
+// is median AND range, never the best run alone.
+func spreadFloat(v []float64) (float64, float64) {
+	if len(v) == 0 {
+		return 0, 0
+	}
+	lo, hi := v[0], v[0]
+	for _, x := range v[1:] {
+		if x < lo {
+			lo = x
+		}
+		if x > hi {
+			hi = x
+		}
+	}
+	return lo, hi
+}
+
+// loadAvg1 reads the 1-minute load average (Linux /proc/loadavg;
+// 0 elsewhere = unknown, labelled by absence). Recorded so a
+// contended run is visible in the report, not averaged away.
+func loadAvg1() float64 {
+	data, err := os.ReadFile("/proc/loadavg")
+	if err != nil {
+		return 0
+	}
+	return parseLoadAvg1(data)
+}
+
+func parseLoadAvg1(data []byte) float64 {
+	fields := strings.Fields(string(data))
+	if len(fields) == 0 {
+		return 0
+	}
+	v, err := strconv.ParseFloat(fields[0], 64)
+	if err != nil {
+		return 0
+	}
+	return v
 }
 
 // summarizeRun derives rates/percentiles from raw observations. Pure:
@@ -536,22 +689,41 @@ type metricsReport struct {
 	StartedAt           string            `json:"started_at"` // RFC3339 UTC
 	OSArch              string            `json:"os_arch"`
 	CPUs                int               `json:"cpus"`
+	GOMAXPROCS          int               `json:"gomaxprocs"`
+	LoadAvg1Start       float64           `json:"loadavg1_start,omitempty"` // Linux; 0 = unknown
+	LoadAvg1End         float64           `json:"loadavg1_end,omitempty"`
 	Backend             string            `json:"backend"` // doctor gpu/simd line: route actually used
 	CacheHome           string            `json:"cache_home"`
-	CacheBytesBefore    int64             `json:"cache_bytes_before"`
-	Env                 map[string]string `json:"env,omitempty"` // LIGHTLLAMA_* knobs that change numbers
+	CacheBytesBefore    int64             `json:"cache_bytes_before"`         // before resolve/load, not after
+	Env                 map[string]string `json:"env,omitempty"`              // every LIGHTLLAMA_* knob present
+	HFTokenPresent      bool              `json:"hf_token_present,omitempty"` // presence only, never the value
 	Model               string            `json:"model"`
-	EnginePath          string            `json:"engine_path"` // generate-stream | arch-forward-logits
+	ModelSizeGB         float64           `json:"model_size_gb,omitempty"`
+	Architecture        string            `json:"architecture,omitempty"`
+	HeaderBytesMapped   int               `json:"header_bytes_mapped,omitempty"` // merged GGUF header; its CDN Range reads bypass cdn_bytes
+	TensorCount         uint64            `json:"tensor_count,omitempty"`
+	LocalModelPath      string            `json:"local_model_path,omitempty"` // set = weights served locally, not a CDN-cold run
+	EnginePath          string            `json:"engine_path"`                // generate-stream | arch-forward-logits
 	Prompt              string            `json:"prompt"`
 	RawPrompt           bool              `json:"raw_prompt"`
+	PromptTokenIDs      []int             `json:"prompt_token_ids,omitempty"`
 	MaxNew              int               `json:"max_new"`
+	ResolveSeconds      float64           `json:"resolve_s"`
 	LoadSeconds         float64           `json:"load_s"`
+	EncodeSeconds       float64           `json:"encode_s"`
+	LoadPeakRSSBytes    int64             `json:"load_peak_rss_bytes,omitempty"` // sampled during resolve+load+encode
+	Phases              []metricsPhase    `json:"phases,omitempty"`              // resolve + session_load + prompt_encode
+	Warnings            []string          `json:"warnings,omitempty"`
 	Runs                []metricsRun      `json:"runs"`
 	Deterministic       bool              `json:"deterministic"`
 	Divergence          int               `json:"repeat_first_divergence"` // -1 = identical
 	LogitRepeatMaxAbs   *float64          `json:"logit_repeat_max_abs,omitempty"`
 	MedianTTFT          float64           `json:"median_ttft_s,omitempty"`
+	MedianTTFTMin       float64           `json:"median_ttft_min_s,omitempty"`
+	MedianTTFTMax       float64           `json:"median_ttft_max_s,omitempty"`
 	MedianDecodeTokPerS float64           `json:"median_decode_tok_s,omitempty"`
+	MedianDecodeMin     float64           `json:"median_decode_min_tok_s,omitempty"`
+	MedianDecodeMax     float64           `json:"median_decode_max_tok_s,omitempty"`
 	MedianScope         string            `json:"median_scope,omitempty"` // warm-repeats | single-run; cold/first never averaged into warm
 	Compare             *metricsCompare   `json:"compare_vs_ref,omitempty"`
 	RefSource           string            `json:"ref_source,omitempty"`
@@ -591,6 +763,15 @@ func runMetricsBenchOnce(s *nativeSession, ids []int, maxNew int, plan ContextPl
 	sampler := startRSSSampler(20 * time.Millisecond)
 	start := time.Now()
 	var tokenTimes []time.Duration
+	// First-token snapshot: everything fetched up to here is the
+	// prefill cost (trunk+experts+lm-head); the rest is decode.
+	var firstTokenCache *fetchCacheMetrics
+	markFirstToken := func() {
+		if firstTokenCache == nil {
+			m := expertFetchCacheMetrics()
+			firstTokenCache = &m
+		}
+	}
 	cfg := greedySampler()
 
 	if logitsMode != "none" && s.arch != nil {
@@ -624,6 +805,7 @@ func runMetricsBenchOnce(s *nativeSession, ids []int, maxNew int, plan ContextPl
 				break
 			}
 			tokenTimes = append(tokenTimes, time.Since(start))
+			markFirstToken()
 			run.Tokens = append(run.Tokens, next)
 			ms := metricsStep{Token: next, TopK: topKFromLogits(step.Logits, topk)}
 			if lp := logprobOf(step.Logits, next); lp != nil {
@@ -653,6 +835,7 @@ func runMetricsBenchOnce(s *nativeSession, ids []int, maxNew int, plan ContextPl
 		}
 		out, _, hitEOS, err := s.generate(ids, maxNew, cfg, s.stop, rand.New(rand.NewSource(1)), func(id int) error {
 			tokenTimes = append(tokenTimes, time.Since(start))
+			markFirstToken()
 			return nil
 		})
 		run.HitEOS = hitEOS
@@ -675,10 +858,27 @@ func runMetricsBenchOnce(s *nativeSession, ids []int, maxNew int, plan ContextPl
 	run.CacheHits = cacheAfter.Hits - cacheBefore.Hits
 	run.CacheMisses = cacheAfter.Misses - cacheBefore.Misses
 	run.CacheDeduped = cacheAfter.Deduped - cacheBefore.Deduped
+	run.MemHits = cacheAfter.MemHits - cacheBefore.MemHits
+	run.LocalHits = cacheAfter.LocalHits - cacheBefore.LocalHits
+	run.LocalBytes = cacheAfter.LocalBytes - cacheBefore.LocalBytes
 	run.CDNBytes = cacheAfter.CDNBytes - cacheBefore.CDNBytes
+	run.PrefetchBytes = cacheAfter.PrefetchBytes - cacheBefore.PrefetchBytes
+	run.PrefetchFetches = cacheAfter.PrefetchFetches - cacheBefore.PrefetchFetches
+	run.CDNFetches = run.CacheMisses + run.PrefetchFetches
+	run.FetchErrors = cacheAfter.Errors - cacheBefore.Errors
 	run.ServedBytes = cacheAfter.ServedBytes - cacheBefore.ServedBytes
 	run.SSDStoredDelta = cacheAfter.StoredBytes - cacheBefore.StoredBytes
 	run.SSDDirDelta = cacheDirBytes() - ssdBefore
+	if firstTokenCache != nil && len(tokenTimes) > 0 {
+		ttft := tokenTimes[0].Seconds()
+		run.Phases = []metricsPhase{
+			metricsPhaseDelta("prefill_first_token", ttft, cacheBefore, *firstTokenCache),
+			metricsPhaseDelta("decode_rest", total.Seconds()-ttft, *firstTokenCache, cacheAfter),
+		}
+	} else {
+		// Immediate EOS: generation happened but no TTFT exists.
+		run.Phases = []metricsPhase{metricsPhaseDelta("generation_no_token", total.Seconds(), cacheBefore, cacheAfter)}
+	}
 	if text, err := s.tok.Decode(run.Tokens, true); err == nil {
 		run.Text = strings.TrimSpace(text)
 	}
@@ -863,8 +1063,14 @@ func parseMetricsBenchArgs(args []string) (metricsBenchOptions, error) {
 	if o.KV != "auto" && o.KV != "f32" && o.KV != "q8_0" && o.KV != "q4_0" {
 		return o, fmt.Errorf("metrics bench: --kv %q (want auto|f32|q8_0|q4_0)", o.KV)
 	}
+	if o.MaxNew < 1 {
+		return o, fmt.Errorf("metrics bench: --max-new %d (want >= 1; a zero-token run has no TTFT to measure)", o.MaxNew)
+	}
 	if o.Repeat < 1 {
-		o.Repeat = 1
+		return o, fmt.Errorf("metrics bench: --repeat %d (want >= 1)", o.Repeat)
+	}
+	if o.LogitsMode != "none" && o.TopK < 1 {
+		return o, fmt.Errorf("metrics bench: --topk %d with --logits %s (want >= 1)", o.TopK, o.LogitsMode)
 	}
 	if o.RefPath != "" && o.LlamaURL != "" {
 		return o, fmt.Errorf("metrics bench: --ref and --llama-url are mutually exclusive")
@@ -891,17 +1097,40 @@ func runMetricsBench(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	// Phase accounting starts before resolve: header/tokenizer/trunk
+	// fetches during session load are part of cold TTFT and of the
+	// CDN bill, and used to be invisible (snapshot was taken inside
+	// the first generation run only).
+	benchStart := time.Now()
+	loadAvgStart := loadAvg1()
+	cacheBytesBefore := cacheDirBytes()
+	cacheAtStart := expertFetchCacheMetrics()
+	loadSampler := startRSSSampler(20 * time.Millisecond)
+	loadSamplerStopped := false
+	stopLoadSampler := func() int64 {
+		if loadSamplerStopped {
+			return 0
+		}
+		loadSamplerStopped = true
+		return loadSampler.Peak()
+	}
 	m, err := resolve(o.Model)
 	if err != nil {
+		_ = stopLoadSampler()
 		return err
 	}
+	resolveSeconds := time.Since(benchStart).Seconds()
+	cacheAfterResolve := expertFetchCacheMetrics()
 	loadStart := time.Now()
 	s, err := openNativeSession(m)
 	if err != nil {
+		_ = stopLoadSampler()
 		return err
 	}
 	loadSeconds := time.Since(loadStart).Seconds()
+	cacheAfterLoad := expertFetchCacheMetrics()
 
+	encodeStart := time.Now()
 	var ids []int
 	if o.Raw {
 		ids, err = s.tok.Encode(o.Prompt, EncodeOptions{})
@@ -909,8 +1138,12 @@ func runMetricsBench(args []string, out io.Writer) error {
 		ids, err = s.encodeMessages([]ChatMessage{{Role: "user", Content: o.Prompt}})
 	}
 	if err != nil {
+		_ = stopLoadSampler()
 		return fmt.Errorf("metrics bench: encode prompt: %w", err)
 	}
+	encodeSeconds := time.Since(encodeStart).Seconds()
+	cacheAfterEncode := expertFetchCacheMetrics()
+	loadPeakRSS := stopLoadSampler()
 	plan, err := normalizeContextPlan(m, o.Prompt, ContextPlan{})
 	if err != nil {
 		return err
@@ -923,19 +1156,48 @@ func runMetricsBench(args []string, out io.Writer) error {
 		return err
 	}
 
+	// Record every LIGHTLLAMA_* knob present, not a hand-picked few:
+	// an unrecorded PREFETCH/LOCAL_MODELS/MEM_LIMIT silently changes
+	// the numbers and breaks repeatability. HF_TOKEN: presence only.
 	env := map[string]string{}
-	for _, k := range []string{"LIGHTLLAMA_BACKEND", "LIGHTLLAMA_SIMD", "LIGHTLLAMA_MEM_LIMIT_MB", "LIGHTLLAMA_CACHE_GB", "LIGHTLLAMA_CONTEXT", "LIGHTLLAMA_PREFETCH"} {
-		if v := os.Getenv(k); v != "" {
+	for _, kv := range os.Environ() {
+		if k, v, ok := strings.Cut(kv, "="); ok && strings.HasPrefix(k, "LIGHTLLAMA_") {
 			env[k] = v
 		}
 	}
+	localPath, _ := localModelPath(m)
 	rep := metricsReport{
-		Version: buildVersion(), StartedAt: loadStart.UTC().Format(time.RFC3339),
+		Version: buildVersion(), StartedAt: benchStart.UTC().Format(time.RFC3339),
 		OSArch: runtime.GOOS + "/" + runtime.GOARCH, CPUs: runtime.NumCPU(),
-		Backend: gpuInfo(), CacheHome: home(), CacheBytesBefore: cacheDirBytes(), Env: env,
-		Model: m.Name, Prompt: o.Prompt, RawPrompt: o.Raw, MaxNew: maxNew,
-		LoadSeconds: loadSeconds, Divergence: -1, Deterministic: true,
+		GOMAXPROCS: runtime.GOMAXPROCS(0), LoadAvg1Start: loadAvgStart,
+		Backend: gpuInfo(), CacheHome: home(), CacheBytesBefore: cacheBytesBefore, Env: env,
+		HFTokenPresent: os.Getenv("HF_TOKEN") != "",
+		Model:          m.Name, ModelSizeGB: m.SizeGB, LocalModelPath: localPath,
+		Prompt: o.Prompt, RawPrompt: o.Raw, PromptTokenIDs: append([]int(nil), ids...),
+		MaxNew: maxNew, ResolveSeconds: resolveSeconds,
+		LoadSeconds: loadSeconds, EncodeSeconds: encodeSeconds,
+		LoadPeakRSSBytes: loadPeakRSS,
+		Phases: []metricsPhase{
+			metricsPhaseDelta("resolve", resolveSeconds, cacheAtStart, cacheAfterResolve),
+			metricsPhaseDelta("session_load", loadSeconds, cacheAfterResolve, cacheAfterLoad),
+			metricsPhaseDelta("prompt_encode", encodeSeconds, cacheAfterLoad, cacheAfterEncode),
+		},
+		Divergence: -1, Deterministic: true,
 		EnginePath: "generate-stream",
+	}
+	if s.info != nil {
+		rep.Architecture = s.info.Metadata["general.architecture"]
+		rep.HeaderBytesMapped = s.info.HeaderBytes
+		rep.TensorCount = s.info.TensorCount
+	}
+	if localPath != "" {
+		rep.Warnings = append(rep.Warnings, "local GGUF present ("+localPath+"): weights may be served locally; this is not a pure CDN-cold run")
+	}
+	if v := os.Getenv("LIGHTLLAMA_LOCAL_MODELS"); v != "" {
+		rep.Warnings = append(rep.Warnings, "LIGHTLLAMA_LOCAL_MODELS is set: local copies outside the cache home may serve weights")
+	}
+	if v := os.Getenv("LIGHTLLAMA_EXPERT_TRACE_PRIOR"); v != "" {
+		rep.Warnings = append(rep.Warnings, "LIGHTLLAMA_EXPERT_TRACE_PRIOR is set: expert predictor seeded from a previous run")
 	}
 	if o.LogitsMode != "none" && s.arch != nil {
 		rep.EnginePath = "arch-forward-logits"
@@ -949,7 +1211,11 @@ func runMetricsBench(args []string, out io.Writer) error {
 		if r == 0 {
 			run.CacheState = "first-as-found"
 			if run.TTFTSeconds > 0 {
-				run.TTFTInclLoadSecs = loadSeconds + run.TTFTSeconds
+				// Cold-process TTFT = resolve + session load
+				// (header/tokenizer/trunk) + prompt encode +
+				// prefill to first token. Process start itself
+				// is the benchmark parent's wall_s.
+				run.TTFTInclLoadSecs = resolveSeconds + loadSeconds + encodeSeconds + run.TTFTSeconds
 			}
 		} else {
 			run.CacheState = "warm-repeat-same-process"
@@ -993,7 +1259,13 @@ func runMetricsBench(args []string, out io.Writer) error {
 		}
 	}
 	rep.MedianTTFT = medianFloat(ttfts)
+	rep.MedianTTFTMin, rep.MedianTTFTMax = spreadFloat(ttfts)
 	rep.MedianDecodeTokPerS = medianFloat(decodes)
+	rep.MedianDecodeMin, rep.MedianDecodeMax = spreadFloat(decodes)
+	rep.LoadAvg1End = loadAvg1()
+	if len(medianRuns) < 3 {
+		rep.Warnings = append(rep.Warnings, fmt.Sprintf("median over n=%d run(s) (%s): use --repeat >= 4 (1 first + >=3 warm) for a publishable median+range", len(medianRuns), rep.MedianScope))
+	}
 
 	if o.TraceOut != "" {
 		if err := writeMetricsTrace(o.TraceOut, firstTrace); err != nil {
@@ -1057,17 +1329,40 @@ func printMetricsReport(out io.Writer, rep *metricsReport) {
 		fmt.Fprintf(out, "logit_repeat_max_abs=%g\n", *rep.LogitRepeatMaxAbs)
 	}
 	for i, r := range rep.Runs {
-		fmt.Fprintf(out, "run %d: cache_state=%s generated=%d hit_eos=%v ttft_s=%.3f ttft_incl_load_s=%.3f total_s=%.3f decode_tok_s=%.3f overall_tok_s=%.3f token_latency_p50_ms=%.1f p95_ms=%.1f peak_rss_bytes=%d hwm_bytes=%d heap_alloc=%d heap_sys=%d cache_hits=%d cache_misses=%d cache_deduped=%d cache_hit_rate=%.3f cdn_bytes=%d served_bytes=%d ssd_stored_delta=%d ssd_dir_delta=%d cdn_mb_per_token=%.4f served_mb_per_token=%.4f ssd_mb_per_token=%.4f cdn_mib_per_token=%.4f served_mib_per_token=%.4f ssd_mib_per_token=%.4f tokens=%v text=%q\n",
+		fmt.Fprintf(out, "run %d: cache_state=%s generated=%d hit_eos=%v ttft_s=%.3f ttft_incl_load_s=%.3f total_s=%.3f decode_tok_s=%.3f overall_tok_s=%.3f token_latency_p50_ms=%.1f p95_ms=%.1f peak_rss_bytes=%d hwm_bytes=%d heap_alloc=%d heap_sys=%d cache_hits=%d cache_misses=%d cache_deduped=%d mem_hits=%d local_hits=%d local_bytes=%d cache_hit_rate=%.3f cdn_bytes=%d cdn_fetches=%d prefetch_bytes=%d fetch_errors=%d served_bytes=%d ssd_stored_delta=%d ssd_dir_delta=%d cdn_mb_per_token=%.4f served_mb_per_token=%.4f ssd_mb_per_token=%.4f cdn_mib_per_token=%.4f served_mib_per_token=%.4f ssd_mib_per_token=%.4f tokens=%v text=%q\n",
 			i, r.CacheState, r.Generated, r.HitEOS, r.TTFTSeconds, r.TTFTInclLoadSecs, r.TotalSeconds, r.DecodeTokPerS, r.OverallTokPerS,
 			r.TokenLatencyP50Ms, r.TokenLatencyP95Ms, r.PeakRSSBytes, r.HWMBytes, r.HeapAllocBytes, r.HeapSysBytes,
-			r.CacheHits, r.CacheMisses, r.CacheDeduped, r.CacheHitRate, r.CDNBytes, r.ServedBytes,
+			r.CacheHits, r.CacheMisses, r.CacheDeduped, r.MemHits, r.LocalHits, r.LocalBytes, r.CacheHitRate, r.CDNBytes, r.CDNFetches, r.PrefetchBytes, r.FetchErrors, r.ServedBytes,
 			r.SSDStoredDelta, r.SSDDirDelta, r.CDNMBPerToken, r.ServedMBPerToken, r.SSDMBPerToken, r.CDNMiBPerToken, r.ServedMiBPerToken, r.SSDMiBPerToken, r.Tokens, r.Text)
 	}
-	fmt.Fprintf(out, "median_ttft_s=%.3f median_decode_tok_s=%.3f median_scope=%s\n", rep.MedianTTFT, rep.MedianDecodeTokPerS, rep.MedianScope)
+	for _, p := range rep.Phases {
+		printMetricsPhase(out, "load", p)
+	}
+	for i, r := range rep.Runs {
+		for _, p := range r.Phases {
+			printMetricsPhase(out, fmt.Sprintf("run %d", i), p)
+		}
+		if i == 0 {
+			tot := sumMetricsPhases(append(append([]metricsPhase(nil), rep.Phases...), r.Phases...))
+			printMetricsPhase(out, "run 0 incl-load total", tot)
+		}
+	}
+	for _, w := range rep.Warnings {
+		fmt.Fprintf(out, "warning: %s\n", w)
+	}
+	fmt.Fprintf(out, "median_ttft_s=%.3f median_ttft_range_s=[%.3f,%.3f] median_decode_tok_s=%.3f median_decode_range_tok_s=[%.3f,%.3f] median_scope=%s load_peak_rss_bytes=%d header_bytes_mapped=%d local_model_path=%q loadavg1_start=%.2f loadavg1_end=%.2f\n",
+		rep.MedianTTFT, rep.MedianTTFTMin, rep.MedianTTFTMax, rep.MedianDecodeTokPerS, rep.MedianDecodeMin, rep.MedianDecodeMax, rep.MedianScope, rep.LoadPeakRSSBytes, rep.HeaderBytesMapped, rep.LocalModelPath, rep.LoadAvg1Start, rep.LoadAvg1End)
 	if rep.Compare != nil {
 		fmt.Fprintf(out, "compare_vs_ref source=%s\n", rep.RefSource)
 		printMetricsCompare(out, rep.Compare)
 	}
+}
+
+func printMetricsPhase(out io.Writer, scope string, p metricsPhase) {
+	fmt.Fprintf(out, "phase %s %s: seconds=%.3f cdn_bytes=%d cdn_fetches=%d prefetch_bytes=%d prefetch_fetches=%d prefetch_inflight_bytes=%d cache_hits=%d cache_misses=%d cache_deduped=%d mem_hits=%d local_hits=%d local_bytes=%d cache_hit_rate=%.3f served_bytes=%d fetch_errors=%d evictions=%d rss_bytes_at_end=%d\n",
+		scope, p.Name, p.Seconds, p.CDNBytes, p.CDNFetches, p.PrefetchBytes, p.PrefetchFetches, p.PrefetchInflightBytes,
+		p.CacheHits, p.CacheMisses, p.CacheDeduped, p.MemHits, p.LocalHits, p.LocalBytes, p.CacheHitRate,
+		p.ServedBytes, p.FetchErrors, p.Evictions, p.RSSBytesAtEnd)
 }
 
 func promptTokensOf(rep *metricsReport) int {

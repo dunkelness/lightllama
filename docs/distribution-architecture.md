@@ -152,3 +152,51 @@ every decision cites its numbers in `Reasons`:
 - The planner is pure and tested on fixtures; its numbers are only as
   good as the geometry/budgets fed in, and llama.cpp directives need
   per-build flag verification at the adapter.
+
+## Cold CDN first token (2026-12-26)
+
+With nothing in RAM or SSD, exact first token is bounded by
+`unavoidable bytes / aggregate bandwidth`; scheduling only removes
+bubbles around that floor. At the test VM's ~2.3 MB/s CDN plateau:
+Qwen4 chat prefill needs ~1.60 GB trunk+head plus ~1.45 GB distinct
+routed experts over 23 prompt positions, i.e. ~22 min floor and
+~28 min with rate sag/contention (extrapolation, not a measured cold
+TTFT); DeepSeek ~6.61 GB trunk+head + ~1.58 GB experts/token
+(~57 min); dense Glimmer ~10.15 GB (~74 min fetch + compute). No
+exact trick turns that into seconds on that link; the large levers
+are fetching fewer bytes (hosted progressive/lower-bit packs,
+refine-to-proof) or proving the cap is per-host and striping
+sources.
+
+Implemented and tested in this pass, all exactness-preserving:
+
+- Priority CDN gate: demand jumps queued prefetch, prefetch holds a
+  reserve while demand runs (`LIGHTLLAMA_RANGE_PRIORITY=0` disables).
+- Redirect memoization: HF resolve hop probed once per file, signed
+  URL reused, 401/403 invalidates and re-resolves
+  (`LIGHTLLAMA_RANGE_REDIRECT_CACHE=0`).
+- Adaptive/load-shaped subranges from measured throughput and gate
+  load (`LIGHTLLAMA_RANGE_ADAPTIVE=0`); mirror striping across
+  `LIGHTLLAMA_RANGE_MIRRORS` origins with exact-byte fallback.
+- GGUF header steps chunk-cached by revision: repeat inspect costs
+  zero CDN requests.
+- No-evidence cold speculation suppressed by default: same-ID
+  expert prediction was near-random and burned first-token bandwidth
+  (`LIGHTLLAMA_PREFETCH_COLD=1` explicitly budgets it). Calibrated
+  expected-value admission prices speculation by probability,
+  bandwidth and deadline.
+- Parallel LM-head chunk fetch+dot (generic/quantized paths, bounded
+  in-flight RAM, bit-identical logits); deeper layer/trunk overlap.
+- Cold planner (`coldplan.go`): critical-path order for prewarm
+  (certain trunk+head before traced experts), range coalescing with
+  gap waste counted, adaptive prewarm concurrency 8-16, and a TTFT
+  estimator that labels measured vs extrapolated basis. The planner
+  estimate is a model, not a measured runtime claim.
+- Benchmark cold isolation enforced (sanitized child env, isolated
+  HOME/XDG/HF_HOME, `cold_valid` flag, phase breakdown, CDN incl.
+  load, partial report on timeout).
+
+Still not claimed: LLXP packs are format/plan only, not decode;
+progressive-quant packs need hosted artifacts; multi-source gain
+depends on whether the cap is per-host or the link itself; Metal/MLX
+and native GPU kernels are unproven on hardware (M1 checklist).

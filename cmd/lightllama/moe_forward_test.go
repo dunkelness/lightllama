@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 )
@@ -259,5 +260,40 @@ func TestForwardBlockMoE(t *testing.T) {
 		if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
 			t.Fatalf("out=%v not finite", out)
 		}
+	}
+}
+
+// onRoute fires after routing, before any expert fetch (single and
+// batch forms), so next-layer prefetch overlaps this layer's fetch.
+func TestMoeOnRouteBeforeFetch(t *testing.T) {
+	ident := []float32{1, 0, 0, 1}
+	var mu sync.Mutex
+	var order []string
+	appendOrder := func(v string) { mu.Lock(); order = append(order, v); mu.Unlock() }
+	src := func(layer, expert int) (expertFFNWeights, fetchStats, error) {
+		appendOrder("fetch")
+		return expertFFNWeights{Gate: ident, Up: ident, Down: ident, Hidden: 2, Inter: 2}, fetchStats{}, nil
+	}
+	onRoute := func(choices []ExpertChoice) {
+		if len(choices) != 1 {
+			t.Errorf("choices=%v", choices)
+		}
+		appendOrder("route")
+	}
+	if _, _, _, err := moeForwardLogitsOnRoute([]float32{1, -1}, []float32{2, 0}, 1, 0, routerConfig{}, src, onRoute); err != nil {
+		t.Fatal(err)
+	}
+	if len(order) != 2 || order[0] != "route" || order[1] != "fetch" {
+		t.Fatalf("order=%v, want [route fetch]", order)
+	}
+	order = nil
+	onRouteBatch := func(choicesAll [][]ExpertChoice) { appendOrder("route") }
+	xs := [][]float32{{1, -1}, {0, 1}}
+	logits := [][]float32{{2, 0}, {0, 2}}
+	if _, _, _, err := moeForwardLogitsBatchOnRoute(xs, logits, 1, 0, routerConfig{}, src, onRouteBatch); err != nil {
+		t.Fatal(err)
+	}
+	if len(order) == 0 || order[0] != "route" {
+		t.Fatalf("batch order=%v, want route first", order)
 	}
 }

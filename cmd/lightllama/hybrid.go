@@ -39,22 +39,43 @@ package main
 // straddling the end of a .part is fetched whole from the CDN (no
 // stitching: slices stay atomic and accounting stays exact).
 //
-// Expert prediction (expertPredictor below) replaces "last token's set
-// for that layer, verbatim" with a ranked score over:
-//   - last token's set for the layer (strongest, weight-aware),
+// Expert prediction (expertPredictor below, scoring in predictor.go)
+// replaces "last token's set for that layer, verbatim" with calibrated
+// inclusion probabilities over:
+//   - last token's set for the layer (weight-aware, scaled by the
+//     layer's measured stay rate: a churning router earns less trust),
 //   - the set before that (oscillation A/B/A/B keeps B's rivals warm),
-//   - a decayed per-layer frequency EMA (router weights, not counts),
-//   - learned cross-layer co-occurrence P(expert in L+1 | experts
-//     routed in L this token), from the live router stream.
-// Prefetch takes topK + LIGHTLLAMA_PREFETCH_EXTRA (default 2) ranked
-// experts; extras are scheduled last, so the network/disk budgets
-// truncate speculation before they truncate the likely set. Every
-// prediction that prefetch acts on is scored against the routing that
-// actually happens (predict_hits/predict_total in fetch metrics), so
-// accuracy is measured on real runs, never asserted.
+//   - a fast router-weight EMA plus a slow marginal inclusion
+//     frequency per layer,
+//   - cross-layer lift log P(expert in L+1 | expert routed in L this
+//     token) / P(expert in L+1), router-weight averaged and smoothed
+//     toward the marginal. Lift, not raw co-occurrence: a popular
+//     expert that fires regardless of L must not outrank a rarer
+//     expert that L actually implies. Absence from a well-observed
+//     transition row is negative evidence, likewise smoothed.
+// Scores are mapped to probabilities whose sum is the expected set
+// size (predictor.go), so admission can price speculation by expected
+// value instead of rank alone. Prefetch takes topK +
+// LIGHTLLAMA_PREFETCH_EXTRA (default 2) ranked experts, extras
+// scheduled last and dropped outright below
+// LIGHTLLAMA_PREFETCH_MIN_PROB (default 0.05; 0 disables the trim), so
+// budgets truncate speculation before the likely set and hopeless
+// extras never spend CDN bytes at all. With no evidence for a layer
+// at all (cold start, no profile/trace prior), the same-id guess is
+// near-random — expert ids have no cross-layer meaning — and is
+// suppressed entirely unless LIGHTLLAMA_PREFETCH_COLD=1 explicitly
+// budgets it; suppressed/noted/hit cold guesses are counted in
+// predictorStats. Every prediction prefetch acts
+// on is scored against the routing that actually happens
+// (predict_hits/predict_total in fetch metrics, per-rank precision and
+// calibration in predictorStats), so accuracy is measured on real
+// runs, never asserted.
 // LIGHTLLAMA_EXPERT_TRACE_PRIOR=<file> seeds the predictor by replaying
 // a previous run's LIGHTLLAMA_EXPERT_TRACE output (opt-in: a trace is
-// only valid for the model that produced it).
+// only valid for the model that produced it). predictor.go also has a
+// compact persistent route profile (save/load) for cold starts; wiring
+// it into the fetch cache needs a model key the predictor does not
+// have, so that hook lives at the cache call site.
 
 import (
 	"bufio"
@@ -289,27 +310,35 @@ func diskReserveBytes() int64 {
 // --- Expert predictor ------------------------------------------------------
 
 const (
-	predEMADecay     = 0.75 // per recorded token for that layer
-	predTransDecayAt = 128  // transition records per layer pair before halving
-	predMaxEMA       = 512  // prune threshold per layer
+	predEMADecay     = 0.75  // per recorded token for that layer
+	predFreqDecay    = 0.995 // slow marginal-frequency decay per record
+	predTransDecayAt = 128   // transition records per layer pair before halving
+	predMaxEMA       = 512   // prune threshold per layer
 )
 
 type layerPred struct {
 	ema     map[int]float64
-	last    []int // last token's experts, router-weight order
+	freq    map[int]float64 // decayed inclusion counts (marginal prior)
+	freqN   float64         // decayed record count, freq's denominator
+	last    []int           // last token's experts, router-weight order
 	lastW   map[int]float64
 	prev    []int
+	stay    float64 // EMA of |last ∩ new| / |last|: router persistence
+	stayN   int
 	records int
 }
 
 // expertPredictor is the ranked router-history predictor. Safe for
 // concurrent use; Record/Predict are O(topK + candidates).
 type expertPredictor struct {
-	mu      sync.Mutex
-	layers  map[int]*layerPred
-	trans   map[int]map[int]map[int]float64 // fromLayer -> from -> to -> count
-	transN  map[int]int                     // records since last halving, per fromLayer
-	pending map[int][]int                   // predictions awaiting actual routing
+	mu        sync.Mutex
+	layers    map[int]*layerPred
+	trans     map[int]map[int]map[int]float64 // fromLayer -> from -> to -> count
+	transRowN map[int]map[int]float64         // fromLayer -> from -> records containing from
+	transN    map[int]int                     // records since last halving, per fromLayer
+	pending   map[int][]predictedExpert       // predictions awaiting actual routing
+	lastProbs map[int][]predictedExpert       // latest predictProbs per layer, for notePrediction
+	stats     predictorStats
 	// last recorded routing, for cross-layer transition learning:
 	// layers record in order within a token, so layer L arriving
 	// right after L-1 is the same token's pair.
@@ -320,11 +349,27 @@ type expertPredictor struct {
 
 func newExpertPredictor() *expertPredictor {
 	return &expertPredictor{
-		layers:  map[int]*layerPred{},
-		trans:   map[int]map[int]map[int]float64{},
-		transN:  map[int]int{},
-		pending: map[int][]int{},
+		layers:    map[int]*layerPred{},
+		trans:     map[int]map[int]map[int]float64{},
+		transRowN: map[int]map[int]float64{},
+		transN:    map[int]int{},
+		pending:   map[int][]predictedExpert{},
+		lastProbs: map[int][]predictedExpert{},
 	}
+}
+
+// prefetchMinProb is the calibrated-probability floor for speculative
+// extras beyond the expected set size. Default 0.05: an extra that
+// fires less than 1 token in 20 is not worth CDN bytes ahead of demand
+// on a cold link (it can still be demand-fetched, and the SSD cache
+// keeps it if a later token does route it). 0 disables the trim.
+func prefetchMinProb() float64 {
+	if v := strings.TrimSpace(os.Getenv("LIGHTLLAMA_PREFETCH_MIN_PROB")); v != "" {
+		if f, err := strconv.ParseFloat(v, 64); err == nil && f >= 0 && f <= 1 {
+			return f
+		}
+	}
+	return 0.05
 }
 
 // dedupChoices collapses repeated experts (max weight wins) and
@@ -385,11 +430,17 @@ func (p *expertPredictor) record(layer int, choices []ExpertChoice) (int, int, i
 		for _, id := range ids {
 			actual[id] = true
 		}
-		for _, id := range pend {
-			if actual[id] {
+		for rank, pe := range pend {
+			hit := actual[pe.Expert]
+			if hit {
 				hits++
 			}
+			p.stats.observe(rank, pe, hit)
 		}
+		p.stats.Scored++
+		p.stats.Hits += int64(hits)
+		p.stats.Predicted += int64(len(pend))
+		p.stats.Actual += int64(len(ids))
 		predicted, scored = len(pend), true
 	}
 
@@ -401,12 +452,18 @@ func (p *expertPredictor) record(layer int, choices []ExpertChoice) (int, int, i
 			rows = map[int]map[int]float64{}
 			p.trans[p.lastLayer] = rows
 		}
+		rowN := p.transRowN[p.lastLayer]
+		if rowN == nil {
+			rowN = map[int]float64{}
+			p.transRowN[p.lastLayer] = rowN
+		}
 		for _, from := range fromIDs {
 			row := rows[from]
 			if row == nil {
 				row = map[int]float64{}
 				rows[from] = row
 			}
+			rowN[from]++
 			for _, to := range ids {
 				row[to]++
 			}
@@ -426,14 +483,44 @@ func (p *expertPredictor) record(layer int, choices []ExpertChoice) (int, int, i
 					delete(rows, from)
 				}
 			}
+			for from, v := range rowN {
+				if v *= 0.5; v < 0.01 {
+					delete(rowN, from)
+				} else {
+					rowN[from] = v
+				}
+			}
 		}
 	}
 	p.lastLayer, p.lastChoices, p.hasLast = layer, append([]ExpertChoice(nil), choices...), true
 
 	lp := p.layers[layer]
 	if lp == nil {
-		lp = &layerPred{ema: map[int]float64{}}
+		lp = &layerPred{ema: map[int]float64{}, freq: map[int]float64{}}
 		p.layers[layer] = lp
+	}
+	if lp.freq == nil {
+		lp.freq = map[int]float64{}
+	}
+	// Measured persistence of this layer's router, before last moves.
+	if len(lp.last) > 0 {
+		inNew := map[int]bool{}
+		for _, id := range ids {
+			inNew[id] = true
+		}
+		overlap := 0
+		for _, id := range lp.last {
+			if inNew[id] {
+				overlap++
+			}
+		}
+		frac := float64(overlap) / float64(len(lp.last))
+		if lp.stayN == 0 {
+			lp.stay = frac
+		} else {
+			lp.stay += 0.2 * (frac - lp.stay)
+		}
+		lp.stayN++
 	}
 	for e, v := range lp.ema {
 		if v *= predEMADecay; v < 0.001 {
@@ -442,112 +529,113 @@ func (p *expertPredictor) record(layer int, choices []ExpertChoice) (int, int, i
 			lp.ema[e] = v
 		}
 	}
+	for e, v := range lp.freq {
+		if v *= predFreqDecay; v < 0.01 {
+			delete(lp.freq, e)
+		} else {
+			lp.freq[e] = v
+		}
+	}
+	lp.freqN = lp.freqN*predFreqDecay + 1
 	for _, id := range ids {
 		lp.ema[id] += w[id]
+		lp.freq[id]++
 	}
-	if len(lp.ema) > predMaxEMA {
-		// Keep the strongest half; the rest is noise by construction.
-		type kv struct {
-			e int
-			v float64
-		}
-		all := make([]kv, 0, len(lp.ema))
-		for e, v := range lp.ema {
-			all = append(all, kv{e, v})
-		}
-		sort.Slice(all, func(i, j int) bool { return all[i].v > all[j].v })
-		for _, kv := range all[predMaxEMA/2:] {
-			delete(lp.ema, kv.e)
-		}
-	}
+	prunePredMap(lp.ema)
+	prunePredMap(lp.freq)
 	lp.prev, lp.last, lp.lastW = lp.last, ids, w
 	lp.records++
 	return hits, predicted, len(ids), scored
 }
 
+// prunePredMap keeps the strongest half once a per-layer map passes
+// predMaxEMA; the rest is noise by construction.
+func prunePredMap(m map[int]float64) {
+	if len(m) <= predMaxEMA {
+		return
+	}
+	type kv struct {
+		e int
+		v float64
+	}
+	all := make([]kv, 0, len(m))
+	for e, v := range m {
+		all = append(all, kv{e, v})
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].v > all[j].v })
+	for _, kv := range all[predMaxEMA/2:] {
+		delete(m, kv.e)
+	}
+}
+
 // notePrediction registers a prediction prefetch acted on, to be
-// scored when the layer actually routes.
+// scored when the layer actually routes. When the ids are the prefix
+// predictProbs just produced for this layer, their calibrated
+// probabilities ride along for calibration metrics; otherwise the
+// prediction is scored for hits only (Prob < 0).
 func (p *expertPredictor) notePrediction(layer int, predicted []int) {
 	if len(predicted) == 0 {
 		return
 	}
 	p.mu.Lock()
-	p.pending[layer] = append([]int(nil), predicted...)
-	p.mu.Unlock()
+	defer p.mu.Unlock()
+	pend := make([]predictedExpert, len(predicted))
+	last := p.lastProbs[layer]
+	for i, id := range predicted {
+		pend[i] = predictedExpert{Expert: id, Prob: -1}
+		if i < len(last) && last[i].Expert == id {
+			pend[i].Prob = last[i].Prob
+			pend[i].Score = last[i].Score
+			pend[i].Cold = last[i].Cold
+		}
+	}
+	p.pending[layer] = pend
+}
+
+// coldPrefetchEnabled is the explicit operator budget for
+// no-evidence speculation: LIGHTLLAMA_PREFETCH_COLD=1 re-admits the
+// same-id cold guess predict() otherwise suppresses. Default off: a
+// near-random guess must not burn cold-link bandwidth ahead of
+// demand. Evidence-based prediction needs no opt-in.
+func coldPrefetchEnabled() bool {
+	v := strings.TrimSpace(os.Getenv("LIGHTLLAMA_PREFETCH_COLD"))
+	return v == "1" || strings.EqualFold(v, "true")
 }
 
 // predict ranks experts for layer given the current layer's routing
 // (layer-1, same token). limit <= 0 means topK-sized: last set size,
-// else current size, else 8.
+// else current size, else 8. Speculative extras beyond the expected
+// set size are dropped when their calibrated probability is below
+// prefetchMinProb: rank alone must not spend CDN bytes. Cold
+// (no-evidence) guesses are dropped entirely unless
+// LIGHTLLAMA_PREFETCH_COLD=1 budgets them, and counted in
+// predictorStats.ColdSuppressed.
 func (p *expertPredictor) predict(layer int, current []ExpertChoice, limit int) []int {
-	curIDs, _ := dedupChoices(current)
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	lp := p.layers[layer]
-	if limit <= 0 {
-		switch {
-		case lp != nil && len(lp.last) > 0:
-			limit = len(lp.last)
-		case len(curIDs) > 0:
-			limit = len(curIDs)
-		default:
-			limit = 8
-		}
+	ranked := p.predictProbs(layer, current, limit)
+	if len(ranked) == 0 {
+		return nil
 	}
-	score := map[int]float64{}
-	if lp != nil {
-		for rank, id := range lp.last {
-			// Router weight orders the set; rank decay keeps the
-			// strongest experts first under budget truncation.
-			score[id] += 3.0 - 0.1*float64(rank) + 0.5*lp.lastW[id]
+	expectedK := p.expectedSetSize(layer, current)
+	minProb := prefetchMinProb()
+	out := make([]int, 0, len(ranked))
+	coldOK := coldPrefetchEnabled()
+	suppressed := 0
+	for rank, pe := range ranked {
+		if pe.Cold && !coldOK {
+			suppressed++
+			continue
 		}
-		for _, id := range lp.prev {
-			score[id] += 1.0
+		if rank >= expectedK && minProb > 0 && pe.Prob >= 0 && pe.Prob < minProb {
+			continue
 		}
-		for id, v := range lp.ema {
-			score[id] += 2.0 * v
-		}
+		out = append(out, pe.Expert)
 	}
-	// Cross-layer co-occurrence: sum of P(to | from) over the experts
-	// routed in layer-1 this token. A deterministic mapping sums to
-	// ~topK * (1/topK) = 1 per true expert, ~0 for the rest.
-	if rows := p.trans[layer-1]; rows != nil {
-		for _, from := range curIDs {
-			row := rows[from]
-			if len(row) == 0 {
-				continue
-			}
-			total := 0.0
-			for _, v := range row {
-				total += v
-			}
-			if total <= 0 {
-				continue
-			}
-			for to, v := range row {
-				score[to] += 5.0 * v / total
-			}
-		}
+	if suppressed > 0 {
+		p.mu.Lock()
+		p.stats.ColdSuppressed += int64(suppressed)
+		p.mu.Unlock()
 	}
-	if len(score) == 0 {
-		// No history at all for this layer: same ids as the current
-		// layer is the only prior available (old fallback).
-		return append([]int(nil), curIDs...)
-	}
-	ranked := make([]int, 0, len(score))
-	for id := range score {
-		ranked = append(ranked, id)
-	}
-	sort.Slice(ranked, func(i, j int) bool {
-		if score[ranked[i]] != score[ranked[j]] {
-			return score[ranked[i]] > score[ranked[j]]
-		}
-		return ranked[i] < ranked[j]
-	})
-	if len(ranked) > limit {
-		ranked = ranked[:limit]
-	}
-	return ranked
+	return out
 }
 
 // seedFromTrace replays a LIGHTLLAMA_EXPERT_TRACE file (JSON lines
@@ -592,7 +680,8 @@ func (p *expertPredictor) seedFromTrace(path string, maxRecords int) int {
 	// Seeding must not leave pending predictions or a fake "previous
 	// layer" for the first real token.
 	p.mu.Lock()
-	p.pending = map[int][]int{}
+	p.pending = map[int][]predictedExpert{}
+	p.lastProbs = map[int][]predictedExpert{}
 	p.hasLast = false
 	p.mu.Unlock()
 	return len(recs)

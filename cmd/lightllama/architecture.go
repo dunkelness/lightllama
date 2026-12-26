@@ -45,6 +45,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -657,6 +658,46 @@ func (m *archModel) startLayerPrefetch(next int, cur *archLayer) chan error {
 	return ch
 }
 
+// startNextTokenPrefetch begins loading layer 0 for the NEXT token
+// while the current token's LM head (and sampling, and the next
+// embedding fetch) runs — the generic-arch counterpart of
+// qwen4exp/deepseek41 prefetchLayer(0) under the head. Unlike
+// startLayerPrefetch there is no two-layers-resident peak to bound:
+// the last layer has already been unloaded, so this holds exactly
+// the one layer demand would load anyway, just earlier. No-op when
+// layers stay resident (small/keepResident models: layer 0 is
+// already loaded), on the float32 source, or with the kill switch.
+// The channel is stashed in pendingLayer0; a second call while one
+// is pending (or layer 0 already loaded) does nothing.
+func (m *archModel) startNextTokenPrefetch() {
+	if m.getRaw == nil || m.keepResident || len(m.Layers) <= 8 || m.pendingLayer0 != nil {
+		return
+	}
+	if !speedEnvEnabled("LIGHTLLAMA_LAYER_PREFETCH") {
+		return
+	}
+	if m.Layers[0].loaded {
+		return
+	}
+	ch := make(chan error, 1)
+	m.pendingLayer0 = ch
+	go func() { ch <- m.Layers[0].ensureLoaded(m.get, m.getRaw) }()
+}
+
+// takeLayer0Prefetch returns the pending next-token layer-0 load, if
+// any, clearing the stash. When none is pending it starts one now
+// (cold first token: the load still overlaps the final-norm and
+// embedding fetches the caller is about to do) and returns that.
+// Nil when prefetch is off/resident: the caller demand-loads.
+func (m *archModel) takeLayer0Prefetch() chan error {
+	if m.pendingLayer0 == nil {
+		m.startNextTokenPrefetch()
+	}
+	ch := m.pendingLayer0
+	m.pendingLayer0 = nil
+	return ch
+}
+
 type archModel struct {
 	Cfg     archConfig
 	Layers  []*archLayer
@@ -685,6 +726,24 @@ type archModel struct {
 	// of every position's routing would waste CDN bytes).
 	prefetchNext  func(layer int, choices []ExpertChoice)
 	recordChoices func(layer int, choices []ExpertChoice)
+
+	// warmHead, when set, starts streaming LM-head row chunks into
+	// the SSD cache in the background (once, closure-guarded), so
+	// the head fetch overlaps trunk compute instead of starting
+	// after the last layer. Generic-arch counterpart of qwen4exp's
+	// warmHead / deepseek41's warmRows; wired by loadArchModel for
+	// the aligned quantized head. Demand chunk reads join in-flight
+	// warm fetches through the chunk-cache singleflight.
+	warmHead func()
+
+	// pendingLayer0 is a next-token layer-0 load started under the
+	// previous token's LM head (startNextTokenPrefetch), drained at
+	// the start of the next forward/prefill. Buffered, so the load
+	// goroutine never blocks on a caller that stops generating; the
+	// layer simply stays resident until then. Same single-sequence
+	// assumption as the rest of archModel (layers unload per token,
+	// so concurrent forwards on one model were never safe).
+	pendingLayer0 chan error
 
 	// keepResident: small dense model whose whole quantized tensor
 	// set fits the resident budget (keepDenseResident). Layers (and
@@ -1040,21 +1099,92 @@ func tensorRowFetcher(m Model, info *GGUFInfo, t TensorInfo, hidden int) func(st
 	}
 }
 
-// chunkedLMHead computes logits streaming the head matrix in row chunks:
-// peak extra RAM is one chunk, never vocab x hidden.
+// lmHeadChunkWorkers bounds parallel LM-head chunk fetch+dot: up to
+// LIGHTLLAMA_FETCH_PARALLEL streams (the same knob as every other
+// fetch path), but never more than ~64 MiB of chunk buffers in
+// flight, so a wide-hidden float32 chunk cannot multiply peak RAM.
+// 1 keeps the old one-chunk-ahead pipeline.
+func lmHeadChunkWorkers(chunkBytes int64, ranges int) int {
+	workers := fetchParallelWorkers()
+	if chunkBytes > 0 {
+		if byMem := int((64 << 20) / chunkBytes); byMem < workers {
+			workers = byMem
+		}
+	}
+	if workers > ranges {
+		workers = ranges
+	}
+	if workers < 1 {
+		workers = 1
+	}
+	return workers
+}
+
+// chunkedLMHead computes logits streaming the head matrix in row
+// chunks: peak extra RAM is the in-flight chunks (bounded by
+// lmHeadChunkWorkers), never vocab x hidden. Chunks fetch+dequant+
+// dot in parallel — sequential chunk fetches made a cold head pure
+// single-stream CDN latency after the trunk (deepseek41's ds41LMHead
+// already parallelises for exactly this reason; the generic path
+// did not). Each worker dots its chunk serially (matvec: same
+// per-row dotF32 grouping as matvecParallel), so logits are
+// bit-identical; workers write disjoint logit ranges. The first
+// error by chunk order is returned, and no new chunk fetch starts
+// after an error.
 func chunkedLMHead(h []float32, vocab, hidden, chunkRows int,
 	fetchRows func(start, count int) ([]float32, error)) ([]float32, error) {
+	ranges := lmHeadChunkRanges(vocab, chunkRows)
 	logits := make([]float32, vocab)
-	for _, r := range lmHeadChunkRanges(vocab, chunkRows) {
-		start, count := r.start, r.count
-		w, err := fetchRows(start, count)
+	workers := lmHeadChunkWorkers(int64(chunkRows)*int64(hidden)*4, len(ranges))
+	if workers <= 1 {
+		for _, r := range ranges {
+			start, count := r.start, r.count
+			w, err := fetchRows(start, count)
+			if err != nil {
+				return nil, err
+			}
+			if len(w) != count*hidden {
+				return nil, fmt.Errorf("lm-head rows [%d,%d): %d values, want %d", start, start+count, len(w), count*hidden)
+			}
+			copy(logits[start:], matvecParallel(w, h, count, hidden))
+		}
+		return logits, nil
+	}
+	errs := make([]error, len(ranges))
+	jobs := make(chan int)
+	var wg sync.WaitGroup
+	var failed atomic.Bool
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				if failed.Load() {
+					continue
+				}
+				r := ranges[idx]
+				w, err := fetchRows(r.start, r.count)
+				if err == nil && len(w) != r.count*hidden {
+					err = fmt.Errorf("lm-head rows [%d,%d): %d values, want %d", r.start, r.start+r.count, len(w), r.count*hidden)
+				}
+				if err != nil {
+					errs[idx] = err
+					failed.Store(true)
+					continue
+				}
+				copy(logits[r.start:], matvec(w, h, r.count, hidden))
+			}
+		}()
+	}
+	for idx := range ranges {
+		jobs <- idx
+	}
+	close(jobs)
+	wg.Wait()
+	for _, err := range errs {
 		if err != nil {
 			return nil, err
 		}
-		if len(w) != count*hidden {
-			return nil, fmt.Errorf("lm-head rows [%d,%d): %d values, want %d", start, start+count, len(w), count*hidden)
-		}
-		copy(logits[start:], matvecParallel(w, h, count, hidden))
 	}
 	return logits, nil
 }
@@ -1081,9 +1211,20 @@ func tensorRawRowFetcher(m Model, info *GGUFInfo, t TensorInfo, hidden int) (raw
 	}, true
 }
 
-// chunkedLMHeadQuantized is chunkedLMHead over raw quantized row chunks:
-// each chunk is dotted block-by-block (qmatvec.go), so peak RAM is one
-// chunk of GGML bytes plus logits, never chunkRows*hidden float32.
+// chunkedLMHeadQuantized is chunkedLMHead over raw quantized row
+// chunks: each chunk is dotted block-by-block (qmatvec.go), so peak
+// RAM is the in-flight chunks of GGML bytes (bounded by
+// lmHeadChunkWorkers) plus logits, never chunkRows*hidden float32.
+// Chunks fetch+dot in parallel (up to LIGHTLLAMA_FETCH_PARALLEL
+// streams): the previous one-chunk-ahead pipeline still fetched the
+// whole head over a single CDN stream, so a cold Glimmer-class head
+// (198 chunks, ~578 MB) serialised after the trunk at single-stream
+// rate while ds41LMHead already used 8. Each worker dots its chunk
+// serially via quantMatrix.rowDot — the exact per-row arithmetic
+// q.matvec runs — so logits are bit-identical, and workers write
+// disjoint logit ranges. With one worker the old one-ahead pipeline
+// (parallel matvec per chunk) is kept. First error by chunk order
+// wins; no new chunk fetch starts after an error.
 func chunkedLMHeadQuantized(h []float32, vocab, hidden, chunkRows int, typ uint32,
 	fetchRaw rawRowFetcher) ([]float32, error) {
 	if chunkRows <= 0 {
@@ -1092,49 +1233,93 @@ func chunkedLMHeadQuantized(h []float32, vocab, hidden, chunkRows int, typ uint3
 	if len(h) != hidden {
 		return nil, fmt.Errorf("lm-head: h has %d values, want hidden %d", len(h), hidden)
 	}
-	logits := make([]float32, vocab)
-	// One chunk ahead: fetch (SSD read or CDN Range) of chunk i+1 runs
-	// while chunk i dots, instead of serializing IO and compute per
-	// chunk. Results are identical; at most one extra chunk is held.
-	type chunkResult struct {
-		data []byte
-		err  error
-	}
-	fetchAsync := func(start int) chan chunkResult {
-		count := chunkRows
-		if start+count > vocab {
-			count = vocab - start
-		}
-		ch := make(chan chunkResult, 1)
-		go func() {
-			data, err := fetchRaw(start, count)
-			ch <- chunkResult{data, err}
-		}()
-		return ch
-	}
 	ranges := lmHeadChunkRanges(vocab, chunkRows)
-	var next chan chunkResult
-	if len(ranges) > 0 {
-		next = fetchAsync(ranges[0].start)
+	logits := make([]float32, vocab)
+	var chunkBytes int64
+	if gi, ok := ggmlTypes[typ]; ok && gi.blockElems > 0 {
+		chunkBytes = int64(chunkRows) * int64(hidden/gi.blockElems) * int64(gi.blockBytes)
 	}
-	for i, r := range ranges {
-		start, count := r.start, r.count
-		res := <-next
-		if i+1 < len(ranges) {
-			next = fetchAsync(ranges[i+1].start)
+	workers := lmHeadChunkWorkers(chunkBytes, len(ranges))
+	if workers <= 1 {
+		// One chunk ahead: fetch of chunk i+1 runs while chunk i dots.
+		type chunkResult struct {
+			data []byte
+			err  error
 		}
-		if res.err != nil {
-			return nil, res.err
+		fetchAsync := func(r rowRange) chan chunkResult {
+			ch := make(chan chunkResult, 1)
+			go func() {
+				data, err := fetchRaw(r.start, r.count)
+				ch <- chunkResult{data, err}
+			}()
+			return ch
 		}
-		q, err := newQuantMatrix(typ, res.data, count, hidden)
-		if err != nil {
-			return nil, fmt.Errorf("lm-head rows [%d,%d): %w", start, start+count, err)
+		var next chan chunkResult
+		if len(ranges) > 0 {
+			next = fetchAsync(ranges[0])
 		}
-		part, err := q.matvec(h)
+		for i, r := range ranges {
+			res := <-next
+			if i+1 < len(ranges) {
+				next = fetchAsync(ranges[i+1])
+			}
+			if res.err != nil {
+				return nil, res.err
+			}
+			q, err := newQuantMatrix(typ, res.data, r.count, hidden)
+			if err != nil {
+				return nil, fmt.Errorf("lm-head rows [%d,%d): %w", r.start, r.start+r.count, err)
+			}
+			part, err := q.matvec(h)
+			if err != nil {
+				return nil, err
+			}
+			copy(logits[r.start:], part)
+		}
+		return logits, nil
+	}
+	errs := make([]error, len(ranges))
+	jobs := make(chan int)
+	var wg sync.WaitGroup
+	var failed atomic.Bool
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				if failed.Load() {
+					continue
+				}
+				r := ranges[idx]
+				data, err := fetchRaw(r.start, r.count)
+				var q *quantMatrix
+				if err == nil {
+					q, err = newQuantMatrix(typ, data, r.count, hidden)
+					if err != nil {
+						err = fmt.Errorf("lm-head rows [%d,%d): %w", r.start, r.start+r.count, err)
+					}
+				}
+				if err != nil {
+					errs[idx] = err
+					failed.Store(true)
+					continue
+				}
+				scratch := make([]float32, max(q.info.blockElems, scalarChunkElems))
+				for row := 0; row < r.count; row++ {
+					logits[r.start+row] = q.rowDot(row, h, scratch)
+				}
+			}
+		}()
+	}
+	for idx := range ranges {
+		jobs <- idx
+	}
+	close(jobs)
+	wg.Wait()
+	for _, err := range errs {
 		if err != nil {
 			return nil, err
 		}
-		copy(logits[start:], part)
 	}
 	return logits, nil
 }
@@ -1180,9 +1365,38 @@ func loadArchModel(m Model, info *GGUFInfo) (*archModel, error) {
 	embedRows := tensorRowFetcher(m, info, embd, cfg.Hidden)
 	embedRow := func(token int) ([]float32, error) { return embedRows(token, 1) }
 	var lmHead func(h []float32) ([]float32, error)
+	var warmHead func()
 	if headRaw, aligned := tensorRawRowFetcher(m, info, headTensor, cfg.Hidden); aligned {
 		lmHead = func(h []float32) ([]float32, error) {
 			return chunkedLMHeadQuantized(h, cfg.Vocab, cfg.Hidden, lmHeadChunkRows, headTensor.Type, headRaw)
+		}
+		if !keepDenseResident(info, cfg, true) {
+			// Stream head chunks into the SSD cache under trunk
+			// compute from the first forward (qwen4exp/deepseek41
+			// already do this; generic arch started the head only
+			// after the last layer). Raw chunks only: warming via
+			// the dequantizing fetcher would burn CPU discarding
+			// float32. Resident models load the whole head once
+			// instead, so warming chunks there would duplicate it.
+			var headOnce sync.Once
+			warmHead = func() {
+				headOnce.Do(func() {
+					go func() {
+						sem := make(chan struct{}, fetchParallelWorkers())
+						var wg sync.WaitGroup
+						for _, r := range lmHeadChunkRanges(cfg.Vocab, lmHeadChunkRows) {
+							wg.Add(1)
+							go func(start, count int) {
+								defer wg.Done()
+								sem <- struct{}{}
+								defer func() { <-sem }()
+								_, _ = headRaw(start, count)
+							}(r.start, r.count)
+						}
+						wg.Wait()
+					}()
+				})
+			}
 		}
 	} else {
 		headRows := tensorRowFetcher(m, info, headTensor, cfg.Hidden)
@@ -1205,6 +1419,7 @@ func loadArchModel(m Model, info *GGUFInfo) (*archModel, error) {
 	if err != nil {
 		return nil, err
 	}
+	model.warmHead = warmHead
 	if cfg.ExpertCount > 0 {
 		// Single-file counterpart of the shard hook decode.go installs
 		// for loadArchModelShards.
@@ -1277,6 +1492,15 @@ func (m *archModel) embedState(token int) ([]float32, error) {
 	if err != nil {
 		return nil, fmt.Errorf("embedding token %d: %w", token, err)
 	}
+	return m.embedStateRow(token, row)
+}
+
+// embedStateRow is embedState from an already-fetched row (prefill
+// dedupes repeated prompt tokens to one row fetch). The row is
+// copied before scale/norm, so positions sharing a token never share
+// a residual state.
+func (m *archModel) embedStateRow(token int, row []float32) ([]float32, error) {
+	cfg := m.Cfg
 	if len(row) != cfg.Hidden {
 		return nil, fmt.Errorf("embedding token %d: %d values, want %d", token, len(row), cfg.Hidden)
 	}
@@ -1325,15 +1549,23 @@ func (m *archModel) forward(token, pos int, kv []*KVCache, wantLogits bool) (arc
 	if len(kv) != len(m.Layers) {
 		return step, fmt.Errorf("architecture %s: KV cache has %d layers, want %d (use NewKV)", cfg.Arch, len(kv), len(m.Layers))
 	}
+	if m.warmHead != nil {
+		m.warmHead() // LM-head chunks stream under trunk compute
+	}
+	// Layer 0 loads (or is already loading from under the previous
+	// token's LM head) while the final-norm and embedding rows
+	// fetch, instead of serialising embed -> layer-0 fetch.
+	prefetch := m.takeLayer0Prefetch()
 	if err := m.ensureFinalNorm(); err != nil {
+		m.pendingLayer0 = prefetch // keep for a retry; buffered, no leak
 		return step, err
 	}
 	x, err := m.embedState(token)
 	if err != nil {
+		m.pendingLayer0 = prefetch
 		return step, err
 	}
 	step.Choices = make([][]ExpertChoice, len(m.Layers))
-	var prefetch chan error // next layer loading in background, if any
 	for i, l := range m.Layers {
 		if prefetch != nil {
 			if err := <-prefetch; err != nil {
@@ -1359,17 +1591,12 @@ func (m *archModel) forward(token, pos int, kv []*KVCache, wantLogits bool) (arc
 			return step, fmt.Errorf("layer %d: %w", i, err)
 		}
 		step.Choices[i] = choices
-		if m.prefetchNext != nil && len(choices) > 0 && i+1 < len(m.Layers) {
-			// Warm layer i+1's predicted experts (ranked router
-			// history, hybrid.go) while this layer's output is consumed.
-			m.prefetchNext(i, choices)
-		} else if m.recordChoices != nil && len(choices) > 0 {
-			// Last layer: no next layer to warm, but its routing is
-			// next token's prediction input and scores the pending
-			// prediction for this layer.
-			m.recordChoices(i, choices)
-		}
+		// Next-layer expert prefetch / choice recording already
+		// fired inside layerForward at route time (before this
+		// layer's expert fetch), not here after the whole layer.
 	}
+	// Next token's layer 0 streams under the LM head / sampling.
+	m.startNextTokenPrefetch()
 	if !wantLogits {
 		step.Hidden = x
 		return step, nil
@@ -1407,19 +1634,77 @@ func (m *archModel) prefillBatch(prompt []int, kv []*KVCache, progress bool, gen
 	if len(kv) != len(m.Layers) {
 		return step, fmt.Errorf("architecture %s: KV cache has %d layers, want %d (use NewKV)", m.Cfg.Arch, len(kv), len(m.Layers))
 	}
+	if m.warmHead != nil {
+		m.warmHead() // LM-head chunks stream under the whole prefill
+	}
+	// Layer 0 loads while embeddings fetch (or is already loading
+	// from under the previous token's LM head).
+	prefetch := m.takeLayer0Prefetch()
 	if err := m.ensureFinalNorm(); err != nil {
+		m.pendingLayer0 = prefetch
 		return step, err
 	}
+	// Embeddings: independent row fetches, bounded-parallel (they
+	// were serial CDN/SSD round trips before layer 0 even started),
+	// deduped by token so a repeated prompt token fetches+dequantizes
+	// its row once. States are per-position copies in prompt order;
+	// the first error by position is returned.
 	states := make([][]float32, len(prompt))
-	for pos, token := range prompt {
-		x, err := m.embedState(token)
-		if err != nil {
-			return step, fmt.Errorf("prefill pos %d: %w", pos, err)
+	{
+		distinct := []int{}
+		seen := map[int]bool{}
+		for _, token := range prompt {
+			if !seen[token] {
+				seen[token] = true
+				distinct = append(distinct, token)
+			}
 		}
-		states[pos] = x
+		rows := make([][]float32, len(distinct))
+		rowErrs := make([]error, len(distinct))
+		workers := fetchParallelWorkers()
+		if workers > len(distinct) {
+			workers = len(distinct)
+		}
+		sem := make(chan struct{}, workers)
+		var wg sync.WaitGroup
+		for i, token := range distinct {
+			wg.Add(1)
+			go func(i, token int) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				if token < 0 || token >= m.Cfg.Vocab {
+					rowErrs[i] = fmt.Errorf("architecture %s: token %d out of vocab %d", m.Cfg.Arch, token, m.Cfg.Vocab)
+					return
+				}
+				row, err := m.embedRow(token)
+				if err != nil {
+					rowErrs[i] = fmt.Errorf("embedding token %d: %w", token, err)
+					return
+				}
+				rows[i] = row
+			}(i, token)
+		}
+		wg.Wait()
+		rowOf := make(map[int]int, len(distinct))
+		for i, token := range distinct {
+			rowOf[token] = i
+		}
+		for pos, token := range prompt {
+			i := rowOf[token]
+			if rowErrs[i] != nil {
+				m.pendingLayer0 = prefetch
+				return step, fmt.Errorf("prefill pos %d: %w", pos, rowErrs[i])
+			}
+			x, err := m.embedStateRow(token, rows[i])
+			if err != nil {
+				m.pendingLayer0 = prefetch
+				return step, fmt.Errorf("prefill pos %d: %w", pos, err)
+			}
+			states[pos] = x
+		}
 	}
 	step.Choices = make([][]ExpertChoice, len(m.Layers))
-	var prefetch chan error
 	for i, l := range m.Layers {
 		if prefetch != nil {
 			if err := <-prefetch; err != nil {
@@ -1464,6 +1749,8 @@ func (m *archModel) prefillBatch(prompt []int, kv []*KVCache, progress bool, gen
 				i+1, len(m.Layers), len(prompt), time.Since(genStart).Seconds())
 		}
 	}
+	// First decode token's layer 0 streams under the LM head.
+	m.startNextTokenPrefetch()
 	if err := m.finishStep(&step, states[len(states)-1]); err != nil {
 		return step, err
 	}
@@ -1583,17 +1870,39 @@ func (m *archModel) layerForwardBatch(xs [][]float32, l *archLayer, layer int, k
 		if err != nil {
 			return nil, stats, fmt.Errorf("ffn_gate_inp: %w", err)
 		}
+		// Shared expert is deterministic/resident: run it
+		// concurrently with routed fetch+compute (qwen4exp and
+		// deepseek41 already do; generic arch serialised it after
+		// the routed experts, leaving CPU idle through the fetch
+		// and then paying the full shared FFN). Addition order
+		// below is unchanged: bit-identical.
+		type sharedResult struct {
+			outs [][]float32
+			err  error
+		}
+		var sharedCh chan sharedResult
+		if l.Shared != nil {
+			sharedCh = make(chan sharedResult, 1)
+			go func() {
+				outs, err := l.Shared.runBatch(hs)
+				sharedCh <- sharedResult{outs, err}
+			}()
+		}
 		outs, ch, st, err := moeForwardLogitsBatch(hs, logitsAll, cfg.ExpertTopK, layer, routerCfg, m.Experts)
 		stats.add(st)
 		if err != nil {
+			if sharedCh != nil {
+				<-sharedCh
+			}
 			return ch, stats, err
 		}
 		choicesAll, ffnOuts = ch, outs
-		if l.Shared != nil {
-			sharedAll, err := l.Shared.runBatch(hs)
-			if err != nil {
-				return choicesAll, stats, fmt.Errorf("shared expert: %w", err)
+		if sharedCh != nil {
+			shared := <-sharedCh
+			if shared.err != nil {
+				return choicesAll, stats, fmt.Errorf("shared expert: %w", shared.err)
 			}
+			sharedAll := shared.outs
 			for p := range xs {
 				weight := float32(1)
 				if l.SharedGate != nil { // Qwen2-MoE gated shared expert
@@ -1753,21 +2062,60 @@ func (m *archModel) layerForward(x []float32, l *archLayer, layer int, kv *KVCac
 	if l.MoE {
 		routerCfg := l.RouterCfg
 		routerCfg.Bias = l.RouterBias
+		// Shared expert concurrently with router + routed
+		// fetch/compute (see layerForwardBatch); addition order
+		// unchanged, bit-identical.
+		type sharedResult struct {
+			out []float32
+			err error
+		}
+		var sharedCh chan sharedResult
+		if l.Shared != nil {
+			sharedCh = make(chan sharedResult, 1)
+			go func() {
+				out, err := l.Shared.run(h)
+				sharedCh <- sharedResult{out, err}
+			}()
+		}
 		logits, err := l.Router.matvec(h, cfg.ExpertCount, cfg.Hidden)
 		if err != nil {
+			if sharedCh != nil {
+				<-sharedCh
+			}
 			return nil, stats, fmt.Errorf("ffn_gate_inp: %w", err)
 		}
-		out, ch, st, err := moeForwardLogits(h, logits, cfg.ExpertTopK, layer, routerCfg, m.Experts)
+		// Schedule next-layer predicted-expert prefetch at route
+		// time, before this layer's expert fetch, so it overlaps
+		// fetch+compute+next attention instead of starting after
+		// the whole MoE block. Prediction input (this layer's
+		// choices) is identical; only the start time moves.
+		onRoute := func(choices []ExpertChoice) {
+			if len(choices) == 0 {
+				return
+			}
+			if m.prefetchNext != nil && layer+1 < len(m.Layers) {
+				m.prefetchNext(layer, choices)
+			} else if m.recordChoices != nil {
+				// Last layer: no next layer to warm, but its
+				// routing is next token's prediction input.
+				m.recordChoices(layer, choices)
+			}
+		}
+		out, ch, st, err := moeForwardLogitsOnRoute(h, logits, cfg.ExpertTopK, layer, routerCfg, m.Experts, onRoute)
 		stats.add(st)
 		if err != nil {
+			if sharedCh != nil {
+				<-sharedCh
+			}
 			return ch, stats, err
 		}
 		choices, ffnOut = ch, out
-		if l.Shared != nil {
-			shared, err := l.Shared.run(h)
-			if err != nil {
-				return choices, stats, fmt.Errorf("shared expert: %w", err)
+		if sharedCh != nil {
+			sharedRes := <-sharedCh
+			if sharedRes.err != nil {
+				return choices, stats, fmt.Errorf("shared expert: %w", sharedRes.err)
 			}
+			shared := sharedRes.out
 			weight := float32(1)
 			if l.SharedGate != nil { // Qwen2-MoE gated shared expert
 				var dot float64

@@ -277,3 +277,113 @@ func TestExpertBundleCoactivation(t *testing.T) {
 		t.Fatalf("packing not deterministic: %v", err)
 	}
 }
+
+// Cold admission gate + small-sample policy guard + link-capped
+// concurrency + Range coalescing + LLXP refinement beyond greedy.
+func TestDistColdAdmissionAndPolicyGuards(t *testing.T) {
+	pol := distCachePolicy{PrefetchEnabled: true, AdmissionMinProb: 0.35}
+	// Cold guess, unmeasured link: refused however the floor is set.
+	if ok, why := distPrefetchAdmitEvidence(pol, 0.0625, false, 1<<20, 1<<30, 0, 0, 0, 0, 0.5); ok || why == "" {
+		t.Fatalf("cold guess admitted without budget: %v %q", ok, why)
+	}
+	// Cold guess, measured idle budget: EV prices it in.
+	if ok, _ := distPrefetchAdmitEvidence(pol, 0.0625, false, 1<<20, 1<<30, 0, 0, 10<<20, 1, 0.01); !ok {
+		t.Fatal("cold guess refused under measured idle budget")
+	}
+	// Cold guess, measured congested budget: EV refuses.
+	if ok, _ := distPrefetchAdmitEvidence(pol, 0.0625, false, 1<<20, 1<<30, 0, 0, 10<<20, 1, 0.9); ok {
+		t.Fatal("cold guess admitted on congested link")
+	}
+	// Evidence-based prediction still goes through prob+EV gates.
+	if ok, _ := distPrefetchAdmitEvidence(pol, 0.9, true, 1<<20, 1<<30, 0, 0, 10<<20, 1, 0.5); !ok {
+		t.Fatal("evidence prediction refused")
+	}
+
+	// Low precision on few outcomes tightens, does not disable.
+	pol2 := distMeasuredCachePolicy(distCacheMeasurements{
+		DemandHits: 600, DemandMisses: 400,
+		PrefetchUsedBytes: 1 << 20, PrefetchWastedBytes: 9 << 20,
+		PrefetchUsedCount: 1, PrefetchWastedCount: 9,
+		CurrentSSDBudgetBytes: 32 << 30,
+	})
+	if !pol2.PrefetchEnabled || pol2.AdmissionMinProb != 0.6 {
+		t.Fatalf("small-sample precision disabled prefetch: %+v", pol2)
+	}
+
+	// Link-capped concurrency: 10MiB/s x 0.1s slack x2 / 1MiB = 2.
+	pol3 := distMeasuredCachePolicy(distCacheMeasurements{
+		DemandHits: 900, DemandMisses: 100,
+		PrefetchUsedBytes: 90 << 20, PrefetchWastedBytes: 10 << 20,
+		CurrentPrefetchConcurrent: 4, CurrentSSDBudgetBytes: 32 << 30,
+		BandwidthBps: 10 << 20, SlackSeconds: 0.1, PrefetchSliceBytes: 1 << 20,
+	})
+	if pol3.PrefetchConcurrent != 2 {
+		t.Fatalf("concurrency=%d want link-capped 2 (%v)", pol3.PrefetchConcurrent, pol3.Reasons)
+	}
+}
+
+func TestDistRangeCoalescing(t *testing.T) {
+	r := func(id int) distExpertRef { return distExpertRef{Layer: 0, ID: id} }
+	wants := []distRangeWant{
+		{Ref: r(1), Start: 0, Length: 100, Prob: 0.9},
+		{Ref: r(2), Start: 150, Length: 100, Prob: 0.8},   // 50B gap
+		{Ref: r(3), Start: 10000, Length: 100, Prob: 0.7}, // far
+	}
+	// Gap transfers in 5ms < 10ms RTT: merge first two.
+	plan := planRangeCoalescing(wants, 10000, 0.01, 0)
+	if plan.RequestsBefore != 3 || plan.RequestsAfter != 2 || plan.GapBytes != 50 {
+		t.Fatalf("plan=%+v want 3->2 requests, 50 gap bytes", plan)
+	}
+	if plan.SavedSeconds <= 0 {
+		t.Fatalf("saved=%.4f want >0", plan.SavedSeconds)
+	}
+	if plan.Spans[0].MaxProb != 0.9 || len(plan.Spans[0].Wants) != 2 {
+		t.Fatalf("first span=%+v want merged high-prob span first", plan.Spans[0])
+	}
+	// Gap-ratio cap refuses the same merge.
+	plan = planRangeCoalescing(wants, 10000, 0.01, 0.4)
+	if plan.RequestsAfter != 3 {
+		t.Fatalf("gap-ratio cap ignored: %+v", plan)
+	}
+	// Unmeasured link merges only adjacency/overlap.
+	plan = planRangeCoalescing([]distRangeWant{
+		{Ref: r(1), Start: 0, Length: 100},
+		{Ref: r(2), Start: 100, Length: 100},
+		{Ref: r(3), Start: 500, Length: 100},
+	}, 0, 0, 0)
+	if plan.RequestsAfter != 2 || plan.GapBytes != 0 {
+		t.Fatalf("adjacent merge plan=%+v", plan)
+	}
+}
+
+// Greedy chaining alone strands experts on this weight matrix
+// (cost 108); Or-opt refinement must beat it materially (optimum 72).
+func TestDistCoactivationRefinementBeatsGreedy(t *testing.T) {
+	w := [8][8]int{
+		{0, 1, 0, 2, 5, 0, 0, 8},
+		{1, 0, 3, 0, 1, 3, 0, 3},
+		{0, 3, 0, 0, 0, 0, 2, 2},
+		{2, 0, 0, 0, 0, 0, 0, 3},
+		{5, 1, 0, 0, 0, 2, 0, 8},
+		{0, 3, 0, 0, 2, 0, 3, 0},
+		{0, 0, 2, 0, 0, 3, 0, 0},
+		{8, 3, 2, 3, 8, 0, 0, 0},
+	}
+	r := func(id int) distExpertRef { return distExpertRef{Layer: 0, ID: id} }
+	var refs []distExpertRef
+	var trace [][]distExpertRef
+	for i := 0; i < 8; i++ {
+		refs = append(refs, r(i))
+		for j := i + 1; j < 8; j++ {
+			for k := 0; k < w[i][j]; k++ {
+				trace = append(trace, []distExpertRef{r(i), r(j)})
+			}
+		}
+	}
+	order := distCoactivationOrder(refs, trace)
+	cost := distAdjacencyCost(order, trace)
+	t.Logf("refined order=%v cost=%.0f (greedy-only 108, optimum 72)", order, cost)
+	if cost >= 108 {
+		t.Fatalf("refinement did not beat greedy: cost=%.0f order=%v", cost, order)
+	}
+}

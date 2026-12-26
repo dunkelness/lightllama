@@ -1,10 +1,13 @@
 package main
 
 import (
+	"fmt"
 	"math"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // --- fixture builder --------------------------------------------------------
@@ -681,5 +684,157 @@ func TestLoadArchModelMappingOnly(t *testing.T) {
 	if _, err := loadArchModel(Model{Name: "x", Repo: "r", File: "f.gguf"}, f.info); err == nil ||
 		!strings.Contains(err.Error(), "dims") {
 		t.Fatalf("IQ embedding err=%v", err)
+	}
+}
+
+// Parallel chunked LM head: chunks fetch concurrently, logits are
+// exact vs the serial matvec, worker count is memory-bounded, and
+// the first error by chunk order wins.
+func TestChunkedLMHeadParallelExact(t *testing.T) {
+	hidden, vocab, chunk := 8, 400, 10
+	w := seqVals(vocab*hidden, 11)
+	h := seqVals(hidden, 3)
+	var inFlight, maxInFlight atomic.Int32
+	fetch := func(start, count int) ([]float32, error) {
+		n := inFlight.Add(1)
+		for {
+			m := maxInFlight.Load()
+			if n <= m || maxInFlight.CompareAndSwap(m, n) {
+				break
+			}
+		}
+		time.Sleep(2 * time.Millisecond)
+		inFlight.Add(-1)
+		return w[start*hidden : (start+count)*hidden], nil
+	}
+	got, err := chunkedLMHead(h, vocab, hidden, chunk, fetch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := matvec(w, h, vocab, hidden)
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("logit %d = %v, want exact %v", i, got[i], want[i])
+		}
+	}
+	if maxInFlight.Load() < 2 {
+		t.Fatalf("head chunks never overlapped: max in flight %d", maxInFlight.Load())
+	}
+	if got := lmHeadChunkWorkers(64<<20, 100); got != 1 {
+		t.Fatalf("64MiB chunk workers=%d, want 1", got)
+	}
+	if got := lmHeadChunkWorkers(8<<20, 100); got > 8 {
+		t.Fatalf("8MiB chunk workers=%d, want <=8 (64MiB bound)", got)
+	}
+	bad := func(start, count int) ([]float32, error) {
+		if start == 20 || start == 30 {
+			return nil, fmt.Errorf("chunk %d boom", start)
+		}
+		return w[start*hidden : (start+count)*hidden], nil
+	}
+	if _, err := chunkedLMHead(h, vocab, hidden, chunk, bad); err == nil ||
+		!strings.Contains(err.Error(), "chunk 20") {
+		t.Fatalf("error=%v, want first chunk error (20)", err)
+	}
+}
+
+// Route-time hook: recordChoices/prefetchNext scheduling fires
+// before the first expert fetch, not after the MoE block.
+func TestArchRouteHookBeforeExpertFetch(t *testing.T) {
+	router := []float32{2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0.1, 0, 0, 0, 0, 0}
+	f := moeFixture("qwen3moe", moeMeta("qwen3moe", nil), router, nil, nil, nil)
+	var fetched []int
+	m, err := archModelFromTensors(f.info, f.tensors, moeExpertSource(&fetched))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var order []string
+	inner := m.Experts
+	m.Experts = func(layer, expert int) (expertFFNWeights, fetchStats, error) {
+		mu.Lock()
+		order = append(order, "fetch")
+		mu.Unlock()
+		return inner(layer, expert)
+	}
+	// 1-layer fixture: last-layer path records choices.
+	m.recordChoices = func(layer int, choices []ExpertChoice) {
+		mu.Lock()
+		order = append(order, "route")
+		mu.Unlock()
+	}
+	if _, err := m.Forward(0, 0, m.NewKV()); err != nil {
+		t.Fatal(err)
+	}
+	if len(order) == 0 || order[0] != "route" {
+		t.Fatalf("order=%v, want route hook before any expert fetch", order)
+	}
+}
+
+// Prefill embeddings dedupe repeated tokens to one row fetch and
+// match sequential Forward logits exactly.
+func TestArchPrefillEmbeddingDedupe(t *testing.T) {
+	f := denseQwenFixture()
+	m, err := archModelFromTensors(f.info, f.tensors, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	calls := map[int]int{}
+	inner := m.embedRow
+	m.embedRow = func(token int) ([]float32, error) {
+		mu.Lock()
+		calls[token]++
+		mu.Unlock()
+		return inner(token)
+	}
+	prompt := []int{3, 1, 3, 3, 1, 2}
+	step, err := m.prefillBatch(prompt, m.NewKV(), false, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 3 {
+		t.Fatalf("embedRow calls=%v, want 3 distinct tokens", calls)
+	}
+	for token, n := range calls {
+		if n != 1 {
+			t.Fatalf("token %d fetched %d times, want 1", token, n)
+		}
+	}
+	m2, err := archModelFromTensors(f.info, f.tensors, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kv := m2.NewKV()
+	var want archStep
+	for pos, token := range prompt {
+		want, err = m2.forward(token, pos, kv, pos == len(prompt)-1)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range want.Logits {
+		if step.Logits[i] != want.Logits[i] {
+			t.Fatalf("logit %d prefill=%v sequential=%v, want exact", i, step.Logits[i], want.Logits[i])
+		}
+	}
+}
+
+// BenchmarkChunkedLMHeadFetchLatency simulates cold-head chunk
+// fetch latency (1ms/chunk, 64 chunks): compare
+// LIGHTLLAMA_FETCH_PARALLEL=1 (old one-ahead pipeline) vs default.
+func BenchmarkChunkedLMHeadFetchLatency(b *testing.B) {
+	hidden, vocab := 512, 65536
+	w := seqVals(vocab*hidden, 5)
+	h := seqVals(hidden, 3)
+	fetch := func(start, count int) ([]float32, error) {
+		time.Sleep(time.Millisecond)
+		return w[start*hidden : (start+count)*hidden], nil
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := chunkedLMHead(h, vocab, hidden, lmHeadChunkRows, fetch); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

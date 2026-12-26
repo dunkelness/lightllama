@@ -211,6 +211,7 @@ type analyzePlan struct {
 	PrewarmBytes        int64   `json:"prewarm_bytes"`  // deterministic + LM head, as prewarm.go warms
 	PerExpertBytes      int64   `json:"per_expert_bytes,omitempty"`
 
+	Cold       analyzeColdPlan    `json:"cold"`
 	Classes    []analyzeClassStat `json:"classes"`
 	LayerPlans []analyzeLayerPlan `json:"layers_detail,omitempty"`
 	KV         analyzeKVPlan      `json:"kv"`
@@ -319,6 +320,97 @@ func maxContextForKV(globalBPT, slidingBPT float64, window int, budget int64) in
 		return window
 	}
 	return int(rest / globalBPT) // bytes(ctx)=global*ctx+sliding*window
+}
+
+// analyzeColdPlan is the cold-CDN first-token estimate (coldplan.go):
+// current generic schedule vs cold-planner schedule at assumed
+// bandwidths. Byte counts are exact tensor geometry; times are
+// extrapolations at assumed bandwidth with zero compute (fetch-bound
+// floors), labelled as such in every scenario's Basis. The 2.3 MB/s
+// scenario is the verifier-measured CDN plateau; the others are
+// assumed. Prompt embedding rows assume 128 unique prompt tokens.
+type analyzeColdPlan struct {
+	HeaderBytes   int64              `json:"header_bytes,omitempty"`
+	EmbedRowBytes int64              `json:"embed_row_bytes,omitempty"`
+	PromptTokens  int                `json:"prompt_tokens_assumed"`
+	Scenarios     []coldTTFTEstimate `json:"scenarios,omitempty"`
+	QuantOptions  []coldQuantOption  `json:"quant_options,omitempty"`
+	Notes         []string           `json:"notes,omitempty"`
+}
+
+func buildAnalyzeColdPlan(plan analyzePlan, headerBytes int64) analyzeColdPlan {
+	cold := analyzeColdPlan{HeaderBytes: headerBytes, PromptTokens: 128}
+	if plan.Vocab > 0 && plan.EmbedBytes > 0 {
+		cold.EmbedRowBytes = plan.EmbedBytes / int64(plan.Vocab)
+	}
+	in := coldTTFTInput{
+		HeaderBytes: headerBytes,
+		EmbedBytes:  cold.EmbedRowBytes * int64(cold.PromptTokens),
+		HeadBytes:   plan.LMHeadBytes,
+		Concurrency: 16,
+		RTTSec:      0.05,
+	}
+	if plan.Vocab > 0 {
+		in.HeadChunks = (plan.Vocab + decodeLMHeadChunkRows - 1) / decodeLMHeadChunkRows
+	}
+	// Final norm is inside DeterministicBytes but not in any layer;
+	// layer deterministic sums exclude globals, so the remainder is
+	// final/global bytes.
+	var layerDet int64
+	for _, lp := range plan.LayerPlans {
+		if lp.Kind == "mtp" {
+			continue
+		}
+		layerDet += lp.DeterministicBytes
+		l := coldLayerInput{}
+		for _, cs := range lp.ByClass {
+			switch cs.Class {
+			case tensorClassRouter:
+				l.RouterBytes += cs.Bytes
+			case tensorClassFFNDense, tensorClassExpertShare:
+				l.FFNBytes += cs.Bytes
+			case tensorClassExpertRoute:
+				// handled below from per-expert geometry
+			case tensorClassNorm:
+				l.AttnBytes += cs.Bytes / 2
+				l.RouterBytes += cs.Bytes - cs.Bytes/2
+			default:
+				l.AttnBytes += cs.ResidentBytes
+			}
+		}
+		if lp.PerExpertBytes > 0 && plan.ExpertTopK > 0 {
+			l.ExpertBytes = lp.PerExpertBytes * int64(plan.ExpertTopK)
+		}
+		in.Layers = append(in.Layers, l)
+	}
+	if plan.DeterministicBytes > layerDet {
+		in.FinalBytes = plan.DeterministicBytes - layerDet
+	}
+	for _, sc := range []struct {
+		mbps     float64
+		measured bool
+		source   string
+	}{
+		{2.3, true, "verifier CDN plateau 2.3MB/s"},
+		{10, false, "assumed 10MB/s"},
+		{50, false, "assumed 50MB/s"},
+	} {
+		for _, pol := range []coldPolicy{coldCurrentPolicy(), coldPlannerPolicy()} {
+			scIn := in
+			scIn.BandwidthBps = sc.mbps * 1e6
+			scIn.PerConnBps = scIn.BandwidthBps / 4
+			scIn.BandwidthMeasured = sc.measured
+			scIn.BandwidthSource = sc.source
+			cold.Scenarios = append(cold.Scenarios, estimateColdTTFT(scIn, pol))
+		}
+	}
+	cold.QuantOptions = evaluateColdQuantOptions(plan.ActiveBytesPerToken, 2.3e6, 0, true)
+	cold.Notes = []string{
+		"times are fetch-bound floors (compute=0) extrapolated from exact byte geometry; not measured TTFT",
+		"cold-planner = head/final overlap trunk, deep deterministic prefetch, sublayer split, one-shot header; same exact bytes/routing",
+		"expert bytes release only after router compute (exact routing); prediction waste is not included",
+	}
+	return cold
 }
 
 // buildAnalyzePlanFromTensors is the pure core. info may be a merged
@@ -796,6 +888,8 @@ func buildAnalyzePlanFromTensors(info *GGUFInfo, opts analyzePlanOptions) analyz
 	plan.Hybrid.FullyLocal = opts.LocalShardsTotal > 0 &&
 		opts.LocalShardsPresent >= opts.LocalShardsTotal && plan.Hybrid.RemoteBytesApprox == 0
 
+	plan.Cold = buildAnalyzeColdPlan(plan, int64(info.HeaderBytes))
+
 	// --- strategy ---
 	plan.Strategy, plan.Reasons, plan.Next = analyzeStrategy(plan, opts)
 	if kv.MaxContextForBudget > 0 && kv.MaxContextForBudget < ctx {
@@ -948,6 +1042,10 @@ func formatAnalyzePlan(p analyzePlan) string {
 		formatBytes(p.Hybrid.RemoteBytesApprox), p.Hybrid.FullyLocal,
 		formatBytes(p.Hybrid.CacheBudgetBytes), formatBytes(p.Hybrid.DiskReserveBytes),
 		formatBytes(p.Hybrid.PrefetchInflightBytes), formatBytes(p.Hybrid.PrefetchCallBytes))
+	for _, sc := range p.Cold.Scenarios {
+		fmt.Fprintf(&b, "plan cold policy=%s ttft_floor_est=%.1fs header=%.1fs bytes=%s requests=%d basis=%q\n",
+			sc.Policy, sc.Seconds, sc.HeaderSec, formatBytes(sc.BytesFetched), sc.Requests, sc.Basis)
+	}
 	for _, r := range p.Reasons {
 		fmt.Fprintf(&b, "plan reason: %s\n", r)
 	}

@@ -347,6 +347,16 @@ type distCacheMeasurements struct {
 	DiskFreeBytes             int64
 	ActiveExpertBytesPerToken int64
 	RAMBudgetBytes            int64 // RAM available for an expert tier
+	// Optional measured link context (0 = unknown). When present,
+	// prefetch concurrency is capped so in-flight speculative bytes
+	// stay within ~2 slack windows of link capacity: more concurrency
+	// than the link can drain before the deadline only queues
+	// speculation ahead of demand.
+	PrefetchUsedCount   int64
+	PrefetchWastedCount int64
+	PrefetchSliceBytes  int64   // typical speculative slice size
+	BandwidthBps        float64 // measured CDN throughput
+	SlackSeconds        float64 // typical compute window before need
 }
 
 type distCachePolicy struct {
@@ -389,7 +399,18 @@ func distMeasuredCachePolicy(m distCacheMeasurements) distCachePolicy {
 	}
 	pol.SampleSufficient = true
 
+	// Precision from a handful of outcomes is noise, not a verdict:
+	// disabling prefetch on it oscillates (off -> no outcomes -> the
+	// next window re-enables on the same noise). Require a minimum
+	// outcome count before the hard disable; byte counts alone do not
+	// say how many predictions they came from.
+	outcomes := m.PrefetchUsedCount + m.PrefetchWastedCount
 	switch {
+	case pol.PrefetchPrecision >= 0 && pol.PrefetchPrecision < 0.35 && outcomes > 0 && outcomes < 30:
+		pol.AdmissionMinProb = 0.6
+		pol.Reasons = append(pol.Reasons, fmt.Sprintf(
+			"prefetch precision %.2f but only %d outcomes measured: tightening admission to 0.60 instead of disabling on noise",
+			pol.PrefetchPrecision, outcomes))
 	case pol.PrefetchPrecision >= 0 && pol.PrefetchPrecision < 0.35:
 		pol.PrefetchEnabled = false
 		pol.PrefetchConcurrent = 0
@@ -417,6 +438,22 @@ func distMeasuredCachePolicy(m distCacheMeasurements) distCachePolicy {
 			pol.PrefetchPrecision, pol.PrefetchConcurrent, pol.AdmissionMinProb))
 	default:
 		pol.Reasons = append(pol.Reasons, "no prefetch outcomes measured yet: keeping current prefetch settings")
+	}
+
+	if pol.PrefetchEnabled && m.BandwidthBps > 0 && m.SlackSeconds > 0 && m.PrefetchSliceBytes > 0 {
+		// In-flight speculation beyond ~2 slack windows of link
+		// capacity cannot land before its deadline; it only delays
+		// demand fetches queued behind it.
+		capConcurrent := int(2 * m.BandwidthBps * m.SlackSeconds / float64(m.PrefetchSliceBytes))
+		if capConcurrent < 1 {
+			capConcurrent = 1
+		}
+		if pol.PrefetchConcurrent > capConcurrent {
+			pol.Reasons = append(pol.Reasons, fmt.Sprintf(
+				"link %.0f B/s x slack %.3fs fits %d speculative slices in flight: concurrency %d -> %d",
+				m.BandwidthBps, m.SlackSeconds, capConcurrent, pol.PrefetchConcurrent, capConcurrent))
+			pol.PrefetchConcurrent = capConcurrent
+		}
 	}
 
 	if m.Evictions > 0 && pol.HitRate < 0.5 && m.CurrentSSDBudgetBytes > 0 {
@@ -461,6 +498,73 @@ func distPrefetchAdmit(pol distCachePolicy, predictedProb float64, bytes, ssdFre
 	return true, "admitted"
 }
 
+// distPrefetchAdmitEV is distPrefetchAdmit priced by expected value
+// on a measured link: a speculative fetch must expect to save more
+// demand-stall time than the wasted bandwidth it risks. inflightBytes
+// is speculative bytes already queued ahead of it; arrival past the
+// slack deadline decays the saving linearly (see selectPrefetchEV in
+// predictor.go for the batch form). Unknown bandwidth/slack (<=0)
+// falls back to the probability+space gate only.
+func distPrefetchAdmitEV(pol distCachePolicy, predictedProb float64, bytes, ssdFreeBytes, evictableUnusedPrefetchBytes, inflightBytes int64, bandwidthBps, slackSeconds, congestion float64) (bool, string) {
+	if ok, why := distPrefetchAdmit(pol, predictedProb, bytes, ssdFreeBytes, evictableUnusedPrefetchBytes); !ok {
+		return false, why
+	}
+	if bandwidthBps <= 0 || bytes <= 0 {
+		return true, "admitted (link unmeasured: probability gate only)"
+	}
+	fetchSec := float64(bytes) / bandwidthBps
+	arrival := float64(inflightBytes+bytes) / bandwidthBps
+	saved := fetchSec
+	if slackSeconds > 0 && arrival > slackSeconds {
+		saved = clampFloat(slackSeconds+fetchSec-arrival, 0, fetchSec)
+	}
+	cost := clampFloat(congestion, 0, 1) * (1 - predictedProb) * fetchSec
+	if predictedProb*saved <= cost {
+		return false, fmt.Sprintf(
+			"expected value negative: p=%.2f saves %.3fs expected, waste risks %.3fs (arrival %.3fs, slack %.3fs)",
+			predictedProb, predictedProb*saved, cost, arrival, slackSeconds)
+	}
+	return true, "admitted (expected value positive)"
+}
+
+// distPrefetchAdmitEvidence is the admission gate callers should use:
+// evidence-based predictions go through the EV gate; cold
+// (no-evidence, near-random) guesses are refused unless the caller
+// supplies a complete measured speculation budget (byte cap is the
+// caller's to enforce; here: measured bandwidth AND slack) under
+// which expected value is still positive. An unmeasured link is not
+// a budget, and a probability floor alone must not admit a guess
+// whose probability is a prior, not a measurement.
+func distPrefetchAdmitEvidence(pol distCachePolicy, predictedProb float64, hasEvidence bool, bytes, ssdFreeBytes, evictableUnusedPrefetchBytes, inflightBytes int64, bandwidthBps, slackSeconds, congestion float64) (bool, string) {
+	if hasEvidence {
+		return distPrefetchAdmitEV(pol, predictedProb, bytes, ssdFreeBytes,
+			evictableUnusedPrefetchBytes, inflightBytes, bandwidthBps, slackSeconds, congestion)
+	}
+	if bandwidthBps <= 0 || slackSeconds <= 0 {
+		return false, "cold guess without evidence or measured speculation budget: not spending CDN bytes"
+	}
+	// Explicit measured budget: the probability floor (tuned for
+	// evidence-based predictions) does not apply to a prior, but the
+	// policy kill switch, the space rule and positive expected value
+	// all still do.
+	if !pol.PrefetchEnabled {
+		return false, "prefetch disabled by measured policy"
+	}
+	if bytes > ssdFreeBytes+evictableUnusedPrefetchBytes {
+		return false, "does not fit without evicting demanded data"
+	}
+	fetchSec := float64(bytes) / bandwidthBps
+	arrival := float64(inflightBytes+bytes) / bandwidthBps
+	saved := clampFloat(slackSeconds+fetchSec-arrival, 0, fetchSec)
+	cost := clampFloat(congestion, 0, 1) * (1 - predictedProb) * fetchSec
+	if predictedProb*saved <= cost {
+		return false, fmt.Sprintf(
+			"cold guess expected value negative under measured budget: p=%.3f saves %.3fs expected, waste risks %.3fs",
+			predictedProb, predictedProb*saved, cost)
+	}
+	return true, "admitted (cold guess under explicit measured budget, expected value positive)"
+}
+
 // distCacheEntryStat is one cached slice's measured value inputs.
 type distCacheEntryStat struct {
 	Key              string
@@ -470,20 +574,36 @@ type distCacheEntryStat struct {
 	PrefetchedUnused bool
 	RefetchCostMs    float64 // measured CDN/SSD refetch cost
 	Pinned           bool    // reader in flight / next layer: never evict
+	// PredictedProb is the calibrated P(routes again soon) for this
+	// slice's expert, -1/0 = unknown. Forward-looking value: a slice
+	// the predictor expects next token is worth keeping over a
+	// historically hot slice the router has moved away from.
+	PredictedProb float64
 }
 
 // distCacheKeepScore is value density: expected saved refetch cost per
-// byte, decayed by age. Unused prefetches are discounted hard — a
-// prediction that never paid off is the first thing to go.
+// byte, decayed by age. Hit count saturates (log): the 100th past hit
+// says little more about the next token than the 10th, and linear
+// hits let ancient hot slices squat forever. Unused prefetches are
+// discounted hard — a prediction that never paid off is the first
+// thing to go — unless the predictor still expects the expert, in
+// which case the discount is the probability itself.
 func distCacheKeepScore(e distCacheEntryStat) float64 {
 	if e.Pinned {
 		return math.Inf(1)
 	}
 	bytes := float64(max64(e.Bytes, 1))
-	score := float64(e.Hits+1) * math.Max(e.RefetchCostMs, 1) / bytes
+	score := (1 + math.Log1p(float64(max64(e.Hits, 0)))) * math.Max(e.RefetchCostMs, 1) / bytes
 	score /= 1 + math.Max(e.AgeSeconds, 0)/3600 // halved after ~1h idle
+	if e.PredictedProb > 0 {
+		score *= 0.25 + clampFloat(e.PredictedProb, 0, 1)
+	}
 	if e.PrefetchedUnused {
-		score *= 0.1
+		if e.PredictedProb > 0 {
+			score *= clampFloat(e.PredictedProb, 0.02, 1)
+		} else {
+			score *= 0.1
+		}
 	}
 	return score
 }
@@ -512,8 +632,11 @@ func distCacheVictim(entries []distCacheEntryStat) (string, float64, bool) {
 // each expert's parts (gate/up/down slices) contiguously, experts
 // ordered within their layer by greedy co-activation chaining from a
 // routing trace, layers sequential. It is a cache-side repacking of
-// slices we already fetch — the GGUF on the CDN is untouched, and the
-// native engine can read either form. Format (little-endian):
+// slices we already fetch — the GGUF on the CDN is untouched. NOTE:
+// LLXP is a pack/plan format only today; the decode path does not
+// read bundles yet, so no TTFT claim rests on it. Wiring it into
+// decode needs a bundle-backed expert source at the fetch layer.
+// Format (little-endian):
 //
 //	header 32 B: magic "LLXP", version u16=1, headerLen u16=32,
 //	             entryCount u32, alignment u32, indexOffset u64,
@@ -598,6 +721,7 @@ func distCoactivationOrder(refs []distExpertRef, trace [][]distExpertRef) []dist
 		sort.Slice(pool, func(i, j int) bool { return pool[i].ID < pool[j].ID })
 		placed := map[distExpertRef]bool{}
 		var last *distExpertRef
+		var layerOrder []distExpertRef
 		for len(placed) < len(pool) {
 			best, bestKey := distExpertRef{}, [3]float64{-1, -1, 0}
 			for _, cand := range pool {
@@ -615,12 +739,129 @@ func distCoactivationOrder(refs []distExpertRef, trace [][]distExpertRef) []dist
 				}
 			}
 			placed[best] = true
-			order = append(order, best)
+			layerOrder = append(layerOrder, best)
 			b := best
 			last = &b
 		}
+		order = append(order, distRefineCoactivationOrder(layerOrder, weight)...)
 	}
 	return order
+}
+
+// distRefineCoactivationOrder improves the greedy chain with bounded
+// Or-opt relocation: the greedy chain only ever looks at the last
+// placed expert, so an expert whose strongest partners were placed
+// early can end up stranded far from all of them. Each pass tries
+// moving every expert next to its strongest partners, scoring the
+// move by its incident co-activation edges (exact for those edges;
+// the ±1 shift of intervening experts is verified by comparing the
+// full layer cost after the pass and reverting a pass that made it
+// worse). Deterministic, at most 3 passes, skipped for tiny layers.
+func distRefineCoactivationOrder(order []distExpertRef, weight map[[2]distExpertRef]float64) []distExpertRef {
+	n := len(order)
+	if n < 5 {
+		return order
+	}
+	// Incident edges per expert, strongest first.
+	type edge struct {
+		to distExpertRef
+		w  float64
+	}
+	incident := map[distExpertRef][]edge{}
+	for pair, w := range weight {
+		if pair[0].Layer == order[0].Layer {
+			incident[pair[0]] = append(incident[pair[0]], edge{pair[1], w})
+		}
+	}
+	for _, es := range incident {
+		sort.Slice(es, func(i, j int) bool {
+			if es[i].w != es[j].w {
+				return es[i].w > es[j].w
+			}
+			return es[i].to.ID < es[j].to.ID
+		})
+	}
+	cost := func(ord []distExpertRef) float64 {
+		pos := map[distExpertRef]int{}
+		for i, r := range ord {
+			pos[r] = i
+		}
+		total := 0.0
+		for r, es := range incident {
+			for _, e := range es {
+				if pr, ok1 := pos[r]; ok1 {
+					if pt, ok2 := pos[e.to]; ok2 {
+						total += e.w * math.Abs(float64(pr-pt))
+					}
+				}
+			}
+		}
+		return total / 2 // each pair counted from both ends
+	}
+	best := append([]distExpertRef(nil), order...)
+	bestCost := cost(best)
+	for pass := 0; pass < 3; pass++ {
+		work := append([]distExpertRef(nil), best...)
+		pos := map[distExpertRef]int{}
+		reindex := func() {
+			for i, r := range work {
+				pos[r] = i
+			}
+		}
+		reindex()
+		incidentCost := func(r distExpertRef, at int) float64 {
+			total := 0.0
+			for _, e := range incident[r] {
+				if pt, ok := pos[e.to]; ok && e.to != r {
+					total += e.w * math.Abs(float64(at-pt))
+				}
+			}
+			return total
+		}
+		moved := false
+		for _, r := range append([]distExpertRef(nil), work...) {
+			es := incident[r]
+			if len(es) == 0 {
+				continue
+			}
+			from := pos[r]
+			cur := incidentCost(r, from)
+			bestAt, bestGain := from, 0.0
+			partners := es
+			if len(partners) > 4 {
+				partners = partners[:4]
+			}
+			for _, e := range partners {
+				for _, at := range []int{pos[e.to] - 1, pos[e.to] + 1} {
+					if at < 0 || at >= n || at == from {
+						continue
+					}
+					if gain := cur - incidentCost(r, at); gain > bestGain+1e-9 {
+						bestAt, bestGain = at, gain
+					}
+				}
+			}
+			if bestAt == from {
+				continue
+			}
+			// Relocate r to bestAt.
+			work = append(work[:from], work[from+1:]...)
+			work = append(work, distExpertRef{})
+			copy(work[bestAt+1:], work[bestAt:])
+			work[bestAt] = r
+			reindex()
+			moved = true
+		}
+		if !moved {
+			break
+		}
+		if c := cost(work); c < bestCost-1e-9 {
+			best, bestCost = work, c
+		} else {
+			break // incident-edge gains did not survive the shifts
+		}
+	}
+	return best
 }
 
 // distAdjacencyCost is the weighted sum of position distances between
@@ -849,4 +1090,118 @@ func (b *distExpertBundle) Expert(ref distExpertRef) ([][]byte, error) {
 		off += l
 	}
 	return parts, nil
+}
+
+// ---------------------------------------------------------------------
+// CDN Range coalescing plan
+// ---------------------------------------------------------------------
+//
+// Predicted experts of one layer are slices of the same GGUF tensors
+// (gate/up/down expert-major), so several wanted slices often sit near
+// each other in the file. Fetching each with its own Range request
+// pays an RTT per slice; merging two slices into one Range pays the
+// gap bytes instead. Merge when the gap transfers faster than a
+// request round trip — gapBytes/bandwidth < rtt — and the gap is not
+// absurd relative to the wanted bytes (a merged span also lands in
+// the SSD cache, so gap bytes are only wasted if never routed; the
+// caller prices that with maxGapRatio). This is a plan, pure like the
+// rest of this file: the fetch path executes spans and accounts the
+// gap bytes it actually pulled.
+
+// distRangeWant is one wanted byte range (an expert slice).
+type distRangeWant struct {
+	Ref    distExpertRef
+	Start  int64
+	Length int64
+	Prob   float64 // calibrated P(routes); orders spans by urgency
+}
+
+// distRangeSpan is one Range request covering one or more wants.
+type distRangeSpan struct {
+	Start      int64           `json:"start"`
+	Length     int64           `json:"length"`
+	Wants      []distExpertRef `json:"wants"`
+	GapBytes   int64           `json:"gap_bytes"` // unwanted bytes inside the span
+	WantedByte int64           `json:"wanted_bytes"`
+	MaxProb    float64         `json:"max_prob"`
+}
+
+type distCoalescePlan struct {
+	Spans          []distRangeSpan `json:"spans"` // fetch order: highest prob first
+	RequestsBefore int             `json:"requests_before"`
+	RequestsAfter  int             `json:"requests_after"`
+	GapBytes       int64           `json:"gap_bytes"`
+	WantedBytes    int64           `json:"wanted_bytes"`
+	// SavedSeconds estimates RTTs avoided minus gap transfer time;
+	// negative means coalescing loses on this link (plan still
+	// returned, caller decides). 0 when bandwidth/rtt unknown.
+	SavedSeconds float64 `json:"saved_seconds"`
+}
+
+// planRangeCoalescing merges wants into spans. maxGapRatio caps gap
+// bytes at that multiple of the smaller neighbour's wanted bytes
+// (<=0 = no cap beyond the RTT rule). Unknown bandwidth or RTT
+// (<=0) merges only overlapping/adjacent wants, which is free.
+func planRangeCoalescing(wants []distRangeWant, bandwidthBps, rttSeconds, maxGapRatio float64) distCoalescePlan {
+	plan := distCoalescePlan{RequestsBefore: len(wants)}
+	if len(wants) == 0 {
+		return plan
+	}
+	sorted := append([]distRangeWant(nil), wants...)
+	sort.Slice(sorted, func(i, j int) bool {
+		if sorted[i].Start != sorted[j].Start {
+			return sorted[i].Start < sorted[j].Start
+		}
+		return sorted[i].Length > sorted[j].Length
+	})
+	var spans []distRangeSpan
+	for _, w := range sorted {
+		if w.Length <= 0 {
+			continue
+		}
+		plan.WantedBytes += w.Length
+		if len(spans) == 0 {
+			spans = append(spans, distRangeSpan{Start: w.Start, Length: w.Length,
+				Wants: []distExpertRef{w.Ref}, WantedByte: w.Length, MaxProb: w.Prob})
+			continue
+		}
+		cur := &spans[len(spans)-1]
+		curEnd := cur.Start + cur.Length
+		gap := w.Start - curEnd
+		merge := gap <= 0 // overlap/adjacent: always free
+		if gap > 0 && bandwidthBps > 0 && rttSeconds > 0 {
+			merge = float64(gap)/bandwidthBps < rttSeconds
+			if merge && maxGapRatio > 0 {
+				smaller := min64(cur.WantedByte, w.Length)
+				merge = float64(gap) <= maxGapRatio*float64(smaller)
+			}
+		}
+		if !merge {
+			spans = append(spans, distRangeSpan{Start: w.Start, Length: w.Length,
+				Wants: []distExpertRef{w.Ref}, WantedByte: w.Length, MaxProb: w.Prob})
+			continue
+		}
+		if gap > 0 {
+			cur.GapBytes += gap
+			plan.GapBytes += gap
+		}
+		if end := w.Start + w.Length; end > curEnd {
+			cur.Length = end - cur.Start
+		}
+		cur.Wants = append(cur.Wants, w.Ref)
+		cur.WantedByte += w.Length
+		if w.Prob > cur.MaxProb {
+			cur.MaxProb = w.Prob
+		}
+	}
+	plan.RequestsAfter = len(spans)
+	if bandwidthBps > 0 && rttSeconds > 0 {
+		plan.SavedSeconds = float64(plan.RequestsBefore-plan.RequestsAfter)*rttSeconds -
+			float64(plan.GapBytes)/bandwidthBps
+	}
+	// Fetch order: most likely span first, so a deadline or budget
+	// truncates the least valuable speculation.
+	sort.SliceStable(spans, func(i, j int) bool { return spans[i].MaxProb > spans[j].MaxProb })
+	plan.Spans = spans
+	return plan
 }

@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
+	"sync"
 	"testing"
 )
 
@@ -94,16 +96,21 @@ func TestPrewarmDecodeShareLMHeadChunkingPaddedDims(t *testing.T) {
 			if plan.HeadItems != 3 { // 3000 rows / 1024
 				t.Fatalf("head items=%d want 3 chunks, not 1 whole tensor", plan.HeadItems)
 			}
-			// Decode side: the ranges chunkedLMHead actually fetches.
+			// Decode side: the ranges chunkedLMHead actually fetches
+			// (parallel workers: collect under mutex, compare sorted).
+			var mu sync.Mutex
 			var fetched []rowRange
 			h := make([]float32, 256)
 			if _, err := chunkedLMHead(h, 3000, 256, lmHeadChunkRows,
 				func(start, count int) ([]float32, error) {
+					mu.Lock()
 					fetched = append(fetched, rowRange{start, count})
+					mu.Unlock()
 					return make([]float32, count*256), nil
 				}); err != nil {
 				t.Fatal(err)
 			}
+			sort.Slice(fetched, func(i, j int) bool { return fetched[i].start < fetched[j].start })
 			if len(fetched) != len(plan.Items) {
 				t.Fatalf("decode fetched %d chunks, prewarm planned %d", len(fetched), len(plan.Items))
 			}

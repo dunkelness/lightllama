@@ -315,3 +315,57 @@ func TestProcStatusParsing(t *testing.T) {
 		t.Fatal("RSS reader returned 0 on Linux")
 	}
 }
+
+func TestMetricsPhaseDeltaAndSum(t *testing.T) {
+	before := fetchCacheMetrics{Hits: 10, Misses: 2, CDNBytes: 100, ServedBytes: 500}
+	after := fetchCacheMetrics{Hits: 40, Misses: 12, Deduped: 5, MemHits: 3,
+		LocalHits: 6, LocalBytes: 600, CDNBytes: 1100, PrefetchBytes: 200,
+		PrefetchFetches: 4, PrefetchInflight: 999, ServedBytes: 2500, Errors: 1}
+	p := metricsPhaseDelta("session_load", 12.5, before, after)
+	if p.CacheHits != 30 || p.CacheMisses != 10 || p.CDNBytes != 1000 || p.LocalHits != 6 {
+		t.Fatalf("phase delta: %+v", p)
+	}
+	// Leader fetches = demand misses + prefetch fetches (disjoint).
+	if p.CDNFetches != 14 || p.PrefetchInflightBytes != 999 || p.FetchErrors != 1 {
+		t.Fatalf("phase fetches/inflight/errors: %+v", p)
+	}
+	if math.Abs(p.CacheHitRate-35.0/45.0) > 1e-12 {
+		t.Fatalf("phase hit rate=%v", p.CacheHitRate)
+	}
+	tot := sumMetricsPhases([]metricsPhase{p, {Name: "decode_rest", Seconds: 2, CacheHits: 5, CDNBytes: 50, CDNFetches: 1}})
+	if tot.Seconds != 14.5 || tot.CDNBytes != 1050 || tot.CDNFetches != 15 || tot.LocalHits != 6 {
+		t.Fatalf("phase sum: %+v", tot)
+	}
+	// Hit rate recomputed from sums: (35+5)/(45+5)=0.8, not averaged.
+	if math.Abs(tot.CacheHitRate-0.8) > 1e-12 {
+		t.Fatalf("total hit rate=%v", tot.CacheHitRate)
+	}
+	if lo, hi := spreadFloat([]float64{3, 1, 2}); lo != 1 || hi != 3 {
+		t.Fatalf("spread %v %v", lo, hi)
+	}
+	if lo, hi := spreadFloat(nil); lo != 0 || hi != 0 {
+		t.Fatalf("empty spread %v %v", lo, hi)
+	}
+	if got := parseLoadAvg1([]byte("1.25 0.50 0.25 2/345 678\n")); got != 1.25 {
+		t.Fatalf("loadavg=%v", got)
+	}
+	if parseLoadAvg1([]byte("junk")) != 0 || parseLoadAvg1(nil) != 0 {
+		t.Fatal("bad loadavg must be 0=unknown")
+	}
+}
+
+func TestParseMetricsBenchArgsBounds(t *testing.T) {
+	for _, bad := range [][]string{
+		{"m", "--max-new", "0"}, // no TTFT exists
+		{"m", "--repeat", "0"},  // was silently clamped to 1
+		{"m", "--topk", "0"},    // with default --logits topk
+		{"m", "--kv", "q2_0"},
+	} {
+		if _, err := parseMetricsBenchArgs(bad); err == nil {
+			t.Fatalf("args %v must fail", bad)
+		}
+	}
+	if _, err := parseMetricsBenchArgs([]string{"m", "--logits", "none", "--topk", "0"}); err != nil {
+		t.Fatalf("topk 0 with logits none is fine: %v", err)
+	}
+}

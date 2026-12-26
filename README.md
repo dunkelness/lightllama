@@ -500,7 +500,19 @@ shared/noisy, 7.8 GiB RAM, CPU only; method in `docs/benchmark.md`):
   re-fetching it. (The 2026-12-25 cold-cache native `hello` that did
   not finish in 240 s predates local-file reuse; the llama.cpp
   fallback hello takes ~4–8 s.)
-- `go vet ./...` clean; `go test ./... -count=1`: **313 PASS, 3 SKIP**
+- Cold CDN first token (nothing in RAM/SSD) is bytes/bandwidth
+  bound: at this VM's ~2.3 MB/s plateau, Qwen4 chat prefill floors
+  at ~22 min (~28 min with rate sag; extrapolation, not a measured
+  cold TTFT), DeepSeek ~57 min, dense Glimmer ~74 min fetch.
+  Implemented exactness-preserving cuts to the bubbles around that
+  floor: priority CDN gate (demand over prefetch), redirect
+  memoization, adaptive subranges, mirror striping
+  (`LIGHTLLAMA_RANGE_MIRRORS`), header chunk cache, no-evidence cold
+  speculation off by default, parallel LM-head fetch+dot, cold
+  prewarm ordering/coalescing and a labelled TTFT estimator
+  (`analyze`/`prewarm --bandwidth-mbps`). Details:
+  `docs/distribution-architecture.md`.
+- `go vet ./...` clean; `go test ./... -count=1`: **379 PASS, 3 SKIP**
   (env-gated), incl. the tool-call parser corpus. `doctor` exits 0.
 
 What still has to land: GPU kernels, per-family token-exactness vs

@@ -120,6 +120,19 @@ func moeForward(x, routerW []float32, nExpert, topK, layer int, cfg routerConfig
 // moeForwardLogits is moeForward with router logits already computed
 // (the architecture path dots a quantized-resident router matrix).
 func moeForwardLogits(x, logits []float32, topK, layer int, cfg routerConfig, src expertSource) ([]float32, []ExpertChoice, fetchStats, error) {
+	return moeForwardLogitsOnRoute(x, logits, topK, layer, cfg, src, nil)
+}
+
+// moeForwardLogitsOnRoute is moeForwardLogits plus an onRoute hook
+// invoked synchronously right after routing, BEFORE any expert fetch
+// starts. The architecture path uses it to schedule next-layer
+// predicted-expert prefetch (which needs this layer's choices as its
+// prediction input) so that prefetch overlaps this layer's expert
+// fetch+compute and the next attention block, instead of only
+// starting once this layer's MoE has fully finished. onRoute must be
+// cheap scheduling only (the fetch_cache hook is admission-controlled
+// async warming); it runs on the critical path before demand fetch.
+func moeForwardLogitsOnRoute(x, logits []float32, topK, layer int, cfg routerConfig, src expertSource, onRoute func([]ExpertChoice)) ([]float32, []ExpertChoice, fetchStats, error) {
 	var stats fetchStats
 	if len(x) == 0 {
 		return nil, nil, stats, fmt.Errorf("moeForward: empty hidden state")
@@ -131,6 +144,9 @@ func moeForwardLogits(x, logits []float32, topK, layer int, cfg routerConfig, sr
 		return nil, nil, stats, fmt.Errorf("moeForward: nil expert source")
 	}
 	choices := moeRoute(logits, cfg, topK)
+	if onRoute != nil {
+		onRoute(choices)
+	}
 
 	type result struct {
 		out   []float32
@@ -193,6 +209,16 @@ func moeForwardLogits(x, logits []float32, topK, layer int, cfg routerConfig, sr
 // position. Stats count each distinct expert's slices once, which is
 // the traffic actually served.
 func moeForwardLogitsBatch(xs, logitsAll [][]float32, topK, layer int, cfg routerConfig, src expertSource) ([][]float32, [][]ExpertChoice, fetchStats, error) {
+	return moeForwardLogitsBatchOnRoute(xs, logitsAll, topK, layer, cfg, src, nil)
+}
+
+// moeForwardLogitsBatchOnRoute is moeForwardLogitsBatch plus an
+// onRoute hook invoked after every position is routed/grouped but
+// BEFORE the first expert fetch (see moeForwardLogitsOnRoute).
+// qwen4exp uses it to fire next-layer expert prediction from the
+// last position's routing under this layer's fetch+compute instead
+// of after it.
+func moeForwardLogitsBatchOnRoute(xs, logitsAll [][]float32, topK, layer int, cfg routerConfig, src expertSource, onRoute func([][]ExpertChoice)) ([][]float32, [][]ExpertChoice, fetchStats, error) {
 	var stats fetchStats
 	if len(xs) == 0 || len(xs) != len(logitsAll) {
 		return nil, nil, stats, fmt.Errorf("moeForwardBatch: %d positions but %d router logit rows", len(xs), len(logitsAll))
@@ -219,6 +245,9 @@ func moeForwardLogitsBatch(xs, logitsAll [][]float32, topK, layer int, cfg route
 			}
 			groups[c.Expert] = append(groups[c.Expert], assignment{pos, ci})
 		}
+	}
+	if onRoute != nil {
+		onRoute(choicesAll)
 	}
 	// outs[pos][choice] is written by exactly one expert job.
 	outs := make([][][]float32, len(xs))
@@ -359,20 +388,41 @@ type moeBlockWeights struct {
 func forwardBlockMoE(x []float32, w moeBlockWeights, kv *KVCache, pos int, src expertSource) ([]float32, []ExpertChoice, fetchStats, error) {
 	x = attentionResidual(x, w.transformerWeights, kv, pos)
 	h := rmsNorm(x, w.FFNNorm, w.eps())
+	// The shared expert is deterministic and resident: run it
+	// concurrently with routing + routed expert fetch/compute
+	// instead of serialising it after them (cold, it hides under
+	// the fetch; warm, total work is unchanged). The residual
+	// addition order below is unchanged, so results are
+	// bit-identical. Same pattern as qwen4exp/deepseek41 moe.
+	type sharedResult struct {
+		out []float32
+		err error
+	}
+	var sharedCh chan sharedResult
+	if w.Shared != nil {
+		sharedCh = make(chan sharedResult, 1)
+		go func() {
+			out, err := w.Shared.run(h)
+			sharedCh <- sharedResult{out, err}
+		}()
+	}
 	moeOut, choices, stats, err := moeForward(h, w.Router, w.NExpert, w.TopK, w.Layer, w.RouterCfg, src)
 	if err != nil {
+		if sharedCh != nil {
+			<-sharedCh // drain: no goroutine outlives the block
+		}
 		return x, choices, stats, err
 	}
 	for i := range x {
 		x[i] += moeOut[i]
 	}
-	if w.Shared != nil {
-		shared, err := w.Shared.run(h)
-		if err != nil {
-			return x, choices, stats, fmt.Errorf("shared expert: %w", err)
+	if sharedCh != nil {
+		shared := <-sharedCh
+		if shared.err != nil {
+			return x, choices, stats, fmt.Errorf("shared expert: %w", shared.err)
 		}
 		for i := range x {
-			x[i] += shared[i]
+			x[i] += shared.out[i]
 		}
 	}
 	return x, choices, stats, nil

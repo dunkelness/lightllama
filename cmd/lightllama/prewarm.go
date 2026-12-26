@@ -111,6 +111,9 @@ type prewarmItem struct {
 	Expert   int    `json:"expert,omitempty"` // expert slices only
 
 	model Model // owning shard's Model (repo+file), for hfURL; not stored
+	// expertRank is the trace rank of this expert in its layer
+	// (0 = most routed); not stored — manifest item order carries it.
+	expertRank int
 }
 
 type prewarmPlan struct {
@@ -151,14 +154,59 @@ type prewarmOptions struct {
 	// ExpertScope identifies the trace+cap in the manifest scope, so
 	// a changed trace never resumes a stale expert plan.
 	ExpertScope string
-	DryRun      bool
-	Offline     bool // verify only, fetch nothing
-	Force       bool // fetch even if plan exceeds cache budget
+	// ExpertProb maps "layer:expert" to the traced use probability
+	// (share of that layer's routing records naming the expert).
+	// Cold ordering/budget selection use it; absent = unknown (0.5).
+	ExpertProb map[string]float64
+	// Order is the plan fetch order: "cold" (default, coldplan.go:
+	// certain trunk+head before traced experts, substage/LPT order)
+	// or "forward" (legacy globals/layers/experts/head alphabetical).
+	Order string
+	// BandwidthMbps, when > 0, adds a cold-TTFT estimate for the
+	// missing set to the summary (estimate only, no behaviour change
+	// beyond budget-selection density).
+	BandwidthMbps float64
+	// BandwidthMeasured labels BandwidthMbps as measured on this
+	// link (vs assumed); only affects estimate labelling.
+	BandwidthMeasured bool
+	// CoalesceGapBytes > 0 merges scheduled items in one file whose
+	// gap is at most this into single Range fetches (sliced into the
+	// exact per-item cache keys). Opt-in: gap bytes are extra CDN
+	// bytes, counted in FetchedBytes and in the MaxBytes reservation.
+	CoalesceGapBytes int64
+	// fetchSpan fetches one coalesced span; injectable for tests.
+	// nil + default fetch = fetchModelRangeSourced. Coalescing is
+	// disabled when a per-item fetch is injected without fetchSpan.
+	fetchSpan func(it prewarmItem, start, length int64) ([]byte, bool, error)
+	DryRun    bool
+	Offline   bool // verify only, fetch nothing
+	Force     bool // fetch even if plan exceeds cache budget
 }
 
 // validatePrewarmOnly is the single --only check, shared by the CLI
 // parser (which must reject a bad value before resolving the model,
 // reading a manifest or touching the CDN) and buildPrewarmPlan.
+func validatePrewarmOrder(order string) error {
+	switch order {
+	case "", "cold", "forward":
+		return nil
+	}
+	return fmt.Errorf("prewarm: --order %q, want cold|forward", order)
+}
+
+// expertProbFunc adapts ExpertProb to the coldplan callback shape.
+func (o prewarmOptions) expertProbFunc() func(prewarmItem) float64 {
+	if len(o.ExpertProb) == 0 {
+		return nil
+	}
+	return func(it prewarmItem) float64 {
+		if p, ok := o.ExpertProb[fmt.Sprintf("%d:%d", tensorLayer(it.Name), it.Expert)]; ok {
+			return p
+		}
+		return 0.5
+	}
+}
+
 func validatePrewarmOnly(only string) error {
 	switch only {
 	case "", "all", prewarmKindDeterministic, prewarmKindLMHead, "experts":
@@ -180,7 +228,11 @@ func (o prewarmOptions) scope() string {
 	if o.LayerLo >= 0 {
 		layers = fmt.Sprintf("%d-%d", o.LayerLo, o.LayerHi)
 	}
-	scope := fmt.Sprintf("only=%s layers=%s rows=%d", only, layers, rows)
+	order := o.Order
+	if order == "" {
+		order = "cold"
+	}
+	scope := fmt.Sprintf("only=%s layers=%s rows=%d order=%s", only, layers, rows, order)
 	if o.ExpertScope != "" {
 		scope += " experts=" + o.ExpertScope
 	}
@@ -233,15 +285,21 @@ func lmHeadTensorName(set *shardSet) string {
 }
 
 // buildPrewarmPlan derives the deterministic + LM-head chunk plan from
-// a shard-merged tensor directory. Pure: no I/O. Order is forward
-// order — globals, then layers ascending (name order inside a layer),
-// then LM-head row chunks ascending — so a byte-capped partial run
-// always warms a useful prefix and resuming continues where it stopped.
+// a shard-merged tensor directory. Pure: no I/O. Default order is the
+// cold first-token order (coldplan.go orderColdPrewarmItems): certain
+// bytes (trunk substages layer-ascending, final norm, LM-head chunks)
+// before probabilistic traced experts (trace-rank order), so a
+// byte-capped partial run spends on bytes that certainly save fetch
+// time. --order forward restores the legacy globals/layers/experts/
+// head alphabetical order.
 func buildPrewarmPlan(set *shardSet, opts prewarmOptions) (*prewarmPlan, error) {
 	if set == nil || len(set.Tensors) == 0 {
 		return nil, fmt.Errorf("prewarm: empty shard set")
 	}
 	if err := validatePrewarmOnly(opts.Only); err != nil {
+		return nil, err
+	}
+	if err := validatePrewarmOrder(opts.Order); err != nil {
 		return nil, err
 	}
 	only := opts.Only
@@ -279,7 +337,7 @@ func buildPrewarmPlan(set *shardSet, opts prewarmOptions) (*prewarmPlan, error) 
 				plan.SkippedUnknownN++
 				continue
 			}
-			for _, expert := range ids {
+			for rank, expert := range ids {
 				start, slice, err := expertSliceGeometry(set.Shards[st.Shard], st.Tensor, expert)
 				if err != nil {
 					return nil, fmt.Errorf("prewarm: %w (expert trace does not match this model?)", err)
@@ -293,7 +351,7 @@ func buildPrewarmPlan(set *shardSet, opts prewarmOptions) (*prewarmPlan, error) 
 					Start:  start,
 					Bytes:  slice,
 					Expert: expert,
-					model:  sm,
+					model:  sm, expertRank: rank,
 				}, 2})
 			}
 			continue
@@ -352,24 +410,38 @@ func buildPrewarmPlan(set *shardSet, opts prewarmOptions) (*prewarmPlan, error) 
 	if len(rankedItems) == 0 {
 		return nil, fmt.Errorf("prewarm: plan is empty for %s (only=%s layers=%d-%d)", set.Model.Name, only, opts.LayerLo, opts.LayerHi)
 	}
-	sort.SliceStable(rankedItems, func(i, j int) bool {
-		a, b := rankedItems[i], rankedItems[j]
-		if a.rank != b.rank {
-			return a.rank < b.rank
-		}
-		if a.rank == 1 || a.rank == 2 {
-			if la, lb := tensorLayer(a.item.Name), tensorLayer(b.item.Name); la != lb {
-				return la < lb
+	if opts.Order == "forward" {
+		sort.SliceStable(rankedItems, func(i, j int) bool {
+			a, b := rankedItems[i], rankedItems[j]
+			if a.rank != b.rank {
+				return a.rank < b.rank
 			}
+			if a.rank == 1 || a.rank == 2 {
+				if la, lb := tensorLayer(a.item.Name), tensorLayer(b.item.Name); la != lb {
+					return la < lb
+				}
+			}
+			if a.item.Expert != b.item.Expert {
+				return a.item.Expert < b.item.Expert
+			}
+			if a.item.Name != b.item.Name {
+				return a.item.Name < b.item.Name
+			}
+			return a.item.RowStart < b.item.RowStart
+		})
+	} else {
+		// Cold order (coldplan.go): certain trunk+final+head before
+		// probabilistic traced experts; substage dependency order
+		// and largest-first inside a substage; experts by trace rank.
+		flat := make([]prewarmItem, len(rankedItems))
+		for i, r := range rankedItems {
+			flat[i] = r.item
 		}
-		if a.item.Expert != b.item.Expert {
-			return a.item.Expert < b.item.Expert
+		flat = orderColdPrewarmItems(flat, opts.expertProbFunc())
+		for i := range rankedItems {
+			rankedItems[i].item = flat[i]
 		}
-		if a.item.Name != b.item.Name {
-			return a.item.Name < b.item.Name
-		}
-		return a.item.RowStart < b.item.RowStart
-	})
+	}
 	h := sha256.New()
 	for _, r := range rankedItems {
 		plan.Items = append(plan.Items, r.item)
@@ -596,52 +668,61 @@ func (s *byteSem) release(n int64) {
 // --- Runner -----------------------------------------------------------------
 
 type prewarmSummary struct {
-	Model           string            `json:"model"`
-	Scope           string            `json:"scope"`
-	Fingerprint     string            `json:"fingerprint"`
-	Manifest        string            `json:"manifest"`
-	FromManifest    bool              `json:"from_manifest"`
-	PlanItems       int               `json:"plan_items"`
-	PlanBytes       int64             `json:"plan_bytes"`
-	DetItems        int               `json:"deterministic_items"`
-	DetBytes        int64             `json:"deterministic_bytes"`
-	HeadItems       int               `json:"lm_head_items"`
-	HeadBytes       int64             `json:"lm_head_bytes"`
-	ExpertItems     int               `json:"expert_items"`
-	ExpertBytes     int64             `json:"expert_bytes"`
-	SkippedExpN     int               `json:"skipped_expert_tensors"`
-	SkippedExpB     int64             `json:"skipped_expert_bytes"`
-	SkippedRowN     int               `json:"skipped_row_addressed_tensors"`
-	SkippedRowB     int64             `json:"skipped_row_addressed_bytes"`
-	SkippedUnknownN int               `json:"skipped_unknown_type_tensors"`
-	CachedItems     int               `json:"cached_items"` // already on SSD at scan (chunk cache or local model file)
-	CachedBytes     int64             `json:"cached_bytes"`
-	LocalItems      int               `json:"local_items,omitempty"` // subset of cached: in local GGUF/.part, no chunk copy needed
-	LocalBytes      int64             `json:"local_bytes,omitempty"`
-	FetchedItems    int               `json:"fetched_items"`  // fetched+stored this run
-	FetchedBytes    int64             `json:"fetched_bytes"`  // CDN bytes this run
-	DeferredItems   int               `json:"deferred_items"` // not fetched: cap/offline/dry-run/interrupt
-	DeferredBytes   int64             `json:"deferred_bytes"`
-	FailedItems     int               `json:"failed_items"`
-	BypassedItems   int               `json:"bypassed_items"` // fetched but not stored (over budget)
-	EvictedItems    int               `json:"evicted_items"`  // done, then evicted during this run (verified at end)
-	EvictedBytes    int64             `json:"evicted_bytes"`
-	DoneItems       int               `json:"done_items"` // cached+fetched, verified on SSD
-	DoneBytes       int64             `json:"done_bytes"`
-	RemainingItems  int               `json:"remaining_items"`
-	RemainingBytes  int64             `json:"remaining_bytes"`
-	Complete        bool              `json:"complete"`
-	Interrupted     bool              `json:"interrupted"`
-	DryRun          bool              `json:"dry_run"`
-	Offline         bool              `json:"offline"`
-	InflightBytes   int64             `json:"inflight_bytes"` // effective RAM cap
-	BudgetBytes     int64             `json:"cache_budget_bytes"`
-	BudgetOK        bool              `json:"budget_ok"`
-	ElapsedSec      float64           `json:"elapsed_sec"`
-	RateMBps        float64           `json:"rate_mb_s"` // CDN bytes / elapsed, this run
-	ETASeconds      float64           `json:"eta_seconds,omitempty"`
-	Errors          []string          `json:"errors,omitempty"`
-	Cache           fetchCacheMetrics `json:"cache"`
+	Model           string  `json:"model"`
+	Scope           string  `json:"scope"`
+	Fingerprint     string  `json:"fingerprint"`
+	Manifest        string  `json:"manifest"`
+	FromManifest    bool    `json:"from_manifest"`
+	PlanItems       int     `json:"plan_items"`
+	PlanBytes       int64   `json:"plan_bytes"`
+	DetItems        int     `json:"deterministic_items"`
+	DetBytes        int64   `json:"deterministic_bytes"`
+	HeadItems       int     `json:"lm_head_items"`
+	HeadBytes       int64   `json:"lm_head_bytes"`
+	ExpertItems     int     `json:"expert_items"`
+	ExpertBytes     int64   `json:"expert_bytes"`
+	SkippedExpN     int     `json:"skipped_expert_tensors"`
+	SkippedExpB     int64   `json:"skipped_expert_bytes"`
+	SkippedRowN     int     `json:"skipped_row_addressed_tensors"`
+	SkippedRowB     int64   `json:"skipped_row_addressed_bytes"`
+	SkippedUnknownN int     `json:"skipped_unknown_type_tensors"`
+	CachedItems     int     `json:"cached_items"` // already on SSD at scan (chunk cache or local model file)
+	CachedBytes     int64   `json:"cached_bytes"`
+	LocalItems      int     `json:"local_items,omitempty"` // subset of cached: in local GGUF/.part, no chunk copy needed
+	LocalBytes      int64   `json:"local_bytes,omitempty"`
+	FetchedItems    int     `json:"fetched_items"`  // fetched+stored this run
+	FetchedBytes    int64   `json:"fetched_bytes"`  // CDN bytes this run
+	DeferredItems   int     `json:"deferred_items"` // not fetched: cap/offline/dry-run/interrupt
+	DeferredBytes   int64   `json:"deferred_bytes"`
+	FailedItems     int     `json:"failed_items"`
+	BypassedItems   int     `json:"bypassed_items"` // fetched but not stored (over budget)
+	EvictedItems    int     `json:"evicted_items"`  // done, then evicted during this run (verified at end)
+	EvictedBytes    int64   `json:"evicted_bytes"`
+	DoneItems       int     `json:"done_items"` // cached+fetched, verified on SSD
+	DoneBytes       int64   `json:"done_bytes"`
+	RemainingItems  int     `json:"remaining_items"`
+	RemainingBytes  int64   `json:"remaining_bytes"`
+	Complete        bool    `json:"complete"`
+	Interrupted     bool    `json:"interrupted"`
+	DryRun          bool    `json:"dry_run"`
+	Offline         bool    `json:"offline"`
+	InflightBytes   int64   `json:"inflight_bytes"` // effective RAM cap
+	BudgetBytes     int64   `json:"cache_budget_bytes"`
+	BudgetOK        bool    `json:"budget_ok"`
+	ElapsedSec      float64 `json:"elapsed_sec"`
+	RateMBps        float64 `json:"rate_mb_s"` // CDN bytes / elapsed, this run
+	ETASeconds      float64 `json:"eta_seconds,omitempty"`
+	Concurrency     int     `json:"concurrency,omitempty"` // effective workers
+	// Cold-plan reporting (coldplan.go): coalescing actually used,
+	// and the missing-set TTFT estimate at --bandwidth-mbps.
+	CoalesceRuns       int               `json:"coalesce_runs,omitempty"`
+	CoalescedItems     int               `json:"coalesced_items,omitempty"`
+	CoalesceWasteBytes int64             `json:"coalesce_waste_bytes,omitempty"`
+	RequestsSaved      int               `json:"requests_saved,omitempty"`
+	ColdTTFTSeconds    float64           `json:"cold_ttft_est_seconds,omitempty"`
+	ColdTTFTBasis      string            `json:"cold_ttft_basis,omitempty"`
+	Errors             []string          `json:"errors,omitempty"`
+	Cache              fetchCacheMetrics `json:"cache"`
 }
 
 type prewarmProgress struct {
@@ -710,6 +791,38 @@ func verifyPresentLocal(cache *expertFetchCache, items []prewarmItem, promote bo
 	}
 	wg.Wait()
 	return present, localOnly
+}
+
+// fillColdEstimate adds the missing-set cold TTFT estimate and
+// coalescing potential to the summary. Estimate only: header and
+// embedding rows are not in the prewarm plan, compute is zero, so
+// this is a fetch-bound floor for the missing plan bytes, labelled
+// measured-bandwidth vs assumed-bandwidth extrapolation.
+func fillColdEstimate(sum *prewarmSummary, plan *prewarmPlan, missing []prewarmItem, opts prewarmOptions) {
+	if opts.CoalesceGapBytes > 0 && len(missing) > 0 {
+		runs := planColdCoalesce(missing, opts.CoalesceGapBytes, sum.InflightBytes)
+		items, waste, saved := coldCoalesceStats(runs)
+		sum.CoalesceRuns = len(runs)
+		sum.CoalescedItems = items
+		sum.CoalesceWasteBytes = waste
+		sum.RequestsSaved = saved
+	}
+	if opts.BandwidthMbps <= 0 || len(missing) == 0 {
+		return
+	}
+	miss := make(map[string]bool, len(missing))
+	for _, it := range missing {
+		miss[it.Key] = true
+	}
+	in := coldPlanFromPrewarm(plan, miss)
+	in.BandwidthBps = opts.BandwidthMbps * 1e6
+	in.PerConnBps = in.BandwidthBps / 4
+	in.RTTSec = 0.05
+	in.BandwidthMeasured = opts.BandwidthMeasured
+	in.BandwidthSource = "prewarm --bandwidth-mbps; plan bytes only, no header/embed/compute"
+	est := estimateColdTTFT(in, coldPlannerPolicy())
+	sum.ColdTTFTSeconds = est.Seconds
+	sum.ColdTTFTBasis = est.Basis
 }
 
 // runPrewarm executes a plan against a fetch cache. fetch pulls one
@@ -784,6 +897,7 @@ func runPrewarm(plan *prewarmPlan, cache *expertFetchCache, opts prewarmOptions,
 		for _, it := range missing {
 			sum.DeferredBytes += it.Bytes
 		}
+		fillColdEstimate(&sum, plan, missing, opts)
 		finishSummary(&sum, done, start, cache)
 		return sum, fmt.Errorf("prewarm: plan %d bytes + %d other cached bytes exceeds cache budget %d; raise LIGHTLLAMA_CACHE_BUDGET_MB, narrow --only/--layers, or pass --force (LRU will evict warmed chunks)",
 			plan.TotalBytes, metrics.StoredBytes-sum.CachedBytes, metrics.BudgetBytes)
@@ -841,6 +955,7 @@ func runPrewarm(plan *prewarmPlan, cache *expertFetchCache, opts prewarmOptions,
 		for _, it := range missing {
 			sum.DeferredBytes += it.Bytes
 		}
+		fillColdEstimate(&sum, plan, missing, opts)
 		finishSummary(&sum, done, start, cache)
 		return sum, nil
 	}
@@ -850,31 +965,81 @@ func runPrewarm(plan *prewarmPlan, cache *expertFetchCache, opts prewarmOptions,
 	// scheduling, so the cap is never overshot by in-flight items; an
 	// item that does not fit the remaining cap is deferred (a later,
 	// smaller one may still fit), never partially fetched.
-	concurrency := opts.Concurrency
-	if concurrency <= 0 {
-		concurrency = 4
-	}
-	if concurrency > 16 {
-		concurrency = 16
-	}
+	// Adaptive workers: fixed 4 underused the 16-slot Range pool on
+	// many-small-item plans; in-flight bytes still bound RAM.
+	concurrency := coldPrewarmConcurrency(missing, opts.Concurrency)
+	sum.Concurrency = concurrency
 	sem := newByteSem(sum.InflightBytes)
-	// The schedule is deterministic — reservation only grows, so an
-	// item that does not fit the remaining cap now never fits later
-	// this run — so compute it in one pass instead of rescanning
-	// the missing list under mu on every pick (O(n^2) with a byte
-	// cap over thousands of expert items). Workers pull scheduled
-	// items in plan order; unattempted ones (interrupt) defer.
-	var scheduled []prewarmItem
-	var reserved int64
-	for _, it := range missing {
-		if opts.MaxItems > 0 && len(scheduled) >= opts.MaxItems {
-			break
+	// Scheduling units: single items, or coalesced same-file spans
+	// when --coalesce-gap is set and a span fetch is available
+	// (default CDN fetch or injected fetchSpan). Reservation counts
+	// span bytes (items + gap waste) against MaxBytes, so the cap
+	// is never overshot by coalescing. When a cap binds and
+	// coalescing is off, selectColdBudget picks by expected saved
+	// time per byte (certain before probabilistic) instead of raw
+	// plan order; uncapped runs keep plan (cold) order for LRU.
+	type unit struct {
+		items []prewarmItem
+		run   *coldCoalesceRun // non-nil when coalesced span fetch
+		cost  int64            // CDN bytes reserved (span or item)
+	}
+	var units []unit
+	coalesce := opts.CoalesceGapBytes > 0 && (defaultFetch || opts.fetchSpan != nil)
+	if coalesce {
+		runs := planColdCoalesce(missing, opts.CoalesceGapBytes, sum.InflightBytes)
+		planIndex := make(map[string]int, len(plan.Items))
+		for i, it := range plan.Items {
+			planIndex[it.Key] = i
 		}
-		if opts.MaxBytes > 0 && reserved+it.Bytes > opts.MaxBytes {
-			continue // may fit a later, smaller item
+		sort.SliceStable(runs, func(i, j int) bool {
+			// Run priority = earliest plan (cold-order) item inside.
+			mi, mj := len(plan.Items), len(plan.Items)
+			for _, it := range runs[i].Items {
+				if planIndex[it.Key] < mi {
+					mi = planIndex[it.Key]
+				}
+			}
+			for _, it := range runs[j].Items {
+				if planIndex[it.Key] < mj {
+					mj = planIndex[it.Key]
+				}
+			}
+			return mi < mj
+		})
+		var reserved int64
+		scheduledItems := 0
+		for i := range runs {
+			r := &runs[i]
+			cost := r.End - r.Start
+			if opts.MaxItems > 0 && scheduledItems+len(r.Items) > opts.MaxItems {
+				continue
+			}
+			if opts.MaxBytes > 0 && reserved+cost > opts.MaxBytes {
+				continue // a later, smaller run may fit
+			}
+			units = append(units, unit{items: r.Items, run: r, cost: cost})
+			reserved += cost
+			scheduledItems += len(r.Items)
 		}
-		scheduled = append(scheduled, it)
-		reserved += it.Bytes
+	} else {
+		var missingBytes int64
+		for _, it := range missing {
+			missingBytes += it.Bytes
+		}
+		capBinds := (opts.MaxBytes > 0 && missingBytes > opts.MaxBytes) ||
+			(opts.MaxItems > 0 && len(missing) > opts.MaxItems)
+		var scheduled []prewarmItem
+		if capBinds {
+			bw := opts.BandwidthMbps * 1e6
+			sel := selectColdBudget(missing, opts.MaxBytes, opts.MaxItems,
+				bw, 0.05, opts.expertProbFunc())
+			scheduled = sel.Items
+		} else {
+			scheduled = missing
+		}
+		for _, it := range scheduled {
+			units = append(units, unit{items: []prewarmItem{it}, cost: it.Bytes})
+		}
 	}
 	attempted := map[string]bool{}
 	doneBytes := sum.CachedBytes
@@ -914,6 +1079,18 @@ func runPrewarm(plan *prewarmPlan, cache *expertFetchCache, opts prewarmOptions,
 		}
 		saveManifest(false)
 	}
+	recordOne := func(item prewarmItem, hit bool, err error) {
+		switch {
+		case err != nil:
+			record(item, "failed", err)
+		case hit:
+			record(item, "cached", nil)
+		case cache.Has(item.Key, item.Bytes, false):
+			record(item, "fetched", nil)
+		default:
+			record(item, "bypassed", nil)
+		}
+	}
 	var nextItem atomic.Int64
 	var wg sync.WaitGroup
 	for w := 0; w < concurrency; w++ {
@@ -925,15 +1102,58 @@ func runPrewarm(plan *prewarmPlan, cache *expertFetchCache, opts prewarmOptions,
 					return
 				}
 				i := int(nextItem.Add(1) - 1)
-				if i >= len(scheduled) {
+				if i >= len(units) {
 					return
 				}
-				item := scheduled[i]
-				held := sem.acquire(item.Bytes)
+				u := units[i]
+				held := sem.acquire(u.cost)
 				if stop != nil && stop.Load() {
 					sem.release(held)
 					return // reserved but never attempted: deferred
 				}
+				if u.run != nil && len(u.items) > 1 {
+					// One Range for the span, sliced into exact
+					// per-item cache keys. Gap waste was reserved
+					// against MaxBytes and is added to FetchedBytes.
+					spanFetch := opts.fetchSpan
+					if spanFetch == nil {
+						spanFetch = func(it prewarmItem, start, length int64) ([]byte, bool, error) {
+							return fetchModelRangeSourced(it.model, start, length)
+						}
+					}
+					data, local, err := spanFetch(u.items[0], u.run.Start, u.run.End-u.run.Start)
+					if err == nil && int64(len(data)) != u.run.End-u.run.Start {
+						err = fmt.Errorf("coalesced span %s [%d,%d): got %d bytes",
+							u.run.File, u.run.Start, u.run.End, len(data))
+					}
+					if err != nil {
+						for _, item := range u.items {
+							record(item, "failed", err)
+						}
+					} else {
+						if !local && u.run.WasteBytes > 0 {
+							mu.Lock()
+							sum.FetchedBytes += u.run.WasteBytes
+							sum.CoalesceWasteBytes += u.run.WasteBytes
+							mu.Unlock()
+						}
+						mu.Lock()
+						sum.CoalesceRuns++
+						sum.CoalescedItems += len(u.items)
+						sum.RequestsSaved += len(u.items) - 1
+						mu.Unlock()
+						for _, item := range u.items {
+							off := item.Start - u.run.Start
+							slice := append([]byte(nil), data[off:off+item.Bytes]...)
+							_, hit, gerr := cache.GetSourced(item.Key, item.Bytes,
+								func() ([]byte, bool, error) { return slice, local, nil })
+							recordOne(item, hit, gerr)
+						}
+					}
+					sem.release(held)
+					continue
+				}
+				item := u.items[0]
 				var hit bool
 				var err error
 				if defaultFetch {
@@ -948,16 +1168,7 @@ func runPrewarm(plan *prewarmPlan, cache *expertFetchCache, opts prewarmOptions,
 					})
 				}
 				sem.release(held)
-				switch {
-				case err != nil:
-					record(item, "failed", err)
-				case hit:
-					record(item, "cached", nil)
-				case cache.Has(item.Key, item.Bytes, false):
-					record(item, "fetched", nil)
-				default:
-					record(item, "bypassed", nil)
-				}
+				recordOne(item, hit, err)
 			}
 		}()
 	}
@@ -986,6 +1197,15 @@ func runPrewarm(plan *prewarmPlan, cache *expertFetchCache, opts prewarmOptions,
 		}
 	}
 	saveManifest(true)
+	if opts.BandwidthMbps > 0 {
+		runs, items, waste, saved := sum.CoalesceRuns, sum.CoalescedItems,
+			sum.CoalesceWasteBytes, sum.RequestsSaved
+		fillColdEstimate(&sum, plan, missing, opts)
+		if runs > 0 { // actuals beat potential
+			sum.CoalesceRuns, sum.CoalescedItems = runs, items
+			sum.CoalesceWasteBytes, sum.RequestsSaved = waste, saved
+		}
+	}
 	finishSummary(&sum, done, start, cache)
 	if sum.FailedItems > 0 {
 		return sum, fmt.Errorf("prewarm: %d item(s) failed (first: %s); rerun to resume", sum.FailedItems, sum.Errors[0])
@@ -1022,9 +1242,19 @@ func finishSummary(sum *prewarmSummary, done map[string]int64, start time.Time, 
 // trace bytes + cap for the manifest scope, so editing the trace or
 // changing the cap rebuilds the plan instead of resuming a stale one.
 func loadExpertTrace(path string, perLayer int) (map[int][]int, string, error) {
+	ids, _, scope, err := loadExpertTraceProbs(path, perLayer)
+	return ids, scope, err
+}
+
+// loadExpertTraceProbs is loadExpertTrace plus per-expert use
+// probabilities ("layer:expert" -> recency-weighted share of that
+// layer's routing records naming the expert), for cold ordering and
+// byte-budget selection. Probabilities are trace estimates, not
+// guarantees: a new topic routes differently.
+func loadExpertTraceProbs(path string, perLayer int) (map[int][]int, map[string]float64, string, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return nil, "", fmt.Errorf("prewarm: expert trace: %w", err)
+		return nil, nil, "", fmt.Errorf("prewarm: expert trace: %w", err)
 	}
 	lines := strings.Split(string(data), "\n")
 	nonEmpty := 0
@@ -1034,6 +1264,7 @@ func loadExpertTrace(path string, perLayer int) (map[int][]int, string, error) {
 		}
 	}
 	freq := map[int]map[int]float64{}
+	layerWeight := map[int]float64{}
 	seen := 0
 	for i, line := range lines {
 		line = strings.TrimSpace(line)
@@ -1050,25 +1281,27 @@ func loadExpertTrace(path string, perLayer int) (map[int][]int, string, error) {
 			Experts []int `json:"experts"`
 		}
 		if err := json.Unmarshal([]byte(line), &rec); err != nil {
-			return nil, "", fmt.Errorf("prewarm: expert trace %s line %d: %w", path, i+1, err)
+			return nil, nil, "", fmt.Errorf("prewarm: expert trace %s line %d: %w", path, i+1, err)
 		}
 		if rec.Layer < 0 {
-			return nil, "", fmt.Errorf("prewarm: expert trace %s line %d: layer %d", path, i+1, rec.Layer)
+			return nil, nil, "", fmt.Errorf("prewarm: expert trace %s line %d: layer %d", path, i+1, rec.Layer)
 		}
 		if freq[rec.Layer] == nil {
 			freq[rec.Layer] = map[int]float64{}
 		}
+		layerWeight[rec.Layer] += weight
 		for _, e := range rec.Experts {
 			if e < 0 {
-				return nil, "", fmt.Errorf("prewarm: expert trace %s line %d: expert %d", path, i+1, e)
+				return nil, nil, "", fmt.Errorf("prewarm: expert trace %s line %d: expert %d", path, i+1, e)
 			}
 			freq[rec.Layer][e] += weight
 		}
 	}
 	if len(freq) == 0 {
-		return nil, "", fmt.Errorf("prewarm: expert trace %s has no routing records (run the model with LIGHTLLAMA_EXPERT_TRACE=%s first)", path, path)
+		return nil, nil, "", fmt.Errorf("prewarm: expert trace %s has no routing records (run the model with LIGHTLLAMA_EXPERT_TRACE=%s first)", path, path)
 	}
 	ids := map[int][]int{}
+	probs := map[string]float64{}
 	for layer, counts := range freq {
 		ranked := make([]int, 0, len(counts))
 		for e := range counts {
@@ -1084,10 +1317,15 @@ func loadExpertTrace(path string, perLayer int) (map[int][]int, string, error) {
 			ranked = ranked[:perLayer]
 		}
 		ids[layer] = ranked
+		for _, e := range ranked {
+			if layerWeight[layer] > 0 {
+				probs[fmt.Sprintf("%d:%d", layer, e)] = counts[e] / layerWeight[layer]
+			}
+		}
 	}
 	sum := sha256.Sum256(data)
 	scope := fmt.Sprintf("%s:%d", hex.EncodeToString(sum[:8]), perLayer)
-	return ids, scope, nil
+	return ids, probs, scope, nil
 }
 
 // --- CLI --------------------------------------------------------------------
@@ -1167,7 +1405,17 @@ unless --expert-trace names the probable ones).
   --layers A-B                       deterministic layers only (globals kept)
   --max-bytes SIZE                   cap CDN bytes this run (e.g. 500MB, 2GiB)
   --max-items N                      cap fetches this run
-  --concurrency N                    parallel fetches (default 4, max 16)
+  --concurrency N                    parallel fetches (default adaptive 8-16
+                                     by item size, max 16; RAM bounded by
+                                     --inflight-bytes)
+  --order cold|forward               fetch order (default cold: certain
+                                     trunk+head before traced experts)
+  --bandwidth-mbps N                 report missing-set cold TTFT floor
+                                     estimate at N MB/s (extrapolation)
+  --bandwidth-measured               label --bandwidth-mbps as measured
+  --coalesce-gap SIZE                merge same-file items with gap <= SIZE
+                                     into one Range fetch (default 64KiB,
+                                     0 disables; gap waste counted)
   --inflight-bytes SIZE              cap item bytes fetched at once, i.e.
                                      prewarm RAM (default 128MiB)
   --chunk-rows N                     LM-head rows/chunk (default 1024 = decode)
@@ -1179,7 +1427,7 @@ unless --expert-trace names the probable ones).
 Rerun the same command to resume; Ctrl-C stops cleanly after in-flight items.`
 
 func runPrewarmCommand(args []string, stdout, stderr io.Writer) error {
-	opts := prewarmOptions{Only: "all", LayerLo: -1, LayerHi: -1}
+	opts := prewarmOptions{Only: "all", LayerLo: -1, LayerHi: -1, CoalesceGapBytes: 64 << 10}
 	var modelName string
 	var expertTrace string
 	expertsPerLayer := 0
@@ -1274,6 +1522,32 @@ func runPrewarmCommand(args []string, stdout, stderr io.Writer) error {
 					err = fmt.Errorf("prewarm: --inflight-bytes %q, want a positive size like 64MiB", v)
 				}
 			}
+		case "--order":
+			if opts.Order, err = next(); err == nil {
+				err = validatePrewarmOrder(opts.Order)
+				if opts.Order == "" {
+					err = fmt.Errorf("prewarm: --order needs a value, want cold|forward")
+				}
+			}
+		case "--bandwidth-mbps":
+			var v string
+			if v, err = next(); err == nil {
+				var f float64
+				if f, err = strconv.ParseFloat(v, 64); err != nil || f <= 0 || math.IsNaN(f) || math.IsInf(f, 0) {
+					err = fmt.Errorf("prewarm: --bandwidth-mbps %q, want a positive number", v)
+				} else {
+					opts.BandwidthMbps = f
+				}
+			}
+		case "--bandwidth-measured":
+			err = boolFlag(&opts.BandwidthMeasured)
+		case "--coalesce-gap":
+			var v string
+			if v, err = next(); err == nil {
+				if opts.CoalesceGapBytes, err = parseByteSize(v); err != nil {
+					err = fmt.Errorf("prewarm: --coalesce-gap %q, want a size like 64KiB", v)
+				}
+			}
 		case "--chunk-rows":
 			err = intFlag(&opts.ChunkRows)
 		case "--dry-run":
@@ -1312,7 +1586,7 @@ func runPrewarmCommand(args []string, stdout, stderr io.Writer) error {
 			expertsPerLayer = 8
 		}
 		var terr error
-		if opts.ExpertIDs, opts.ExpertScope, terr = loadExpertTrace(expertTrace, expertsPerLayer); terr != nil {
+		if opts.ExpertIDs, opts.ExpertProb, opts.ExpertScope, terr = loadExpertTraceProbs(expertTrace, expertsPerLayer); terr != nil {
 			return terr
 		}
 	}
@@ -1438,6 +1712,13 @@ func runPrewarmCommand(args []string, stdout, stderr io.Writer) error {
 			sum.FailedItems, sum.BypassedItems+sum.EvictedItems, sum.ElapsedSec, sum.RateMBps)
 		if sum.ETASeconds > 0 {
 			fmt.Fprintf(stdout, " eta=%.0fs", sum.ETASeconds)
+		}
+		if sum.ColdTTFTSeconds > 0 {
+			fmt.Fprintf(stdout, " cold_ttft_floor_est=%.0fs basis=%q", sum.ColdTTFTSeconds, sum.ColdTTFTBasis)
+		}
+		if sum.CoalesceRuns > 0 {
+			fmt.Fprintf(stdout, " coalesce_runs=%d requests_saved=%d waste=%s",
+				sum.CoalesceRuns, sum.RequestsSaved, formatBytes(sum.CoalesceWasteBytes))
 		}
 		fmt.Fprintf(stdout, "\nmanifest=%s fingerprint=%s budget_ok=%v cache_entries=%d cache_stored=%s cache_cdn_bytes=%d\n",
 			sum.Manifest, sum.Fingerprint[:min(12, len(sum.Fingerprint))], sum.BudgetOK,

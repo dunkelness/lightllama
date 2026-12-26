@@ -468,16 +468,20 @@ func TestFetchCachePrefetchNextLayer(t *testing.T) {
 		t.Fatalf("validation pulled CDN: calls=%d", rangeCalls.Load())
 	}
 
-	// Fallback with no history: predict current layer's experts.
+	// No history: no evidence, so no speculative CDN burn by default
+	// (same-ID fallback was near-random on the cold first token).
 	c2 := newExpertFetchCache(fetchCacheConfig{
 		Dir: t.TempDir(), BudgetBytes: 1 << 20, TouchInterval: -1, FetchRange: fakeCDN,
 	})
 	predicted, scheduled = c2.PrefetchNextLayer(model, info, 0,
 		[]ExpertChoice{{Expert: 1}, {Expert: 1}, {Expert: 0}})
-	if fmt.Sprint(predicted) != "[1 0]" || scheduled != 6 {
-		t.Fatalf("fallback predicted=%v scheduled=%d", predicted, scheduled)
+	if len(predicted) != 0 || scheduled != 0 {
+		t.Fatalf("cold fallback predicted=%v scheduled=%d, want none", predicted, scheduled)
 	}
 	c2.FlushPrefetch()
+	if rangeCalls.Load() != 6 {
+		t.Fatalf("cold speculation pulled CDN: calls=%d", rangeCalls.Load())
+	}
 }
 
 // Mixed concurrent demand+prefetch stays within budget (run with -race).

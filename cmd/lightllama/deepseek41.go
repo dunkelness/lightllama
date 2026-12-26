@@ -1636,6 +1636,16 @@ func (m *ds41Model) moe(layer int, x []float32) ([]float32, []ExpertChoice, fetc
 	recordExpertTrace(layer, choices)
 	if m.expCache != nil {
 		m.expCache.record(layer, choices)
+		// Schedule next layer's predicted experts now, at route
+		// time, so they overlap this layer's expert fetch+compute
+		// as well as the next attention block. prefetchLayer at
+		// the next layer would do this anyway; prefetchPredicted
+		// is idempotent (existing entries are skipped) and its
+		// semaphore bounds concurrency, so the early call only
+		// moves the start time.
+		if layer+1 < cfg.Layers {
+			m.expCache.prefetchPredicted(layer + 1)
+		}
 	}
 	type result struct {
 		out   []float32

@@ -77,7 +77,10 @@ type fetchCacheConfig struct {
 	// TouchInterval throttles mtime refresh on demand hits so LRU order
 	// survives restarts without a write syscall per hit. 0 = 1h, <0 = never.
 	TouchInterval time.Duration
-	// FetchRange pulls one CDN slice; nil = fetchRange. Injectable for tests.
+	// FetchRange pulls one CDN slice; nil = the scheduled CDN path
+	// (fetchRangeParallelURLPriority, loader.go: parallel subranges,
+	// demand/prefetch priority, redirect cache). Injectable for tests;
+	// an injected func receives no priority signal.
 	FetchRange func(rawURL string, start, length int64) ([]byte, error)
 }
 
@@ -116,12 +119,24 @@ type fetchCacheMetrics struct {
 	PredictTotal         int64 `json:"predict_total"`  // predicted experts scored
 	PredictActual        int64 `json:"predict_actual"` // routed experts in scored layers
 	PrefetchInflight     int64 `json:"prefetch_inflight_bytes"`
-	Entries              int   `json:"entries"`
-	StoredBytes          int64 `json:"stored_bytes"`
-	BudgetBytes          int64 `json:"budget_bytes"`
-	MemEntries           int   `json:"mem_entries"`
-	MemStoredBytes       int64 `json:"mem_stored_bytes"`
-	MemBudgetBytes       int64 `json:"mem_budget_bytes"`
+	// Wire-level CDN counters (loader.go cdnFetchMetrics), filled
+	// on snapshot: requests actually issued, redirect hops avoided,
+	// priority-gate wait, measured per-request throughput.
+	CDNRequests              int64 `json:"cdn_requests"`
+	CDNRedirectResolves      int64 `json:"cdn_redirect_resolves"`
+	CDNRedirectCacheHits     int64 `json:"cdn_redirect_cache_hits"`
+	CDNRedirectInvalidations int64 `json:"cdn_redirect_invalidations"`
+	CDNMirrorFallbacks       int64 `json:"cdn_mirror_fallbacks"`
+	CDNHeaderCacheHits       int64 `json:"cdn_header_cache_hits"`
+	CDNGateWaitDemandMs      int64 `json:"cdn_gate_wait_demand_ms"`
+	CDNGateWaitPrefetchMs    int64 `json:"cdn_gate_wait_prefetch_ms"`
+	CDNThroughputBps         int64 `json:"cdn_throughput_bps"`
+	Entries                  int   `json:"entries"`
+	StoredBytes              int64 `json:"stored_bytes"`
+	BudgetBytes              int64 `json:"budget_bytes"`
+	MemEntries               int   `json:"mem_entries"`
+	MemStoredBytes           int64 `json:"mem_stored_bytes"`
+	MemBudgetBytes           int64 `json:"mem_budget_bytes"`
 }
 
 // HitRate is the share of demand requests that cost no CDN fetch of their
@@ -135,14 +150,17 @@ func (m fetchCacheMetrics) HitRate() float64 {
 }
 
 func (m fetchCacheMetrics) String() string {
-	return fmt.Sprintf("fetch_cache entries=%d stored=%d budget=%d mem_entries=%d mem_stored=%d hits=%d mem_hits=%d misses=%d deduped=%d hit_rate=%.3f hit_bytes=%d served_bytes=%d cdn_bytes=%d evictions=%d evicted_bytes=%d bypassed=%d prefetch_fetches=%d prefetch_bytes=%d prefetch_hits=%d prefetch_skipped=%d prefetch_used=%d prefetch_used_bytes=%d prefetch_wasted=%d prefetch_wasted_bytes=%d local_hits=%d local_bytes=%d prefetch_local_skipped=%d predict_hits=%d/%d errors=%d",
+	return fmt.Sprintf("fetch_cache entries=%d stored=%d budget=%d mem_entries=%d mem_stored=%d hits=%d mem_hits=%d misses=%d deduped=%d hit_rate=%.3f hit_bytes=%d served_bytes=%d cdn_bytes=%d evictions=%d evicted_bytes=%d bypassed=%d prefetch_fetches=%d prefetch_bytes=%d prefetch_hits=%d prefetch_skipped=%d prefetch_used=%d prefetch_used_bytes=%d prefetch_wasted=%d prefetch_wasted_bytes=%d local_hits=%d local_bytes=%d prefetch_local_skipped=%d predict_hits=%d/%d errors=%d cdn_requests=%d cdn_redirect_resolves=%d cdn_redirect_cache_hits=%d cdn_header_cache_hits=%d cdn_gate_wait_demand_ms=%d cdn_gate_wait_prefetch_ms=%d cdn_throughput_bps=%d",
 		m.Entries, m.StoredBytes, m.BudgetBytes, m.MemEntries, m.MemStoredBytes,
 		m.Hits, m.MemHits, m.Misses, m.Deduped, m.HitRate(), m.HitBytes,
 		m.ServedBytes, m.CDNBytes, m.Evictions, m.EvictedBytes, m.Bypassed,
 		m.PrefetchFetches, m.PrefetchBytes, m.PrefetchHits, m.PrefetchSkipped,
 		m.PrefetchUsed, m.PrefetchUsedBytes, m.PrefetchWasted,
 		m.PrefetchWastedBytes, m.LocalHits, m.LocalBytes,
-		m.PrefetchLocalSkipped, m.PredictHits, m.PredictTotal, m.Errors)
+		m.PrefetchLocalSkipped, m.PredictHits, m.PredictTotal, m.Errors,
+		m.CDNRequests, m.CDNRedirectResolves, m.CDNRedirectCacheHits,
+		m.CDNHeaderCacheHits, m.CDNGateWaitDemandMs, m.CDNGateWaitPrefetchMs,
+		m.CDNThroughputBps)
 }
 
 type fetchCacheEntry struct {
@@ -218,12 +236,10 @@ func newExpertFetchCache(cfg fetchCacheConfig) *expertFetchCache {
 	if cfg.TouchInterval == 0 {
 		cfg.TouchInterval = defaultFetchCacheTouch
 	}
-	if cfg.FetchRange == nil {
-		// Expert slices go through the parallel subrange path too:
-		// a multi-MiB slice on one connection was the cold-decode
-		// tail even though trunk tensors already split.
-		cfg.FetchRange = fetchRangeParallelURL
-	}
+	// cfg.FetchRange stays nil when not injected: hybridRangeFetch
+	// then uses the scheduled CDN path, which needs to know whether
+	// a slice is demand or speculative prefetch — a plain
+	// func(url,start,length) cannot carry that signal.
 	return &expertFetchCache{
 		cfg:            cfg,
 		lru:            list.New(),
@@ -892,6 +908,16 @@ func (c *expertFetchCache) Metrics() fetchCacheMetrics {
 	m.MemBudgetBytes = c.cfg.MemBudgetBytes
 	m.MemEntries = len(c.memIndex)
 	m.PrefetchInflight = c.prefetchInflight
+	cdn := cdnFetchMetricsSnapshot()
+	m.CDNRequests = cdn.Requests
+	m.CDNRedirectResolves = cdn.RedirectResolves
+	m.CDNRedirectCacheHits = cdn.RedirectCacheHits
+	m.CDNRedirectInvalidations = cdn.RedirectInvalidations
+	m.CDNMirrorFallbacks = cdn.MirrorFallbacks
+	m.CDNHeaderCacheHits = cdn.HeaderCacheHits
+	m.CDNGateWaitDemandMs = cdn.GateWaitDemandMs
+	m.CDNGateWaitPrefetchMs = cdn.GateWaitPrefetchMs
+	m.CDNThroughputBps = cdn.ThroughputBps
 	for _, e := range c.index {
 		if e.ready {
 			m.Entries++
@@ -933,14 +959,20 @@ func expertSliceGeometry(info *GGUFInfo, t TensorInfo, expert int) (start, slice
 }
 
 // hybridRangeFetch is the sourced fetch for one model range: local
-// GGUF/.part first (hybrid.go), CDN (cfg.FetchRange, injectable in
-// tests) only for ranges the local file does not cover.
-func (c *expertFetchCache) hybridRangeFetch(m Model, start, length int64) func() ([]byte, bool, error) {
+// GGUF/.part first (hybrid.go), CDN only for ranges the local file
+// does not cover. prefetch tags speculative slices so the CDN
+// priority gate (loader.go) admits them behind demand; an injected
+// cfg.FetchRange (tests) bypasses scheduling entirely.
+func (c *expertFetchCache) hybridRangeFetch(m Model, start, length int64, prefetch bool) func() ([]byte, bool, error) {
 	return func() ([]byte, bool, error) {
 		if data, ok := localModelRange(m, start, length); ok {
 			return data, true, nil
 		}
-		data, err := c.cfg.FetchRange(hfURL(m), start, length)
+		if c.cfg.FetchRange != nil {
+			data, err := c.cfg.FetchRange(hfURL(m), start, length)
+			return data, false, err
+		}
+		data, err := fetchRangeParallelURLPriority(hfURL(m), start, length, prefetch)
 		return data, false, err
 	}
 }
@@ -952,7 +984,7 @@ func (c *expertFetchCache) FetchExpertSlice(m Model, info *GGUFInfo, t TensorInf
 		return nil, false, err
 	}
 	key := expertCacheKey(m, t, expert, start, slice)
-	return c.GetSourced(key, slice, c.hybridRangeFetch(m, start, slice))
+	return c.GetSourced(key, slice, c.hybridRangeFetch(m, start, slice, false))
 }
 
 func expertTensorsForLayer(info *GGUFInfo, layer int) []TensorInfo {
@@ -978,10 +1010,23 @@ func (c *expertFetchCache) FetchLayerExperts(m Model, info *GGUFInfo, layer int,
 		t      TensorInfo
 		expert int
 	}
+	// Dedupe routed experts (a repeat must not double-fetch or
+	// double-count) and issue in ascending expert order: slices
+	// of one tensor are contiguous by expert, so adjacent routed
+	// experts issue adjacent ranges together.
+	seen := map[int]bool{}
+	var experts []int
+	for _, ch := range choices {
+		if !seen[ch.Expert] {
+			seen[ch.Expert] = true
+			experts = append(experts, ch.Expert)
+		}
+	}
+	sort.Ints(experts)
 	var jobs []job
 	for _, t := range tensors {
-		for _, ch := range choices {
-			jobs = append(jobs, job{t, ch.Expert})
+		for _, expert := range experts {
+			jobs = append(jobs, job{t, expert})
 		}
 	}
 	per := make([]fetchStats, len(jobs))
@@ -1089,7 +1134,7 @@ func (c *expertFetchCache) PrefetchLayer(m Model, info *GGUFInfo, layer int, exp
 			}
 			spent += slice
 			key := expertCacheKey(m, t, expert, start, slice)
-			c.prefetchAsyncSourced(key, slice, c.hybridRangeFetch(m, start, slice))
+			c.prefetchAsyncSourced(key, slice, c.hybridRangeFetch(m, start, slice, true))
 			scheduled++
 		}
 	}
@@ -1175,7 +1220,7 @@ func (s *shardSet) prefetchNextLayer(layer int, choices []ExpertChoice) int {
 			}
 			spent += slice
 			key := expertCacheKey(ref.sm, ref.t, expert, start, slice)
-			c.prefetchAsyncSourced(key, slice, c.hybridRangeFetch(ref.sm, start, slice))
+			c.prefetchAsyncSourced(key, slice, c.hybridRangeFetch(ref.sm, start, slice, true))
 			scheduled++
 		}
 	}

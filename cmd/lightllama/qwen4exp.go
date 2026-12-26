@@ -1647,7 +1647,16 @@ func (m *qwen4Model) moeBatch(layer int, xs [][]float32, w qwen4MoEWeights) ([][
 		outs, err := ffnWeightMatricesBatch(xs, w.gate, w.up, w.down, cfg.Hidden, cfg.SharedInter)
 		sharedCh <- sharedResult{outs, err}
 	}()
-	outs, choicesAll, stats, err := moeForwardLogitsBatch(xs, logitsAll, cfg.ExpertTopK, layer, cfg.Router, m.src.experts)
+	// Fire next-layer expert prediction at route time (last
+	// position's choices, the same input afterMoE used after the
+	// whole MoE block) so predicted fetches overlap this layer's
+	// routed fetch+compute and the next attention/SSM block.
+	onRoute := func(choicesAll [][]ExpertChoice) {
+		if len(choicesAll) > 0 {
+			m.afterMoE(layer, choicesAll[len(choicesAll)-1])
+		}
+	}
+	outs, choicesAll, stats, err := moeForwardLogitsBatchOnRoute(xs, logitsAll, cfg.ExpertTopK, layer, cfg.Router, m.src.experts, onRoute)
 	shared := <-sharedCh
 	if err != nil {
 		return nil, choicesAll, stats, err
@@ -1749,7 +1758,7 @@ func (m *qwen4Model) Forward(token int, st *qwen4State) (qwen4Step, error) {
 		if err != nil {
 			return step, fmt.Errorf("layer %d moe: %w", layer, err)
 		}
-		m.afterMoE(layer, choices)
+		// afterMoE already fired at route time inside moeBatch.
 		if err := m.hcCombine(residual, branch, inject); err != nil {
 			return step, fmt.Errorf("layer %d: %w", layer, err)
 		}
@@ -1957,9 +1966,8 @@ func (m *qwen4Model) prefillBatch(prompt []int, st *qwen4State, progress bool, g
 			if err != nil {
 				return step, fmt.Errorf("prefill layer %d moe: %w", layer, err)
 			}
-			// Predict next layer from the last position's routing
-			// (bounded top-k fallback; history carries the rest).
-			m.afterMoE(layer, choicesAll[len(choicesAll)-1])
+			// Next-layer prediction already fired at route time
+			// inside moeBatch (last position's routing).
 			if lastChunk {
 				step.Choices[layer] = choicesAll[len(choicesAll)-1]
 			}
