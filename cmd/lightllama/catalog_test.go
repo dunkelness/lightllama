@@ -386,6 +386,7 @@ func TestServeShowCapabilities(t *testing.T) {
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("/api/show unknown = %d %s", rec.Code, rec.Body)
 	}
+	_ = saveRegistry(map[string]Model{"qwen2.5:0.5b": aliases["qwen2.5:0.5b"]})
 	rec = serveReq(mux, http.MethodGet, "/api/tags", "")
 	if !strings.Contains(rec.Body.String(), `"capabilities"`) {
 		t.Fatalf("/api/tags lacks capabilities: %s", rec.Body)

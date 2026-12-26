@@ -202,11 +202,17 @@ func requireExactArgs(usage string, args []string, n int) error {
 // silent "deleted" success.
 func removeModel(name string) error {
 	reg := loadRegistry()
-	if _, ok := reg[name]; !ok {
+	_, inReg := reg[name]
+	_, inManifest, _ := defaultModelStore().load(name)
+	if !inReg && !inManifest {
 		return fmt.Errorf("model '%s' not found (not pulled; try: lightllama list)", name)
 	}
 	delete(reg, name)
-	return saveRegistry(reg)
+	if err := saveRegistry(reg); err != nil {
+		return err
+	}
+	_, _, err := defaultModelStore().remove(name)
+	return err
 }
 
 // parseCreateArgs parses `create <name> [-f Modelfile]`: unknown
@@ -265,7 +271,11 @@ func copyModel(src, dst string) error {
 	m.Name = dst
 	reg := loadRegistry()
 	reg[dst] = m
-	return saveRegistry(reg)
+	if err := saveRegistry(reg); err != nil {
+		return err
+	}
+	_, err = defaultModelStore().upsert(newModelManifestEntry(m, canonicalSpec(m)))
+	return err
 }
 
 // parseModelfile extracts the FROM model. Only FROM is supported:
@@ -318,7 +328,11 @@ func createModel(name, modelfile string) error {
 	m.Name = name
 	reg := loadRegistry()
 	reg[name] = m
-	return saveRegistry(reg)
+	if err := saveRegistry(reg); err != nil {
+		return err
+	}
+	_, err = defaultModelStore().upsert(newModelManifestEntry(m, canonicalSpec(m)))
+	return err
 }
 
 // parseNonNegIntArg parses an optional positional integer argument,
@@ -1087,30 +1101,25 @@ func main() {
 			must(fmt.Errorf("usage: lightllama list [--remote]"))
 		}
 		remote := len(args) > 0 && args[0] == "--remote"
-		reg := loadRegistry()
-		names := []string{}
-		for n := range reg {
-			names = append(names, n)
+		entries := storedModelEntries()
+		installed := map[string]bool{}
+		fmt.Printf("%-28s %10s %-14s %s\n", "NAME", "SIZE", "KIND", "MODIFIED")
+		for _, e := range entries {
+			installed[e.Name] = true
+			fmt.Printf("%-28s %7.3f GB %-14s %s\n", e.Name, float64(e.Size)/1e9, e.Model.Kind, e.ModifiedAt.Format("2006-01-02 15:04"))
 		}
 		if remote {
+			names := []string{}
 			for n := range aliases {
-				if _, ok := reg[n]; !ok {
+				if !installed[n] {
 					names = append(names, n)
 				}
 			}
-		}
-		sort.Strings(names)
-		fmt.Printf("%-28s %10s %-14s %s\n", "NAME", "SIZE", "KIND", "MODIFIED")
-		for _, n := range names {
-			m := aliases[n]
-			if r, ok := reg[n]; ok {
-				m = r
+			sort.Strings(names)
+			for _, n := range names {
+				m := aliases[n]
+				fmt.Printf("%-28s %7.3f GB %-14s %s\n", n, m.SizeGB, m.Kind, "remote")
 			}
-			mod := "remote"
-			if _, ok := reg[n]; ok {
-				mod = "local-map"
-			}
-			fmt.Printf("%-28s %7.3f GB %-14s %s\n", n, m.SizeGB, m.Kind, mod)
 		}
 	case "pull":
 		// Alias, owner/repo:file.gguf, HF URL or direct .gguf URL:
@@ -1675,30 +1684,10 @@ func (c *chatContent) UnmarshalJSON(data []byte) error {
 	return fmt.Errorf("want a string or an array of content parts")
 }
 
-// serveModels is the sorted union of built-in aliases and registry
-// (pulled/created/copied) models: deterministic order, and models
-// resolve() accepts are also listed.
-func serveModels() []Model {
-	reg := loadRegistry()
-	byName := map[string]Model{}
-	for n, m := range aliases {
-		byName[n] = m
-	}
-	for n, m := range reg {
-		m.Name = n
-		byName[n] = m
-	}
-	names := make([]string, 0, len(byName))
-	for n := range byName {
-		names = append(names, n)
-	}
-	sort.Strings(names)
-	out := make([]Model, 0, len(names))
-	for _, n := range names {
-		out = append(out, byName[n])
-	}
-	return out
-}
+// serveModels returns installed (pulled/copied/created) models only,
+// Ollama semantics: aliases appear after pull, from the persistent
+// manifest, so DSH/Ollama clients see exactly what list shows.
+func serveModels() []Model { return storedModels() }
 
 // splitStreamChunks splits an answer for streaming without losing or
 // inventing whitespace: concatenating the chunks reproduces it exact.

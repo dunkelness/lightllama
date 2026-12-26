@@ -1275,6 +1275,25 @@ func (c *expertFetchCache) Resize(budgetBytes int64) fetchCacheMetrics {
 	return c.Metrics()
 }
 
+// ResizeMem changes RAM-tier budget and evicts coldest entries
+// immediately when shrinking (adaptive controller, hardware_integration.go).
+func (c *expertFetchCache) ResizeMem(budgetBytes int64) fetchCacheMetrics {
+	if budgetBytes < 0 {
+		budgetBytes = 0
+	}
+	c.mu.Lock()
+	c.cfg.MemBudgetBytes = budgetBytes
+	for c.memStored > budgetBytes {
+		v := c.memVictimLocked(false)
+		if v == nil {
+			break
+		}
+		c.memEvictLocked(v)
+	}
+	c.mu.Unlock()
+	return c.Metrics()
+}
+
 // evictOldestBytes frees at least need bytes of coldest ready,
 // unpinned chunks (unused prefetches first, then LRU order),
 // keeping this instance's accounting exact. Used by `cache prune`
@@ -1703,6 +1722,7 @@ func defaultExpertFetchCache() *expertFetchCache {
 		c.predictor.seedFromTrace(prior, 20000)
 	}
 	defaultFetchCaches[dir] = c
+	startAdaptiveRAMCache(c)
 	return c
 }
 

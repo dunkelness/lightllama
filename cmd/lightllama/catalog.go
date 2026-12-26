@@ -377,7 +377,7 @@ func modelCapabilities(m Model) []string {
 	if isSplitGGUF(m.File) {
 		set["split-gguf"] = true
 	}
-	if m.Runnable || m.Source == "alias" {
+	if m.Runnable || m.Source == "alias" || aliases[m.Name].Name == m.Name && m.Name != "" {
 		set["completion"], set["chat"], set["tools"], set["thinking"], set["run"], set["serve"] = true, true, true, true, true, true
 	}
 	return orderCapabilities(set)
@@ -517,6 +517,12 @@ func pullModel(spec string, inspect func(Model) (*shardSet, error)) (Model, *sha
 	}
 	if err := saveRegistry(reg); err != nil {
 		return Model{}, nil, err
+	}
+	// Persistent installed-model manifest: pull leaves index/cache
+	// refs + digest/dates on disk so list and Ollama/DSH APIs show
+	// the model without recreating index or cache metadata.
+	if _, err := defaultModelStore().upsert(newModelManifestEntry(m, spec)); err != nil {
+		return Model{}, nil, fmt.Errorf("pull %s: save model manifest: %w", spec, err)
 	}
 	return m, set, nil
 }

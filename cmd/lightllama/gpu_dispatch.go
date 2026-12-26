@@ -239,11 +239,16 @@ func gpuEnvInt64(name string, def int64) int64 {
 func gpuDispatcherFor() *gpuDispatcher {
 	gpuDispatchOnce.Do(func() {
 		req := strings.ToLower(strings.TrimSpace(os.Getenv("LIGHTLLAMA_BACKEND")))
+		if req == "" || req == "auto" {
+			choice := autoBackendChoice()
+			if choice.Backend == "cpu" || !choice.Measured {
+				gpuDispatchNote = "auto: CPU SIMD (" + choice.Reason + "; run gpu-selftest <backend> to measure/validate GPU)"
+				return
+			}
+			req = choice.Backend
+		}
 		switch req {
 		case "metal", "cuda", "vulkan":
-		case "", "auto":
-			gpuDispatchNote = "auto: CPU SIMD (GPU dispatch is opt-in until the M1 hardware gate passes; LIGHTLLAMA_BACKEND=metal to enable)"
-			return
 		default:
 			gpuDispatchNote = req + " requested: native engine on CPU SIMD"
 			return
@@ -290,9 +295,14 @@ func gpuTryMatVec(q *quantMatrix, x, out []float32) bool {
 // `doctor` on CPU/auto never probes a GPU driver.
 func gpuDispatchStatus() string {
 	req := strings.ToLower(strings.TrimSpace(os.Getenv("LIGHTLLAMA_BACKEND")))
+	if req == "" || req == "auto" {
+		if choice := autoBackendChoice(); choice.Backend != "cpu" && choice.Measured {
+			req = choice.Backend
+		}
+	}
 	if req != "metal" && req != "cuda" && req != "vulkan" {
 		if req == "" || req == "auto" {
-			return "off (auto: CPU SIMD; LIGHTLLAMA_BACKEND=metal opts in, docs/metal-m1.md)"
+			return "off (auto: CPU SIMD until gpu-selftest validates a faster GPU)"
 		}
 		return "off (" + req + ": CPU SIMD)"
 	}
@@ -486,6 +496,8 @@ func runGPUSelfTest(w io.Writer, requested string) error {
 		return err
 	}
 
+	var measuredGPUms, measuredCPUms float64
+	var measuredIters int
 	// Timing: resident Q4_K 2048x2048, backend vs CPU reference.
 	// Meaningful only when backend is a real GPU; on CPU both sides
 	// are the reference and the line says so via backend=cpu above.
@@ -511,6 +523,7 @@ func runGPUSelfTest(w io.Writer, requested string) error {
 			_ = ref.MatVecQ(ctx, gpu.TypeQ4_K, wts, 2048, 2048, x, out)
 		}
 		cpuMs := float64(time.Since(start).Microseconds()) / 1000 / iters
+		measuredGPUms, measuredCPUms, measuredIters = gpuMs, cpuMs, iters
 		fmt.Fprintf(w, "  timing resident Q4_K 2048x2048: %s=%.3f ms/iter cpu-reference=%.3f ms/iter (n=%d, sync launch, incl. buffer alloc for x/out)\n",
 			b.Kind(), gpuMs, cpuMs, iters)
 	}
@@ -518,6 +531,12 @@ func runGPUSelfTest(w io.Writer, requested string) error {
 	if b.Kind() == gpu.KindCPU {
 		fmt.Fprintln(w, "gpu-selftest: PASS (CPU reference only; NO GPU execution proven)")
 	} else {
+		if measuredGPUms > 0 && measuredCPUms > 0 {
+			_ = recordHardwareMeasurement("cpu", 1000/measuredCPUms, measuredIters)
+			if err := recordHardwareMeasurement(string(b.Kind()), 1000/measuredGPUms, measuredIters); err == nil {
+				fmt.Fprintf(w, "gpu-selftest: measurement recorded; auto will select %s only if faster than CPU\n", b.Kind())
+			}
+		}
 		fmt.Fprintf(w, "gpu-selftest: PASS (%s ops matched CPU reference within tolerance; engine token-identity gate still required, docs/metal-m1.md)\n", b.Kind())
 	}
 	return nil

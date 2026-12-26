@@ -509,16 +509,7 @@ func (s *serveMux) tags(w http.ResponseWriter, r *http.Request) {
 	if !requireMethod(w, r, http.MethodGet, http.MethodHead) {
 		return
 	}
-	models := []map[string]any{}
-	for _, m := range serveModels() {
-		models = append(models, map[string]any{
-			"name": m.Name, "model": m.Name, "size": int64(m.SizeGB * 1e9),
-			"digest": "", "modified_at": time.Time{}.Format(time.RFC3339),
-			"capabilities": modelCapabilities(m),
-			"details":      map[string]any{"format": "gguf", "family": m.Architecture, "parameter_size": "", "quantization_level": quantizationOf(m.File)},
-		})
-	}
-	writeJSON(w, map[string]any{"models": models})
+	writeJSON(w, ollamaTags(storedModelEntries()))
 }
 
 func (s *serveMux) version(w http.ResponseWriter, r *http.Request) {
@@ -604,8 +595,8 @@ func (s *serveMux) models(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	data := []map[string]any{}
-	for _, m := range serveModels() {
-		data = append(data, map[string]any{"id": m.Name, "object": "model", "created": 0, "owned_by": "lightllama"})
+	for _, e := range storedModelEntries() {
+		data = append(data, map[string]any{"id": e.Name, "object": "model", "created": e.CreatedAt.Unix(), "owned_by": "lightllama"})
 	}
 	writeJSON(w, map[string]any{"object": "list", "data": data})
 }

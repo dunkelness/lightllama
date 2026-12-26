@@ -176,13 +176,21 @@ func backendRoute(requested string, devices []gpuDevice) (route, note string, er
 	if len(detected) == 0 {
 		return "cpu", "no GPU stack detected; executing on CPU SIMD", nil
 	}
+	if req == "" || req == "auto" {
+		choice := autoBackendChoice()
+		if choice.Backend != "cpu" && choice.Measured {
+			if _, ok := detected[choice.Backend]; ok {
+				return choice.Backend, "auto measured choice: " + choice.Reason, nil
+			}
+		}
+	}
 	kinds := make([]string, 0, len(detected))
 	for _, kind := range []string{"metal", "mlx", "cuda", "vulkan"} {
 		if _, ok := detected[kind]; ok {
 			kinds = append(kinds, kind)
 		}
 	}
-	return "cpu", fmt.Sprintf("GPU detected (%s); auto keeps CPU SIMD until the hardware gate passes (opt in with LIGHTLLAMA_BACKEND=metal in a CGO_ENABLED=1 -tags lightllama_metal build; llama.cpp fallback/MLX may use the GPU)",
+	return "cpu", fmt.Sprintf("GPU detected (%s); auto keeps CPU SIMD until gpu-selftest records a validated faster measurement (then auto selects it; explicit LIGHTLLAMA_BACKEND=metal|cuda|vulkan also opts in)",
 		strings.Join(kinds, "+")), nil
 }
 
@@ -202,9 +210,9 @@ func backendInfo() string {
 	if err != nil {
 		route, note = "cpu", err.Error()+"; executing on CPU SIMD"
 	}
-	return fmt.Sprintf("simd=%s%s gpu=[%s] %s route=%s dispatch=[%s] note=%s",
-		simdName(), simdEnvNote(), strings.Join(parts, "; "),
-		gpu.SourcesSummary(), route, gpuDispatchStatus(), note)
+	return fmt.Sprintf("simd=%s%s hardware=[%s] gpu=[%s] %s route=%s dispatch=[%s] %s note=%s",
+		simdName(), simdEnvNote(), measuredHardwareReport().String(), strings.Join(parts, "; "),
+		gpu.SourcesSummary(), route, gpuDispatchStatus(), adaptiveRAMCacheStatus(), note)
 }
 
 // gpuInfo keeps its historical name for doctor/self-test callers;

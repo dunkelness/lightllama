@@ -142,7 +142,9 @@ func fetchModelChunk(m Model, key string, start, length int64) ([]byte, bool, er
 				m.Name, m.File, len(data), start, length)
 		}
 		if err == nil {
-			defaultExpertFetchCache().recordLocalDemand(int64(len(data)))
+			if c := existingDefaultFetchCache(filepath.Join(home(), "cache", "chunks")); c != nil {
+				c.recordLocalDemand(int64(len(data)))
+			}
 		}
 		return data, true, err
 	}

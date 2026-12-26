@@ -10,3 +10,5 @@ dist/
 /lightllama
 /lightllama.exe
 /dist/
+.gocache-ll/
+.tmp-go/
