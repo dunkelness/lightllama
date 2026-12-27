@@ -113,8 +113,42 @@ func corpus() []corpusCase {
 			nil, ErrSchema},
 		{"args-not-object", `<tool_call>{"name":"search","arguments":[1,2]}</tool_call>`, par,
 			nil, ErrInvalidArgs},
-		{"unterminated", `<tool_call>{"name":"search","arguments":{"query":"x"}}`, par,
+		// --- truncated Qwen markup: complete payload salvaged
+		// under Repair (reported), mid-value truncation never guessed ---
+		{"hermes-truncated-close", `<tool_call>{"name":"search","arguments":{"query":"x"}}`, par,
+			[]string{`search {"query":"x"}`}, ""},
+		{"hermes-truncated-close-no-repair", `<tool_call>{"name":"search","arguments":{"query":"x"}}`, noRepair,
 			nil, ErrUnterminated},
+		{"hermes-truncated-brace-and-close", `<tool_call>{"name":"search","arguments":{"query":"x"}`, par,
+			[]string{`search {"query":"x"}`}, ""},
+		{"hermes-truncated-mid-string", `<tool_call>{"name":"search","arguments":{"query":"x`, par,
+			nil, ErrUnterminated},
+		{"hermes-truncated-mid-value", `<tool_call>{"name":"search","arguments":{"query":`, par,
+			nil, ErrUnterminated},
+		{"hermes-empty-truncated", `<tool_call>`, par, nil, ErrUnterminated},
+		{"hermes-closed-plus-truncated", `<tool_call>{"name":"ping","arguments":{}}</tool_call><tool_call>{"name":"search","arguments":{"query":"y"}}`, par,
+			[]string{`ping {}`, `search {"query":"y"}`}, ""},
+		{"hermes-closed-plus-midstring", `<tool_call>{"name":"ping","arguments":{}}</tool_call><tool_call>{"name":"search","arguments":{"query":"y`, par,
+			nil, ErrUnterminated},
+		{"qwen-coder-truncated-close", `<function=send_email><parameter=to>a@b.c</parameter><parameter=subject>Hi</parameter>`, par,
+			[]string{`send_email {"subject":"Hi","to":"a@b.c"}`}, ""},
+		{"qwen-coder-truncated-close-no-repair", `<function=send_email><parameter=to>a@b.c</parameter><parameter=subject>Hi</parameter>`, noRepair,
+			nil, ErrUnterminated},
+		{"qwen-coder-unclosed-last-param", `<function=send_email><parameter=to>a@b.c</parameter><parameter=subject>Hi</function>`, par,
+			[]string{`send_email {"subject":"Hi","to":"a@b.c"}`}, ""},
+		{"qwen-coder-truncated-mid-param", `<function=send_email><parameter=to>a@b.c</parameter><parameter=subject>H`, par,
+			nil, ErrUnterminated},
+		{"qwen-coder-truncated-no-params", `<function=ping>`, par, nil, ErrUnterminated},
+		{"llama-function-truncated-close", `<function=get_weather>{"city":"Sueca"}`, par,
+			[]string{`get_weather {"city":"Sueca"}`}, ""},
+		{"llama-function-truncated-mid-json", `<function=get_weather>{"city":"Sue`, par,
+			nil, ErrUnterminated},
+		{"glm-truncated-close", `<tool_call>get_weather<arg_key>city</arg_key><arg_value>Teruel</arg_value>`, par,
+			[]string{`get_weather {"city":"Teruel"}`}, ""},
+		{"partial-marker-trailing", `Voy a buscar. <tool_ca`, par, nil, ErrUnterminated},
+		{"closed-plus-partial-marker", `<tool_call>{"name":"ping","arguments":{}}</tool_call><tool_ca`, par,
+			nil, ErrUnterminated},
+		{"prose-ends-angle", `si a < b y c <`, par, nil, ""},
 		{"empty-tool-calls", `{"tool_calls":[]}`, par, nil, ErrEmpty},
 		{"mixed-formats", `<tool_call>{"name":"ping","arguments":{}}</tool_call>[TOOL_CALLS] [{"name":"ping","arguments":{}}]`, par,
 			nil, ErrMixedFormats},
@@ -268,5 +302,22 @@ func TestSchemaSubset(t *testing.T) {
 	}
 	if err := ValidateSchema(json.RawMessage(`{"a":"x","b":-1}`), schema); err == nil {
 		t.Error("$ref/exclusiveMinimum violation accepted")
+	}
+}
+
+// Truncated-Qwen salvage is a reported repair, and prose after a
+// salvaged call (content after the call) is preserved, not eaten.
+func TestTruncatedQwenSalvageReportedAndProseKept(t *testing.T) {
+	res, err := Parse("Busco.\n<tool_call>{\"name\":\"search\",\"arguments\":{\"query\":\"x\"}} y luego sigo",
+		testTools, Options{Parallel: true, Repair: true})
+	if err != nil || len(res.Calls) != 1 || len(res.Repairs) == 0 {
+		t.Fatalf("salvage: %+v err=%v", res, err)
+	}
+	if !strings.Contains(res.Content, "Busco.") || !strings.Contains(res.Content, "y luego sigo") {
+		t.Fatalf("prose lost: %q", res.Content)
+	}
+	res, err = Parse(`<function=search><parameter=query>x</parameter>`, testTools, Options{Parallel: true, Repair: true})
+	if err != nil || len(res.Calls) != 1 || len(res.Repairs) == 0 {
+		t.Fatalf("coder salvage: %+v err=%v", res, err)
 	}
 }

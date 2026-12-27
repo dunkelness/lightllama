@@ -110,3 +110,190 @@ func TestAgentThinkBudgetForcesAction(t *testing.T) {
 		t.Fatalf("efforts=%v, want [low off]", efforts)
 	}
 }
+
+// Split shapes at EOS/max_new: content after </think> is never
+// lost, a second unclosed block does not eat a usable answer, and
+// endedInThink is only the forcing signal.
+func TestSplitThinkReplyTruncatedShapes(t *testing.T) {
+	cases := []struct {
+		raw          string
+		starts       bool
+		reason, cont string
+		ended        bool
+	}{
+		{"pensando</think>respuesta", true, "pensando", "respuesta", false},
+		{"pensando</think>respuesta", false, "pensando", "respuesta", false},
+		{"<think>p</think>antes <think>q</think>después", false, "p\nq", "antes después", false},
+		{"<think>p</think>respuesta <think>otra vez sin cerrar", false, "p\notra vez sin cerrar", "respuesta", true},
+		{"pensando sin cerrar", true, "pensando sin cerrar", "", true},
+		{"pensando</thi", true, "pensando", "", true},
+		{"<thinking>p</thinking>ok", false, "p", "ok", false},
+		{"</think>directo", true, "", "directo", false},
+		{"sin think", false, "", "sin think", false},
+		{"<think>p</think>ok</think>más", false, "p", "okmás", false},
+		{"", true, "", "", true},
+	}
+	for _, c := range cases {
+		r, co, e := splitThinkReply(c.raw, c.starts)
+		if r != c.reason || co != c.cont || e != c.ended {
+			t.Errorf("splitThinkReply(%q,%v)=(%q,%q,%v) want (%q,%q,%v)", c.raw, c.starts, r, co, e, c.reason, c.cont, c.ended)
+		}
+	}
+}
+
+// Streaming parser: tags split across chunks, stray close
+// swallowed, bare thinking in one chunk reclassified.
+func TestChatThinkParserChunked(t *testing.T) {
+	collect := func(p *chatThinkParser, chunks ...string) (think, content string) {
+		for _, c := range chunks {
+			for _, d := range p.push(c) {
+				think += d.Thinking
+				content += d.Content
+			}
+		}
+		for _, d := range p.flush() {
+			think += d.Thinking
+			content += d.Content
+		}
+		return think, content
+	}
+	if th, co := collect(newChatThinkParser(true), "pen", "sando</thi", "nk>res", "puesta"); th != "pensando" || co != "respuesta" {
+		t.Fatalf("chunked close: think=%q content=%q", th, co)
+	}
+	if th, co := collect(newChatThinkParser(false), "pensando</think>respuesta"); th != "pensando" || co != "respuesta" {
+		t.Fatalf("bare one-chunk: think=%q content=%q", th, co)
+	}
+	if th, co := collect(newChatThinkParser(false), "<think>p</think>ok</think>más"); th != "p" || co != "okmás" {
+		t.Fatalf("stray close: think=%q content=%q", th, co)
+	}
+	if th, co := collect(newChatThinkParser(true), "pensando</thi"); th != "pensando" || co != "" {
+		t.Fatalf("partial close at EOS: think=%q content=%q", th, co)
+	}
+}
+
+// Budget exceeded in the same chunk that closes think and carries
+// the tool call: the call executes, no forced re-ask discards it.
+func TestAgentThinkBudgetDoesNotDiscardContentAfterThink(t *testing.T) {
+	cliTestEnv(t)
+	t.Setenv("LIGHTLLAMA_AGENT_THINK_TOKENS", "2")
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "a.txt"), []byte("hola"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	replies := []string{
+		strings.Repeat("pensando mucho ", 20) + `</think><tool_call>{"name":"read_file","arguments":{"path":"a.txt"}}</tool_call>`,
+		"listo</think>Leído: hola.",
+	}
+	var out, errOut bytes.Buffer
+	err := runChat([]string{"--files", root, "--permission", "auto", "qwen4:35b-a3b", "lee a.txt"},
+		strings.NewReader(""), &out, &errOut, false, fakeAgentDeps(&replies))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(errOut.String(), "think budget reached") || !strings.Contains(errOut.String(), "tool read_file") ||
+		!strings.Contains(out.String(), "Leído: hola") {
+		t.Fatalf("out=%q err=%q", out.String(), errOut.String())
+	}
+}
+
+// EOS/max_new inside think with no answer (streaming and
+// non-streaming backends) and immediate EOS: agent forces the
+// next step with think off instead of ending in silence.
+func TestAgentEndedInThinkForcesAction(t *testing.T) {
+	for _, streaming := range []bool{true, false} {
+		cliTestEnv(t)
+		root := t.TempDir()
+		replies := []string{"pensando y se corta", "Hecho."}
+		var efforts []string
+		depsFor := func(m Model) (chatDeps, error) {
+			return chatDeps{mode: "native",
+				setEffort: func(e string) { efforts = append(efforts, e) },
+				native: func(messages []ChatMessage, maxNew int, plan ContextPlan, onText func(string) bool) (string, error) {
+					r := replies[0]
+					replies = replies[1:]
+					if streaming {
+						onText(r)
+					}
+					return r, nil
+				}}, nil
+		}
+		var out, errOut bytes.Buffer
+		err := runChat([]string{"--files", root, "--permission", "auto", "qwen4:35b-a3b", "haz algo"},
+			strings.NewReader(""), &out, &errOut, false, depsFor)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(out.String(), "Hecho.") || !strings.Contains(errOut.String(), "ended with no answer/tool call") {
+			t.Fatalf("streaming=%v out=%q err=%q", streaming, out.String(), errOut.String())
+		}
+		if len(efforts) != 2 || efforts[0] != "low" || efforts[1] != "off" {
+			t.Fatalf("streaming=%v efforts=%v, want [low off]", streaming, efforts)
+		}
+	}
+}
+
+func TestAgentImmediateEOSForcesAction(t *testing.T) {
+	cliTestEnv(t)
+	root := t.TempDir()
+	replies := []string{"", "Hecho tras EOS."}
+	var out, errOut bytes.Buffer
+	err := runChat([]string{"--files", root, "--permission", "auto", "qwen4:35b-a3b", "haz algo"},
+		strings.NewReader(""), &out, &errOut, false, fakeAgentDeps(&replies))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "Hecho tras EOS") {
+		t.Fatalf("out=%q err=%q", out.String(), errOut.String())
+	}
+}
+
+// Plain chat: max_new inside think retries once with think off and a
+// fresh max_new; content after think is kept without any retry.
+func TestPlainChatEndedInThinkRetriesThinkOff(t *testing.T) {
+	cliTestEnv(t)
+	t.Setenv("LIGHTLLAMA_MAX_NEW", "4") // reasoning fills the cap: max_new truncation
+	replies := []string{"pensando y se corta", "Respuesta directa."}
+	var efforts []string
+	depsFor := func(m Model) (chatDeps, error) {
+		return chatDeps{mode: "native",
+			setEffort: func(e string) { efforts = append(efforts, e) },
+			native: func(messages []ChatMessage, maxNew int, plan ContextPlan, onText func(string) bool) (string, error) {
+				r := replies[0]
+				replies = replies[1:]
+				onText(r)
+				return r, nil
+			}}, nil
+	}
+	var out, errOut bytes.Buffer
+	if err := runChat([]string{"qwen4:35b-a3b", "hola"}, strings.NewReader(""), &out, &errOut, false, depsFor); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "Respuesta directa.") || !strings.Contains(errOut.String(), "hit max_new=4 inside <think>") {
+		t.Fatalf("out=%q err=%q", out.String(), errOut.String())
+	}
+	if len(efforts) != 2 || efforts[1] != "off" {
+		t.Fatalf("efforts=%v, want second off", efforts)
+	}
+}
+
+func TestPlainChatContentAfterThinkKeptNoRetry(t *testing.T) {
+	cliTestEnv(t)
+	calls := 0
+	depsFor := func(m Model) (chatDeps, error) {
+		return chatDeps{mode: "native",
+			native: func(messages []ChatMessage, maxNew int, plan ContextPlan, onText func(string) bool) (string, error) {
+				calls++
+				r := "pienso</think>Respuesta útil. <think>segundo bloque sin cerrar"
+				onText(r)
+				return r, nil
+			}}, nil
+	}
+	var out, errOut bytes.Buffer
+	if err := runChat([]string{"qwen4:35b-a3b", "hola"}, strings.NewReader(""), &out, &errOut, false, depsFor); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 || !strings.Contains(out.String(), "Respuesta útil.") ||
+		strings.Contains(out.String(), "segundo bloque") {
+		t.Fatalf("calls=%d out=%q err=%q", calls, out.String(), errOut.String())
+	}
+}

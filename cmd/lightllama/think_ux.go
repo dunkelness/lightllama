@@ -147,3 +147,188 @@ func (p *thinkPrinter) close() {
 		fmt.Fprintf(p.s.errOut, "\n%s[/think]%s\n", dimOn, dimOff)
 	}
 }
+
+// --- Think reply splitting (chat path) ---
+//
+// splitThinking (serve_tools.go) only handles one closed block or
+// one stray close; the chat/agent path needs the truncated shapes
+// a slow giant model actually produces at EOS / max_new: bare
+// thinking closed by </think> (template opened it in the prompt),
+// content before AND after a think block, a second unclosed think
+// block after a usable answer/tool call, and a partial closing
+// tag at the very end. Content after </think> is never dropped:
+// endedInThink only reports that generation stopped inside a
+// think block, so the caller can force an answer when (and only
+// when) no content arrived yet.
+
+var thinkOpenTags = []string{"<think>", "<thinking>"}
+var thinkCloseTags = []string{"</think>", "</thinking>"}
+
+// nextThinkTag finds the earliest think open/close tag in s.
+func nextThinkTag(s string) (idx int, tag string, open bool) {
+	idx = -1
+	for _, t := range thinkOpenTags {
+		if i := strings.Index(s, t); i >= 0 && (idx < 0 || i < idx) {
+			idx, tag, open = i, t, true
+		}
+	}
+	for _, t := range thinkCloseTags {
+		if i := strings.Index(s, t); i >= 0 && (idx < 0 || i < idx) {
+			idx, tag, open = i, t, false
+		}
+	}
+	return idx, tag, open
+}
+
+// splitThinkReply separates reasoning from visible content.
+// startsInThink: the generation prompt already opened <think>
+// (qwen4/deepseek), so the reply begins as reasoning until the
+// first close tag. A stray close tag before any opener likewise
+// means everything before it was bare thinking (template opened
+// it, name guess missed); a stray close after a real block is
+// swallowed, never printed and never eats the content around it.
+func splitThinkReply(raw string, startsInThink bool) (reasoning, content string, endedInThink bool) {
+	var thinkParts, contentParts []string
+	inThink := startsInThink
+	sawThink := startsInThink
+	rest := raw
+	for {
+		i, tag, open := nextThinkTag(rest)
+		if i < 0 {
+			break
+		}
+		seg := rest[:i]
+		rest = rest[i+len(tag):]
+		switch {
+		case open && inThink:
+			thinkParts = append(thinkParts, seg+tag) // nested opener: literal
+		case open:
+			contentParts = append(contentParts, seg)
+			inThink, sawThink = true, true
+		case inThink: // close
+			thinkParts = append(thinkParts, seg)
+			inThink = false
+		case !sawThink:
+			// Bare thinking: reclassify what came before the close.
+			thinkParts = append(thinkParts, strings.Join(contentParts, "")+seg)
+			contentParts = nil
+			sawThink = true
+		default: // stray close after a real block: swallow the tag
+			contentParts = append(contentParts, seg)
+		}
+	}
+	if inThink {
+		// A partial closing tag at EOS/max_new ("...</thi") is
+		// markup fragment, not thought: drop that suffix.
+		rest = stripPartialTagSuffix(rest, thinkCloseTags)
+		thinkParts = append(thinkParts, rest)
+	} else {
+		contentParts = append(contentParts, rest)
+	}
+	return strings.TrimSpace(strings.Join(thinkParts, "\n")),
+		strings.TrimSpace(strings.Join(contentParts, "")), inThink
+}
+
+func stripPartialTagSuffix(s string, tags []string) string {
+	best := 0
+	for _, t := range tags {
+		for k := 1; k < len(t) && k <= len(s); k++ {
+			if strings.HasSuffix(s, t[:k]) && k > best {
+				best = k
+			}
+		}
+	}
+	return s[:len(s)-best]
+}
+
+// chatThinkParser is the streaming counterpart for chat/agent:
+// like thinkStreamParser (serve) but it also recognises
+// <thinking>, swallows stray close tags instead of printing them,
+// and reclassifies a bare-thinking prefix when the close tag
+// arrives in the same chunk (non-token-streaming backends deliver
+// the whole reply at once). A suffix that could still become a
+// tag is held back until the next chunk or flush.
+type chatThinkParser struct {
+	inThink  bool
+	sawThink bool
+	emitted  bool // any delta emitted (prefix can no longer be reclassified)
+	pending  string
+}
+
+func newChatThinkParser(startsInThink bool) *chatThinkParser {
+	return &chatThinkParser{inThink: startsInThink, sawThink: startsInThink}
+}
+
+func (p *chatThinkParser) delta(s string) thinkDelta {
+	p.emitted = true
+	if p.inThink {
+		return thinkDelta{Thinking: s}
+	}
+	return thinkDelta{Content: s}
+}
+
+func (p *chatThinkParser) push(chunk string) []thinkDelta {
+	p.pending += chunk
+	var out []thinkDelta
+	for {
+		i, tag, open := nextThinkTag(p.pending)
+		if i < 0 {
+			hold := 0
+			for _, t := range append(append([]string{}, thinkOpenTags...), thinkCloseTags...) {
+				for k := 1; k < len(t) && k <= len(p.pending); k++ {
+					if strings.HasSuffix(p.pending, t[:k]) && k > hold {
+						hold = k
+					}
+				}
+			}
+			if emit := p.pending[:len(p.pending)-hold]; emit != "" {
+				out = append(out, p.delta(emit))
+			}
+			p.pending = p.pending[len(p.pending)-hold:]
+			return out
+		}
+		seg := p.pending[:i]
+		p.pending = p.pending[i+len(tag):]
+		switch {
+		case open && p.inThink:
+			out = append(out, p.delta(seg+tag))
+		case open:
+			if seg != "" {
+				out = append(out, p.delta(seg))
+			}
+			p.inThink, p.sawThink = true, true
+		case p.inThink: // close
+			if seg != "" {
+				out = append(out, p.delta(seg))
+			}
+			p.inThink = false
+		case !p.sawThink && !p.emitted:
+			// Bare thinking in one chunk: prefix is reasoning.
+			p.sawThink = true
+			if seg != "" {
+				p.emitted = true
+				out = append(out, thinkDelta{Thinking: seg})
+			}
+		default: // stray close: swallow tag, keep surrounding content
+			p.sawThink = true
+			if seg != "" {
+				out = append(out, p.delta(seg))
+			}
+		}
+	}
+}
+
+func (p *chatThinkParser) flush() []thinkDelta {
+	if p.pending == "" {
+		return nil
+	}
+	s := p.pending
+	p.pending = ""
+	if p.inThink {
+		s = stripPartialTagSuffix(s, thinkCloseTags)
+		if s == "" {
+			return nil
+		}
+	}
+	return []thinkDelta{p.delta(s)}
+}

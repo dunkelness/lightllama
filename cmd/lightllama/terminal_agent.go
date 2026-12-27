@@ -14,6 +14,13 @@ package main
 //          a command; cwd is root but nothing sandboxes it)
 // File tools themselves can never leave root, symlink escapes
 // included, in every mode.
+//
+// Tasks are persistent and resumable (terminal_agent_task.go):
+// state in <root>/.lightllama-agent/task.json, no default step
+// cap and no default shell timeout, repair retries for replies
+// that are neither a tool call nor an acceptable final answer
+// (the classic post-read HTML echo), duplicate-call stall
+// detection, and a verified finish (finish tool or FINAL:).
 
 import (
 	"bufio"
@@ -291,15 +298,19 @@ func agentTools() []toolcall.Tool {
 			Parameters: schema(`"path":`+str("file relative to root")+`,"content":`+str("full new content"), `"path","content"`)},
 		{Name: "edit_file", Description: "Replace one exact, unique occurrence of old with new in a file inside the granted root.",
 			Parameters: schema(`"path":`+str("file relative to root")+`,"old":`+str("exact text to replace, must occur once")+`,"new":`+str("replacement text"), `"path","old","new"`)},
-		{Name: "shell", Description: "Run a shell command with cwd = granted root. Any command is allowed subject to the permission mode; output is captured.",
-			Parameters: schema(`"command":`+str("shell command line")+`,"timeout_seconds":`+num("default 120, max 1800"), `"command"`)},
+		{Name: "shell", Description: "Run a shell command with cwd = granted root. Any command is allowed subject to the permission mode; output is captured. No timeout unless timeout_seconds is set; Ctrl-C cancels.",
+			Parameters: schema(`"command":`+str("shell command line")+`,"timeout_seconds":`+num("optional; omit or 0 for no timeout"), `"command"`)},
+		{Name: "finish", Description: "Finish the task. Call alone, only when the task is complete or genuinely blocked, after verifying changes (read/search back or run tests).",
+			Parameters: schema(`"summary":`+str("what was done, or why blocked")+`,"verification":`+str("evidence: what you read/ran after the last change and its result"), `"summary","verification"`)},
 	}
 }
 
 func agentSystemPrompt(ws *agentWorkspace, perm agentPermission, model Model) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s Granted directory: %s. Use tools to read/search/write/edit files there and run shell (cwd=that dir). "+
-		"File tools cannot leave it. Permission=%s. Inspect before editing, verify when useful, end with a concise summary. "+
+		"File tools cannot leave it. Permission=%s. Inspect before editing; after any change, verify it (read/search back or run the relevant test/command) before finishing. "+
+		"Never output file contents as your answer and never repeat a tool call whose result you already have. "+
+		"When the task is complete or genuinely blocked, call the finish tool alone with summary+verification evidence (or reply starting with FINAL:). "+
 		"If denied/failed, adapt; never repeat a denied call.",
 		agentSystemMarker, ws.root, perm)
 	b.WriteString(toolcall.Instruction(toolcall.DetectFamily("", model.Architecture, model.Name), agentTools(), "auto", true))
@@ -315,6 +326,8 @@ type agentToolArgs struct {
 	Old            string `json:"old"`
 	New            string `json:"new"`
 	Command        string `json:"command"`
+	Summary        string `json:"summary"`
+	Verification   string `json:"verification"`
 	Max            int    `json:"max"`
 	Offset         int64  `json:"offset"`
 	Limit          int64  `json:"limit"`
@@ -325,7 +338,7 @@ type agentToolArgs struct {
 // under perm. Reads never do.
 func needsConfirm(perm agentPermission, tool string) bool {
 	switch tool {
-	case "list_files", "read_file", "search_files":
+	case "list_files", "read_file", "search_files", "finish":
 		return false
 	case "write_file", "edit_file":
 		return perm == permAsk
@@ -374,6 +387,8 @@ func (w *agentWorkspace) activityForCall(call toolcall.Call, state string) activ
 		rec.kind, rec.path = "escribiendo", displayPath(args.Path)
 	case "shell":
 		rec.kind, rec.command = "ejecutando", args.Command
+	case "finish":
+		rec.kind, rec.detail = "verificando", "finish"
 	default:
 		rec.kind = "ejecutando"
 	}
@@ -414,6 +429,12 @@ func (w *agentWorkspace) executeActivity(call toolcall.Call, id uint64) (string,
 		out, err = w.toolEdit(args)
 	case "shell":
 		out, err = w.toolShell(args, id)
+	case "finish":
+		if strings.TrimSpace(args.Summary) == "" || strings.TrimSpace(args.Verification) == "" {
+			err = fmt.Errorf("finish: summary and verification are both required")
+		} else {
+			out = "finish accepted: " + args.Summary
+		}
 	default:
 		err = fmt.Errorf("unknown tool %q", call.Name)
 	}
@@ -709,17 +730,16 @@ func (w *agentWorkspace) toolShell(args agentToolArgs, activityID uint64) (strin
 	if strings.TrimSpace(args.Command) == "" {
 		return "", fmt.Errorf("shell: empty command")
 	}
+	// No arbitrary timeout: only an explicit timeout_seconds from
+	// the model bounds the command. Ctrl-C always cancels it (not
+	// the whole agent).
 	timeout := args.TimeoutSeconds
-	if timeout <= 0 {
-		timeout = 120
-	}
-	if timeout > 1800 {
-		timeout = 1800
-	}
-	// Ctrl-C cancels the command (not the whole agent); timeout too.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
-	ctx, cancel := context.WithTimeout(ctx, time.Duration(timeout)*time.Second)
+	cancel := context.CancelFunc(func() {})
+	if timeout > 0 {
+		ctx, cancel = context.WithTimeout(ctx, time.Duration(timeout)*time.Second)
+	}
 	defer cancel()
 	var cmd *exec.Cmd
 	if runtime.GOOS == "windows" {
@@ -772,6 +792,8 @@ func describeCall(call toolcall.Call) string {
 	switch call.Name {
 	case "shell":
 		return "shell: " + args.Command
+	case "finish":
+		return "finish: " + truncateAgentLine(args.Summary, 120)
 	case "search_files":
 		return fmt.Sprintf("search_files %q in %s", args.Query, orDot(args.Path))
 	case "write_file":
@@ -823,20 +845,24 @@ func (w *agentWorkspace) previewCall(call toolcall.Call) string {
 
 // --- agent loop on a chatSession ---
 
+// agentMaxSteps is the explicit per-turn step cap, 0 = unlimited
+// (the default). A long task is bounded by progress/stall
+// detection and Ctrl-C, not by an arbitrary step count; a user
+// who sets LIGHTLLAMA_AGENT_MAX_STEPS gets exactly that cap,
+// uncapped, and the task pauses resumably when it is hit.
 func agentMaxSteps() int {
-	if v := os.Getenv("LIGHTLLAMA_AGENT_MAX_STEPS"); v != "" {
+	if v := strings.TrimSpace(os.Getenv("LIGHTLLAMA_AGENT_MAX_STEPS")); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
-			if n > 100 {
-				return 100
-			}
 			return n
 		}
 	}
-	return 20
+	return 0
 }
 
 // enableAgent grants root to the session and installs/refreshes the
-// agent system prompt.
+// agent system prompt. An unfinished persisted task for this root
+// is announced (not auto-run): "continúa" resumes it, a new task
+// archives it.
 func (s *chatSession) enableAgent(root string, perm agentPermission) error {
 	ws, err := newAgentWorkspace(root)
 	if err != nil {
@@ -845,11 +871,24 @@ func (s *chatSession) enableAgent(root string, perm agentPermission) error {
 	s.agentWS = ws
 	s.agentPerm = perm
 	s.refreshAgentSystem()
-	fmt.Fprintf(s.out, "Agent on: files=%s permission=%s (tools: list/read/search/write/edit/shell; /permission ask|auto|full, /files off to revoke)\n", ws.root, perm)
+	fmt.Fprintf(s.out, "Agent on: files=%s permission=%s (tools: list/read/search/write/edit/shell/finish; /permission ask|auto|full, /files off to revoke)\n", ws.root, perm)
+	if saved, err := ws.loadTask(); err != nil {
+		fmt.Fprintf(s.errOut, "[agent] %v\n", err)
+	} else if saved.unfinished() {
+		fmt.Fprintf(s.out, "[agent] unfinished task (%s, step %d, %d tool calls): %s\n[agent] say 'continúa' to resume it, or give a new task (the old one is archived)\n",
+			saved.Status, saved.Step, saved.ToolCalls, truncateAgentLine(saved.Task, 160))
+	}
 	return nil
 }
 
 func (s *chatSession) disableAgent() {
+	if cur := s.currentAgentTask(); cur.unfinished() && s.agentWS != nil {
+		cur.Status = agentTaskPaused
+		cur.PauseReason = "agent revoked with /files off"
+		s.persistAgentTask(cur)
+		fmt.Fprintf(s.out, "[agent] unfinished task saved to %s; re-grant the directory and say 'continúa' to resume\n", s.agentWS.taskStatePath())
+	}
+	s.setAgentTask(nil)
 	s.agentWS = nil
 	var kept []ChatMessage
 	for _, m := range s.history {
@@ -898,25 +937,51 @@ func (s *chatSession) confirm(what string) bool {
 }
 
 // agentTurn runs the model<->tool loop for the newest user message
-// already appended to history. Progress is always visible on stderr:
+// already appended to history. The task is persisted before the
+// first model call and after every step/batch/repair/pause
+// (terminal_agent_task.go) and resumes with "continúa". There is
+// no default step cap: the loop ends on a verified finish, an
+// explicit LIGHTLLAMA_AGENT_MAX_STEPS cap, an error, or stall
+// (agentMaxRepairStreak consecutive non-progress replies), and
+// every non-finish exit leaves a resumable paused task instead of
+// silently abandoning it. Progress is always visible on stderr:
 // one permanent step line, then ONE live status line redrawn in
-// place (phase/bar/layer/experts/chunk/cache/CDN/elapsed/ETA/tok/s
-// while generating; leyendo/escribiendo/buscando fichero+ruta or
-// ejecutando comando exacto with tool/cwd/elapsed/PID while a tool
-// runs — same shared activity telemetry `top` publishes, see
-// activity.go/progress_ux.go — no repeated "waiting" lines), TTFT,
-// and one permanent line per tool with its final activity summary
-// (path/command, cwd, elapsed, PID/exit), so a slow giant model or
-// a long command never looks like a silent hang.
+// place (see activity.go/progress_ux.go — no repeated "waiting"
+// lines), TTFT, and one permanent line per tool.
 func (s *chatSession) agentTurn() error {
 	if s.agentWS == nil {
 		return s.turn()
 	}
 	s.refreshAgentSystem()
-	maxSteps := agentMaxSteps()
-	for step := 1; step <= maxSteps; step++ {
-		fmt.Fprintf(s.errOut, "[agent] step %d/%d model=%s engine=%s (Ctrl-C cancels)\n",
-			step, maxSteps, s.opts.model.Name, s.plannedEngine())
+	state := s.beginAgentTask()
+	maxSteps := agentMaxSteps() // 0 = unlimited
+
+	// repair sends a non-progress reply back for another try, or
+	// pauses the task resumably when the stall streak is spent.
+	repair := func(reason string) error {
+		state.RepairStreak++
+		if state.RepairStreak > agentMaxRepairStreak {
+			return s.pauseAgentTask(state, fmt.Sprintf(
+				"model made no progress %d times in a row (last: %s)", state.RepairStreak, reason))
+		}
+		fmt.Fprintf(s.errOut, "[agent] repair %d/%d: %s\n", state.RepairStreak, agentMaxRepairStreak, reason)
+		if state.RepairStreak >= 2 {
+			s.thinkForceOff = true // escalate: stop thinking, emit the tool call
+		}
+		if strings.Contains(reason, "verify") || strings.Contains(reason, "failed (exit=") {
+			state.VerificationAsked = true
+		}
+		s.history = append(s.history, ChatMessage{Role: "user", Content: state.repairInstruction(reason)})
+		s.persistAgentTask(state)
+		return nil
+	}
+
+	for stepInTurn := 1; maxSteps == 0 || stepInTurn <= maxSteps; stepInTurn++ {
+		state.Step++
+		state.Status = agentTaskRunning
+		s.persistAgentTask(state)
+		fmt.Fprintf(s.errOut, "[agent] step %d/%s model=%s engine=%s (Ctrl-C cancels)\n",
+			state.Step, agentStepsLabel(maxSteps), s.opts.model.Name, s.plannedEngine())
 		if b := s.agentThinkBudget(); b > 0 {
 			eta := "ETA unknown until first tokens"
 			if s.lastTokPerS > 0 {
@@ -926,22 +991,34 @@ func (s *chatSession) agentTurn() error {
 				s.thinkMode, s.thinkEffort(), b, eta)
 		}
 		s.agentFirstChunk.Store(false)
-		s.statusPrefix = fmt.Sprintf("[agent] step %d/%d", step, maxSteps)
+		s.statusPrefix = fmt.Sprintf("[agent] step %d/%s", state.Step, agentStepsLabel(maxSteps))
 		err := s.turn()
 		s.statusPrefix = ""
 		if err != nil {
+			state.Status = agentTaskPaused
+			state.PauseReason = err.Error()
+			s.persistAgentTask(state)
+			fmt.Fprintf(s.errOut, "[agent] task paused at step %d (state: %s); resume with 'continúa'\n",
+				state.Step, s.agentWS.taskStatePath())
 			return err
 		}
+		s.persistAgentTask(state)
 		if len(s.history) == 0 || s.history[len(s.history)-1].Role != "assistant" {
-			return nil
+			// Empty generation: no assistant message was kept.
+			// The old loop returned silently here, losing the task.
+			if rerr := repair("empty reply (no tool call, no answer)"); rerr != nil {
+				return rerr
+			}
+			continue
 		}
 		if s.thinkBudgetHit {
-			// Thinking cap reached: do not burn another step
-			// thinking. Force action next step, thinking off.
+			// Thinking cap reached: force action next step with
+			// thinking off. Counts toward stall, not a step cap.
 			fmt.Fprintf(s.errOut, "[agent] think budget reached (%d tokens); forcing tool call/final answer with think off\n", s.agentThinkBudget())
 			s.thinkForceOff = true
-			s.history = append(s.history, ChatMessage{Role: "user",
-				Content: "Stop thinking now. Emit the tool call you need, or the final answer, immediately."})
+			if rerr := repair("thinking budget reached without a tool call or final answer"); rerr != nil {
+				return rerr
+			}
 			continue
 		}
 		s.thinkForceOff = false
@@ -957,38 +1034,76 @@ func (s *chatSession) agentTurn() error {
 		}
 		if perr != nil && res.Attempted {
 			fmt.Fprintf(s.errOut, "[agent] invalid tool call: %v; asking model to repair\n", perr)
-			s.history = append(s.history, ChatMessage{Role: "user",
-				Content: "Tool call error: " + perr.Error() + ". Emit a valid tool call or answer normally."})
+			if rerr := repair("invalid tool call: " + perr.Error()); rerr != nil {
+				return rerr
+			}
 			continue
 		}
 		if len(res.Calls) == 0 {
-			if strings.TrimSpace(reply) != "" {
-				fmt.Fprintln(s.out, strings.TrimSpace(reply))
+			// The post-read trap: prose or echoed file content
+			// with no tool call is NOT automatically the final
+			// answer. assessFinal decides from task progress.
+			summary, accept, reason := state.assessFinal(reply)
+			if !accept {
+				if rerr := repair(reason); rerr != nil {
+					return rerr
+				}
+				continue
 			}
+			if verr := state.verifyWrittenFiles(s.agentWS); verr != nil {
+				if rerr := repair("final verification failed: " + verr.Error()); rerr != nil {
+					return rerr
+				}
+				continue
+			}
+			state.RepairStreak = 0
+			s.completeAgentTask(state, summary, summary)
 			return nil
 		}
+
+		// Tool batch. A finish call is honoured after the rest of
+		// the batch, and only if nothing in it failed.
 		var results []string
+		var finishArgs *agentToolArgs
+		batchFailed := false
+		progress := false
 		for _, call := range res.Calls {
+			var args agentToolArgs
+			_ = json.Unmarshal(call.Arguments, &args)
+			if call.Name == "finish" {
+				fa := args
+				finishArgs = &fa
+				continue
+			}
+			// Duplicate stall: the exact same non-shell call as
+			// the previous one, with no mutation in between,
+			// returns the cached result plus a repair warning
+			// instead of re-reading/re-writing forever.
+			sig := call.Name + "\x00" + string(call.Arguments)
+			if sig == state.lastCallSig && call.Name != "shell" && state.lastResultText != "" {
+				fmt.Fprintf(s.errOut, "[agent] duplicate %s call suppressed (result already in context)\n", call.Name)
+				results = append(results, fmt.Sprintf(
+					"Tool result (%s): DUPLICATE call suppressed; you already have this exact result:\n%s\nDo not call %s with the same arguments again; take the next step of the task or finish.",
+					call.Name, state.lastResultText, call.Name))
+				batchFailed = true // not progress; repair streak applies below
+				continue
+			}
 			what := s.agentWS.previewCall(call)
-			// Shared activity from the moment the tool is proposed:
-			// `top` shows esperando (confirmation) then the verb
-			// itself; elapsed covers wait + execution.
 			activityID := beginCurrentActivity(s.agentWS.activityForCall(call, "waiting"))
 			if needsConfirm(s.agentPerm, call.Name) && !s.confirm(what) {
 				finishCurrentActivity(activityID, "denied")
 				fmt.Fprintf(s.errOut, "[agent] denied: %s\n", what)
 				s.agentWS.logEvent("denied", map[string]any{"tool": call.Name, "what": what})
+				state.noteToolResult(call.Name, args, "", nil, true)
 				results = append(results, fmt.Sprintf("Tool result (%s): DENIED by user (permission=%s). Do not retry this call; adapt or explain.", call.Name, s.agentPerm))
+				progress = true // a denial is information, not stall
 				continue
 			}
 			fmt.Fprintf(s.errOut, "[agent] tool %s\n", what)
 			t0 := time.Now()
-			// One live status line while the tool runs (terminal
-			// only; debug keeps its logs): current activity +
-			// chunk/CDN from the shared telemetry.
 			var live *liveStatus
 			if !s.debug && os.Getenv("LIGHTLLAMA_PROGRESS") == "" {
-				prefix := fmt.Sprintf("[agent] step %d/%d", step, maxSteps)
+				prefix := fmt.Sprintf("[agent] step %d/%s", state.Step, agentStepsLabel(maxSteps))
 				live = startLiveStatus(s.errOut, 200*time.Millisecond, func(tick int) string {
 					cur, chunk, _, _ := sharedActivitySnapshot(time.Now())
 					line := prefix + " " + spinner(tick) + " " + formatCurrentActivity(cur)
@@ -1004,19 +1119,76 @@ func (s *chatSession) agentTurn() error {
 			}
 			cur, _, _, _ := sharedActivitySnapshot(time.Now())
 			summary := formatCurrentActivity(cur)
+			state.noteToolResult(call.Name, args, out, terr, false)
 			if terr != nil {
 				fmt.Fprintf(s.errOut, "[agent] tool %s failed: %v (%s)\n", call.Name, terr, summary)
 				results = append(results, fmt.Sprintf("Tool result (%s): ERROR: %v", call.Name, terr))
+				batchFailed = true
 				continue
 			}
 			fmt.Fprintf(s.errOut, "[agent] tool %s done in %s (%d chars) %s\n", call.Name, time.Since(t0).Round(time.Millisecond), len(out), summary)
 			results = append(results, fmt.Sprintf("Tool result (%s):\n%s", call.Name, out))
+			if call.Name != "shell" {
+				state.lastCallSig = sig
+				state.lastResultText = out
+			} else {
+				state.lastCallSig = ""
+				state.lastResultText = ""
+			}
+			progress = true
+		}
+
+		if finishArgs != nil && !batchFailed {
+			if len(results) > 0 {
+				s.history = append(s.history, ChatMessage{Role: "user",
+					Content: strings.Join(results, "\n\n")})
+				results = nil
+			}
+			if strings.TrimSpace(finishArgs.Summary) == "" || strings.TrimSpace(finishArgs.Verification) == "" {
+				if rerr := repair("finish call without summary/verification evidence"); rerr != nil {
+					return rerr
+				}
+				continue
+			}
+			if r := state.finishGateReason(finishArgs.Summary); r != "" {
+				if rerr := repair(r); rerr != nil {
+					return rerr
+				}
+				continue
+			}
+			if verr := state.verifyWrittenFiles(s.agentWS); verr != nil {
+				if rerr := repair("final verification failed: " + verr.Error()); rerr != nil {
+					return rerr
+				}
+				continue
+			}
+			state.RepairStreak = 0
+			s.completeAgentTask(state, finishArgs.Summary, finishArgs.Verification)
+			return nil
+		}
+		if finishArgs != nil && batchFailed {
+			results = append(results, "Tool result (finish): NOT accepted; another call in the batch failed or was a duplicate. Fix that first, verify, then finish.")
+		}
+		if progress && !batchFailed {
+			state.RepairStreak = 0
+			s.thinkForceOff = false
+		} else if !progress {
+			// Whole batch was duplicates/failures: stall accounting.
+			state.RepairStreak++
+			if state.RepairStreak > agentMaxRepairStreak {
+				s.history = append(s.history, ChatMessage{Role: "user",
+					Content: strings.Join(results, "\n\n")})
+				return s.pauseAgentTask(state, fmt.Sprintf(
+					"model made no progress %d times in a row (duplicate/failed tool calls)", state.RepairStreak))
+			}
 		}
 		s.history = append(s.history, ChatMessage{Role: "user",
-			Content: strings.Join(results, "\n\n") + "\n\nContinue the task: call more tools if needed, otherwise give the final answer."})
+			Content: strings.Join(results, "\n\n") + "\n\nContinue the task: call more tools if needed; after any change verify it, then finish with the finish tool (summary+verification) or a FINAL: answer."})
+		s.persistAgentTask(state)
 	}
-	fmt.Fprintf(s.errOut, "[agent] stopped after %d steps (LIGHTLLAMA_AGENT_MAX_STEPS to raise)\n", maxSteps)
-	return nil
+	// Only reachable with an explicit user-set cap.
+	return s.pauseAgentTask(state, fmt.Sprintf(
+		"explicit LIGHTLLAMA_AGENT_MAX_STEPS=%d reached for this turn", maxSteps))
 }
 
 // salvageToolCalls rescues a complete JSON tool call whose closing
@@ -1198,8 +1370,19 @@ func (s *chatSession) agentCommand(line string, fields []string) error {
 		if s.agentWS == nil {
 			fmt.Fprintln(s.out, "Agent off. Grant a directory with /files:<dir> [task] or --files <dir>.")
 		} else {
-			fmt.Fprintf(s.out, "Agent on: files=%s permission=%s tools=list/read/search/write/edit/shell max_steps=%d log=%s\n",
-				s.agentWS.root, s.agentPerm, agentMaxSteps(), filepath.Join(s.agentWS.stateDir(), "log.jsonl"))
+			maxSteps := "unlimited"
+			if n := agentMaxSteps(); n > 0 {
+				maxSteps = fmt.Sprintf("%d/turn (explicit)", n)
+			}
+			fmt.Fprintf(s.out, "Agent on: files=%s permission=%s tools=list/read/search/write/edit/shell/finish max_steps=%s log=%s task_state=%s\n",
+				s.agentWS.root, s.agentPerm, maxSteps, filepath.Join(s.agentWS.stateDir(), "log.jsonl"), s.agentWS.taskStatePath())
+			if saved, err := s.agentWS.loadTask(); err == nil && saved != nil {
+				fmt.Fprintf(s.out, "[agent] task %s step=%d tool_calls=%d mutations=%d verified=%v: %s\n",
+					saved.Status, saved.Step, saved.ToolCalls, saved.Mutations, saved.Verified, truncateAgentLine(saved.Task, 160))
+				if saved.unfinished() {
+					fmt.Fprintln(s.out, "[agent] say 'continúa' to resume it")
+				}
+			}
 		}
 		return nil
 	case fields[0] == "/permission":

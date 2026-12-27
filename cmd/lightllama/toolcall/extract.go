@@ -28,6 +28,9 @@ var (
 // silently picking one could execute a call the model quoted as an
 // example of another format.
 func (p *parser) extract(content string) ([]rawCall, string, string, bool, error) {
+	if m := trailingPartialMarker(content); m != "" {
+		return nil, "", "unterminated", true, &Error{Kind: ErrUnterminated, Format: m, Message: "reply ends mid tool-call marker (truncated reply? increase max_tokens)"}
+	}
 	type hit struct {
 		format string
 		found  bool
@@ -40,10 +43,10 @@ func (p *parser) extract(content string) ([]rawCall, string, string, bool, error
 		{"gemma", strings.Contains(content, "<start_function_call>")},
 		{"invoke", strings.Contains(content, "<function_calls>") || invokeRe.MatchString(content)},
 		{"llama-python-tag", strings.Contains(content, "<|python_tag|>")},
-		{"qwen-coder", functionRe.MatchString(content) && strings.Contains(content, "<parameter=")},
-		{"llama-function", functionRe.MatchString(content)},
-		{"glm", toolCallRe.MatchString(content) && strings.Contains(content, "<arg_key>")},
-		{"hermes", toolCallRe.MatchString(content)},
+		{"qwen-coder", strings.Contains(content, "<function=") && strings.Contains(content, "<parameter=")},
+		{"llama-function", strings.Contains(content, "<function=")},
+		{"glm", strings.Contains(content, "<tool_call>") && strings.Contains(content, "<arg_key>")},
+		{"hermes", strings.Contains(content, "<tool_call>")},
 	}
 	var formats []string
 	for _, h := range probes {
@@ -169,31 +172,98 @@ func truncate(s string, n int) string {
 	return s
 }
 
+// extractHermes: Qwen/Hermes <tool_call>{json}</tool_call> blocks.
+// A trailing block whose closing tag was truncated (EOS/max_tokens
+// right after a complete JSON object, or after JSON missing only
+// its closing braces) is salvaged under Repair and reported: the
+// arguments are complete and still schema-validated, so forcing a
+// whole re-emit round-trip would only burn another slow step.
+// Truncation mid-string / mid-value is never guessed: typed
+// ErrUnterminated. Prose around blocks is preserved as rest.
 func (p *parser) extractHermes(content string) ([]rawCall, string, string, bool, error) {
 	var raws []rawCall
-	for _, blk := range toolCallRe.FindAllStringSubmatch(content, -1) {
-		rc, err := p.callFromJSON(blk[1], "hermes")
+	rest := content
+	for {
+		i := strings.Index(rest, "<tool_call>")
+		if i < 0 {
+			break
+		}
+		before, tail := rest[:i], rest[i+len("<tool_call>"):]
+		if j := strings.Index(tail, "</tool_call>"); j >= 0 {
+			rc, err := p.callFromJSON(tail[:j], "hermes")
+			if err != nil {
+				return nil, "", "hermes", true, err
+			}
+			raws = append(raws, rc)
+			rest = before + tail[j+len("</tool_call>"):]
+			continue
+		}
+		// Unclosed trailing block.
+		body := strings.TrimSpace(tail)
+		if !p.opts.Repair || body == "" {
+			return nil, "", "hermes", true, &Error{Kind: ErrUnterminated, Format: "hermes", Message: "unterminated <tool_call> block (truncated reply? increase max_tokens)"}
+		}
+		if raw, end, err := scanJSONValue(body); err == nil {
+			rc, err := p.callFromJSON(string(raw), "hermes")
+			if err != nil {
+				return nil, "", "hermes", true, err
+			}
+			raws = append(raws, rc)
+			p.repair("closed missing </tool_call> (truncated reply, JSON complete)")
+			rest = before + body[end:]
+			break
+		}
+		if _, _, err := repairJSON(body, true); err != nil {
+			return nil, "", "hermes", true, &Error{Kind: ErrUnterminated, Format: "hermes", Message: "unterminated <tool_call> block, JSON truncated mid-value (increase max_tokens)"}
+		}
+		rc, err := p.callFromJSON(body, "hermes")
 		if err != nil {
 			return nil, "", "hermes", true, err
 		}
 		raws = append(raws, rc)
+		p.repair("closed missing </tool_call> (truncated reply)")
+		rest = before
+		break
 	}
-	return raws, stripBlocks(content, toolCallRe), "hermes", true, nil
+	return raws, strings.TrimSpace(rest), "hermes", true, nil
 }
 
 func (p *parser) extractGLM(content string) ([]rawCall, string, string, bool, error) {
 	var raws []rawCall
-	for _, blk := range toolCallRe.FindAllStringSubmatch(content, -1) {
-		body := blk[1]
+	rest := content
+	for {
+		i := strings.Index(rest, "<tool_call>")
+		if i < 0 {
+			break
+		}
+		before, tail := rest[:i], rest[i+len("<tool_call>"):]
+		body, after, closed := tail, "", false
+		if j := strings.Index(tail, "</tool_call>"); j >= 0 {
+			body, after, closed = tail[:j], tail[j+len("</tool_call>"):], true
+		}
 		name := strings.TrimSpace(body[:strings.Index(body, "<arg_key>")])
 		args := map[string]any{}
-		for _, kv := range argKeyRe.FindAllStringSubmatch(body, -1) {
-			args[strings.TrimSpace(kv[1])] = typedValue(kv[2])
+		last := 0
+		for _, kv := range argKeyRe.FindAllStringSubmatchIndex(body, -1) {
+			args[strings.TrimSpace(body[kv[2]:kv[3]])] = typedValue(body[kv[4]:kv[5]])
+			last = kv[1]
+		}
+		if !closed {
+			// Salvage only when every arg pair is complete and
+			// nothing but whitespace follows the last one.
+			if !p.opts.Repair || len(args) == 0 || strings.TrimSpace(body[last:]) != "" {
+				return nil, "", "glm", true, &Error{Kind: ErrUnterminated, Format: "glm", Message: "unterminated <tool_call> block (truncated reply? increase max_tokens)"}
+			}
+			p.repair("closed missing </tool_call> (truncated reply, arg pairs complete)")
 		}
 		raw, _ := json.Marshal(args)
 		raws = append(raws, rawCall{name: name, args: raw})
+		rest = before + after
+		if !closed {
+			break
+		}
 	}
-	return raws, stripBlocks(content, toolCallRe), "glm", true, nil
+	return raws, strings.TrimSpace(rest), "glm", true, nil
 }
 
 // typedValue: JSON if it parses as JSON, else the literal string.
@@ -207,29 +277,132 @@ func typedValue(s string) any {
 	return s
 }
 
+var (
+	functionOpenRe  = regexp.MustCompile(`^<function=([A-Za-z0-9_.\-]+)>`)
+	parameterOpenRe = regexp.MustCompile(`^<parameter=([A-Za-z0-9_.\-]+)>`)
+)
+
+// parseCoderParams parses <parameter=k>v</parameter> pairs. Text
+// between pairs must be whitespace. An unclosed final parameter is
+// salvaged only when allowUnclosedLast (its value is bounded by
+// </function>); at end-of-reply the value itself may be truncated,
+// so it is reported incomplete instead of guessed.
+func parseCoderParams(body string, allowUnclosedLast bool) (args map[string]any, complete, salvaged bool) {
+	args = map[string]any{}
+	rest := body
+	for {
+		rest = strings.TrimSpace(rest)
+		if rest == "" {
+			return args, true, salvaged
+		}
+		m := parameterOpenRe.FindStringSubmatchIndex(rest)
+		if m == nil {
+			return args, false, salvaged
+		}
+		name, tail := rest[m[2]:m[3]], rest[m[1]:]
+		if j := strings.Index(tail, "</parameter>"); j >= 0 {
+			args[name] = typedValue(tail[:j])
+			rest = tail[j+len("</parameter>"):]
+			continue
+		}
+		if !allowUnclosedLast {
+			return args, false, salvaged
+		}
+		args[name] = typedValue(tail)
+		return args, true, true
+	}
+}
+
+// extractFunctionXML: Qwen-Coder <function=name><parameter=k>v
+// </parameter></function> and Llama <function=name>{json}</function>.
+// Truncated closing markup is salvaged under Repair (reported)
+// only when the payload is provably complete: every parameter
+// closed, an unclosed last parameter bounded by </function>, or a
+// complete/repairable JSON body. A value cut mid-stream stays a
+// typed ErrUnterminated, never a guessed argument.
 func (p *parser) extractFunctionXML(content string, coder bool) ([]rawCall, string, string, bool, error) {
 	format := "llama-function"
 	if coder {
 		format = "qwen-coder"
 	}
+	unterminated := func() ([]rawCall, string, string, bool, error) {
+		return nil, "", format, true, &Error{Kind: ErrUnterminated, Format: format, Message: "unterminated <function=...> block (truncated reply? increase max_tokens)"}
+	}
 	var raws []rawCall
-	for _, blk := range functionRe.FindAllStringSubmatch(content, -1) {
+	rest := content
+	for {
+		i := strings.Index(rest, "<function=")
+		if i < 0 {
+			break
+		}
+		before, tail := rest[:i], rest[i:]
+		m := functionOpenRe.FindStringSubmatchIndex(tail)
+		if m == nil {
+			return unterminated()
+		}
+		name, body := tail[m[2]:m[3]], tail[m[1]:]
+		after, closed := "", false
+		if j := strings.Index(body, "</function>"); j >= 0 {
+			body, after, closed = body[:j], body[j+len("</function>"):], true
+		}
 		if coder {
-			args := map[string]any{}
-			for _, pm := range parameterRe.FindAllStringSubmatch(blk[2], -1) {
-				args[pm[1]] = typedValue(pm[2])
+			args, complete, salvaged := parseCoderParams(body, closed)
+			if !complete || (!closed && len(args) == 0) {
+				return unterminated()
+			}
+			if salvaged {
+				if !p.opts.Repair {
+					return unterminated()
+				}
+				p.repair("closed missing </parameter> before </function> (truncated reply)")
+			}
+			if !closed {
+				if !p.opts.Repair {
+					return unterminated()
+				}
+				p.repair("closed missing </function> (truncated reply, parameters complete)")
 			}
 			raw, _ := json.Marshal(args)
-			raws = append(raws, rawCall{name: blk[1], args: raw})
+			raws = append(raws, rawCall{name: name, args: raw})
 		} else {
-			body := strings.TrimSpace(blk[2])
-			if body == "" {
+			body = strings.TrimSpace(body)
+			if body == "" && closed {
 				body = "{}"
 			}
-			raws = append(raws, rawCall{name: blk[1], args: json.RawMessage(body)})
+			if !closed {
+				if !p.opts.Repair || body == "" {
+					return unterminated()
+				}
+				if raw, end, err := scanJSONValue(body); err == nil && strings.TrimSpace(body[end:]) == "" {
+					body = string(raw)
+				} else if _, _, err := repairJSON(body, true); err != nil {
+					return unterminated()
+				}
+				p.repair("closed missing </function> (truncated reply, JSON complete)")
+			}
+			raws = append(raws, rawCall{name: name, args: json.RawMessage(body)})
+		}
+		rest = before + after
+		if !closed {
+			break
 		}
 	}
-	return raws, stripBlocks(content, functionRe), format, true, nil
+	return raws, strings.TrimSpace(rest), format, true, nil
+}
+
+// trailingPartialMarker returns the marker a reply ends in the
+// middle of ("...<tool_ca"), requiring at least 4 bytes so prose
+// ending in "<" or "[TO" is not treated as a truncated call.
+func trailingPartialMarker(content string) string {
+	s := strings.TrimSpace(content)
+	for _, m := range partialMarkers {
+		for k := 4; k < len(m) && k <= len(s); k++ {
+			if strings.HasSuffix(s, m[:k]) {
+				return m
+			}
+		}
+	}
+	return ""
 }
 
 func (p *parser) extractMistral(content string) ([]rawCall, string, string, bool, error) {
@@ -496,6 +669,31 @@ func (p *parser) extractBare(content string) ([]rawCall, string, string, bool, e
 	// a call.
 	if rc, ok := p.extractBareNameJSON(s); ok {
 		return []rawCall{rc}, "", "bare-name-json", true, nil
+	}
+	// Embedded pseudo-call in prose/code fence, e.g.
+	// list_files({"path":"."}) — declared tools only, JSON object
+	// arguments, schema-validated downstream.
+	for name := range p.tools {
+		idx := strings.Index(s, name+"(")
+		if idx < 0 {
+			continue
+		}
+		if rc, ok := p.extractBareNameJSON(s[idx:]); ok {
+			p.repairs = append(p.repairs, "extracted embedded pseudo tool call "+name+"({...})")
+			return []rawCall{rc}, "", "embedded-pseudo", true, nil
+		}
+		// Trailing prose after the call: trim to the closing paren.
+		rest := s[idx+len(name)+1:]
+		if j := strings.Index(rest, "{"); j >= 0 {
+			if raw, end, err := scanJSONValue(rest[j:]); err == nil {
+				if fixed, notes, err := repairJSON(string(raw), p.opts.Repair); err == nil {
+					p.repairs = append(p.repairs, notes...)
+					p.repairs = append(p.repairs, "extracted embedded pseudo tool call "+name+"({...})")
+					_ = end
+					return []rawCall{{name: name, args: fixed}}, "", "embedded-pseudo", true, nil
+				}
+			}
+		}
 	}
 	// Pythonic: [name(args), ...] or name(args), declared tools only.
 	if raws, consumed, err := p.parsePythonic(s); err == nil && len(raws) > 0 && strings.TrimSpace(s[consumed:]) == "" {

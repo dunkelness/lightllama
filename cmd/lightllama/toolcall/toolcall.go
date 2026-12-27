@@ -8,7 +8,9 @@
 //   - Repairs are bounded, deterministic and reported in Result.Repairs:
 //     markdown fences, trailing commas, Python True/False/None and
 //     single-quoted strings inside a JSON-ish block, a missing closing
-//     brace/bracket at the very end, stringified arguments, and
+//     brace/bracket at the very end, a truncated closing tag after
+//     a provably complete payload (Qwen </tool_call>/</function>/
+//     </parameter> cut by EOS/max_tokens), stringified arguments, and
 //     schema-directed coercion of "42"/"true"/"{...}" strings.
 //     Anything else is a typed error the caller can feed to ONE repair
 //     round-trip (see RepairPrompt); this package never guesses a tool

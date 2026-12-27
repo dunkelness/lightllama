@@ -1,0 +1,330 @@
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func capturingAgentDeps(replies *[]string, seen *[][]ChatMessage) func(Model) (chatDeps, error) {
+	return func(m Model) (chatDeps, error) {
+		return chatDeps{mode: "native", native: func(messages []ChatMessage, maxNew int, plan ContextPlan, onText func(string) bool) (string, error) {
+			*seen = append(*seen, append([]ChatMessage(nil), messages...))
+			if len(*replies) == 0 {
+				return "sin más respuestas", nil
+			}
+			r := (*replies)[0]
+			*replies = (*replies)[1:]
+			if onText != nil {
+				onText(r)
+			}
+			return r, nil
+		}}, nil
+	}
+}
+
+func loadAgentTask(t *testing.T, root string) *agentTaskState {
+	t.Helper()
+	ws, err := newAgentWorkspace(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := ws.loadTask()
+	if err != nil || st == nil {
+		t.Fatalf("loadTask st=%v err=%v", st, err)
+	}
+	return st
+}
+
+func seenContains(seen [][]ChatMessage, want string) bool {
+	for _, msgs := range seen {
+		for _, m := range msgs {
+			if strings.Contains(m.Content, want) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// The reported bug: read an HTML file, reply with the HTML/prose
+// and no tool call. That must trigger repair, not end the task.
+func TestAgentTaskReadHTMLEchoRepairThenFinish(t *testing.T) {
+	root := t.TempDir()
+	html := "<!doctype html>\n<html><head><title>Viejo</title></head><body><h1>Hola</h1></body></html>\n"
+	if err := os.WriteFile(filepath.Join(root, "index.html"), []byte(html), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	replies := []string{
+		`<tool_call>{"name":"read_file","arguments":{"path":"index.html"}}</tool_call>`,
+		html,                                // echo, no tool call: used to be printed as "final"
+		"He leído el HTML y está correcto.", // prose, still no action
+		`<tool_call>{"name":"edit_file","arguments":{"path":"index.html","old":"Viejo","new":"Nuevo"}}</tool_call>`,
+		`<tool_call>{"name":"shell","arguments":{"command":"grep -q Nuevo index.html && echo OK"}}</tool_call>`,
+		`<tool_call>{"name":"finish","arguments":{"summary":"Título cambiado a Nuevo.","verification":"grep -q Nuevo index.html -> OK"}}</tool_call>`,
+	}
+	var seen [][]ChatMessage
+	var out, errOut bytes.Buffer
+	err := runChat([]string{"--files", root, "--permission", "full", "qwen2.5:0.5b",
+		"modifica index.html: cambia el título a Nuevo"},
+		strings.NewReader(""), &out, &errOut, false, capturingAgentDeps(&replies, &seen))
+	if err != nil {
+		t.Fatalf("err=%v stderr=%s", err, errOut.String())
+	}
+	data, _ := os.ReadFile(filepath.Join(root, "index.html"))
+	if !strings.Contains(string(data), "<title>Nuevo</title>") {
+		t.Fatalf("file not edited: %s", data)
+	}
+	if strings.Contains(out.String(), "<!doctype") || !strings.Contains(out.String(), "Título cambiado") {
+		t.Fatalf("out=%q", out.String())
+	}
+	if !seenContains(seen, "file content, not a tool call") {
+		t.Fatal("echo repair instruction never sent to the model")
+	}
+	st := loadAgentTask(t, root)
+	if st.Status != agentTaskCompleted || st.Mutations != 1 || !st.Verified ||
+		!strings.Contains(st.Verification, "grep") {
+		t.Fatalf("state=%+v", st)
+	}
+}
+
+// Persistence + resume across processes/sessions: an explicit cap
+// pauses resumably; "continúa" restores task, history and step.
+func TestAgentTaskPersistResumeAcrossSessions(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "index.html"),
+		[]byte("<html><title>Viejo</title></html>\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LIGHTLLAMA_AGENT_MAX_STEPS", "1")
+	replies := []string{`<tool_call>{"name":"read_file","arguments":{"path":"index.html"}}</tool_call>`}
+	var out, errOut bytes.Buffer
+	err := runChat([]string{"--files", root, "--permission", "full", "qwen2.5:0.5b",
+		"modifica index.html: cambia el título a Nuevo"},
+		strings.NewReader(""), &out, &errOut, false, fakeAgentDeps(&replies))
+	if err == nil || !strings.Contains(err.Error(), "paused") {
+		t.Fatalf("want resumable pause, err=%v stderr=%s", err, errOut.String())
+	}
+	st := loadAgentTask(t, root)
+	if st.Status != agentTaskPaused || st.Step != 1 || st.ToolCalls != 1 || len(st.History) == 0 {
+		t.Fatalf("paused state=%+v", st)
+	}
+
+	t.Setenv("LIGHTLLAMA_AGENT_MAX_STEPS", "") // unlimited again
+	replies = []string{
+		`<tool_call>{"name":"edit_file","arguments":{"path":"index.html","old":"Viejo","new":"Nuevo"}}</tool_call>`,
+		`<tool_call>{"name":"shell","arguments":{"command":"grep -q Nuevo index.html && echo OK"}}</tool_call>`,
+		"FINAL: título cambiado; verificado con grep (OK).",
+	}
+	var seen [][]ChatMessage
+	out.Reset()
+	errOut.Reset()
+	err = runChat([]string{"--files", root, "--permission", "full", "qwen2.5:0.5b", "continúa"},
+		strings.NewReader(""), &out, &errOut, false, capturingAgentDeps(&replies, &seen))
+	if err != nil {
+		t.Fatalf("resume err=%v stderr=%s", err, errOut.String())
+	}
+	if !seenContains(seen, "modifica index.html") ||
+		!seenContains(seen, "Tool result (read_file)") ||
+		!seenContains(seen, "Resume the unfinished task") {
+		t.Fatal("resumed model did not receive original task + prior tool result")
+	}
+	data, _ := os.ReadFile(filepath.Join(root, "index.html"))
+	if !strings.Contains(string(data), "Nuevo") {
+		t.Fatalf("file=%s", data)
+	}
+	st = loadAgentTask(t, root)
+	if st.Status != agentTaskCompleted || st.Step < 4 {
+		t.Fatalf("resumed state=%+v", st)
+	}
+}
+
+// No arbitrary limits: default steps unlimited (a >20-step task
+// completes), an explicit cap is honoured uncapped, and shell has
+// no default timeout.
+func TestAgentTaskNoArbitraryLimits(t *testing.T) {
+	t.Setenv("LIGHTLLAMA_AGENT_MAX_STEPS", "")
+	if agentMaxSteps() != 0 {
+		t.Fatalf("default max steps=%d, want 0 (unlimited)", agentMaxSteps())
+	}
+	t.Setenv("LIGHTLLAMA_AGENT_MAX_STEPS", "250")
+	if agentMaxSteps() != 250 {
+		t.Fatalf("explicit max steps=%d, want 250 uncapped", agentMaxSteps())
+	}
+	t.Setenv("LIGHTLLAMA_AGENT_MAX_STEPS", "")
+
+	for _, tool := range agentTools() {
+		if tool.Name == "shell" && !strings.Contains(tool.Description, "No timeout unless") {
+			t.Fatalf("shell description still promises a default timeout: %s", tool.Description)
+		}
+	}
+	root := t.TempDir()
+	ws, err := newAgentWorkspace(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := ws.execute(mustCall(t, "shell", `{"command":"echo sin-timeout"}`))
+	if err != nil || !strings.Contains(out, "sin-timeout") {
+		t.Fatalf("shell no-timeout out=%q err=%v", out, err)
+	}
+
+	var replies []string
+	for i := 0; i < 25; i++ {
+		replies = append(replies, fmt.Sprintf(
+			`<tool_call>{"name":"search_files","arguments":{"query":"termino-%d"}}</tool_call>`, i))
+	}
+	replies = append(replies, "Buscado: no aparece ninguno.")
+	var stdout, stderr bytes.Buffer
+	if err := runChat([]string{"--files", root, "--permission", "full", "qwen2.5:0.5b",
+		"busca esos términos en el proyecto"},
+		strings.NewReader(""), &stdout, &stderr, false, fakeAgentDeps(&replies)); err != nil {
+		t.Fatalf("25-step task err=%v stderr=%s", err, stderr.String())
+	}
+	if st := loadAgentTask(t, root); st.Status != agentTaskCompleted || st.Step != 26 {
+		t.Fatalf("state=%+v", st)
+	}
+}
+
+// Repeating the identical read is suppressed, counted as stall,
+// and pauses resumably instead of looping to an arbitrary cap.
+func TestAgentTaskDuplicateReadStallPausesAndResumes(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "x.txt"), []byte("hola\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	read := `<tool_call>{"name":"read_file","arguments":{"path":"x.txt"}}</tool_call>`
+	replies := []string{read, read, read, read, read, read, read, read}
+	var out, errOut bytes.Buffer
+	err := runChat([]string{"--files", root, "--permission", "full", "qwen2.5:0.5b",
+		"lee x.txt y dime qué pone"},
+		strings.NewReader(""), &out, &errOut, false, fakeAgentDeps(&replies))
+	if err == nil || !strings.Contains(err.Error(), "paused") {
+		t.Fatalf("want stall pause, err=%v stderr=%s", err, errOut.String())
+	}
+	st := loadAgentTask(t, root)
+	if st.Status != agentTaskPaused || st.ToolCalls != 1 {
+		t.Fatalf("state=%+v (duplicate reads must not re-execute)", st)
+	}
+	replies = []string{"Pone: hola."}
+	out.Reset()
+	errOut.Reset()
+	if err := runChat([]string{"--files", root, "--permission", "full", "qwen2.5:0.5b", "continúa"},
+		strings.NewReader(""), &out, &errOut, false, fakeAgentDeps(&replies)); err != nil {
+		t.Fatalf("resume err=%v stderr=%s", err, errOut.String())
+	}
+	if !strings.Contains(out.String(), "Pone: hola") {
+		t.Fatalf("out=%q", out.String())
+	}
+}
+
+// Final verification: a FINAL claim while a written file is
+// missing (deterministic check) or after a failed command is
+// sent back; once fixed and verified, finish is accepted and
+// the evidence persisted.
+func TestAgentTaskFinalVerificationGate(t *testing.T) {
+	root := t.TempDir()
+	replies := []string{
+		`<tool_call>{"name":"write_file","arguments":{"path":"a.txt","content":"hola\n"}}</tool_call>`,
+		`<tool_call>{"name":"shell","arguments":{"command":"rm a.txt"}}</tool_call>`,
+		"FINAL: creado a.txt.",
+		`<tool_call>{"name":"write_file","arguments":{"path":"a.txt","content":"hola\n"}}</tool_call>`,
+		`<tool_call>{"name":"shell","arguments":{"command":"cat a.txt"}}</tool_call>`,
+		`<tool_call>{"name":"finish","arguments":{"summary":"Creado a.txt.","verification":"cat a.txt -> hola"}}</tool_call>`,
+	}
+	var seen [][]ChatMessage
+	var out, errOut bytes.Buffer
+	err := runChat([]string{"--files", root, "--permission", "full", "qwen2.5:0.5b", "crea a.txt con hola"},
+		strings.NewReader(""), &out, &errOut, false, capturingAgentDeps(&replies, &seen))
+	if err != nil {
+		t.Fatalf("err=%v stderr=%s", err, errOut.String())
+	}
+	if !seenContains(seen, "final verification failed") {
+		t.Fatal("deterministic final-verification repair never sent")
+	}
+	if data, _ := os.ReadFile(filepath.Join(root, "a.txt")); string(data) != "hola\n" {
+		t.Fatalf("a.txt=%q", data)
+	}
+	st := loadAgentTask(t, root)
+	if st.Status != agentTaskCompleted || !st.Verified || !strings.Contains(st.Verification, "cat a.txt") {
+		t.Fatalf("state=%+v", st)
+	}
+}
+
+// Empty reply and invalid tool call are repaired, not terminal.
+func TestAgentTaskEmptyAndInvalidRepliesRepaired(t *testing.T) {
+	root := t.TempDir()
+	replies := []string{
+		"",
+		`<tool_call>{"name":"borrar_todo","arguments":{}}</tool_call>`,
+		`<tool_call>{"name":"write_file","arguments":{"path":"b.txt","content":"ok\n"}}</tool_call>`,
+		`<tool_call>{"name":"read_file","arguments":{"path":"b.txt"}}</tool_call>`,
+		"FINAL: creado b.txt y releído (ok).",
+	}
+	var out, errOut bytes.Buffer
+	err := runChat([]string{"--files", root, "--permission", "full", "qwen2.5:0.5b", "crea b.txt con ok"},
+		strings.NewReader(""), &out, &errOut, false, fakeAgentDeps(&replies))
+	if err != nil {
+		t.Fatalf("err=%v stderr=%s", err, errOut.String())
+	}
+	if data, _ := os.ReadFile(filepath.Join(root, "b.txt")); string(data) != "ok\n" {
+		t.Fatalf("b.txt=%q", data)
+	}
+}
+
+func TestAgentAssessFinal(t *testing.T) {
+	question := &agentTaskState{Task: "¿qué hace este proyecto?"}
+	if _, accept, _ := question.assessFinal("Hace X."); !accept {
+		t.Fatal("plain answer to a question must finish")
+	}
+	action := &agentTaskState{Task: "modifica index.html", ToolCalls: 1, LastTool: "read_file"}
+	if _, accept, _ := action.assessFinal("El HTML está bien."); accept {
+		t.Fatal("prose after read on an action task must not finish")
+	}
+	if _, accept, _ := action.assessFinal("<!doctype html><html></html>"); accept {
+		t.Fatal("HTML echo must not finish")
+	}
+	denied := &agentTaskState{Task: "crea x.txt", DeniedMutations: 1}
+	if _, accept, _ := denied.assessFinal("Entendido, no escribo."); !accept {
+		t.Fatal("explanation after user denial must finish")
+	}
+	// Mutation without an independent post-check still finishes:
+	// no forced extra model turn; Verified records it honestly
+	// and the caller runs the deterministic written-files check.
+	unverified := &agentTaskState{Task: "crea a.txt", Mutations: 1}
+	if _, accept, _ := unverified.assessFinal("FINAL: hecho."); !accept {
+		t.Fatal("FINAL after a mutation must finish without a forced extra turn")
+	}
+	exit := 1
+	failed := &agentTaskState{Task: "ejecuta los tests", ShellRan: true, LastShellExit: &exit}
+	if _, accept, _ := failed.assessFinal("Todo correcto."); accept {
+		t.Fatal("claiming success after a failed command must be sent back")
+	}
+}
+
+func TestAgentTaskCorruptStateMovedAside(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, ".lightllama-agent")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "task.json"), []byte("{no json"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	replies := []string{"Respuesta directa."}
+	var out, errOut bytes.Buffer
+	err := runChat([]string{"--files", root, "--permission", "full", "qwen2.5:0.5b", "¿qué tal?"},
+		strings.NewReader(""), &out, &errOut, false, fakeAgentDeps(&replies))
+	if err != nil {
+		t.Fatalf("err=%v stderr=%s", err, errOut.String())
+	}
+	aside, _ := filepath.Glob(filepath.Join(dir, "task.corrupt-*.json"))
+	if len(aside) != 1 {
+		t.Fatalf("corrupt state not preserved aside: %v", aside)
+	}
+	if st := loadAgentTask(t, root); st.Status != agentTaskCompleted {
+		t.Fatalf("state=%+v", st)
+	}
+}

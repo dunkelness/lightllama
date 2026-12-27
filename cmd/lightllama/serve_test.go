@@ -746,12 +746,12 @@ func TestServeParallelFalseNamedChoiceAndToolsPlusFormat(t *testing.T) {
 func TestServeUnterminatedToolCallIsNotProse(t *testing.T) {
 	cliTestEnv(t)
 	fake := &scriptedBackend{replies: []string{
-		`<tool_call>{"name":"get_weather","arguments":{"city":"Valencia"}}`,
-		`<tool_call>{"name":"get_weather","arguments":{"city":"Valencia"}}`,
+		`<tool_call>{"name":"get_weather","arguments":{"city":"Valen`,
+		`<tool_call>{"name":"get_weather","arguments":{"city":"Valen`,
 	}}
 	rec := serveReq(newServeMuxBackend(fake), http.MethodPost, "/v1/chat/completions",
 		`{"model":"qwen2.5:0.5b","tools":[`+weatherTool+`],"messages":[{"role":"user","content":"weather?"}]}`)
-	if rec.Code != http.StatusBadGateway || !strings.Contains(rec.Body.String(), "unterminated tool call") {
+	if rec.Code != http.StatusBadGateway || !strings.Contains(rec.Body.String(), "unterminated") {
 		t.Fatalf("unterminated tool call: %d %s", rec.Code, rec.Body)
 	}
 }

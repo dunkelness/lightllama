@@ -3,7 +3,7 @@
 LightLlama can act as a coding/file agent directly in the terminal.
 Grant it one directory; the model gets tools over that tree and the
 loop runs locally: model -> tool call -> execution -> result -> model,
-until the model answers normally.
+until the model finishes verifiably (`finish` tool or `FINAL:`).
 
 ## Use
 
@@ -25,13 +25,58 @@ One-shot also works: `lightllama run <model> "/files:/ruta haz X"`.
 ## Tools
 
 `list_files`, `read_file`, `search_files` (literal), `write_file`,
-`edit_file` (exact unique replace) and `shell` (any command, cwd =
-granted root, captured output, timeout default 120s, max 1800s,
-Ctrl-C cancels the command). File tools can never leave the granted
-root — `..`, absolute paths outside and symlink escapes are rejected
-in every permission mode. Writes/edits keep a backup and a diff under
+`edit_file` (exact unique replace), `shell` (any command, cwd =
+granted root, captured output, **no timeout unless the model sets
+`timeout_seconds`**, Ctrl-C cancels the command) and `finish`
+(summary + verification evidence, called alone when done/blocked).
+File tools can never leave the granted root — `..`, absolute paths
+outside and symlink escapes are rejected in every permission mode.
+Writes/edits keep a backup and a diff under
 `<root>/.lightllama-agent/backups/`, and every write/edit/shell/denial
 is appended to `<root>/.lightllama-agent/log.jsonl`.
+
+## Persistent, resumable tasks (no arbitrary limits)
+
+Every task is persisted atomically to
+`<root>/.lightllama-agent/task.json` (0600) before the first model
+call and after every step, tool batch, repair and pause: original
+task, full history, step, tool/mutation/verification counters,
+written paths, final summary/verification or pause reason. There is
+**no default step cap** — a task that keeps making progress runs as
+long as it needs. `LIGHTLLAMA_AGENT_MAX_STEPS=<n>` sets an explicit
+per-turn cap (honoured uncapped); hitting it pauses the task
+resumably instead of abandoning it. Resume an unfinished task by
+saying `continúa` (also `sigue`/`reanuda`/`resume`) with the same
+`--files` root, or by re-sending the same task: history, step and
+counters are restored and the model is told not to repeat completed
+calls. Starting a different task archives the old state as
+`task-<id>.json`; a corrupt state file is moved aside as
+`task.corrupt-*.json`, never silently destroyed. `/agent` shows the
+task status/step/counters and the state path; granting a directory
+with an unfinished task announces it.
+
+A reply with no tool call is not automatically the final answer —
+that was the classic failure after reading an HTML file, where the
+model echoed the file or described it and the task ended undone.
+Echoed file content, empty replies, invalid tool calls, prose
+instead of acting on a file-change task, and repeated identical
+calls (suppressed, cached result returned) are sent back with a
+repair instruction restating the task and progress. Five
+consecutive non-progress replies pause the task resumably (stall
+detection, not a length limit: any successful tool batch resets the
+streak). Plain answers to read-only questions, and explanations
+after the user denies a change, finish normally.
+
+Final verification: the system prompt requires verifying changes
+(read/search back or run the relevant test/command) before
+finishing; `finish` requires summary **and** verification evidence
+(a bare `FINAL:` answer is the fallback); every written file is
+checked deterministically to still exist inside the root before a
+final is accepted; and claiming success after a failed shell
+command is sent back once to fix or explain. Whether an independent
+post-change check ran is recorded as `verified_after_mutation` in
+the state — a mutation is never forced into an extra model turn
+just to re-verify what the write/edit diff already proved.
 
 ## Permissions
 
@@ -63,7 +108,9 @@ the reply itself is the progress). It only exists on a terminal:
 pipes/logs get the permanent lines only, no `\r` spam.
 `LIGHTLLAMA_STATUS=0` disables it, `=1` forces it; `--debug`
 keeps the per-token technical logs instead.
-`LIGHTLLAMA_AGENT_MAX_STEPS` (default 20, max 100) caps the loop.
+Steps are unlimited by default (shown as `step n/∞`);
+`LIGHTLLAMA_AGENT_MAX_STEPS=<n>` is an explicit, uncapped per-turn
+cap that pauses the task resumably when hit (see above).
 With a giant MoE the first token can still take minutes cold — the
 live line plus `lightllama top` in another terminal show exactly
 what it is doing (CDN/cache/CPU) instead of a silent spinner.

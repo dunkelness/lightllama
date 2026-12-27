@@ -463,16 +463,19 @@ func (s *chatSession) turn() error {
 		s.deps.setEffort(s.thinkEffort())
 	}
 	s.thinkBudgetHit = false
-	parser := &thinkStreamParser{inThink: s.startsInThinkGuess()}
+	startsInThink := s.startsInThinkGuess()
+	parser := newChatThinkParser(startsInThink)
 	budget := s.agentThinkBudget()
 	printer := &thinkPrinter{s: s, budget: budget}
 	thinkChars := 0
+	contentChars := 0
 	emitDelta := func(d thinkDelta) {
 		if d.Thinking != "" {
 			thinkChars += len(d.Thinking)
 			printer.write(d.Thinking)
 		}
 		if d.Content != "" {
+			contentChars += len(d.Content)
 			printer.close()
 			if s.agentWS == nil {
 				if streamed == 0 && s.live != nil {
@@ -496,7 +499,13 @@ func (s *chatSession) turn() error {
 			for _, d := range parser.push(chunk) {
 				emitDelta(d)
 			}
-			if budget > 0 && thinkChars/4 >= budget {
+			// Budget forcing only while still inside think with
+			// no content yet: a chunk that closes </think> and
+			// already carries the answer/tool call must not be
+			// discarded for a forced re-ask (content after think
+			// is the whole point). thinkChars/4 is the token
+			// estimate available on a text stream.
+			if budget > 0 && parser.inThink && contentChars == 0 && thinkChars/4 >= budget {
 				s.thinkBudgetHit = true
 				return false
 			}
@@ -558,18 +567,15 @@ func (s *chatSession) turn() error {
 	if s.live != nil {
 		s.live.Stop() // erase before reply/stats print
 	}
-	// Split reasoning from content for history/tool parsing:
-	// templates that open <think> in the prompt stream reasoning
-	// without an opener, so re-add it before splitting.
-	reasoning := ""
-	{
-		raw := text
-		if s.startsInThinkGuess() && !strings.HasPrefix(strings.TrimSpace(raw), "<think>") {
-			raw = "<think>" + raw
-		}
-		if th, co := splitThinking(raw); th != "" || strings.Contains(raw, "<think>") {
-			reasoning, text = th, co
-		}
+	// Split reasoning from content for history/tool parsing,
+	// including truncated shapes (bare thinking, second unclosed
+	// block after a usable answer, partial close tag at EOS).
+	reasoning, text, endedInThink := splitThinkReply(text, startsInThink)
+	if thinkChars == 0 && reasoning != "" {
+		// Non-streaming backend (llama.cpp/MLX): thinking never
+		// passed onText, so show it now instead of dropping it.
+		printer.write(reasoning)
+		printer.close()
 	}
 	if s.agentWS != nil {
 		text = cleanAgentReply(text)
@@ -587,7 +593,23 @@ func (s *chatSession) turn() error {
 			fmt.Fprintln(s.out)
 		}
 	}
-	if strings.TrimSpace(text) == "" && reasoning == "" && err == nil {
+	// EOS / max_new inside think (or an immediate EOS in agent
+	// mode) with no content is not an answer: force one. Agent:
+	// thinkBudgetHit makes agentTurn re-ask with think off, and
+	// the (possibly empty) assistant turn is kept below so that
+	// check is reached. Plain chat: one retry below with think
+	// off and a fresh max_new, instead of silence. Content that
+	// already arrived after </think> is never forced away, even
+	// if a later think block was left unclosed.
+	noAnswer := err == nil && !interrupted.Load() && strings.TrimSpace(text) == ""
+	forceAgent := s.agentWS != nil && noAnswer
+	if forceAgent && !s.thinkBudgetHit {
+		s.errPrintf("run: generation ended with no answer/tool call (EOS or max_new=%d, ended_in_think=%v); forcing next agent step with think off\n", maxNew, endedInThink)
+	}
+	if forceAgent {
+		s.thinkBudgetHit = true
+	}
+	if strings.TrimSpace(text) == "" && reasoning == "" && err == nil && !forceAgent {
 		s.errPrintf("run: model produced no output (immediate EOS?)\n")
 	}
 	s.recordTurnStats(engine, plan, promptEst, text, err, turnStart, firstChunkAt, streamed > 0, cacheBefore, tracker, ioTracker, rss)
@@ -595,7 +617,25 @@ func (s *chatSession) turn() error {
 		s.history = s.history[:len(s.history)-1] // roll back user turn
 		return err
 	}
-	if strings.TrimSpace(text) != "" || reasoning != "" {
+	// Plain-chat retry only on evidence of max_new truncation
+	// (reasoning alone fills the generation budget): a short
+	// bare reply without </think> may be a direct answer from a
+	// template that never opened think, and re-asking would
+	// double the turn. EOS-in-think short of the cap is noted,
+	// not silent; agent mode above forces regardless, because a
+	// step without a tool call/final answer is never usable.
+	hitMaxNew := maxNew > 0 && estimateTokens(reasoning)*4 >= maxNew*3 // estimate, hence 3/4 of cap
+	if s.agentWS == nil && noAnswer && endedInThink && hitMaxNew && !s.thinkForceOff {
+		s.errPrintf("run: generation hit max_new=%d inside <think> with no answer; retrying once with think off\n", maxNew)
+		s.thinkForceOff = true
+		retryErr := s.turn()
+		s.thinkForceOff = false
+		return retryErr
+	}
+	if s.agentWS == nil && noAnswer && (endedInThink || reasoning != "") {
+		s.errPrintf("run: model ended inside <think> with no answer (EOS or max_new=%d); reasoning kept in history, ask again or /think off\n", maxNew)
+	}
+	if strings.TrimSpace(text) != "" || reasoning != "" || forceAgent {
 		s.history = append(s.history, ChatMessage{Role: "assistant", Content: strings.TrimSpace(text), Reasoning: reasoning})
 		remember("user", s.history[len(s.history)-2].Content)
 		remember("assistant", strings.TrimSpace(text))
