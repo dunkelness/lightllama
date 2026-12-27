@@ -47,7 +47,7 @@ func chatDepsFor(native, fallback *fakeChatEngine, mode string) func(Model) (cha
 
 func TestRunChatInteractiveHistoryStreamingAndBye(t *testing.T) {
 	cliTestEnv(t)
-	native := &fakeChatEngine{chunks: []string{"Ho", "la", "!"}}
+	native := &fakeChatEngine{chunks: []string{"</think>Ho", "la", "!"}} // qwen4 template opens <think> in prompt
 	var out, errOut bytes.Buffer
 	in := strings.NewReader("primero\nsegundo\n/bye\nnunca\n")
 	err := runChat([]string{"qwen4:35b-a3b"}, in, &out, &errOut, true, chatDepsFor(native, nil, "native"))
@@ -100,7 +100,7 @@ func TestRunChatCommandsClearSystemMultilineUnknown(t *testing.T) {
 
 func TestRunChatOneShotAndPipedStdin(t *testing.T) {
 	cliTestEnv(t)
-	native := &fakeChatEngine{chunks: []string{"respuesta"}}
+	native := &fakeChatEngine{chunks: []string{"</think>respuesta"}}
 	var out, errOut bytes.Buffer
 	if err := runChat([]string{"deepseek-v4.1:flash", "hola", "mundo"}, strings.NewReader(""), &out, &errOut, false, chatDepsFor(native, nil, "native")); err != nil {
 		t.Fatal(err)
@@ -110,6 +110,7 @@ func TestRunChatOneShotAndPipedStdin(t *testing.T) {
 	}
 	// Piped stdin with no prompt arg is a single prompt (Ollama).
 	out.Reset()
+	native.chunks = []string{"respuesta"}
 	if err := runChat([]string{"qwen2.5:0.5b"}, strings.NewReader("desde pipe\n"), &out, &errOut, false, chatDepsFor(native, nil, "native")); err != nil {
 		t.Fatal(err)
 	}
@@ -337,7 +338,7 @@ func TestRunChatDebugStatsCommands(t *testing.T) {
 
 func TestRunChatNormalCleanVerboseStats(t *testing.T) {
 	cliTestEnv(t)
-	native := &fakeChatEngine{chunks: []string{"respuesta"}}
+	native := &fakeChatEngine{chunks: []string{"</think>respuesta"}}
 	var out, errOut bytes.Buffer
 	// Normal one-shot: reply only, nothing technical on stderr.
 	if err := runChat([]string{"qwen4:35b-a3b", "hola"}, strings.NewReader(""), &out, &errOut, false, chatDepsFor(native, nil, "native")); err != nil {

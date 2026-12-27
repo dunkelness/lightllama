@@ -917,6 +917,14 @@ func (s *chatSession) agentTurn() error {
 	for step := 1; step <= maxSteps; step++ {
 		fmt.Fprintf(s.errOut, "[agent] step %d/%d model=%s engine=%s (Ctrl-C cancels)\n",
 			step, maxSteps, s.opts.model.Name, s.plannedEngine())
+		if b := s.agentThinkBudget(); b > 0 {
+			eta := "ETA unknown until first tokens"
+			if s.lastTokPerS > 0 {
+				eta = fmt.Sprintf("think ETA ≤%s at %.2f tok/s", (time.Duration(float64(b)/s.lastTokPerS) * time.Second).Round(time.Second), s.lastTokPerS)
+			}
+			fmt.Fprintf(s.errOut, "[agent] think=%s effort=%s budget=%d tokens, %s (/think on|off|auto, /think budget <n>)\n",
+				s.thinkMode, s.thinkEffort(), b, eta)
+		}
 		s.agentFirstChunk.Store(false)
 		s.statusPrefix = fmt.Sprintf("[agent] step %d/%d", step, maxSteps)
 		err := s.turn()
@@ -927,6 +935,16 @@ func (s *chatSession) agentTurn() error {
 		if len(s.history) == 0 || s.history[len(s.history)-1].Role != "assistant" {
 			return nil
 		}
+		if s.thinkBudgetHit {
+			// Thinking cap reached: do not burn another step
+			// thinking. Force action next step, thinking off.
+			fmt.Fprintf(s.errOut, "[agent] think budget reached (%d tokens); forcing tool call/final answer with think off\n", s.agentThinkBudget())
+			s.thinkForceOff = true
+			s.history = append(s.history, ChatMessage{Role: "user",
+				Content: "Stop thinking now. Emit the tool call you need, or the final answer, immediately."})
+			continue
+		}
+		s.thinkForceOff = false
 		reply := s.history[len(s.history)-1].Content
 		res, perr := toolcall.Parse(reply, agentTools(), toolcall.Options{
 			Family:   toolcall.DetectFamily("", s.opts.model.Architecture, s.opts.model.Name),

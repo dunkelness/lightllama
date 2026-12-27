@@ -37,6 +37,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -65,6 +66,9 @@ type chatDeps struct {
 	// /show info (ml_route=... deep=on/default-on,pending/off).
 	// nil = no native index behind this chat (llama/MLX/tests).
 	routeStatus func() string
+	// setEffort sets family-neutral reasoning effort (off|low|"")
+	// for the next native turn; nil = backend cannot honour it.
+	setEffort func(string)
 }
 
 type runOptions struct {
@@ -181,6 +185,8 @@ func productionChatDeps(m Model) (chatDeps, error) {
 	var session *nativeSession
 	var openErr error
 	opened := false
+	effort := ""
+	deps.setEffort = func(e string) { effort = e }
 	deps.native = func(messages []ChatMessage, maxNew int, plan ContextPlan, onText func(string) bool) (string, error) {
 		if !opened {
 			opened = true
@@ -189,6 +195,7 @@ func productionChatDeps(m Model) (chatDeps, error) {
 		if openErr != nil {
 			return "", openErr
 		}
+		session.effort = effort
 		return session.generateText(messages, maxNew, plan, onText)
 	}
 	deps.nativeStats = func() *nativeGenStats {
@@ -330,9 +337,18 @@ type chatSession struct {
 	// turn's renderer, nil between turns.
 	statusPrefix string
 	live         *liveStatus
-	in           io.Reader
-	scanner      *bufio.Scanner
-	interactive  bool
+	// Thinking UX (think_ux.go): mode auto|on|off, per-step
+	// budget override, cap-hit flag for agentTurn, last measured
+	// decode rate for honest think ETAs.
+	thinkMode      string
+	thinkBudget    int
+	thinkBudgetSet bool
+	thinkBudgetHit bool
+	thinkForceOff  bool
+	lastTokPerS    float64
+	in             io.Reader
+	scanner        *bufio.Scanner
+	interactive    bool
 }
 
 // plannedEngine names the engine the next turn will use, honestly:
@@ -438,28 +454,52 @@ func (s *chatSession) turn() error {
 	lastStreamed := byte(0)
 	var interrupted atomic.Bool
 	stop := watchInterrupt(&interrupted)
+	// Thinking streams live, dimmed, on stderr (think_ux.go);
+	// content streams to stdout in chat and stays buffered in
+	// agent mode (tool calls must not pollute stdout) — but the
+	// user is no longer blind: thinking + live line token count
+	// show exactly what the model is doing.
+	if s.deps.setEffort != nil {
+		s.deps.setEffort(s.thinkEffort())
+	}
+	s.thinkBudgetHit = false
+	parser := &thinkStreamParser{inThink: s.startsInThinkGuess()}
+	budget := s.agentThinkBudget()
+	printer := &thinkPrinter{s: s, budget: budget}
+	thinkChars := 0
+	emitDelta := func(d thinkDelta) {
+		if d.Thinking != "" {
+			thinkChars += len(d.Thinking)
+			printer.write(d.Thinking)
+		}
+		if d.Content != "" {
+			printer.close()
+			if s.agentWS == nil {
+				if streamed == 0 && s.live != nil {
+					s.live.Stop()
+				}
+				fmt.Fprint(s.out, d.Content)
+				streamed += len(d.Content)
+				lastStreamed = d.Content[len(d.Content)-1]
+			}
+		}
+	}
 	onText := func(chunk string) bool {
 		if chunk != "" {
-			if streamed == 0 {
+			if firstChunkAt == 0 {
 				firstChunkAt = time.Since(turnStart)
 				if s.agentWS != nil {
 					s.agentFirstChunk.Store(true)
-					// Permanent TTFT line above the live line;
-					// decode progress keeps updating below it
-					// (agent replies are buffered, not streamed).
 					s.errPrintf("[agent] first token after %s (TTFT), streaming...\n", firstChunkAt.Round(time.Millisecond))
-				} else if s.live != nil {
-					// The reply itself is now the progress:
-					// erase the status line before it streams
-					// so the two never fight over the terminal.
-					s.live.Stop()
 				}
 			}
-			if s.agentWS == nil {
-				fmt.Fprint(s.out, chunk)
+			for _, d := range parser.push(chunk) {
+				emitDelta(d)
 			}
-			streamed += len(chunk)
-			lastStreamed = chunk[len(chunk)-1]
+			if budget > 0 && thinkChars/4 >= budget {
+				s.thinkBudgetHit = true
+				return false
+			}
 		}
 		return !interrupted.Load()
 	}
@@ -511,13 +551,27 @@ func (s *chatSession) turn() error {
 		}
 	}
 	stop()
+	for _, d := range parser.flush() {
+		emitDelta(d)
+	}
+	printer.close()
 	if s.live != nil {
 		s.live.Stop() // erase before reply/stats print
 	}
+	// Split reasoning from content for history/tool parsing:
+	// templates that open <think> in the prompt stream reasoning
+	// without an opener, so re-add it before splitting.
+	reasoning := ""
+	{
+		raw := text
+		if s.startsInThinkGuess() && !strings.HasPrefix(strings.TrimSpace(raw), "<think>") {
+			raw = "<think>" + raw
+		}
+		if th, co := splitThinking(raw); th != "" || strings.Contains(raw, "<think>") {
+			reasoning, text = th, co
+		}
+	}
 	if s.agentWS != nil {
-		// Agent replies are buffered: raw tool calls / echoed tool
-		// instructions never pollute stdout. agentTurn prints only
-		// the final answer.
 		text = cleanAgentReply(text)
 	}
 	if interrupted.Load() {
@@ -533,7 +587,7 @@ func (s *chatSession) turn() error {
 			fmt.Fprintln(s.out)
 		}
 	}
-	if strings.TrimSpace(text) == "" && err == nil {
+	if strings.TrimSpace(text) == "" && reasoning == "" && err == nil {
 		s.errPrintf("run: model produced no output (immediate EOS?)\n")
 	}
 	s.recordTurnStats(engine, plan, promptEst, text, err, turnStart, firstChunkAt, streamed > 0, cacheBefore, tracker, ioTracker, rss)
@@ -541,8 +595,8 @@ func (s *chatSession) turn() error {
 		s.history = s.history[:len(s.history)-1] // roll back user turn
 		return err
 	}
-	if strings.TrimSpace(text) != "" {
-		s.history = append(s.history, ChatMessage{Role: "assistant", Content: strings.TrimSpace(text)})
+	if strings.TrimSpace(text) != "" || reasoning != "" {
+		s.history = append(s.history, ChatMessage{Role: "assistant", Content: strings.TrimSpace(text), Reasoning: reasoning})
 		remember("user", s.history[len(s.history)-2].Content)
 		remember("assistant", strings.TrimSpace(text))
 	}
@@ -631,6 +685,9 @@ func (s *chatSession) recordTurnStats(engine string, plan ContextPlan, promptEst
 	if turnErr != nil {
 		t.Err = turnErr.Error()
 	}
+	if t.DecodeKnown && t.DecodeTokPerS > 0 {
+		s.lastTokPerS = t.DecodeTokPerS
+	}
 	s.stats.add(t)
 	if s.debug {
 		fmt.Fprint(s.errOut, formatTurnStats(t))
@@ -642,6 +699,8 @@ const chatHelp = `Available Commands:
   /show info           Show model information
   /show system         Show the system message
   /debug [on|off]      Toggle debug: technical logs + stats after each reply
+  /think [on|off|auto] Show model thinking live, dimmed (auto: interactive/agent;
+                       agent auto = effort low + think budget). /think budget <n|0>
   /stats               Last-response and session statistics (TTFT, tok/s,
                        tokens, RAM, CDN/cache, experts, engine, context/KV)
   /files:<dir> [task]  Grant agent tools over <dir> (+subdirs): list/read/
@@ -679,7 +738,7 @@ func runChat(args []string, in io.Reader, out, errOut io.Writer, interactive boo
 	if deps.mode != "llama" && deps.mode != "mlx" && deps.native == nil {
 		return fmt.Errorf("run: native engine unavailable for %s", opts.model.Name)
 	}
-	s := &chatSession{opts: opts, deps: deps, out: out, errOut: errOut, nativeOK: true, in: in, interactive: interactive, agentPerm: permAsk}
+	s := &chatSession{opts: opts, deps: deps, out: out, errOut: errOut, nativeOK: true, in: in, interactive: interactive, agentPerm: permAsk, thinkMode: thinkModeFromEnv()}
 	if opts.permission != "" {
 		s.agentPerm = opts.permission
 	}
@@ -835,6 +894,23 @@ func (s *chatSession) command(line string) (bool, error) {
 			fmt.Fprintln(s.out, "Debug on: technical logs + stats after each reply (/stats anytime, /debug to turn off).")
 		} else {
 			fmt.Fprintln(s.out, "Debug off: clean replies (/stats still available).")
+		}
+	case "/think":
+		switch {
+		case len(fields) == 1:
+			fmt.Fprintf(s.out, "think=%s effort=%q agent_budget=%d tokens (0=unlimited)\n", s.thinkMode, s.thinkEffort(), s.agentThinkBudget())
+		case len(fields) == 2 && (fields[1] == "on" || fields[1] == "off" || fields[1] == "auto"):
+			s.thinkMode = fields[1]
+			fmt.Fprintf(s.out, "think=%s (effort=%q, agent_budget=%d)\n", s.thinkMode, s.thinkEffort(), s.agentThinkBudget())
+		case len(fields) == 3 && fields[1] == "budget":
+			n, err := strconv.Atoi(fields[2])
+			if err != nil || n < 0 {
+				return false, fmt.Errorf("unknown /think command (want: /think [on|off|auto] | /think budget <n|0>)")
+			}
+			s.thinkBudget, s.thinkBudgetSet = n, true
+			fmt.Fprintf(s.out, "think budget=%d tokens/step (0=unlimited)\n", n)
+		default:
+			return false, fmt.Errorf("unknown /think command (want: /think [on|off|auto] | /think budget <n|0>)")
 		}
 	case "/stats":
 		if len(fields) != 1 {

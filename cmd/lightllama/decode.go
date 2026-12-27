@@ -97,6 +97,7 @@ type nativeSession struct {
 	index    *indexWiring  // persistent index: ranges + predictor (nil = fallback)
 	rng      *rand.Rand
 	lastGen  *nativeGenStats // last generateText real counts (chat /stats)
+	effort   string          // family-neutral reasoning effort for chat (off|low|"")
 	generate func(ids []int, maxNew int, cfg SamplerConfig, eos []int, rng *rand.Rand, onToken func(int) error) ([]int, fetchStats, bool, error)
 }
 
@@ -214,7 +215,7 @@ func (s *nativeSession) encodeMessages(messages []ChatMessage) ([]int, error) {
 		techLogf("native-decode: raw prompt (LIGHTLLAMA_RAW_PROMPT), no chat template\n")
 		return s.tok.Encode(messages[0].Content, EncodeOptions{})
 	}
-	ids, err := s.tok.EncodeChat(messages, ChatOptions{AddGenerationPrompt: true})
+	ids, err := s.tok.EncodeChat(messages, ChatOptions{AddGenerationPrompt: true, ReasoningEffort: reasoningEffortFor(s.tok.ChatFamily(), s.effort)})
 	if err == nil {
 		return ids, nil
 	}

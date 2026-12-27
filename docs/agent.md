@@ -67,3 +67,15 @@ keeps the per-token technical logs instead.
 With a giant MoE the first token can still take minutes cold — the
 live line plus `lightllama top` in another terminal show exactly
 what it is doing (CDN/cache/CPU) instead of a silent spinner.
+
+## Thinking visibility
+
+Model thinking streams live, dimmed, on stderr (`[think] ... [/think]`);
+stdout stays the clean final answer. `/think on|off|auto` in the REPL
+(env `LIGHTLLAMA_THINK`): auto shows thinking in interactive/agent
+sessions and, in agent mode, drops reasoning effort to low and caps
+thinking at 192 tokens/step (`LIGHTLLAMA_AGENT_THINK_TOKENS`, or
+`/think budget <n|0>`; 0 = unlimited). Hitting the cap forces a tool
+call/final answer next step with thinking off. `/think off` also sets
+effort=off in the chat template. Each agent step prints think
+mode/effort/budget and an ETA from the last measured tok/s.
