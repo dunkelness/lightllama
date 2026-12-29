@@ -225,3 +225,24 @@ func TestGPUSelfTestCPUAndExplicitMetal(t *testing.T) {
 		t.Fatal("unknown backend accepted")
 	}
 }
+
+func TestGPUDefaultBudgetScalesWithUnifiedMemory(t *testing.T) {
+	cases := []struct {
+		name string
+		mem  int64
+		want int64
+	}{
+		{"unknown", 0, 256},
+		{"4GiB", 4 << 30, 128},
+		{"8GiB", 8 << 30, 256},
+		{"16GiB", 16 << 30, 512},
+		{"32GiB", 32 << 30, 512},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := gpuDefaultBudgetMiBForHost(tc.mem); got != tc.want {
+				t.Fatalf("budget=%d MiB, want %d MiB", got, tc.want)
+			}
+		})
+	}
+}

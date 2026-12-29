@@ -50,7 +50,7 @@ import (
 
 const (
 	gpuDefaultMinElems  = 262144
-	gpuDefaultBudgetMiB = 2048
+	gpuDefaultBudgetMiB = 512
 )
 
 type gpuCacheKey struct {
@@ -224,6 +224,26 @@ var (
 	gpuDispatchNote string
 )
 
+// gpuDefaultBudgetMiBForHost limits the resident Metal cache to a small
+// share of physical RAM. Apple Silicon uses unified memory: every resident
+// MTLBuffer competes with the Go heap, architecture caches, KV/state and
+// macOS itself. The previous fixed 2 GiB default could reserve too much on
+// 8-16 GiB machines before the IQ kernels needed by Qwen4 are even covered.
+// Explicit LIGHTLLAMA_GPU_BUDGET_MB remains an operator override.
+func gpuDefaultBudgetMiBForHost(memBytes int64) int64 {
+	if memBytes <= 0 {
+		return 256
+	}
+	mb := (memBytes / (32 << 20)) // 1/32 of physical RAM, expressed in MiB.
+	if mb < 128 {
+		return 128
+	}
+	if mb > gpuDefaultBudgetMiB {
+		return gpuDefaultBudgetMiB
+	}
+	return mb
+}
+
 func gpuEnvInt64(name string, def int64) int64 {
 	if v := strings.TrimSpace(os.Getenv(name)); v != "" {
 		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
@@ -270,7 +290,7 @@ func gpuDispatcherFor() *gpuDispatcher {
 		}
 		d, err := newGPUDispatcher(b, note,
 			gpuEnvInt64("LIGHTLLAMA_GPU_MIN_ELEMS", gpuDefaultMinElems),
-			gpuEnvInt64("LIGHTLLAMA_GPU_BUDGET_MB", gpuDefaultBudgetMiB)<<20)
+			gpuEnvInt64("LIGHTLLAMA_GPU_BUDGET_MB", gpuDefaultBudgetMiBForHost(func() int64 { mem, _ := hostProfile(); return mem }()))<<20)
 		if err != nil {
 			gpuDispatchNote = err.Error()
 			return
