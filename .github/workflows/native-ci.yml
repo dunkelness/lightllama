@@ -1,0 +1,36 @@
+name: Native correctness
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  cpu:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Tool protocol regressions
+        run: go test ./cmd/lightllama/toolcall -count=1
+      - name: Native CPU regression gate
+        env:
+          CGO_ENABLED: '0'
+          LIGHTLLAMA_BACKEND: cpu
+        run: go test ./cmd/lightllama ./internal/gpu ./internal/iqgrid -run 'Test(Fused|GPU|MetalIQ|IQBackend|ResourceCoordinator|CDNGate|Qwen4|Matmat|MoE|ChatDecoder|ChatTemplate|ToolPayload|ServeToolRepairs)' -count=1
+  metal-build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Build native Metal against Apple SDK
+        env:
+          CGO_ENABLED: '1'
+        run: go build -tags lightllama_metal -o /tmp/lightllama-metal ./cmd/lightllama
+      - name: GPU reference tests (hardware cases skip if unavailable)
+        env:
+          CGO_ENABLED: '1'
+        run: go test -tags lightllama_metal ./internal/gpu -count=1
