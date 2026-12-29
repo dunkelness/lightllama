@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func writeHybridGGUF(t *testing.T, path string, size int, fill byte) []byte {
@@ -314,4 +315,23 @@ func TestHybridPredictionLocalSnapshot(t *testing.T) {
  if snapshot.available(m,-1,1) || snapshot.available(m,1,1<<62) {t.Fatal("invalid range")}
  t.Setenv("LIGHTLLAMA_LOCAL_FIRST","0")
  if snapshot.available(m,0,4) {t.Fatal("local-first switch ignored")}
+}
+
+func TestHybridRemoteLocalMissExpires(t *testing.T) {
+ t.Setenv("LIGHTLLAMA_HOME",t.TempDir())
+ t.Setenv("LIGHTLLAMA_LOCAL_MISS_CACHE","1")
+ m:=Model{Name:"remote",Repo:"test/repo",File:"missing.gguf"}
+ if _,ok:=localModelPathDemand(m);ok {t.Fatal("unexpected local file")}
+ key:=[3]string{home(),m.cacheID(),m.File}
+ localGGUFMisses.Lock()
+ _,cached:=localGGUFMisses.until[key]
+ localGGUFMisses.Unlock()
+ if !cached {t.Fatal("remote missing file was not cached")}
+ file:=filepath.Join(home(),"models",m.File)
+ writeHybridGGUF(t,file,64,3)
+ if _,ok:=localModelPath(m);!ok {t.Fatal("strict lookup must see new file")}
+ localGGUFMisses.Lock()
+ localGGUFMisses.until[key]=time.Now().Add(-time.Second)
+ localGGUFMisses.Unlock()
+ if got,ok:=localModelPathDemand(m);!ok || got!=file {t.Fatalf("expired negative lookup: %q %v",got,ok)}
 }

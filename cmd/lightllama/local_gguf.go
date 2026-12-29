@@ -33,6 +33,8 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 )
 
 // localModelPath returns the on-disk GGUF for m, if one exists.
@@ -60,6 +62,37 @@ func localModelPath(m Model) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// A remote streamed model can issue tens of thousands of range reads.
+ // An absent complete local GGUF does not need a fresh directory scan
+ // for every one. Cache only negative resolutions for a short interval;
+ // successful/local-file lookups retain their original validation.
+var localGGUFMisses struct {
+ sync.Mutex
+ until map[[3]string]time.Time
+}
+const localGGUFMissTTL=100*time.Millisecond
+var localGGUFMissHits,localGGUFMissProbes atomic.Int64
+
+func localModelPathDemand(m Model) (string,bool) {
+ if m.Repo=="" || filepath.IsAbs(m.File) || !speedEnvEnabled("LIGHTLLAMA_LOCAL_MISS_CACHE") {return localModelPath(m)}
+ key:=[3]string{home(),m.cacheID(),m.File}
+ now:=time.Now()
+ localGGUFMisses.Lock()
+ until:=localGGUFMisses.until[key]
+ localGGUFMisses.Unlock()
+ if now.Before(until) {localGGUFMissHits.Add(1);return "",false}
+ localGGUFMissProbes.Add(1)
+ path,ok:=localModelPath(m)
+ if !ok {
+  localGGUFMisses.Lock()
+  if len(localGGUFMisses.until)>=128 {localGGUFMisses.until=nil}
+  if localGGUFMisses.until==nil {localGGUFMisses.until=make(map[[3]string]time.Time)}
+  localGGUFMisses.until[key]=now.Add(localGGUFMissTTL)
+  localGGUFMisses.Unlock()
+ }
+ return path,ok
 }
 
 // isGGUFFile reports whether path is a regular file (symlink target
@@ -111,7 +144,7 @@ func localGGUFHandle(path string) (*os.File, error) {
 // callers validate via cacheChunkSized-style want checks or tensor
 // geometry, and header parsing treats it as a truncated file.
 func readLocalModelRange(m Model, start, length int64) (data []byte, ok bool, err error) {
-	path, found := localModelPath(m)
+	path, found := localModelPathDemand(m)
 	if !found {
 		return nil, false, nil
 	}
