@@ -465,21 +465,36 @@ func (s *shardSet) expertSource() expertSource {
 // slice. It cannot issue CDN requests or credit speculative reads as
 // demand hits, even if a chunk is evicted between planning and execution.
 func (s *shardSet) residentExpertSource() expertSource {
-	return s.expertSourceUsing(func(name string,expert int)([]byte,bool,error){
+	resolve:=func(name string,expert int)(Model,TensorInfo,int64,int64,error){
 		sm,t,start,size,ok:=s.indexExpertSliceRange(name,expert)
-		if !ok {
-			st,found:=s.tensor(name)
-			if !found { return nil,false,fmt.Errorf("unknown expert part %s",name) }
-			var err error
-			sm,t=s.shardModel(st.Shard),st.Tensor
-			start,size,err=expertSliceGeometry(s.Shards[st.Shard],t,expert)
-			if err!=nil {return nil,false,err}
-		}
+		if ok {return sm,t,start,size,nil}
+		st,found:=s.tensor(name)
+		if !found {return sm,t,0,0,fmt.Errorf("unknown expert part %s",name)}
+		sm,t=s.shardModel(st.Shard),st.Tensor
+		start,size,err:=expertSliceGeometry(s.Shards[st.Shard],t,expert)
+		return sm,t,start,size,err
+	}
+	cache:=defaultExpertFetchCache()
+	load:=s.expertSourceUsing(func(name string,expert int)([]byte,bool,error){
+		sm,t,start,size,err:=resolve(name,expert)
+		if err!=nil {return nil,false,err}
 		key:=expertCacheKey(sm,t,expert,start,size)
-		if data,hit:=defaultExpertFetchCache().readResidentOnly(key,size);hit { return data,true,nil }
+		if data,hit:=cache.readResidentOnly(key,size);hit {return data,true,nil}
 		if data,hit:=localModelRange(sm,start,size);hit {return data,true,nil}
 		return nil,false,fmt.Errorf("expert part not locally resident")
 	})
+	return func(layer,expert int)(expertFFNWeights,fetchStats,error){
+		// Avoid starting two potentially large SSD reads when the third
+		// required range is known absent. Demand still handles races.
+		for _,part:=range []string{"gate","up","down"} {
+			sm,t,start,size,err:=resolve(fmt.Sprintf("blk.%d.ffn_%s_exps.weight",layer,part),expert)
+			if err!=nil {return expertFFNWeights{},fetchStats{},err}
+			if !cache.hasStored(expertCacheKey(sm,t,expert,start,size),size) && !localRangeAvailable(sm,start,size) {
+				return expertFFNWeights{},fetchStats{},fmt.Errorf("expert not fully resident")
+			}
+		}
+		return load(layer,expert)
+	}
 }
 
 func (s *shardSet) expertSourceUsing(fetchPart func(string,int)([]byte,bool,error)) expertSource {

@@ -39,3 +39,42 @@ GPU path. The default enables concurrent dispatch with safe fallback.
 Keep numerical verification enabled. No change to model weights, topK,
 sampling or KV precision is required. Real throughput depends on actual model
 quantization, RAM pressure, cache residency and network.
+
+## Multi-layer predictor and prompt pipeline
+
+Qwen4 now learns observed direct transitions at distances 2, 3 and 4.
+Each prompt chunk samples up to four aligned positions, while decode
+uses the actual route. No forecast is fed into training. Precision is
+scored against the real target layer; prefill and decode have separate
+adaptive confidence histories. Far horizons start as shadow forecasts
+before spending bandwidth, and each source layer shares a bounded far
+CDN budget (at most 24 MiB, and no new far CDN work while demand is queued).
+
+The RAM-stage share adapts from 1/32 to 1/4 of the expert budget by
+observed use/discard. Wrong predictions are dropped at the actual router
+decision. The cache may replace an old rarely used expert, not a recently
+used expert or an in-flight demand. Memory pressure stops new speculation.
+
+The prefill pipeline separates bounded IO workers from compute and
+runs the largest expert batches first. Long prompts on healthy 16 GiB+
+hosts can use 64-position blocks; constrained/critical pressure reduces
+the block size. The mathematical operations, weights, router decisions,
+and accumulation order are unchanged.
+
+Additional report fields:
+- `prefill_tokens`, `prefill_chunks`, `reused_prompt_tokens`, `prefill_s`
+  distinguish newly processed prompt positions from exact cached prefix.
+- `h2_hits`, `h3_hits`, `h4_hits`: hits / scored forecast expert ids;
+  shadow forecasts count too, and these are not per-token recall.
+- `hN_plan_chunks`: range scheduling attempts at each distance, not
+  successful CDN downloads; actual CDN bytes are reported separately.
+- `lookahead_plan_s`: sum of direct-model learning/prediction time.
+
+A/B switches:
+```sh
+LIGHTLLAMA_ML_LOOKAHEAD=0 lightllama run qwen4:35b-a3b
+LIGHTLLAMA_PREFILL_PIPELINE=0 LIGHTLLAMA_ADAPTIVE_PREFILL=0 lightllama run qwen4:35b-a3b
+```
+`LIGHTLLAMA_LOOKAHEAD_LAYERS=2|3|4` limits distance (default 4).
+`LIGHTLLAMA_PREFILL_CHUNK=1..128` overrides automatic chunk size;
+`LIGHTLLAMA_ADAPTIVE_EXPERT_RESIDENCY=0` keeps the prior fixed speculative share.

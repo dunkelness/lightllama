@@ -18,6 +18,7 @@ package main
 import (
 	"fmt"
 	"math"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -309,49 +310,56 @@ func moeForwardLogitsBatchOnRoute(xs, logitsAll [][]float32, topK, layer int, cf
 	// experts across 8 cores, instead of 64 competing goroutines.
 	computeSlots := max(1, min(computeWorkers(), workers))
 	perExpert := max(1, computeWorkers()/computeSlots)
-	computeGate := make(chan struct{}, computeSlots)
-	jobs := make(chan int)
-	var wg sync.WaitGroup
-	for i := 0; i < workers; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for di := range jobs {
-				expert := distinct[di]
-				w, st, err := src(layer, expert)
-				perStats[di] = st
-				if err != nil {
-					perErr[di] = fmt.Errorf("layer %d expert %d: %w", layer, expert, err)
-					continue
-				}
-				if w.Hidden != hidden || !w.shapesOK() {
-					perErr[di] = fmt.Errorf("layer %d expert %d: weight shapes gate=%d up=%d down=%d quantized=%v for hidden=%d inter=%d",
-						layer, expert, len(w.Gate), len(w.Up), len(w.Down), w.quantized(), w.Hidden, w.Inter)
-					continue
-				}
-				assign := groups[expert]
-				sub := make([][]float32, len(assign))
-				for j, a := range assign {
-					sub[j] = xs[a.pos]
-				}
-				computeGate <- struct{}{}
-				res, err := w.runBatchW(sub, perExpert)
-				<-computeGate
-				if err != nil {
-					perErr[di] = fmt.Errorf("layer %d expert %d: %w", layer, expert, err)
-					continue
-				}
-				for j, a := range assign {
-					outs[a.pos][a.choice] = res[j]
-				}
-			}
-		}()
+	type fetchedExpert struct {di int; w expertFFNWeights}
+	fetchOne:=func(di int)(fetchedExpert,bool){
+		expert:=distinct[di]
+		w,st,err:=src(layer,expert)
+		perStats[di]=st
+		if err!=nil {perErr[di]=fmt.Errorf("layer %d expert %d: %w",layer,expert,err);return fetchedExpert{},false}
+		if w.Hidden!=hidden || !w.shapesOK() {perErr[di]=fmt.Errorf("layer %d expert %d: weight shapes gate=%d up=%d down=%d quantized=%v for hidden=%d inter=%d",layer,expert,len(w.Gate),len(w.Up),len(w.Down),w.quantized(),hidden,w.Inter);return fetchedExpert{},false}
+		return fetchedExpert{di,w},true
 	}
-	for di := range distinct {
-		jobs <- di
+	computeOne:=func(e fetchedExpert){
+		assign:=groups[distinct[e.di]]
+		sub:=make([][]float32,len(assign))
+		for j,a:=range assign {sub[j]=xs[a.pos]}
+		res,err:=e.w.runBatchW(sub,perExpert)
+		if err!=nil {perErr[e.di]=err;return}
+		for j,a:=range assign {outs[a.pos][a.choice]=res[j]}
 	}
-	close(jobs)
-	wg.Wait()
+	if len(xs)>1 && len(distinct)>=4 && nativeResources.level.Load()==0 && speedEnvEnabled("LIGHTLLAMA_PREFILL_PIPELINE") {
+		// Layer-major prefill: separate the IO workers from compute.
+		// Load the largest expert batches first; each result still lands
+		// in the original (position, choice) slot. Bounded queue limits
+		// extra resident weights while CPU/GPU compute and IO overlap.
+		order:=make([]int,len(distinct))
+		for i:=range order {order[i]=i}
+		sort.SliceStable(order,func(i,j int)bool{return len(groups[distinct[order[i]]])>len(groups[distinct[order[j]]])})
+		jobs:=make(chan int,len(order))
+		for _,di:=range order {jobs<-di};close(jobs)
+		ready:=make(chan fetchedExpert,min(4,computeSlots))
+		var fetchWG,computeWG sync.WaitGroup
+		for i:=0;i<min(workers,8);i++ {
+			fetchWG.Add(1)
+			go func(){defer fetchWG.Done();for di:=range jobs {if e,ok:=fetchOne(di);ok {ready<-e}}}()
+		}
+		for i:=0;i<computeSlots;i++ {
+			computeWG.Add(1)
+			go func(){defer computeWG.Done();for e:=range ready {computeOne(e)}}()
+		}
+		fetchWG.Wait();close(ready);computeWG.Wait()
+	} else {
+		// Decode and explicit baseline retain the original pooled path.
+		computeGate:=make(chan struct{},computeSlots)
+		jobs:=make(chan int)
+		var wg sync.WaitGroup
+		for i:=0;i<workers;i++ {
+			wg.Add(1)
+			go func(){defer wg.Done();for di:=range jobs {if e,ok:=fetchOne(di);ok {computeGate<-struct{}{};computeOne(e);<-computeGate}}}()
+		}
+		for di:=range distinct {jobs<-di};close(jobs);wg.Wait()
+	}
+
 	var firstErr error
 	for di := range distinct {
 		stats.add(perStats[di])

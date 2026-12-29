@@ -1674,6 +1674,14 @@ func (s *shardSet) prefetchNextLayerPlan(layer int, choices []ExpertChoice, stag
 	if stage!=nil && len(predicted)>0 {
 		stage(layer+1,predicted)
 	}
+	scheduled,_:=s.schedulePredictedExperts(layer+1,predicted,prefetchCallBudgetBytes())
+	return scheduled
+}
+
+// Same geometry, cache deduplication and demand-priority pool for every
+// prediction horizon. The caller budgets speculative bytes across targets.
+func (s *shardSet) schedulePredictedExperts(target int,predicted []int,budget int64)(int,int64) {
+	c:=defaultExpertFetchCache()
 	// Ranked experts outer, matrices inner (see PrefetchLayer):
 	// budget truncation drops whole speculative experts first, and
 	// slices already in a local shard file are skipped.
@@ -1684,7 +1692,7 @@ func (s *shardSet) prefetchNextLayerPlan(layer int, choices []ExpertChoice, stag
 	}
 	parts := map[string]sliceRef{}
 	for _, part := range []string{"gate", "up", "down"} {
-		name := fmt.Sprintf("blk.%d.ffn_%s_exps.weight", layer+1, part)
+		name := fmt.Sprintf("blk.%d.ffn_%s_exps.weight", target, part)
 		st, ok := s.tensor(name)
 		if !ok {
 			continue // dense layer or past the last layer
@@ -1693,7 +1701,6 @@ func (s *shardSet) prefetchNextLayerPlan(layer int, choices []ExpertChoice, stag
 		// against the owning shard's header.
 		parts[part] = sliceRef{sm: s.shardModel(st.Shard), t: st.Tensor, shard: st.Shard}
 	}
-	budget := prefetchCallBudgetBytes()
 	var spent int64
 	scheduled := 0
 	type missingSlice struct { ref sliceRef; key string; start,size int64 }
@@ -1704,7 +1711,7 @@ func (s *shardSet) prefetchNextLayerPlan(layer int, choices []ExpertChoice, stag
 			ref,ok:=parts[part]
 			if !ok { continue }
 			start,slice,err:=expertSliceGeometry(s.Shards[ref.shard],ref.t,expert)
-			if ism,it,istart,islice,iok:=s.indexExpertSliceRange(fmt.Sprintf("blk.%d.ffn_%s_exps.weight",layer+1,part),expert);iok {
+			if ism,it,istart,islice,iok:=s.indexExpertSliceRange(fmt.Sprintf("blk.%d.ffn_%s_exps.weight",target,part),expert);iok {
 				ref.sm,ref.t,start,slice,err=ism,it,istart,islice,nil
 			}
 			if err!=nil { continue }
@@ -1737,7 +1744,23 @@ func (s *shardSet) prefetchNextLayerPlan(layer int, choices []ExpertChoice, stag
 			scheduled++
 		}
 	}
-	return scheduled
+	return scheduled,spent
+}
+
+func (s *shardSet) prefetchLookahead(plans []lookaheadForecast, stage func(int,[]int)) {
+	if len(plans)==0 || nativeResources.level.Load()!=0 || !prefetchEnabled() {return}
+	budget:=int64(24<<20)
+	if b:=prefetchCallBudgetBytes();b>=0 {budget=min(budget,b/4)}
+	for _,p:=range plans {
+		if nativeResources.level.Load()!=0 {return}
+		if stage!=nil {stage(p.target,p.ids)}
+		// Far speculation must not compete with queued real demand.
+		_,waiting:=globalCDNGate.Load().load()
+		if waiting>0 || budget<=0 {continue}
+		n,spent:=s.schedulePredictedExperts(p.target,p.ids,budget)
+		budget-=spent
+		lookaheadScheduled[p.distance].Add(int64(n))
+	}
 }
 
 // --- Process-wide default ---------------------------------------------------

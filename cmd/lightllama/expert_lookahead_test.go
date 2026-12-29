@@ -1,0 +1,65 @@
+package main
+import (
+ "reflect"
+ "testing"
+)
+func TestMoELookaheadLearnsDirectRoutes(t *testing.T) {
+ p:=newExpertLookahead(8,32,4)
+ far:=[5]bool{}
+ for iteration:=0;iteration<100;iteration++ {
+  f:=&expertLookaheadFrame{}
+  for layer:=0;layer<8;layer++ {
+   // Each input position follows a different deterministic route.
+   choices:=[][]ExpertChoice{{{Expert:layer+1}},{{Expert:layer+17}}}
+   plans:=p.observe(f,layer,choices,true)
+   for _,plan:=range plans {
+    if plan.target!=layer+plan.distance || plan.target>=8 {t.Fatalf("invalid forecast %+v",plan)}
+    for _,id:=range plan.ids {if id!=plan.target+1 && id!=plan.target+17 {t.Fatalf("unlearned target %+v",plan)}}
+    far[plan.distance]=true
+   }
+  }
+ }
+ for d:=2;d<=4;d++ {if !far[d] {t.Fatalf("distance %d never enabled: %+v",d,p.quality[d])}}
+}
+func TestMoELookaheadNeverLearnsFromForecasts(t *testing.T) {
+ p:=newExpertLookahead(8,32,4)
+ for i:=0;i<100;i++ {p.observe(&expertLookaheadFrame{},0,[][]ExpertChoice{{{Expert:1}}},true)}
+ if len(p.rows)!=0 {t.Fatal("learned without an observed target")}
+ f:=&expertLookaheadFrame{}
+ p.observe(f,0,[][]ExpertChoice{{{Expert:1}}},false)
+ if plans:=p.observe(f,2,[][]ExpertChoice{{{Expert:7}}},false);len(plans)>0 {t.Fatal("prefetch disabled")}
+ r:=p.rows[[3]int{0,2,1}]
+ if r==nil || r.n!=1 || r.hits[7]!=1 {t.Fatal("missing observed direct transition")}
+}
+func TestMoEStageDiscardAndColdVictim(t *testing.T) {
+ c:=newDS41ExpertCache(nil,1024)
+ c.residentLoader=func(int,int)(expertFFNWeights,fetchStats,error){return expertFFNWeights{},fetchStats{},nil}
+ mk:=func(staged bool,last uint64,demands uint16)*ds41ExpertEntry {
+  e:=&ds41ExpertEntry{staged:staged,bytes:16,lastUse:last,demands:demands,ready:make(chan struct{})};close(e.ready);return e
+ }
+ c.clock=1000
+ c.entries[[2]int{1,1}]=mk(true,990,0)
+ c.entries[[2]int{1,2}]=mk(true,990,0)
+ c.entries[[2]int{2,1}]=mk(false,990,4)
+ c.entries[[2]int{2,2}]=mk(false,10,1)
+ c.bytes=64;c.stagedBytes=32;c.stageKeys=map[int]map[int]bool{1:{1:true,2:true}}
+ c.finishSpeculation(1,[][]ExpertChoice{{{Expert:1}}})
+ if c.entries[[2]int{1,2}]!=nil || c.entries[[2]int{1,1}]==nil || c.stagedBytes!=16 {t.Fatal("incorrect speculative eviction")}
+ key,victim:=c.stageVictimLocked(16)
+ if victim==nil || key!=([2]int{2,2}) {t.Fatal("cold expert not selected")}
+}
+func TestMoEPrefillPipelineSameOutput(t *testing.T) {
+ xs:=[][]float32{{1,2},{2,3},{3,4},{4,5},{5,6}}
+ logits:=[][]float32{{8,0,0,0},{0,8,0,0},{0,0,8,0},{0,0,0,8},{8,0,0,0}}
+ src:=func(layer,expert int)(expertFFNWeights,fetchStats,error){
+  m:=[]float32{float32(expert+1),0,0,1}
+  return expertFFNWeights{Gate:m,Up:m,Down:m,Hidden:2,Inter:2},fetchStats{Bytes:48},nil
+ }
+ t.Setenv("LIGHTLLAMA_PREFILL_PIPELINE","0")
+ a,ar,as,err:=moeForwardLogitsBatch(xs,logits,1,0,routerConfig{},src)
+ if err!=nil {t.Fatal(err)}
+ t.Setenv("LIGHTLLAMA_PREFILL_PIPELINE","1")
+ b,br,bs,err:=moeForwardLogitsBatch(xs,logits,1,0,routerConfig{},src)
+ if err!=nil {t.Fatal(err)}
+ if !reflect.DeepEqual(a,b) || !reflect.DeepEqual(ar,br) || as!=bs {t.Fatalf("different pipeline result: %v vs %v",a,b)}
+}

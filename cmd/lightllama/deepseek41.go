@@ -1761,6 +1761,7 @@ type ds41ExpertEntry struct {
 	bytes   int64
 	lastUse uint64
 	staged bool
+	demands uint16
 }
 
 type ds41ExpertCache struct {
@@ -1768,6 +1769,9 @@ type ds41ExpertCache struct {
 	residentLoader expertSource
 	stagedBytes int64
 	stagePending map[[2]int]bool
+	stageKeys map[int]map[int]bool
+	stageEpoch map[int]uint64
+	stageUsed, stageLost int64
 	budget int64
 	adaptive bool
 	sem    chan struct{}
@@ -1806,10 +1810,11 @@ func (c *ds41ExpertCache) get(layer, expert int) (*ds41ExpertEntry, bool) {
 	if ok {
 		c.clock++
 		e.lastUse = c.clock
-		if e.staged { e.staged=false; c.stagedBytes-=e.bytes; expertStageUsed.Add(1) }
+		if e.demands<65535 {e.demands++}
+		if e.staged { e.staged=false; c.stagedBytes-=e.bytes; delete(c.stageKeys[layer],expert); c.stageUsed++; expertStageUsed.Add(1) }
 		return e, false
 	}
-	e = &ds41ExpertEntry{ready: make(chan struct{})}
+	e = &ds41ExpertEntry{ready: make(chan struct{}),demands:1}
 	c.clock++
 	e.lastUse = c.clock
 	c.entries[key] = e
@@ -1861,7 +1866,7 @@ func (c *ds41ExpertCache) evictLocked(except *ds41ExpertEntry) {
 		}
 		delete(c.entries, victimKey)
 		c.bytes -= victim.bytes
-		if victim.staged { c.stagedBytes-=victim.bytes; expertStageDropped.Add(1) }
+		if victim.staged { c.dropStageLocked(victimKey,victim) }
 	}
 }
 
@@ -1897,8 +1902,63 @@ func (c *ds41ExpertCache) record(layer int, choices []ExpertChoice) {
 	c.mu.Unlock()
 }
 
+// Speculative residency uses its own adaptive share of the expert
+// cache. Learn from real use vs discard; confirmed weights are preferentially
+// retained and only old, infrequently used weights can be replaced.
+func (c *ds41ExpertCache) stageLimitLocked(budget int64) int64 {
+	if !speedEnvEnabled("LIGHTLLAMA_ADAPTIVE_EXPERT_RESIDENCY") {return budget/4}
+	total:=c.stageUsed+c.stageLost
+	if total<32 {return budget/16}
+	precision:=float64(c.stageUsed)/float64(total)
+	switch {case precision>=0.65:return budget/4;case precision>=0.40:return budget/8;case precision>=0.20:return budget/16;default:return budget/32}
+}
+func (c *ds41ExpertCache) dropStageLocked(key [2]int,e *ds41ExpertEntry) {
+	c.stagedBytes-=e.bytes
+	delete(c.stageKeys[key[0]],key[1])
+	c.stageLost++
+	expertStageDropped.Add(1)
+	if c.stageUsed+c.stageLost>=512 {c.stageUsed/=2;c.stageLost/=2}
+}
+
+// At the exact router decision, release unused speculative weights of this
+// layer immediately. An outstanding read for this epoch cannot be admitted
+// after the layer has already routed. True demand still loads normally.
+func (c *ds41ExpertCache) finishSpeculation(layer int,choices [][]ExpertChoice) {
+	if c.residentLoader==nil {return}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.stageEpoch==nil {c.stageEpoch=map[int]uint64{}}
+	c.stageEpoch[layer]++
+	if len(c.stageKeys[layer])==0 {return}
+	actual:=map[int]bool{}
+	for _,cs:=range choices {for _,ch:=range cs {actual[ch.Expert]=true}}
+	for id:=range c.stageKeys[layer] {
+		if actual[id] {continue}
+		key:=[2]int{layer,id}
+		e:=c.entries[key]
+		if e==nil || !e.staged {delete(c.stageKeys[layer],id);continue}
+		delete(c.entries,key);c.bytes-=e.bytes;c.dropStageLocked(key,e)
+	}
+}
+
+// A speculative admission can reclaim one genuinely cold confirmed expert,
+// but not a hot one, a pending read or more bytes than it needs. The actual
+// demand path is unaffected by this heuristic.
+func (c *ds41ExpertCache) stageVictimLocked(need int64) ([2]int,*ds41ExpertEntry) {
+	var key [2]int
+	var victim *ds41ExpertEntry
+	if !speedEnvEnabled("LIGHTLLAMA_ADAPTIVE_EXPERT_RESIDENCY") {return key,nil}
+	for k,e:=range c.entries {
+		if e.staged || e.bytes<need || c.clock-e.lastUse<384 {continue}
+		if e.demands>2 && c.clock-e.lastUse<1536 {continue}
+		select {case <-e.ready:default:continue}
+		if victim==nil || e.lastUse<victim.lastUse {key,victim=k,e}
+	}
+	return key,victim
+}
+
 // stagePredicted prepares only locally available weights. It never blocks
-// demand or starts a CDN fetch, and never evicts a confirmed expert to fit.
+// demand or starts a CDN fetch. Only cold confirmed entries may be reclaimed.
 func (c *ds41ExpertCache) stagePredicted(layer int, ids []int) {
 	if c.residentLoader == nil || nativeResources.level.Load() > 0 { return }
 	for _, id := range ids {
@@ -1906,17 +1966,20 @@ func (c *ds41ExpertCache) stagePredicted(layer int, ids []int) {
 		c.mu.Lock()
 		_, exists := c.entries[key]
 		exists = exists || c.stagePending[key]
-		room := c.bytes < c.budget && c.stagedBytes < c.budget/4
+		if exists {c.mu.Unlock();continue}
+		room := c.stagedBytes < c.stageLimitLocked(c.budget)
+		if room && c.bytes>=c.budget {_,victim:=c.stageVictimLocked(1);room=victim!=nil}
 		c.mu.Unlock()
-		if exists || !room { continue }
+		if !room { continue }
 		select { case c.sem <- struct{}{}: default: return }
 		c.mu.Lock()
 		if c.stagePending==nil { c.stagePending=map[[2]int]bool{} }
 		if c.stagePending[key] || c.entries[key]!=nil { c.mu.Unlock(); <-c.sem; continue }
 		c.stagePending[key]=true
+		epoch:=c.stageEpoch[layer]
 		c.mu.Unlock()
 		expertStageRequests.Add(1)
-		go func(key [2]int) {
+		go func(key [2]int,epoch uint64) {
 			defer func(){ c.mu.Lock(); delete(c.stagePending,key); c.mu.Unlock(); <-c.sem }()
 			w, _, err := c.residentLoader(key[0],key[1])
 			if err != nil { expertStageMisses.Add(1); return }
@@ -1925,16 +1988,24 @@ func (c *ds41ExpertCache) stagePredicted(layer int, ids []int) {
 			defer c.mu.Unlock()
 			budget := c.budget
 			if c.adaptive { budget=resourceScaledBudget(budget,nativeResources.level.Load()) }
-			if c.entries[key]!=nil || size<=0 || c.bytes+size>budget || c.stagedBytes+size>budget/4 || nativeResources.level.Load()>0 {
+			if c.entries[key]!=nil || size<=0 || c.stageEpoch[key[0]]!=epoch || c.stagedBytes+size>c.stageLimitLocked(budget) || nativeResources.level.Load()>0 {
 				expertStageDropped.Add(1); return
+			}
+			if need:=c.bytes+size-budget;need>0 {
+				victimKey,victim:=c.stageVictimLocked(need)
+				if victim==nil {expertStageDropped.Add(1);return}
+				delete(c.entries,victimKey);c.bytes-=victim.bytes
 			}
 			e := &ds41ExpertEntry{w:w,bytes:size,ready:make(chan struct{}),staged:true}
 			close(e.ready)
 			c.clock++; e.lastUse=c.clock
 			c.entries[key]=e
+			if c.stageKeys==nil {c.stageKeys=map[int]map[int]bool{}}
+			if c.stageKeys[key[0]]==nil {c.stageKeys[key[0]]=map[int]bool{}}
+			c.stageKeys[key[0]][key[1]]=true
 			c.bytes+=size; c.stagedBytes+=size
 			expertStageReady.Add(1)
-		}(key)
+		}(key,epoch)
 	}
 }
 

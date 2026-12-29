@@ -127,6 +127,7 @@ type qwen4Sources struct {
 	// warms the predicted experts of layer+1 (shard-aware SSD
 	// prefetch). Used only when no expert RAM cache is wired.
 	prefetchExperts func(layer int, choices []ExpertChoice)
+	prefetchFar func([]lookaheadForecast)
 	// recordExperts, when set, records the LAST layer's routing
 	// into the persistent index learners (no next layer to warm).
 	recordExperts func(layer int, choices []ExpertChoice)
@@ -146,6 +147,7 @@ type qwen4Model struct {
 	// prediction (same machinery as deepseek41); nil in tests and
 	// when LIGHTLLAMA_QWEN4_EXPERT_CACHE_MB=0.
 	expCache *ds41ExpertCache
+	lookahead *expertLookahead
 	// Prompt-prefix state cache (exact reuse across chat turns):
 	// the state after cachedIDs were fed, plus the step (logits)
 	// that state produced. A new prompt with cachedIDs as a strict
@@ -1665,13 +1667,13 @@ func (m *qwen4Model) loadMoE(layer int) (qwen4MoEWeights, error) {
 }
 
 // moeStep runs one layer's routed MoE + sigmoid-gated shared expert.
-func (m *qwen4Model) moeStep(layer int, x []float32) ([]float32, []ExpertChoice, fetchStats, error) {
+func (m *qwen4Model) moeStep(layer int, x []float32, frames ...*expertLookaheadFrame) ([]float32, []ExpertChoice, fetchStats, error) {
 	var stats fetchStats
 	w, err := m.loadMoE(layer)
 	if err != nil {
 		return nil, nil, stats, err
 	}
-	outs, choicesAll, stats, err := m.moeBatch(layer, [][]float32{x}, w)
+	outs, choicesAll, stats, err := m.moeBatch(layer, [][]float32{x}, w, frames...)
 	if err != nil {
 		var choices []ExpertChoice
 		if len(choicesAll) > 0 {
@@ -1686,7 +1688,7 @@ func (m *qwen4Model) moeStep(layer int, x []float32) ([]float32, []ExpertChoice,
 // router and shared-expert projections are matmats, routed experts are
 // grouped by expert (moeForwardLogitsBatch: one fetch + one matmat
 // per distinct expert, not per position). Bit-identical per position.
-func (m *qwen4Model) moeBatch(layer int, xs [][]float32, w qwen4MoEWeights) ([][]float32, [][]ExpertChoice, fetchStats, error) {
+func (m *qwen4Model) moeBatch(layer int, xs [][]float32, w qwen4MoEWeights, frames ...*expertLookaheadFrame) ([][]float32, [][]ExpertChoice, fetchStats, error) {
 	cfg := m.Cfg
 	var stats fetchStats
 	logitsAll, err := w.router.matmat(xs, cfg.ExpertCount, cfg.Hidden)
@@ -1735,7 +1737,12 @@ func (m *qwen4Model) moeBatch(layer int, xs [][]float32, w qwen4MoEWeights) ([][
 			routeWG.Add(1)
 			go func() {
 				defer routeWG.Done()
+				if m.expCache!=nil {m.expCache.finishSpeculation(layer,choicesAll)}
 				m.afterMoE(layer, choices)
+				if m.lookahead!=nil && len(frames)>0 {
+					plans:=m.lookahead.observe(frames[0],layer,choicesAll,prefetchEnabled() && nativeResources.level.Load()==0)
+					if m.src.prefetchFar!=nil {m.src.prefetchFar(plans)}
+				}
 			}()
 		}
 	}
@@ -1789,6 +1796,7 @@ func (m *qwen4Model) Forward(token int, st *qwen4State) (qwen4Step, error) {
 		copy(residual[s*cfg.Hidden:(s+1)*cfg.Hidden], row)
 	}
 	step.Choices = make([][]ExpertChoice, cfg.Layers)
+	var frame expertLookaheadFrame
 	for layer := 0; layer < cfg.Layers; layer++ {
 		telemetrySetLayer(layer, cfg.Layers)
 		m.prefetchLayer(layer + 1) // stream next trunk under this layer
@@ -1837,7 +1845,7 @@ func (m *qwen4Model) Forward(token int, st *qwen4State) (qwen4Step, error) {
 		if err != nil {
 			return step, fmt.Errorf("layer %d: %w", layer, err)
 		}
-		branch, choices, stats, err := m.moeStep(layer, mixed)
+		branch, choices, stats, err := m.moeStep(layer, mixed, &frame)
 		step.Stats.add(stats)
 		step.Choices[layer] = choices
 		if err != nil {
@@ -1886,6 +1894,17 @@ func (m *qwen4Model) Forward(token int, st *qwen4State) (qwen4Step, error) {
 // prompts reload each layer's trunk once per chunk instead of once
 // per token. A var so tests can exercise chunk boundaries.
 var qwen4PrefillChunkSize = 32
+
+// Batch more long-prompt positions while memory is healthy. Preserve the
+// small-batch/test/speculative decode path and never alter model state.
+func (m *qwen4Model) adaptivePrefillChunk(base,total int,collect bool) int {
+	if collect || m.src.prefetchFar==nil || !speedEnvEnabled("LIGHTLLAMA_ADAPTIVE_PREFILL") {return base}
+	if v:=os.Getenv("LIGHTLLAMA_PREFILL_CHUNK");v!="" {if n,err:=strconv.Atoi(v);err==nil && n>=1 && n<=128 {return n}}
+	switch nativeResources.level.Load(){case 2:return min(8,base);case 1:return min(16,base)}
+	mem,_:=hostProfile()
+	if total>64 && mem>=15<<30 {return max(base,64)}
+	return base
+}
 
 // prefillBatch prefills the whole prompt layer-major (fase6), the
 // qwen4exp counterpart of archModel.prefillBatch. Token-by-token
@@ -1939,12 +1958,15 @@ func (m *qwen4Model) prefillBatchCollect(prompt []int, st *qwen4State, progress 
 	}
 	m.prefetchLayer(0)
 	step.Choices = make([][]ExpertChoice, cfg.Layers)
-	for chunkStart := 0; chunkStart < len(prompt); chunkStart += chunkSize {
-		chunkEnd := chunkStart + chunkSize
+	for chunkStart := 0; chunkStart < len(prompt); {
+		actualChunkSize:=m.adaptivePrefillChunk(chunkSize,len(prompt),collect)
+		chunkEnd := chunkStart + actualChunkSize
 		if chunkEnd > len(prompt) {
 			chunkEnd = len(prompt)
 		}
 		chunk := prompt[chunkStart:chunkEnd]
+		if !collect {prefillChunkCount.Add(1);prefillPositionCount.Add(int64(len(chunk)))}
+		var frame expertLookaheadFrame
 		lastChunk := chunkEnd == len(prompt)
 		startPos := st.Pos
 		prevBefore := append([]int(nil), st.Prev...)
@@ -2062,7 +2084,7 @@ func (m *qwen4Model) prefillBatchCollect(prompt []int, st *qwen4State, progress 
 			if err != nil {
 				return step, nil, fmt.Errorf("prefill layer %d: %w", layer, err)
 			}
-			branch, choicesAll, stats, err := m.moeBatch(layer, mixed, moeW)
+			branch, choicesAll, stats, err := m.moeBatch(layer, mixed, moeW, &frame)
 			step.Stats.add(stats)
 			if err != nil {
 				return step, nil, fmt.Errorf("prefill layer %d moe: %w", layer, err)
@@ -2101,7 +2123,7 @@ func (m *qwen4Model) prefillBatchCollect(prompt []int, st *qwen4State, progress 
 		st.Pos += len(chunk)
 		// Last complete chunk before the final template suffix; no
 		// extra model forward or output projection is required.
-		if !lastChunk && chunkEnd+chunkSize >= len(prompt) && len(checkpoint) > 0 {
+		if !lastChunk && chunkEnd+actualChunkSize >= len(prompt) && len(checkpoint) > 0 {
 			checkpoint[0]()
 		}
 
@@ -2136,6 +2158,7 @@ func (m *qwen4Model) prefillBatchCollect(prompt []int, st *qwen4State, progress 
 				step.Residual, step.Mixed, step.Logits = residuals[pi], mixed, logits
 			}
 		}
+		chunkStart=chunkEnd
 	}
 	return step, collected, nil
 }
@@ -2447,7 +2470,9 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 			m.cachedStableIDs, m.cachedStableSnap = nil, nil
 		}
 	}
+	prefillReusedCount.Add(int64(reused))
 	if len(prefill) > 0 {
+		prefillStart:=time.Now()
 		if len(prefill) > 1 && prefillBatchEnabled() {
 			step, _, err = m.prefillBatchCollect(prefill, st, progress, genStart, false, checkpoint)
 			stats.add(step.Stats)
@@ -2459,6 +2484,7 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 		} else {
 			for pos, token := range prefill {
 				telemetrySetPrefill(reused+pos, 1)
+				prefillChunkCount.Add(1);prefillPositionCount.Add(1)
 				step, err = m.Forward(token, st)
 				stats.add(step.Stats)
 				if err != nil {
@@ -2469,6 +2495,7 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 			}
 		}
 		fedIDs = append(fedIDs, prefill...)
+		prefillTotalNS.Add(int64(time.Since(prefillStart)))
 	}
 	if checkpointSnap == nil { checkpoint() }
 	specMode := speculativeMode()
@@ -2585,6 +2612,7 @@ func assembleQwen4(info *GGUFInfo, src qwen4Sources) (*qwen4Model, error) {
 		return nil, fmt.Errorf("architecture qwen4exp: PLE layer %d but no per-layer table row source", cfg.PLE.Layer)
 	}
 	m := &qwen4Model{Cfg: cfg, src: src}
+	if src.prefetchFar!=nil && speedEnvEnabled("LIGHTLLAMA_ML_LOOKAHEAD") {m.lookahead=newExpertLookahead(cfg.Layers,cfg.ExpertCount,int(gpuEnvInt64("LIGHTLLAMA_LOOKAHEAD_LAYERS",4)))}
 	if src.getRaw != nil {
 		if budget := speedEnvMB("LIGHTLLAMA_QWEN4_CACHE_MB", defaultRAMCaches().TrunkMB); budget > 0 {
 			m.rawCache = newQwen4RawCache(src.getRaw, budget)
@@ -2663,6 +2691,9 @@ func loadQwen4ModelShards(set *shardSet) (*qwen4Model, error) {
 		embedRow: func(token int) ([]float32, error) { return embedRows(token, 1) },
 		prefetchExperts: func(layer int, choices []ExpertChoice) {
 			if expCache != nil { set.prefetchNextLayerPlan(layer, choices, expCache.stagePredicted) } else { set.prefetchNextLayer(layer, choices) }
+		},
+		prefetchFar: func(plans []lookaheadForecast) {
+			if expCache!=nil {set.prefetchLookahead(plans,expCache.stagePredicted)} else {set.prefetchLookahead(plans,nil)}
 		},
 		recordExperts: func(layer int, choices []ExpertChoice) {
 			set.recordChoices(layer, choices)

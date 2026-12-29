@@ -1,0 +1,143 @@
+package main
+
+import (
+ "sort"
+ "sync"
+ "sync/atomic"
+ "time"
+)
+
+// Direct skip-layer conditional model. A row is learned exclusively from
+// observed routes of matching positions, never from another prediction.
+// Sparse row allocation and uint16 counts bound the model to about 16 MiB
+// at 40 layers / 256 experts, with periodic decay for changing workloads.
+const maxExpertLookahead = 4
+type lookaheadRow struct { n uint16; hits []uint16 }
+type lookaheadScore struct { hits, total int64 }
+type expertLookahead struct {
+ mu sync.Mutex
+ layers, experts, distance int
+ rows map[[3]int]*lookaheadRow // source layer, distance, source expert
+ quality [maxExpertLookahead+1]lookaheadScore
+ qualityBatch [maxExpertLookahead+1]lookaheadScore
+}
+type lookaheadForecast struct { target, distance int; ids []int }
+type expertLookaheadFrame struct {
+ routes [maxExpertLookahead+1][][]int
+ routeLayer [maxExpertLookahead+1]int
+ pending map[int][]lookaheadForecast
+ scheduled map[[2]int]bool
+}
+var prefillChunkCount,prefillPositionCount,prefillReusedCount,prefillTotalNS atomic.Int64
+var lookaheadPredicted, lookaheadHits, lookaheadScheduled [maxExpertLookahead+1]atomic.Int64
+var lookaheadPlanNS atomic.Int64
+
+func newExpertLookahead(layers, experts, distance int) *expertLookahead {
+ if layers<=0 || layers>128 || experts<2 || experts>512 || distance<2 {return nil}
+ distance=min(distance,maxExpertLookahead)
+ return &expertLookahead{layers:layers,experts:experts,distance:distance,rows:map[[3]int]*lookaheadRow{}}
+}
+
+// Sample at most four aligned positions per chunk. For single-token decode
+// this is the actual full route; in prefill the positions remain aligned
+// across layers (including the last token).
+func lookaheadSample(choices [][]ExpertChoice, experts int) [][]int {
+ n:=min(len(choices),4)
+ out:=make([][]int,n)
+ for i:=0;i<n;i++ {
+  j:=len(choices)-1
+  if n>1 {j=i*(len(choices)-1)/(n-1)}
+  ids,_:=dedupChoices(choices[j])
+  for _,id:=range ids {if id>=0 && id<experts {out[i]=append(out[i],id)}}
+ }
+ return out
+}
+func (p *expertLookahead) train(source, distance int, a,b [][]int) {
+ if len(a)!=len(b) {return}
+ for i,from:=range a {
+  for _,id:=range from {
+   k:=[3]int{source,distance,id}
+   r:=p.rows[k]
+   if r==nil {r=&lookaheadRow{hits:make([]uint16,p.experts)};p.rows[k]=r}
+   if r.n>=2048 {r.n/=2;for j:=range r.hits {r.hits[j]/=2}}
+   r.n++
+   for _,to:=range b[i] {r.hits[to]++}
+  }
+ }
+}
+func (p *expertLookahead) forecast(layer,distance int, routes [][]int) []int {
+ scores:=make([]float64,p.experts)
+ best:=make([]float64,p.experts)
+ for _,ids:=range routes {
+  clear(scores)
+  var weight float64
+  base:=float64(len(ids))/float64(p.experts)
+  for _,id:=range ids {
+   r:=p.rows[[3]int{layer,distance,id}]
+   if r==nil || r.n<3 {continue}
+   w:=float64(min(r.n,32))
+   weight+=w
+   denom:=float64(r.n)+6
+   for to,count:=range r.hits {if count>0 {scores[to]+=w*(float64(count)+6*base)/denom}}
+  }
+  if weight<12 {continue}
+  for to,s:=range scores {best[to]=max(best[to],s/weight)}
+ }
+ threshold:=0.24+0.04*float64(distance-2)
+ // Score the highest probabilities even when a horizon is suppressed,
+ // so shadow measurements can re-enable it after a workload change.
+ ids:=make([]int,0,8)
+ for id,s:=range best {if s>=threshold {ids=append(ids,id)}}
+ sort.Slice(ids,func(i,j int)bool{if best[ids[i]]!=best[ids[j]] {return best[ids[i]]>best[ids[j]]};return ids[i]<ids[j]})
+ if len(ids)>4 {ids=ids[:4]}
+ return ids
+}
+func (p *expertLookahead) observe(frame *expertLookaheadFrame, layer int, choices [][]ExpertChoice, allow bool) []lookaheadForecast {
+ if frame==nil || layer<0 || layer>=p.layers || len(choices)==0 {return nil}
+ started:=time.Now()
+ current:=lookaheadSample(choices,p.experts)
+ actual:=make(map[int]bool)
+ for _,cs:=range choices {for _,c:=range cs {actual[c.Expert]=true}}
+ p.mu.Lock()
+ defer p.mu.Unlock()
+ quality:=&p.quality
+ if len(choices)>1 {quality=&p.qualityBatch}
+ if frame.pending==nil {frame.pending=make(map[int][]lookaheadForecast);frame.scheduled=make(map[[2]int]bool)}
+ for _,f:=range frame.pending[layer] {
+  q:=&quality[f.distance]
+  if q.total>=256 {q.total/=2;q.hits/=2}
+  for _,id:=range f.ids {q.total++;lookaheadPredicted[f.distance].Add(1);if actual[id] {q.hits++;lookaheadHits[f.distance].Add(1)}}
+ }
+ delete(frame.pending,layer)
+ for d:=2;d<=p.distance;d++ {
+  source:=layer-d
+  if source<0 {continue}
+  slot:=source%len(frame.routes)
+  if frame.routeLayer[slot]==source && frame.routes[slot]!=nil {p.train(source,d,frame.routes[slot],current)}
+ }
+ slot:=layer%len(frame.routes)
+ frame.routes[slot],frame.routeLayer[slot]=current,layer
+ if !allow {return nil}
+ var plans []lookaheadForecast
+ remaining:=6 // total extra expert candidates per layer, nearest first
+ for d:=2;d<=p.distance && layer+d<p.layers;d++ {
+  ids:=p.forecast(layer,d,current)
+  if len(ids)==0 {continue}
+  target:=layer+d
+  frame.pending[target]=append(frame.pending[target],lookaheadForecast{target,d,ids})
+  q:=quality[d]
+  // Far horizons start as shadow forecasts until measured precision is
+  // useful; distance two can start early on sufficiently strong rows.
+  minPrecision:=0.25+0.05*float64(d-2)
+  if !allow || (d>2 && q.total<24) || (q.total>=24 && float64(q.hits)/float64(q.total)<minPrecision) {continue}
+  selected:=make([]int,0,len(ids))
+  for _,id:=range ids {
+   k:=[2]int{target,id}
+   if frame.scheduled[k] || remaining<=0 {continue}
+   frame.scheduled[k]=true;selected=append(selected,id);remaining--
+  }
+  if len(selected)>0 {plans=append(plans,lookaheadForecast{target,d,selected})}
+ }
+ lookaheadPlanNS.Add(int64(time.Since(started)))
+ return plans
+}
