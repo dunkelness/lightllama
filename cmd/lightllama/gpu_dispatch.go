@@ -989,17 +989,25 @@ func runGPUSelfTest(w io.Writer, requested string) error {
 		if err := check("grouped fused FFN", got, want); err != nil {
 			return err
 		}
-		// Use different down weights in the second expert to catch stale
-		// scratch/output offsets in the multi-expert command.
+		// Distinct gate, up and down weights catch scratch/output
+		// aliasing between independent experts in the concurrent path.
 		if moe, ok := b.(gpu.ResidentMoEBackend); ok && moe.MoESupported() {
-			dw2 := randWeights(gpu.TypeQ4_K, hidden, inter)
+			gw2, uw2, dw2 := randWeights(gpu.TypeQ4_K, inter, hidden), randWeights(gpu.TypeIQ3_S, inter, hidden), randWeights(gpu.TypeQ4_K, hidden, inter)
+			gm2, err := rb.UploadMatVecQ(gpu.TypeQ4_K, gw2, inter, hidden)
+			if err != nil { return err }; defer gm2.Close()
+			um2, err := rb.UploadMatVecQ(gpu.TypeIQ3_S, uw2, inter, hidden)
+			if err != nil { return err }; defer um2.Close()
 			dm2, err := rb.UploadMatVecQ(gpu.TypeQ4_K, dw2, hidden, inter)
 			if err != nil { return err }
 			defer dm2.Close()
 			want2 := make([]float32, hidden)
-			if err := ref.MatVecQ(ctx, gpu.TypeQ4_K, dw2, hidden, inter, mid, want2); err != nil { return err }
+			g2,u2,mid2:=make([]float32,inter),make([]float32,inter),make([]float32,inter)
+			if err:=ref.MatVecQ(ctx,gpu.TypeQ4_K,gw2,inter,hidden,x,g2);err!=nil {return err}
+			if err:=ref.MatVecQ(ctx,gpu.TypeIQ3_S,uw2,inter,hidden,x,u2);err!=nil {return err}
+			if err:=ref.SiLUMul(ctx,g2,u2,mid2);err!=nil {return err}
+			if err := ref.MatVecQ(ctx, gpu.TypeQ4_K, dw2, hidden, inter, mid2, want2); err != nil { return err }
 			batch := make([]float32, 2*hidden)
-			if err := moe.MoEFFNQ(ctx, []gpu.ResidentMatrix{gm, um, dm, gm, um, dm2}, x, batch); err != nil {
+			if err := moe.MoEFFNQ(ctx, []gpu.ResidentMatrix{gm, um, dm, gm2, um2, dm2}, x, batch); err != nil {
 				return fmt.Errorf("gpu-selftest grouped MoE: %w", err)
 			}
 			if err := check("grouped MoE expert 0", batch[:hidden], want); err != nil { return err }

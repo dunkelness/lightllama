@@ -508,6 +508,7 @@ int ll_metal_run_moe(void *vh, const unsigned long long *ids, int count,
                 // A failed command is discarded; recompute every expert using
                 // the known serial implementation, no partial output accepted.
                 h->moe_concurrent_failed=1;
+                if (mode && strcmp(mode,"force")==0) { ll_metal_set_err(err,cap,@"concurrent MoE command failed (strict test)"); return 0; }
             }
         }
         size_t mid_bytes = (size_t)inter * sizeof(float);
