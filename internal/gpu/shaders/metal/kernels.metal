@@ -1575,6 +1575,257 @@ kernel void ll_matvec_q5_k(LL_MATVEC_ARGS) {
     if(tid==0u) out[row]=total;
 }
 
+// Optional M1 SIMD-row experiment: eight independent 32-lane rows per
+// threadgroup. Same encoded weights/dequantization; no group barriers.
+// Host checks execution width and uses ceiling(rows/8) threadgroups.
+#if defined(LL_METAL_SIMD_ROWS) && __METAL_VERSION__ >= 210
+kernel void ll_matvec_iq1_s_simdrows(LL_MATVEC_ARGS) {
+    uint row=(tgid.y*tpg.x+tgid.x)*8u+tid/32u;
+    if(row>=p.rows) return;
+    uint lane32=tid%32u;
+    device const uchar *rowp = a + ulong(row) * p.row_stride_bytes;
+    float acc=0.0f;
+    for(uint blk=0u;blk<p.blocks_per_row;++blk) {
+        for(uint col=lane32;col<256u;col+=32u) {
+            uint g = col / 32u, lane = (col / 8u) % 4u, j = col % 8u;
+    
+            device const uchar *q = rowp + ulong(blk) * 50u;
+            uint high = uint(q[34u+2u*g]) | (uint(q[35u+2u*g]) << 8u);
+            float scale = ll_f16(q) * float(2u*((high >> 12u)&7u)+1u);
+            float delta = (high & 0x8000u) ? -0.125f : 0.125f;
+            uint index = uint(q[2u+4u*g+lane]) | (((high >> (3u*lane)) & 7u) << 8u);
+            uint word = ll_iq1s_grid[2u*index+j/4u];
+            uint code = (word >> (8u*(j%4u))) & 255u;
+            int value = code < 128u ? int(code) : int(code)-256;
+            acc += (scale * (float(value) + delta)) * b[blk*256u+col];
+        }
+    }
+    float total=simd_sum(acc);
+    if(lane32==0u) out[row]=total;
+}
+
+kernel void ll_matvec_iq3_s_simdrows(LL_MATVEC_ARGS) {
+    uint row=(tgid.y*tpg.x+tgid.x)*8u+tid/32u;
+    if(row>=p.rows) return;
+    uint lane32=tid%32u;
+    device const uchar *rowp = a + ulong(row) * p.row_stride_bytes;
+    float acc=0.0f;
+    for(uint blk=0u;blk<p.blocks_per_row;++blk) {
+        for(uint col=lane32;col<256u;col+=32u) {
+            uint g = col / 32u, i = col / 8u, j = col % 8u;
+            uint lane = i % 4u, halfrow = j / 4u;
+    
+            device const uchar *q = rowp + ulong(blk) * 110u;
+            uint scale_nibble = (uint(q[106u+g/2u]) >> (4u*(g%2u))) & 15u;
+            float scale = ll_f16(q) * float(1u+2u*scale_nibble);
+            uint index = uint(q[2u+2u*i+halfrow]) |
+                (((uint(q[66u+g]) >> (2u*lane+halfrow)) & 1u) << 8u);
+            uint code = (ll_iq3s_grid[index] >> (8u*(j%4u))) & 255u;
+            float w = scale * float(code);
+            if ((uint(q[74u+i]) >> j) & 1u) w = -w;
+            acc += w * b[blk*256u+col];
+        }
+    }
+    float total=simd_sum(acc);
+    if(lane32==0u) out[row]=total;
+}
+
+kernel void ll_matvec_iq2_xxs_simdrows(LL_MATVEC_ARGS) {
+    uint row=(tgid.y*tpg.x+tgid.x)*8u+tid/32u;
+    if(row>=p.rows) return;
+    uint lane32=tid%32u;
+    device const uchar *rowp=a+ulong(row)*p.row_stride_bytes;
+    float acc=0.0f;
+    for(uint blk=0u;blk<p.blocks_per_row;++blk) {
+        for(uint col=lane32;col<256u;col+=32u) {
+            uint g=col/32u,i=col/8u,lane=i%4u,j=col%8u;
+    
+            device const uchar *q=rowp+ulong(blk)*66u;
+            uint aux = ll_u32(q+6u+8u*g);
+            uint index = uint(q[2u+8u*g+lane]);
+            float scale = ll_f16(q) * (0.5f+float(aux>>28u))*0.25f;
+            uint signs=ll_iq2_signs[(aux>>(7u*lane))&127u];
+            float w=scale*float(ll_grid_byte(ll_iq2xxs_grid,index,j));
+            if ((signs>>j)&1u) w=-w;
+            acc+=w*b[blk*256u+col];
+        }
+    }
+    float total=simd_sum(acc);
+    if(lane32==0u) out[row]=total;
+}
+
+kernel void ll_matvec_iq2_xs_simdrows(LL_MATVEC_ARGS) {
+    uint row=(tgid.y*tpg.x+tgid.x)*8u+tid/32u;
+    if(row>=p.rows) return;
+    uint lane32=tid%32u;
+    device const uchar *rowp=a+ulong(row)*p.row_stride_bytes;
+    float acc=0.0f;
+    for(uint blk=0u;blk<p.blocks_per_row;++blk) {
+        for(uint col=lane32;col<256u;col+=32u) {
+            uint g=col/32u,i=col/8u,lane=i%4u,j=col%8u;
+    
+            device const uchar *q=rowp+ulong(blk)*74u;
+            uint word=ll_u16(q+2u+2u*i);
+            uint local_scale=(uint(q[66u+g])>>(4u*(lane/2u)))&15u;
+            float scale=ll_f16(q)*(0.5f+float(local_scale))*0.25f;
+            uint signs=ll_iq2_signs[word>>9u];
+            float w=scale*float(ll_grid_byte(ll_iq2xs_grid,word&511u,j));
+            if ((signs>>j)&1u) w=-w;
+            acc+=w*b[blk*256u+col];
+        }
+    }
+    float total=simd_sum(acc);
+    if(lane32==0u) out[row]=total;
+}
+
+kernel void ll_matvec_iq2_s_simdrows(LL_MATVEC_ARGS) {
+    uint row=(tgid.y*tpg.x+tgid.x)*8u+tid/32u;
+    if(row>=p.rows) return;
+    uint lane32=tid%32u;
+    device const uchar *rowp=a+ulong(row)*p.row_stride_bytes;
+    float acc=0.0f;
+    for(uint blk=0u;blk<p.blocks_per_row;++blk) {
+        for(uint col=lane32;col<256u;col+=32u) {
+            uint g=col/32u,i=col/8u,lane=i%4u,j=col%8u;
+    
+            device const uchar *q=rowp+ulong(blk)*82u;
+            uint index=uint(q[2u+i])|(((uint(q[66u+g])>>(2u*lane))&3u)<<8u);
+            uint local_scale=(uint(q[74u+g])>>(4u*(lane/2u)))&15u;
+            float scale=ll_f16(q)*(0.5f+float(local_scale))*0.25f;
+            float w=scale*float(ll_grid_byte(ll_iq2s_grid,index,j));
+            if ((uint(q[34u+i])>>j)&1u) w=-w;
+            acc+=w*b[blk*256u+col];
+        }
+    }
+    float total=simd_sum(acc);
+    if(lane32==0u) out[row]=total;
+}
+
+kernel void ll_matvec_iq3_xxs_simdrows(LL_MATVEC_ARGS) {
+    uint row=(tgid.y*tpg.x+tgid.x)*8u+tid/32u;
+    if(row>=p.rows) return;
+    uint lane32=tid%32u;
+    device const uchar *rowp=a+ulong(row)*p.row_stride_bytes;
+    float acc=0.0f;
+    for(uint blk=0u;blk<p.blocks_per_row;++blk) {
+        for(uint col=lane32;col<256u;col+=32u) {
+            uint g=col/32u,i=col/8u,lane=i%4u,j=col%8u;
+    
+            device const uchar *q=rowp+ulong(blk)*98u;
+            uint aux=ll_u32(q+66u+4u*g);
+            uint index=uint(q[2u+2u*i+j/4u]);
+            uint code=(ll_iq3xxs_grid[index]>>(8u*(j%4u)))&255u;
+            float scale=ll_f16(q)*(0.5f+float(aux>>28u))*0.5f;
+            float w=scale*float(code);
+            if ((ll_iq2_signs[(aux>>(7u*lane))&127u]>>j)&1u) w=-w;
+            acc+=w*b[blk*256u+col];
+        }
+    }
+    float total=simd_sum(acc);
+    if(lane32==0u) out[row]=total;
+}
+
+kernel void ll_matvec_iq1_m_simdrows(LL_MATVEC_ARGS) {
+    uint row=(tgid.y*tpg.x+tgid.x)*8u+tid/32u;
+    if(row>=p.rows) return;
+    uint lane32=tid%32u;
+    device const uchar *rowp=a+ulong(row)*p.row_stride_bytes;
+    float acc=0.0f;
+    for(uint blk=0u;blk<p.blocks_per_row;++blk) {
+        for(uint col=lane32;col<256u;col+=32u) {
+            uint g=col/32u,i=col/8u,lane=i%4u,j=col%8u;
+    
+            device const uchar *q=rowp+ulong(blk)*56u;
+            uint dBits=0u;
+            for(uint n=0u;n<4u;n++) dBits|=(ll_u16(q+48u+2u*n)>>12u)<<(4u*n);
+            uint high=uint(q[32u+i/2u])>>(4u*(i%2u));
+            uint index=uint(q[i])|((high&7u)<<8u);
+            uint local_scale=(ll_u16(q+48u+2u*(g/2u))>>(6u*(g%2u)+3u*(lane/2u)))&7u;
+            float scale=float(as_type<half>(ushort(dBits)))*float(2u*local_scale+1u);
+            uint code=ll_grid_byte(ll_iq1s_grid,index,j);
+            float w=scale*(float(code<128u?int(code):int(code)-256)+((high&8u)?-0.125f:0.125f));
+            acc+=w*b[blk*256u+col];
+        }
+    }
+    float total=simd_sum(acc);
+    if(lane32==0u) out[row]=total;
+}
+
+kernel void ll_matvec_iq4_xs_simdrows(LL_MATVEC_ARGS) {
+    uint row=(tgid.y*tpg.x+tgid.x)*8u+tid/32u;
+    if(row>=p.rows) return;
+    uint lane32=tid%32u;
+    device const uchar *rowp=a+ulong(row)*p.row_stride_bytes;
+    float acc=0.0f;
+    for(uint blk=0u;blk<p.blocks_per_row;++blk) {
+        for(uint col=lane32;col<256u;col+=32u) {
+            uint g=col/32u,i=col/8u,lane=i%4u,j=col%8u;
+    
+            device const uchar *q=rowp+ulong(blk)*136u;
+            uint local_scale=((uint(q[4u+g/2u])>>(4u*(g%2u)))&15u)|(((ll_u16(q+2u)>>(2u*g))&3u)<<4u);
+            uint l=col%32u;
+            uint code=(uint(q[8u+16u*g+l%16u])>>(4u*(l/16u)))&15u;
+            float w=ll_f16(q)*float(int(local_scale)-32)*float(ll_iq4nl_codebook[code]);
+            acc+=w*b[blk*256u+col];
+        }
+    }
+    float total=simd_sum(acc);
+    if(lane32==0u) out[row]=total;
+}
+
+kernel void ll_matvec_q5_k_simdrows(LL_MATVEC_ARGS) {
+    uint row=(tgid.y*tpg.x+tgid.x)*8u+tid/32u;
+    if(row>=p.rows) return;
+    uint lane32=tid%32u;
+    device const uchar *rowp=a+ulong(row)*p.row_stride_bytes;
+    float acc=0.0f;
+    for(uint blk=0u;blk<p.blocks_per_row;++blk) {
+        for(uint col=lane32;col<256u;col+=32u) {
+            uint sub=col/32u,g=col/64u,j=col%32u;
+    
+            device const uchar *q=rowp+ulong(blk)*176u;
+            uint sc,mn;
+            ll_scale_min_k4(sub,q+4,sc,mn);
+            uint nib=(uint(q[48u+32u*g+j])>>(4u*(sub%2u)))&15u;
+            uint hi=(uint(q[16u+j])>>sub)&1u;
+            float w=ll_f16(q)*float(sc)*float(nib|(hi<<4u))-ll_f16(q+2)*float(mn);
+            acc+=w*b[256u*blk+col];
+        }
+    }
+    float total=simd_sum(acc);
+    if(lane32==0u) out[row]=total;
+}
+
+kernel void ll_matvec_q4_k_simdrows(LL_MATVEC_ARGS) {
+    uint row=(tgid.y*tpg.x+tgid.x)*8u+tid/32u;
+    if(row>=p.rows) return;
+    uint lane32=tid%32u;
+    device const uchar *rowp=a+ulong(row)*p.row_stride_bytes;
+    float acc=0.0f;
+    for(uint blk=0u;blk<p.blocks_per_row;++blk) {
+        device const uchar *q=rowp+ulong(blk)*144u;
+        float d=ll_f16(q), dm=ll_f16(q+2);
+        for(uint sub=0u;sub<8u;++sub) {
+            uint sc,mn;ll_scale_min_k4(sub,q+4,sc,mn);
+            uint nib=(uint(q[16u+32u*(sub/2u)+lane32])>>(4u*(sub%2u)))&15u;
+            acc+=(d*float(sc)*float(nib)-dm*float(mn))*b[256u*blk+32u*sub+lane32];
+        }
+    }
+    float total=simd_sum(acc);
+    if(lane32==0u) out[row]=total;
+}
+kernel void ll_matvec_bf16_simdrows(LL_MATVEC_ARGS) {
+    uint row=(tgid.y*tpg.x+tgid.x)*8u+tid/32u;
+    if(row>=p.rows) return;
+    uint lane32=tid%32u;
+    device const uchar *w=a+ulong(row)*p.row_stride_bytes;
+    float acc=0.0f;
+    for(uint c=lane32;c<p.cols;c+=32u) acc+=as_type<float>(ll_u16(w+2u*c)<<16u)*b[c];
+    float total=simd_sum(acc);
+    if(lane32==0u) out[row]=total;
+}
+#endif
+
 kernel void ll_rmsnorm(device const uchar *a [[buffer(0)]],
                        device const float *b [[buffer(1)]],
                        device float *out [[buffer(2)]],

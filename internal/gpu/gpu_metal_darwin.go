@@ -59,15 +59,16 @@ func init() {
 		},
 		create: func() (runner, error) {
 			src, _ := Source(KindMetal)
-			cnames := C.CString(strings.Join(KernelNamesFor(KindMetal), ","))
-			defer C.free(unsafe.Pointer(cnames))
+			baseNames:=KernelNamesFor(KindMetal)
 			// The runtime compiler may return multiple shader diagnostics.
 			errBuf := make([]byte, 16384)
 			const legacy = "#define LL_METAL_DISABLE_SIMD_REDUCE 1\n"
-			create := func(source string) unsafe.Pointer {
+			create := func(source string,names []string) unsafe.Pointer {
 				clear(errBuf)
 				csrc := C.CString(source)
 				defer C.free(unsafe.Pointer(csrc))
+				cnames:=C.CString(strings.Join(names,","))
+				defer C.free(unsafe.Pointer(cnames))
 				return C.ll_metal_create(csrc, cnames,
 					(*C.char)(unsafe.Pointer(&errBuf[0])), C.int(len(errBuf)))
 			}
@@ -75,10 +76,20 @@ func init() {
 			if !useSIMD {
 				src = legacy + src
 			}
-			h := create(src)
+			var h unsafe.Pointer
+			rows:=os.Getenv("LIGHTLLAMA_METAL_SIMD_ROWS")
+			if useSIMD && (rows=="1" || rows=="force") {
+				fastNames:=append([]string(nil),baseNames...)
+				for _,name:=range []string{"ll_matvec_iq1_s_simdrows","ll_matvec_iq3_s_simdrows","ll_matvec_iq2_xxs_simdrows","ll_matvec_iq2_xs_simdrows","ll_matvec_iq2_s_simdrows","ll_matvec_iq3_xxs_simdrows","ll_matvec_iq1_m_simdrows","ll_matvec_iq4_xs_simdrows","ll_matvec_q5_k_simdrows","ll_matvec_bf16_simdrows","ll_matvec_q4_k_simdrows"} {fastNames=append(fastNames,name)}
+				h=create("#define LL_METAL_SIMD_ROWS 1\n"+src,fastNames)
+				if h!=nil {fmt.Fprintln(os.Stderr,"metal: experimental 8-row SIMD kernels enabled")} else {
+					fmt.Fprintln(os.Stderr,"metal: SIMD-row initialization failed; using standard kernels:",cstrMetal(errBuf))
+				}
+			}
+			if h==nil {h=create(src,baseNames)}
 			if h == nil && useSIMD && (strings.Contains(cstrMetal(errBuf), "MSL compile failed") || strings.Contains(cstrMetal(errBuf), "pipeline ")) {
 				fastErr := cstrMetal(errBuf)
-				h = create(legacy + src)
+				h = create(legacy + src,baseNames)
 				if h != nil {
 					fmt.Fprintln(os.Stderr, "metal: SIMD reduction initialization failed; using compatible reduction")
 				} else {

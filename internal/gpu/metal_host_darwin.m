@@ -37,6 +37,8 @@ typedef struct {
     // kernel names). Borrowed from the pipelines dictionary.
     char last_kernel[64];
     id<MTLComputePipelineState> last_pipe; // borrowed, may be nil
+    int simd_rows_enabled;
+    int last_simd_rows;
 } ll_metal_handle;
 
 // Grow-only scratch acquisition: returns a buffer of at least
@@ -85,6 +87,7 @@ void *ll_metal_create(const char *source, const char *names_csv,
         ll_metal_handle *h = calloc(1, sizeof *h);
         if (!h) { ll_metal_set_err(err, cap, @"out of memory"); return NULL; }
         h->next_id = 1;
+        h->simd_rows_enabled = strstr(source, "#define LL_METAL_SIMD_ROWS 1") != NULL;
         h->device = MTLCreateSystemDefaultDevice(); // +1, owned by handle
         if (!h->device) {
             ll_metal_set_err(err, cap, @"MTLCreateSystemDefaultDevice returned nil");
@@ -123,6 +126,11 @@ void *ll_metal_create(const char *source, const char *names_csv,
                 ll_metal_set_err(err, cap,
                     [NSString stringWithFormat:@"pipeline %@ failed: %@", name,
                                                [nserr localizedDescription]]);
+                goto fail;
+            }
+            if (h->simd_rows_enabled && strstr([name UTF8String],"_simdrows") != NULL && [pipe threadExecutionWidth] != 32) {
+                ll_metal_set_err(err, cap, @"SIMD-row pipeline requires 32-lane execution width");
+                [pipe release];
                 goto fail;
             }
             if ([pipe maxTotalThreadsPerThreadgroup] < 256) {
@@ -166,6 +174,20 @@ unsigned long long ll_metal_gpu_ns(void *vh) {
     return h ? h->gpu_ns : 0;
 }
 
+// Optional fast pipeline exists only when the experimental source and
+// name list were successfully compiled. Other kernels retain their grid.
+static id<MTLComputePipelineState> ll_metal_select_pipeline(ll_metal_handle *h,const char *kernel,int *simd_rows) {
+    *simd_rows=0;
+    id<MTLComputePipelineState> pipe=nil;
+    if(h->simd_rows_enabled && strncmp(kernel,"ll_matvec_",10)==0) {
+        char fast[96];
+        snprintf(fast,sizeof(fast),"%s_simdrows",kernel);
+        pipe=[h->pipelines objectForKey:[NSString stringWithUTF8String:fast]];
+        if(pipe) {*simd_rows=1;return pipe;}
+    }
+    return [h->pipelines objectForKey:[NSString stringWithUTF8String:kernel]];
+}
+
 static int ll_metal_run_common(ll_metal_handle *h, const char *kernel,
                                id<MTLBuffer> buf_a,
                                const float *b, size_t b_count,
@@ -174,15 +196,16 @@ static int ll_metal_run_common(ll_metal_handle *h, const char *kernel,
                                unsigned int grid_x, unsigned int grid_y,
                                char *err, int cap) {
     @autoreleasepool {
+        int simd_rows=0;
         id<MTLComputePipelineState> pipe = nil;
         if (h->last_pipe && strcmp(h->last_kernel, kernel) == 0) {
-            pipe = h->last_pipe;
+            pipe = h->last_pipe;simd_rows=h->last_simd_rows;
         } else {
-            pipe = [h->pipelines
-                objectForKey:[NSString stringWithUTF8String:kernel]];
+            pipe=ll_metal_select_pipeline(h,kernel,&simd_rows);
             if (pipe && strlen(kernel) < sizeof(h->last_kernel)) {
                 strcpy(h->last_kernel, kernel);
                 h->last_pipe = pipe; // borrowed; dict owns it
+                h->last_simd_rows=simd_rows;
             }
         }
         if (!pipe) {
@@ -213,7 +236,7 @@ static int ll_metal_run_common(ll_metal_handle *h, const char *kernel,
         [enc setBuffer:buf_b offset:0 atIndex:1];
         [enc setBuffer:buf_out offset:0 atIndex:2];
         [enc setBytes:params length:(NSUInteger)params_bytes atIndex:3];
-        [enc dispatchThreadgroups:MTLSizeMake(grid_x, grid_y, 1)
+        [enc dispatchThreadgroups:MTLSizeMake(simd_rows ? (grid_x+7u)/8u : grid_x, grid_y, 1)
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         [enc endEncoding];
         [cmd commit];
@@ -308,8 +331,8 @@ static int ll_metal_encode(ll_metal_handle *h, id<MTLCommandBuffer> cmd,
                            id<MTLBuffer> b, id<MTLBuffer> out,
                            size_t out_offset, const unsigned char *params,
                            unsigned int groups, char *err, int cap) {
-    id<MTLComputePipelineState> pipe = [h->pipelines
-        objectForKey:[NSString stringWithUTF8String:kernel]];
+    int simd_rows=0;
+    id<MTLComputePipelineState> pipe=ll_metal_select_pipeline(h,kernel,&simd_rows);
     if (!pipe || !a || !b || !out || !cmd || groups == 0) {
         ll_metal_set_err(err, cap, @"grouped Metal command has invalid resources");
         return 0;
@@ -324,7 +347,7 @@ static int ll_metal_encode(ll_metal_handle *h, id<MTLCommandBuffer> cmd,
     [enc setBuffer:b offset:0 atIndex:1];
     [enc setBuffer:out offset:out_offset atIndex:2];
     [enc setBytes:params length:48 atIndex:3];
-    [enc dispatchThreadgroups:MTLSizeMake(groups, 1, 1)
+    [enc dispatchThreadgroups:MTLSizeMake(simd_rows ? (groups+7u)/8u : groups, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     [enc endEncoding];
     return 1;
@@ -507,14 +530,15 @@ int ll_metal_run_ffn(void *vh,
 static int ll_metal_encode_parallel(ll_metal_handle *h, id<MTLComputeCommandEncoder> enc,
     const char *kernel, id<MTLBuffer> a, size_t ao, id<MTLBuffer> b, size_t bi,
     id<MTLBuffer> out, size_t oo, const unsigned char *p, unsigned int groups) {
-    id<MTLComputePipelineState> pipe = [h->pipelines objectForKey:[NSString stringWithUTF8String:kernel]];
+    int simd_rows=0;
+    id<MTLComputePipelineState> pipe=ll_metal_select_pipeline(h,kernel,&simd_rows);
     if (!pipe || !a || !b || !out || !enc || !groups) return 0;
     [enc setComputePipelineState:pipe];
     [enc setBuffer:a offset:ao atIndex:0];
     [enc setBuffer:b offset:bi atIndex:1];
     [enc setBuffer:out offset:oo atIndex:2];
     [enc setBytes:p length:48 atIndex:3];
-    [enc dispatchThreadgroups:MTLSizeMake(groups,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
+    [enc dispatchThreadgroups:MTLSizeMake(simd_rows ? (groups+7u)/8u : groups,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
     return 1;
 }
 

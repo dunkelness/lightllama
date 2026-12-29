@@ -1129,6 +1129,7 @@ func (c *expertFetchCache) get(key string, want int64, fetch func() ([]byte, boo
 					c.metrics.PrefetchBytes += size
 				} else {
 					c.metrics.Misses++
+					recordCDNMissClass(key,size)
 					c.metrics.ServedBytes += size
 				}
 			}

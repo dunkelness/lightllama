@@ -718,3 +718,25 @@ func TestQwen4StablePromptCheckpoint(t *testing.T) {
 	want,_,err:=fresh.Generate(prompt,3,cfg,nil,nil)
 	if err!=nil || !slices.Equal(got,want) {t.Fatalf("got=%v want=%v err=%v",got,want,err)}
 }
+
+func TestQwen4PLEParallelAndOverlapExact(t *testing.T) {
+ m:=qwen4SyntheticModel(t,qwen4SyntheticInfo())
+ t.Setenv("LIGHTLLAMA_FETCH_PARALLEL","4")
+ t.Setenv("LIGHTLLAMA_PLE_OVERLAP","0")
+ t.Setenv("LIGHTLLAMA_PLE_PARALLEL","0")
+ a,err:=m.Forward(5,m.NewState());if err!=nil {t.Fatal(err)}
+ t.Setenv("LIGHTLLAMA_PLE_PARALLEL","1")
+ t.Setenv("LIGHTLLAMA_PLE_OVERLAP","1")
+ b,err:=m.Forward(5,m.NewState());if err!=nil {t.Fatal(err)}
+ if !slices.Equal(a.Logits,b.Logits)||!slices.Equal(a.Residual,b.Residual) {t.Fatal("parallel PLE changed output")}
+ original:=m.src.pleRow
+ var active,peak atomic.Int32
+ m.src.pleRow=func(row uint64)([]float32,error){
+  n:=active.Add(1);defer active.Add(-1)
+  for old:=peak.Load();n>old;old=peak.Load(){if peak.CompareAndSwap(old,n){break}}
+  time.Sleep(2*time.Millisecond)
+  return original(row)
+ }
+ if _,err:=m.pleEmb(5,nil);err!=nil {t.Fatal(err)}
+ if peak.Load()<2 {t.Fatal("PLE row requests did not overlap")}
+}

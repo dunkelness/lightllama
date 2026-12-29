@@ -47,6 +47,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -1175,15 +1176,16 @@ func (m *qwen4Model) loadPLE(layer int) (pleWeights, error) {
 //
 // The conv tap k reads (kernel-1-k)*ngram tokens back; history is the
 // normalized gated vectors of previous tokens.
-func (m *qwen4Model) pleStep(residual []float32, token int, prev []int, st *pleState) error {
+func (m *qwen4Model) pleStep(residual []float32, token int, prev []int, st *pleState, preloaded ...[]float32) error {
 	cfg := m.Cfg
 	w, err := m.loadPLE(cfg.PLE.Layer)
 	if err != nil {
 		return err
 	}
-	emb, err := m.pleEmb(token, prev)
-	if err != nil {
-		return err
+	var emb []float32
+	if len(preloaded)>0 {emb=preloaded[0]} else {
+		emb,err=m.pleEmb(token,prev)
+		if err!=nil {return err}
 	}
 	keyRaw, err := w.Key.matvec(emb, cfg.hcDim(), cfg.Hidden)
 	if err != nil {
@@ -1196,26 +1198,39 @@ func (m *qwen4Model) pleStep(residual []float32, token int, prev []int, st *pleS
 	return m.pleApply(residual, keyRaw, value, w, st)
 }
 
-// pleEmb fetches one token's hashed PLE table rows, head-major.
-func (m *qwen4Model) pleEmb(token int, prev []int) ([]float32, error) {
-	cfg := m.Cfg
-	ple := cfg.PLE
-	if m.src.pleRow == nil {
-		return nil, fmt.Errorf("architecture qwen4exp: PLE layer %d but no per-layer table row source", ple.Layer)
-	}
-	rows := ple.hashRows(token, prev)
-	emb := make([]float32, 0, cfg.Hidden)
-	for h, row := range rows {
-		vals, err := m.src.pleRow(row)
-		if err != nil {
-			return nil, fmt.Errorf("ple head %d row %d: %w", h, row, err)
-		}
-		if len(vals) != ple.HeadDim {
-			return nil, fmt.Errorf("ple head %d row %d: %d values, want head_dim=%d", h, row, len(vals), ple.HeadDim)
-		}
-		emb = append(emb, vals...)
-	}
-	return emb, nil
+// PLE rows are independent exact n-gram lookups, not speculative
+// expert choices. Fetch decode heads in parallel; the layer-major
+// prefill already has a bounded pool across positions.
+var pleFetchNS,pleJoinNS,pleRowsFetched atomic.Int64
+type pleFetchResult struct {emb []float32; err error}
+func (m *qwen4Model) pleEmb(token int,prev []int,serial ...bool) ([]float32,error) {
+ started:=time.Now()
+ defer func(){pleFetchNS.Add(int64(time.Since(started)))}()
+ cfg:=m.Cfg
+ ple:=cfg.PLE
+ if m.src.pleRow==nil {return nil,fmt.Errorf("architecture qwen4exp: PLE layer %d but no per-layer table row source",ple.Layer)}
+ rows:=ple.hashRows(token,prev)
+ emb:=make([]float32,cfg.Hidden)
+ errs:=make([]error,len(rows))
+ fetch:=func(h int) {
+  row:=rows[h]
+  vals,err:=m.src.pleRow(row)
+  pleRowsFetched.Add(1)
+  if err!=nil {errs[h]=fmt.Errorf("ple head %d row %d: %w",h,row,err);return}
+  if len(vals)!=ple.HeadDim {errs[h]=fmt.Errorf("ple head %d row %d: %d values, want head_dim=%d",h,row,len(vals),ple.HeadDim);return}
+  copy(emb[h*ple.HeadDim:(h+1)*ple.HeadDim],vals)
+ }
+ workers:=min(len(rows),max(1,fetchParallelWorkers()))
+ if !speedEnvEnabled("LIGHTLLAMA_PLE_PARALLEL") || len(serial)>0 && serial[0] {workers=1}
+ if workers<=1 {
+  for h:=range rows {fetch(h);if errs[h]!=nil {return nil,errs[h]}}
+ } else {
+  var wg sync.WaitGroup
+  for w:=0;w<workers;w++ {wg.Add(1);go func(w int){defer wg.Done();for h:=w;h<len(rows);h+=workers {fetch(h)}}(w)}
+  wg.Wait()
+  for _,err:=range errs {if err!=nil {return nil,err}}
+ }
+ return emb,nil
 }
 
 // pleBatch is pleStep for a prefill chunk with weights already loaded:
@@ -1245,7 +1260,7 @@ func (m *qwen4Model) pleBatch(residuals [][]float32, tokens, prevBefore []int, s
 			sem <- struct{}{}
 			defer func() { <-sem }()
 			prev := append(append([]int(nil), prevBefore...), tokens[:p]...)
-			embs[p], errs[p] = m.pleEmb(token, prev)
+			embs[p], errs[p] = m.pleEmb(token, prev, true)
 		}(p, token)
 	}
 	wg.Wait()
@@ -1804,6 +1819,17 @@ func (m *qwen4Model) Forward(token int, st *qwen4State) (qwen4Step, error) {
 	if m.src.warmHead != nil {
 		m.src.warmHead() // LM-head chunks stream under trunk compute
 	}
+	// The token and predecessor window are already known here. Start
+	// exact PLE reads before embedding/attention; never modify state
+	// from the worker, and drain it on every early return.
+	var pleFuture chan pleFetchResult
+	if cfg.PLE!=nil && speedEnvEnabled("LIGHTLLAMA_PLE_OVERLAP") {
+		prev:=append([]int(nil),st.Prev...)
+		pleFuture=make(chan pleFetchResult,1)
+		ch:=pleFuture
+		go func(){emb,err:=m.pleEmb(token,prev);ch<-pleFetchResult{emb,err};close(ch)}()
+		defer func(){if pleFuture!=nil {<-pleFuture}}()
+	}
 	m.prefetchLayer(0)
 	row, err := m.src.embedRow(token)
 	if err != nil {
@@ -1824,9 +1850,13 @@ func (m *qwen4Model) Forward(token int, st *qwen4State) (qwen4Step, error) {
 		m.prefetchLayer(layer + 1) // stream next trunk under this layer
 		p := fmt.Sprintf("blk.%d.", layer)
 		if cfg.PLE != nil && cfg.PLE.Layer == layer {
-			if err := m.pleStep(residual, token, st.Prev, st.PLE); err != nil {
-				return step, fmt.Errorf("layer %d ple: %w", layer, err)
-			}
+			var pleErr error
+			if pleFuture!=nil {
+				started:=time.Now();result:=<-pleFuture;pleJoinNS.Add(int64(time.Since(started)));pleFuture=nil
+				if result.err!=nil {return step,fmt.Errorf("layer %d ple: %w",layer,result.err)}
+				pleErr=m.pleStep(residual,token,st.Prev,st.PLE,result.emb)
+			} else {pleErr=m.pleStep(residual,token,st.Prev,st.PLE)}
+			if pleErr!=nil {return step,fmt.Errorf("layer %d ple: %w",layer,pleErr)}
 		}
 		attnHC, err := m.loadHC(p+"hc_attn", true)
 		if err != nil {

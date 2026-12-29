@@ -88,6 +88,7 @@ enum { MTLResourceStorageModeShared = 0 };
 @end
 @protocol MTLComputePipelineState <NSObject>
 - (NSUInteger)maxTotalThreadsPerThreadgroup;
+- (NSUInteger)threadExecutionWidth;
 @end
 @protocol MTLComputeCommandEncoder <NSObject>
 - (void)setComputePipelineState:(id<MTLComputePipelineState>)pipe;
