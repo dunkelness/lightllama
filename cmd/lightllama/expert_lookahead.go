@@ -27,6 +27,7 @@ type expertLookaheadFrame struct {
  routeLayer [maxExpertLookahead+1]int
  pending map[int][]lookaheadForecast
  scheduled map[[2]int]bool
+ cdnPlannedBytes int64
 }
 var prefillChunkCount,prefillPositionCount,prefillReusedCount,prefillTotalNS atomic.Int64
 var lookaheadPredicted, lookaheadHits, lookaheadScheduled [maxExpertLookahead+1]atomic.Int64

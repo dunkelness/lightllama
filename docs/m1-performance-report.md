@@ -48,7 +48,7 @@ uses the actual route. No forecast is fed into training. Precision is
 scored against the real target layer; prefill and decode have separate
 adaptive confidence histories. Far horizons start as shadow forecasts
 before spending bandwidth, and each source layer shares a bounded far
-CDN budget (at most 24 MiB, and no new far CDN work while demand is queued).
+CDN budget (at most 24 MiB per layer, plus a shared 48 MiB ceiling per decoded token or 96 MiB per prefill chunk; no new far CDN work while demand is queued).
 
 The RAM-stage share adapts from 1/32 to 1/4 of the expert budget by
 observed use/discard. Wrong predictions are dropped at the actual router

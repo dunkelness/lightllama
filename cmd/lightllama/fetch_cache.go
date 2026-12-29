@@ -1747,12 +1747,13 @@ func (s *shardSet) schedulePredictedExperts(target int,predicted []int,budget in
 	return scheduled,spent
 }
 
-func (s *shardSet) prefetchLookahead(plans []lookaheadForecast, stage func(int,[]int)) {
-	if len(plans)==0 || nativeResources.level.Load()!=0 || !prefetchEnabled() {return}
-	budget:=int64(24<<20)
+func (s *shardSet) prefetchLookahead(plans []lookaheadForecast, stage func(int,[]int),remaining int64) int64 {
+	if len(plans)==0 || nativeResources.level.Load()!=0 || !prefetchEnabled() {return 0}
+	budget:=min(int64(24<<20),remaining)
 	if b:=prefetchCallBudgetBytes();b>=0 {budget=min(budget,b/4)}
+	initial:=budget
 	for _,p:=range plans {
-		if nativeResources.level.Load()!=0 {return}
+		if nativeResources.level.Load()!=0 {break}
 		if stage!=nil {stage(p.target,p.ids)}
 		// Far speculation must not compete with queued real demand.
 		_,waiting:=globalCDNGate.Load().load()
@@ -1761,6 +1762,7 @@ func (s *shardSet) prefetchLookahead(plans []lookaheadForecast, stage func(int,[
 		budget-=spent
 		lookaheadScheduled[p.distance].Add(int64(n))
 	}
+	return initial-budget
 }
 
 // --- Process-wide default ---------------------------------------------------
