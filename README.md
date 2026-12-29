@@ -138,8 +138,9 @@ sampling are controlled by env
 `LIGHTLLAMA_RAW_PROMPT`, `LIGHTLLAMA_PROGRESS`, `LIGHTLLAMA_FETCH_PARALLEL`,
 `LIGHTLLAMA_CACHE_BUDGET_MB`, `LIGHTLLAMA_PREFETCH=0`, `LIGHTLLAMA_SIMD=0`
 (scalar dot/axpy instead of AVX/SSE2/NEON), `LIGHTLLAMA_BACKEND`
-(auto|cpu|metal|mlx|cuda|vulkan; native GPU kernels do not exist yet, GPU
-requests fall back to CPU SIMD with an explicit note — see `doctor`),
+(auto|cpu|metal|mlx|cuda|vulkan; Metal builds support opt-in resident
+matvec including IQ1_S/IQ3_S; unsupported paths fall back to CPU SIMD.
+See `doctor` and docs/metal-m1.md),
 `LIGHTLLAMA_PREFILL_BATCH=0`, `LIGHTLLAMA_MEM_LIMIT_MB`).
 
 Disk safety: the SSD chunk-cache budget (`LIGHTLLAMA_CACHE_BUDGET_MB`,
@@ -321,13 +322,39 @@ override `LIGHTLLAMA_INSTALL_DIR`; version override `LIGHTLLAMA_VERSION`
 
 ```bash
 lightllama update --check   # report only; writes nothing
-lightllama update           # download + verify + replace in place
-lightllama update --version v1.9.0   # a specific release
+lightllama update           # chooses native Metal source build on Apple Silicon with Go
+lightllama update --channel main --build metal --with-mlx   # require Metal + set up MLX
+lightllama update --channel main --build cpu                # portable CPU-only source build
+lightllama update --channel release --version v1.9.0        # a specific release
 lightllama update --force   # reinstall / downgrade
 ```
 
-`update` queries the latest GitHub Release of
-`dunkelness/lightllama`, picks the prebuilt asset for this OS/arch
+On Apple Silicon, the updater prefers a source build when Go is
+installed (the normal cross-platform release assets are CPU-only).
+The macOS SDK/clang from Xcode Command Line Tools enable
+`CGO_ENABLED=1 -tags lightllama_metal`. Explicit `--build metal` fails
+without these tools or if compilation fails, leaving the old binary
+untouched; explicit `--build cpu` forces portable CPU. Runtime Metal
+remains opt-in via `LIGHTLLAMA_BACKEND=metal` until the hardware gate passes.
+
+An older installed updater still compiles CPU-only: update once from
+main to acquire the new updater, then run the Metal command above.
+Alternatively the newest installer can bootstrap directly into Metal:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/dunkelness/lightllama/main/install.sh | LIGHTLLAMA_INSTALL_MAIN=1 LIGHTLLAMA_BUILD_BACKEND=metal LIGHTLLAMA_WITH_MLX=1 sh
+```
+
+MLX is the external Python `mlx-lm` adapter, not a Metal build tag
+and not the native GGUF engine. `--with-mlx` or `lightllama mlx setup`
+reuses an existing executable or installs mlx-lm into
+`~/.lightllama/mlx-venv` (respects LIGHTLLAMA_HOME). No model is downloaded
+by setup; a subsequent MLX generation downloads its own MLX/safetensors
+model. Go 1.23+, Xcode tools and native arm64 Python 3.10+ are required
+for the combined setup.
+
+On explicit release updates and other platforms, `update` queries the
+latest GitHub Release of `dunkelness/lightllama`, picks the prebuilt asset for this OS/arch
 (per-platform archive, else raw binary, else the all-platforms
 `lightllama-binaries.zip` with its inner checksums verified),
 downloads it over HTTPS from GitHub hosts only, and requires its
@@ -340,9 +367,9 @@ the previous binary stays as `lightllama.bak` next to it for
 rollback (`mv lightllama.bak lightllama`). A dev build
 (`dev+<rev>`) updates to the latest release with a warning (it
 could be newer than the release), unless it was built from that
-release's own commit. If no release is published yet, or the
-release has no asset for your platform, `update` says so and
-prints the zip/source routes above instead of guessing.
+release's own commit. If no release is published yet, auto falls
+back to the main source channel; `--channel release` fails clearly.
+A release missing an asset prints the zip/source routes instead of guessing.
 Binaries are **not code-signed** (no Apple notarisation, no Microsoft
 Authenticode — both need paid accounts) and no minisign key is published
 yet. macOS Gatekeeper: right-click → Open, or
@@ -578,9 +605,10 @@ the scalar kill switch). Exact *dequant* is test-pinned; per-family
 token-exactness against llama.cpp is still pending. It is **slow cold
 on a small VM**: the bottleneck is CDN fetch of the deterministic
 trunk + first routed experts, which is what `prewarm` and the
-persistent SSD cache are for. No native GPU kernels exist yet
-(Metal/CUDA/Vulkan are detected and fall back to CPU SIMD explicitly;
-design in `docs/gpu-design.md`). On Apple Silicon, `lightllama mlx
+persistent SSD cache are for. Native Metal kernels are implemented
+for selected resident matvec types, including IQ1_S and IQ3_S; the
+physical-device correctness/speed gate is still pending. On Apple
+Silicon, `lightllama mlx setup` then `lightllama mlx
 qwen2.5:0.5b "Hola"` delegates to Apple's mlx-lm for real Metal
 generation (MLX safetensors repos, whole-model download by mlx-lm,
 not GGUF/CDN streaming; M1 end-to-end proof still pending —

@@ -1,6 +1,6 @@
 package main
 
-// `lightllama update [--check] [--force] [--version vX.Y.Z]`
+// `lightllama update [--check] [--force] [--version vX.Y.Z] [--build auto|cpu|metal] [--with-mlx]`
 //
 // Self-update from the project's GitHub Releases
 // (dunkelness/lightllama), designed fail-closed:
@@ -53,6 +53,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/dunkelness/lightllama/internal/gpu"
 )
 
 const (
@@ -71,7 +73,7 @@ const (
 	updateMaxMetaBytes   = 4 << 20
 )
 
-const updateUsage = `usage: lightllama update [--check] [--force] [--version vX.Y.Z] [--channel auto|release|main]
+const updateUsage = `usage: lightllama update [--check] [--force] [--version vX.Y.Z] [--channel auto|release|main] [--build auto|cpu|metal] [--with-mlx]
 
 Checks the latest GitHub Release of dunkelness/lightllama and,
 unless --check is given, downloads the prebuilt binary for this
@@ -82,14 +84,23 @@ keeping the previous one as <exe>.bak for rollback.
   --check          only report whether an update exists; write nothing
   --force          reinstall even if already current, or downgrade
   --version vX.Y.Z update to a specific release tag instead of latest
-  --channel main   build latest main from source (needs Go); auto
-                   falls back to this when no Release is published`
+  --channel main   build latest main from source (needs Go)
+                   Apple Silicon with Go prefers this to a CPU-only release
+  --build auto     source build: Metal on Apple Silicon with Xcode tools,
+                   CPU otherwise (never silently downgrade installed Metal)
+  --build metal    require Apple Silicon / Xcode SDK and a Metal-enabled
+                   source build; an error leaves the current executable intact
+  --build cpu      force portable CPU-only source build
+  --with-mlx       also provision mlx-lm in an isolated Python environment
+                   (Apple Silicon only; --check never installs anything)`
 
 type updateOptions struct {
 	check   bool
 	force   bool
 	version string // "" = latest
 	channel string // "", "auto", "release", "main"
+	build   string // "", "auto", "cpu", "metal" (source only)
+	withMLX bool
 }
 
 var errNoRelease = errors.New("no GitHub Release published")
@@ -120,6 +131,22 @@ func parseUpdateArgs(args []string) (updateOptions, error) {
 			o.channel = strings.TrimPrefix(a, "--channel=")
 		case a == "--main":
 			o.channel = "main"
+		case a == "--build":
+			if i+1 >= len(args) {
+				return o, fmt.Errorf("--build needs a value\n%s", updateUsage)
+			}
+			i++
+			o.build = args[i]
+			if o.build == "" {
+				return o, fmt.Errorf("--build needs a value")
+			}
+		case strings.HasPrefix(a, "--build="):
+			o.build = strings.TrimPrefix(a, "--build=")
+			if o.build == "" {
+				return o, fmt.Errorf("--build needs a value")
+			}
+		case a == "--with-mlx":
+			o.withMLX = true
 		default:
 			return o, fmt.Errorf("unknown update argument %q\n%s", a, updateUsage)
 		}
@@ -128,6 +155,17 @@ func parseUpdateArgs(args []string) (updateOptions, error) {
 	case "", "auto", "release", "main":
 	default:
 		return o, fmt.Errorf("invalid --channel %q (want auto, release or main)", o.channel)
+	}
+	switch o.build {
+	case "", "auto", "cpu", "metal":
+	default:
+		return o, fmt.Errorf("invalid --build %q (want auto, cpu or metal)", o.build)
+	}
+	if o.build != "" {
+		if o.channel == "release" || o.version != "" {
+			return o, fmt.Errorf("--build requires the main/source channel, not a prebuilt release")
+		}
+		o.channel = "main"
 	}
 	if o.channel == "main" && o.version != "" {
 		return o, fmt.Errorf("--channel main cannot be combined with --version")
@@ -148,13 +186,14 @@ func parseUpdateArgs(args []string) (updateOptions, error) {
 // updater carries every input the update flow needs so tests can
 // point it at an httptest server and a temp executable.
 type updater struct {
-	apiBase string // e.g. https://api.github.com/repos/dunkelness/lightllama
-	client  *http.Client
-	current string // buildVersion() form: "1.9.0", "dev", "dev+abc1234[-dirty]"
-	goos    string
-	goarch  string
-	exePath string
-	out     io.Writer
+	apiBase       string // e.g. https://api.github.com/repos/dunkelness/lightllama
+	client        *http.Client
+	current       string // buildVersion() form: "1.9.0", "dev", "dev+abc1234[-dirty]"
+	goos          string
+	goarch        string
+	exePath       string
+	out           io.Writer
+	compiledMetal bool
 }
 
 func runUpdateCommand(args []string, out io.Writer) error {
@@ -167,6 +206,12 @@ func runUpdateCommand(args []string, out io.Writer) error {
 	opts, err := parseUpdateArgs(args)
 	if err != nil {
 		return err
+	}
+	if opts.withMLX && (runtime.GOOS != "darwin" || runtime.GOARCH != "arm64") {
+		return fmt.Errorf("--with-mlx requires native Apple Silicon (darwin/arm64)")
+	}
+	if opts.build == "metal" && (runtime.GOOS != "darwin" || runtime.GOARCH != "arm64") {
+		return fmt.Errorf("--build metal requires native Apple Silicon (darwin/arm64)")
 	}
 	exe, err := os.Executable()
 	if err != nil {
@@ -189,7 +234,23 @@ func runUpdateCommand(args []string, out io.Writer) error {
 		exePath: exe,
 		out:     out,
 	}
-	return u.run(context.Background(), opts)
+	for _, kind := range gpu.CompiledKinds() {
+		if kind == gpu.KindMetal {
+			u.compiledMetal = true
+		}
+	}
+	ctx := context.Background()
+	if err := u.run(ctx, opts); err != nil {
+		return err
+	}
+	if opts.withMLX {
+		if opts.check {
+			fmt.Fprintln(out, "MLX: would check/install mlx-lm in an isolated Python environment (no changes with --check)")
+		} else if err := setupMLX(ctx, out); err != nil {
+			return fmt.Errorf("LightLlama binary update succeeded, but MLX setup did not: %w; retry with lightllama mlx setup", err)
+		}
+	}
+	return nil
 }
 
 type ghAsset struct {
@@ -207,7 +268,8 @@ type ghRelease struct {
 }
 
 func (u *updater) run(ctx context.Context, opts updateOptions) error {
-	if opts.channel == "main" {
+	_, goErr := exec.LookPath("go")
+	if updatePrefersMain(opts, u.goos, u.goarch, goErr == nil, u.compiledMetal) {
 		return u.updateFromMain(ctx, opts)
 	}
 	rel, err := u.fetchRelease(ctx, opts.version)
@@ -875,20 +937,94 @@ func syncDir(dir string) {
 // current executable. This is what makes `lightllama update`
 // work before the first Release exists — and what an old binary
 // without the update command gets via install.sh (same route).
+// Update policy is kept pure for tests on non-Mac hosts. On an M1,
+// prefer a source build when Go is installed (release assets are still
+// portable CPU-only). Explicit release/version always retain old behavior.
+func updatePrefersMain(opts updateOptions, goos, goarch string, hasGo, compiledMetal bool) bool {
+	if opts.channel == "main" || opts.build != "" {
+		return true
+	}
+	return goos == "darwin" && goarch == "arm64" && opts.channel != "release" &&
+		opts.version == "" && (hasGo || compiledMetal)
+}
+
+// A requested Metal build never falls back to CPU on an SDK/build error.
+// Auto may select CPU only when the SDK is absent and the installed
+// executable did not already provide Metal. Explicit CPU always wins.
+func updateBuildMode(requested, goos, goarch string, sdkReady, compiledMetal bool) (string, error) {
+	apple := goos == "darwin" && goarch == "arm64"
+	if requested == "cpu" || (!apple && requested != "metal") {
+		return "cpu", nil
+	}
+	if !apple {
+		return "", fmt.Errorf("Metal build requires native Apple Silicon (darwin/arm64)")
+	}
+	if sdkReady {
+		return "metal", nil
+	}
+	if requested == "metal" || compiledMetal {
+		return "", fmt.Errorf("Metal build needs the macOS SDK and clang; run xcode-select --install, then retry (current binary untouched)")
+	}
+	return "cpu", nil
+}
+
+func updateMetalSDKReady(ctx context.Context) bool {
+	probe, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if exec.CommandContext(probe, "xcode-select", "-p").Run() != nil {
+		return false
+	}
+	return exec.CommandContext(probe, "xcrun", "--sdk", "macosx", "--find", "clang").Run() == nil &&
+		exec.CommandContext(probe, "xcrun", "--sdk", "macosx", "--show-sdk-path").Run() == nil
+}
+
+// Go's environment is pinned to the target architecture. The build tag
+// is only enabled when CGO is on, keeping other targets portable.
+func updateBuildCommand(mode, goos, goarch, out string) (args, env []string) {
+	args = []string{"build", "-trimpath", "-ldflags=-s -w"}
+	cgo := "0"
+	if mode == "metal" {
+		cgo = "1"
+		args = append(args, "-tags=lightllama_metal")
+	}
+	args = append(args, "-o", out, "./cmd/lightllama")
+	env = []string{"GOOS="+goos, "GOARCH="+goarch, "CGO_ENABLED="+cgo, "GOFLAGS=-mod=mod"}
+	return args, env
+}
+
 func (u *updater) updateFromMain(ctx context.Context, opts updateOptions) error {
 	goBin, err := exec.LookPath("go")
+	sdkReady := false
+	if u.goos == "darwin" && u.goarch == "arm64" && opts.build != "cpu" {
+		sdkReady = updateMetalSDKReady(ctx)
+	}
+	mode, modeErr := updateBuildMode(opts.build, u.goos, u.goarch, sdkReady, u.compiledMetal)
 	if opts.check {
 		fmt.Fprintf(u.out, "current: %s (%s/%s)\n", u.current, u.goos, u.goarch)
 		if err != nil {
 			fmt.Fprintln(u.out, "main channel: Go toolchain not found; install Go 1.23+ or use the prebuilt zip route (install.sh with LIGHTLLAMA_ZIP)")
 			return nil
 		}
-		fmt.Fprintf(u.out, "main channel available: `lightllama update --channel main` builds latest main with %s and replaces %s (.bak kept)\n", goBin, u.exePath)
+		if modeErr != nil {
+			fmt.Fprintf(u.out, "main channel: %v\n", modeErr)
+			return nil
+		}
+		fmt.Fprintf(u.out, "main channel available: `lightllama update --channel main` builds latest main (%s) with %s and replaces %s (.bak kept)\n", mode, goBin, u.exePath)
+		if u.goos == "darwin" && u.goarch == "arm64" && mode == "cpu" && opts.build != "cpu" {
+			fmt.Fprintln(u.out, "Metal SDK not available; install Xcode Command Line Tools with xcode-select --install")
+		}
 		return nil
 	}
 	if err != nil {
 		return fmt.Errorf("update: no Release published and no Go toolchain found for the main channel; install Go 1.23+ and retry, or use the prebuilt zip:\n  curl -fsSL https://raw.githubusercontent.com/%s/main/install.sh | sh", updateRepo)
 	}
+	if modeErr != nil {
+		return modeErr
+	}
+	if u.goos == "darwin" && u.goarch == "arm64" && mode == "cpu" && opts.build != "cpu" {
+		fmt.Fprintln(u.out, "Metal SDK unavailable: building CPU-only. Install Xcode Command Line Tools and retry with --build metal for GPU support.")
+	}
+	fmt.Fprintf(u.out, "main source build: %s (%s/%s)\n", mode, u.goos, u.goarch)
 	srcURL := os.Getenv("LIGHTLLAMA_UPDATE_MAIN_URL")
 	if srcURL == "" {
 		srcURL = updateMainTarballURL
@@ -917,9 +1053,10 @@ func (u *updater) updateFromMain(ctx context.Context, opts updateOptions) error 
 	}
 	buildCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
-	cmd := exec.CommandContext(buildCtx, goBin, "build", "-trimpath", "-ldflags=-s -w", "-o", out, "./cmd/lightllama")
+	args, env := updateBuildCommand(mode, u.goos, u.goarch, out)
+	cmd := exec.CommandContext(buildCtx, goBin, args...)
 	cmd.Dir = root
-	cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOFLAGS=-mod=mod")
+	cmd.Env = append(os.Environ(), env...)
 	buildStart := time.Now()
 	buildLive := startLiveStatus(u.out, 200*time.Millisecond, func(tick int) string {
 		return fmt.Sprintf("%s building main %s elapsed %s", spinner(tick), progressBar(-1, 20, tick), formatElapsed(time.Since(buildStart)))
@@ -937,7 +1074,7 @@ func (u *updater) updateFromMain(ctx context.Context, opts updateOptions) error 
 	if err := checkBinaryMagic(binary, u.goos); err != nil {
 		return fmt.Errorf("update: %w; current binary untouched", err)
 	}
-	return u.replaceExecutable(binary, "main")
+	return u.replaceExecutable(binary, "main ("+mode+")")
 }
 
 func tailLines(s string, n int) string {

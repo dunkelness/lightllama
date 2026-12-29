@@ -660,3 +660,62 @@ func TestExtractSourceTarGzRejectsTraversal(t *testing.T) {
 		t.Error("traversing source tarball accepted")
 	}
 }
+
+func TestUpdateBuildBackendOptions(t *testing.T) {
+	opts, err := parseUpdateArgs([]string{"--build", "metal", "--with-mlx", "--check"})
+	if err != nil || opts.build != "metal" || opts.channel != "main" || !opts.withMLX || !opts.check {
+		t.Fatalf("options=%+v err=%v", opts, err)
+	}
+	for _, args := range [][]string{
+		{"--build"}, {"--build=wrong"}, {"--build=metal", "--channel", "release"},
+		{"--build", "metal", "--version", "v2.0.0"},
+	} {
+		if _, err := parseUpdateArgs(args); err == nil {
+			t.Fatalf("invalid options accepted: %v", args)
+		}
+	}
+}
+
+func TestUpdateBuildBackendPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		request, os, arch, want string
+		sdk, installedMetal, fail bool
+	}{
+		{"", "darwin", "arm64", "metal", true, false, false},
+		{"auto", "darwin", "arm64", "cpu", false, false, false},
+		{"auto", "darwin", "arm64", "", false, true, true},
+		{"metal", "darwin", "arm64", "", false, false, true},
+		{"cpu", "darwin", "arm64", "cpu", true, true, false},
+		{"auto", "linux", "amd64", "cpu", false, false, false},
+		{"metal", "linux", "arm64", "", false, false, true},
+		{"metal", "darwin", "amd64", "", true, false, true},
+	} {
+		got, err := updateBuildMode(tc.request, tc.os, tc.arch, tc.sdk, tc.installedMetal)
+		if got != tc.want || (err != nil) != tc.fail {
+			t.Errorf("%+v => %q, %v", tc, got, err)
+		}
+	}
+	if !updatePrefersMain(updateOptions{}, "darwin", "arm64", true, false) ||
+		updatePrefersMain(updateOptions{channel: "release"}, "darwin", "arm64", true, true) ||
+		updatePrefersMain(updateOptions{version: "v1.9.0"}, "darwin", "arm64", true, true) ||
+		updatePrefersMain(updateOptions{}, "linux", "arm64", true, false) {
+		t.Fatal("unexpected automatic source/release selection")
+	}
+}
+
+func TestUpdateBuildCommand(t *testing.T) {
+	for _, mode := range []string{"cpu", "metal"} {
+		args, env := updateBuildCommand(mode, "darwin", "arm64", "/tmp/lightllama-new")
+		a, e := strings.Join(args, " "), strings.Join(env, " ")
+		if !strings.Contains(e, "GOOS=darwin GOARCH=arm64") || !strings.Contains(a, "-o /tmp/lightllama-new ./cmd/lightllama") {
+			t.Fatalf("%s: args=%s env=%s", mode, a, e)
+		}
+		if mode == "metal" {
+			if !strings.Contains(a, "-tags=lightllama_metal") || !strings.Contains(e, "CGO_ENABLED=1") {
+				t.Fatal("Metal build does not enable cgo and tag")
+			}
+		} else if strings.Contains(a, "lightllama_metal") || !strings.Contains(e, "CGO_ENABLED=0") {
+			t.Fatal("CPU build accidentally enables Metal")
+		}
+	}
+}

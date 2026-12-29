@@ -1,5 +1,7 @@
 # LightLlama build/release.
-#   make build            native binary ./lightllama (honest dev version)
+#   make build            portable binary ./lightllama (honest dev version)
+#   make build-metal      Apple Silicon Metal-enabled native binary
+#   make setup-mlx        provision the external mlx-lm adapter
 #   make release          dist/: 5 raw binaries + installer archives
 #                         (lightllama_vX.Y.Z_<os>_<arch>.tar.gz / .zip,
 #                         each containing lightllama[.exe]+LICENSE+README) +
@@ -39,6 +41,16 @@ TAR_REPRO := $(shell tar --help 2>/dev/null | grep -q -- --sort=name && echo "--
 build:
 	$(GO) build -trimpath -ldflags="$(LDFLAGS)" -o lightllama ./cmd/lightllama
 
+# Keep cross-platform release builds portable. The M1-only target is
+# deliberately explicit and cgo requires the local macOS SDK.
+build-metal:
+	@test "$$(uname -s)/$$(uname -m)" = Darwin/arm64 || { echo "build-metal requires native Apple Silicon"; exit 1; }
+	@xcode-select -p >/dev/null || { echo "Run xcode-select --install first"; exit 1; }
+	GOOS=darwin GOARCH=arm64 CGO_ENABLED=1 $(GO) build -tags=lightllama_metal -trimpath -ldflags="$(LDFLAGS)" -o lightllama ./cmd/lightllama
+
+setup-mlx:
+	./lightllama mlx setup
+
 test:
 	$(GO) test ./...
 
@@ -50,6 +62,7 @@ test:
 check-installers:
 	sh -n install.sh
 	LIGHTLLAMA_DRY_RUN=1 sh install.sh
+	sh scripts/test-install-backend.sh
 
 release:
 	@command -v zip >/dev/null 2>&1 || { echo "make release needs 'zip' (Windows archive + lightllama-binaries.zip)"; exit 1; }

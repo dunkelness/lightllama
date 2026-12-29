@@ -4,25 +4,51 @@ No GitHub Release exists yet. Two routes work today:
 - Old binary without the `update` command: one-command bootstrap
   below (downloads latest main source tarball, builds with Go,
   replaces the old binary, keeps `.bak`). Needs Go, no git.
-- New binary: `lightllama update` falls back to the same main
-  channel automatically when no Release is published
-  (`--channel main` forces it, `--channel release` disables it).
+- New binary: `lightllama update` prefers a Metal-capable source build
+  on Apple Silicon with Go, with explicit CPU/Metal build modes and
+  optional managed MLX setup. Other platforms keep the release/main
+  fallback (`--channel release` selects a prebuilt asset).
 
 ## Update on the Mac
 
-Bootstrap / latest optimized main (replaces an old binary that
-says `unknown command "update"`):
-
+Existing older updater (CPU-only, first pass installs the new updater):
 ```bash
-curl -fsSL https://raw.githubusercontent.com/dunkelness/lightllama/main/install.sh | sh
-hash -r
-lightllama version
-lightllama update --check
-lightllama doctor
+lightllama update --channel main
+lightllama update --channel main --build metal --with-mlx
+LIGHTLLAMA_BACKEND=metal lightllama doctor
+lightllama gpu-selftest metal
 ```
 
-From then on `lightllama update` self-updates (main channel until
-the first Release, then the Release). Zip route (no Go):
+Or bootstrap directly from the latest installer, without first building
+CPU (Go 1.23+ and Xcode Command Line Tools; native arm64 Python 3.10+
+for MLX). If the SDK is missing, run `xcode-select --install` first:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/dunkelness/lightllama/main/install.sh | LIGHTLLAMA_INSTALL_MAIN=1 LIGHTLLAMA_BUILD_BACKEND=metal LIGHTLLAMA_WITH_MLX=1 sh
+hash -r
+LIGHTLLAMA_BACKEND=metal lightllama doctor
+lightllama gpu-selftest metal
+```
+
+The new updater prefers an Apple Silicon source build with Go.
+Metal is compiled with cgo and the build tag; execution is still opt-in.
+If compilation fails, the current binary is untouched. MLX setup
+uses an existing installation or the isolated `~/.lightllama/mlx-venv`;
+it downloads no model. Test MLX independently:
+
+```bash
+lightllama mlx setup
+lightllama mlx qwen2.5:0.5b "Hola en una frase"
+```
+
+This last command uses MLX-format weights, not the existing GGUF cache.
+For the native Qwen4 model:
+
+```bash
+LIGHTLLAMA_BACKEND=metal lightllama benchmark qwen4:35b-a3b --mode warm --repeat 1 --max-new 32
+```
+
+Zip route (no Go):
 
 ```bash
 # download lightllama-binaries.zip + lightllama-checksums.txt, then:

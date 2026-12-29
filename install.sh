@@ -36,6 +36,40 @@ case "$ARCH" in arm64|aarch64) ARCH=arm64;; x86_64|amd64) ARCH=amd64;; *) echo "
 if [ "$OS" = darwin ] && [ "$ARCH" = amd64 ] && [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || echo 0)" = "1" ]; then
   ARCH=arm64; echo "Rosetta shell detected; installing native darwin/arm64"
 fi
+# Choose the source build backend independently from runtime dispatch.
+# An explicit Metal build cannot silently install a portable release.
+BUILD_REQUEST="${LIGHTLLAMA_BUILD_BACKEND:-auto}"
+case "$BUILD_REQUEST" in auto|cpu|metal) ;; *) echo "LIGHTLLAMA_BUILD_BACKEND must be auto, cpu or metal" >&2; exit 1;; esac
+WITH_MLX="${LIGHTLLAMA_WITH_MLX:-0}"
+case "$WITH_MLX" in 0|1) ;; *) echo "LIGHTLLAMA_WITH_MLX must be 0 or 1" >&2; exit 1;; esac
+if [ "$BUILD_REQUEST" = metal ] || [ "$WITH_MLX" = 1 ]; then
+  [ "$OS/$ARCH" = darwin/arm64 ] || { echo "Metal/MLX require Apple Silicon (darwin/arm64)" >&2; exit 1; }
+fi
+SOURCE_BUILD=cpu
+if [ "$OS/$ARCH" = darwin/arm64 ] && [ "$BUILD_REQUEST" != cpu ]; then
+  if xcode-select -p >/dev/null 2>&1 &&
+     xcrun --sdk macosx --find clang >/dev/null 2>&1 &&
+     xcrun --sdk macosx --show-sdk-path >/dev/null 2>&1; then
+    SOURCE_BUILD=metal
+  elif [ "$BUILD_REQUEST" = metal ]; then
+    echo "Metal needs the macOS SDK and clang. Run xcode-select --install and retry (previous binary untouched)." >&2; exit 1
+  fi
+fi
+SOURCE_ONLY=0
+if [ "$BUILD_REQUEST" = metal ] || [ "${LIGHTLLAMA_INSTALL_MAIN:-0}" = 1 ]; then
+  if [ -n "${LIGHTLLAMA_VERSION:-}${LIGHTLLAMA_ZIP:-}${LIGHTLLAMA_BINARY:-}${LIGHTLLAMA_DOWNLOAD_BASE:-}" ]; then
+    echo "A main/Metal source build cannot be combined with a prebuilt release, local binary, or zip." >&2; exit 1
+  fi
+  SOURCE_ONLY=1
+elif [ "$SOURCE_BUILD" = metal ] && command -v go >/dev/null 2>&1 &&
+     [ -z "${LIGHTLLAMA_VERSION:-}${LIGHTLLAMA_ZIP:-}${LIGHTLLAMA_BINARY:-}${LIGHTLLAMA_DOWNLOAD_BASE:-}" ] &&
+     [ "${LIGHTLLAMA_NO_SOURCE:-0}" != 1 ]; then
+  SOURCE_ONLY=1
+fi
+if [ "$SOURCE_ONLY" = 1 ]; then
+  [ "${LIGHTLLAMA_NO_SOURCE:-0}" != 1 ] || { echo "Source build requested but LIGHTLLAMA_NO_SOURCE=1" >&2; exit 1; }
+  command -v go >/dev/null 2>&1 || { echo "Source build needs Go 1.23+" >&2; exit 1; }
+fi
 DIR="${LIGHTLLAMA_INSTALL_DIR:-$HOME/.local/bin}"
 RAW="lightllama-${OS}-${ARCH}"
 
@@ -54,7 +88,9 @@ fetch_stdout() { # fetch_stdout URL -> body on stdout, 0 on success
 # the pinned next release (its assets 404 until published and the
 # zip/source fallbacks below take over — never a fake success).
 VERSION="${LIGHTLLAMA_VERSION:-}"
-if [ -n "$VERSION" ]; then
+if [ "$SOURCE_ONLY" = 1 ]; then
+  VERSION=main
+elif [ -n "$VERSION" ]; then
   case "$VERSION" in [0-9]*) VERSION="v$VERSION";; esac
 elif [ -z "${LIGHTLLAMA_DOWNLOAD_BASE:-}" ] && [ -z "${LIGHTLLAMA_ZIP:-}" ] && [ -z "${LIGHTLLAMA_BINARY:-}" ] && [ "${LIGHTLLAMA_DRY_RUN:-}" != "1" ]; then
   LATEST=$(fetch_stdout "https://api.github.com/repos/dunkelness/lightllama/releases/latest" \
@@ -72,11 +108,16 @@ ASSET="lightllama_${VERSION}_${OS}_${ARCH}.tar.gz"
 if [ "${LIGHTLLAMA_DRY_RUN:-}" = "1" ]; then
   echo "LightLlama install plan (dry run, nothing written):"
   echo "  platform:  $OS/$ARCH"
-  if [ -n "${LIGHTLLAMA_VERSION:-}" ]; then echo "  version:   $VERSION (LIGHTLLAMA_VERSION)"
+  if [ "$SOURCE_ONLY" = 1 ]; then echo "  source:    latest main source (build $SOURCE_BUILD)"
+  elif [ -n "${LIGHTLLAMA_VERSION:-}" ]; then echo "  version:   $VERSION (LIGHTLLAMA_VERSION)"
   elif [ -n "${LIGHTLLAMA_ZIP:-}" ]; then echo "  source:    local zip $LIGHTLLAMA_ZIP (asset $RAW, checksum-verified)"
   elif [ -n "${LIGHTLLAMA_BINARY:-}" ]; then echo "  source:    local binary $LIGHTLLAMA_BINARY"
   else echo "  version:   latest GitHub Release (fallback $VERSION)"; fi
-  echo "  download:  $BASE/$ASSET (fallback: $BASE/$RAW; SHA-256 vs checksums.txt, fail-closed)"
+  if [ "$SOURCE_ONLY" = 0 ]; then
+    echo "  download:  $BASE/$ASSET (fallback: $BASE/$RAW; SHA-256 vs checksums.txt, fail-closed)"
+  fi
+  echo "  source build backend: $SOURCE_BUILD (runtime Metal remains opt-in)"
+  echo "  MLX setup: $WITH_MLX (managed Python venv; no model downloads)"
   echo "  install:   $DIR/lightllama (atomic, previous kept as lightllama.bak)"
   echo "  PATH:      add $DIR to ~/.zshrc or ~/.bashrc once (LIGHTLLAMA_NO_MODIFY_PATH=1 skips)"
   echo "  finish:    lightllama version && lightllama doctor"
@@ -142,6 +183,11 @@ finish() { # finish BINARY_PATH
     echo "Installed $DIR/lightllama but it does not run on this machine; install FAILED" >&2; exit 1
   fi
   ensure_path
+  if [ "$WITH_MLX" = 1 ]; then
+    if ! "$DIR/lightllama" mlx setup; then
+      echo "LightLlama binary installed, but MLX setup failed. Retry: $DIR/lightllama mlx setup" >&2; exit 1
+    fi
+  fi
   "$DIR/lightllama" doctor || echo "WARNING: doctor reported problems (see above); binary itself runs" >&2
   [ "$OS" = darwin ] && echo "Note: binary is not Apple-signed/notarised; if Gatekeeper blocks it: xattr -d com.apple.quarantine $DIR/lightllama"
   echo "Next: lightllama search qwen3"
@@ -169,7 +215,8 @@ if [ -n "${LIGHTLLAMA_ZIP:-}" ]; then
   echo "Installing $RAW from $LIGHTLLAMA_ZIP"; finish "$TMP/zip/$RAW"
 fi
 
-# 2. Release archive
+# 2. Release archive (source-only builds never select a prebuilt asset)
+if [ "$SOURCE_ONLY" = 0 ]; then
 echo "Downloading $BASE/$ASSET"
 if fetch "$BASE/$ASSET" "$TMP/$ASSET"; then
   fetch "$BASE/checksums.txt" "$TMP/checksums.txt" || true
@@ -189,13 +236,26 @@ if fetch "$BASE/$RAW" "$TMP/$RAW"; then
   finish "$TMP/$RAW"
 fi
 echo "No release asset found at $BASE"
+fi
+
+build_source() { # build_source SOURCE_DIR
+  echo "Compiling LightLlama with backend $SOURCE_BUILD for $OS/$ARCH ..."
+  if [ "$SOURCE_BUILD" = metal ]; then
+    (cd "$1" && GOOS="$OS" GOARCH="$ARCH" CGO_ENABLED=1 GOFLAGS=-mod=mod go build -tags=lightllama_metal -trimpath -ldflags="-s -w" -o "$TMP/lightllama" ./cmd/lightllama)
+  else
+    if [ "$OS/$ARCH" = darwin/arm64 ] && [ "$BUILD_REQUEST" != cpu ]; then
+      echo "Apple SDK unavailable: CPU-only source build. Install Xcode Command Line Tools for Metal."
+    fi
+    (cd "$1" && GOOS="$OS" GOARCH="$ARCH" CGO_ENABLED=0 GOFLAGS=-mod=mod go build -trimpath -ldflags="-s -w" -o "$TMP/lightllama" ./cmd/lightllama)
+  fi
+}
 
 # 4. Source build (this checkout, or clone) when git+Go are present
 if [ "${LIGHTLLAMA_NO_SOURCE:-}" != "1" ] && command -v go >/dev/null 2>&1; then
   SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd || echo .)
-  if [ -f "$SCRIPT_DIR/go.mod" ] && [ -d "$SCRIPT_DIR/cmd/lightllama" ]; then
+  if [ "${LIGHTLLAMA_INSTALL_MAIN:-0}" != 1 ] && [ -f "$SCRIPT_DIR/go.mod" ] && [ -d "$SCRIPT_DIR/cmd/lightllama" ]; then
     echo "Building from this checkout ($SCRIPT_DIR) with Go (dev version, not $VERSION)..."
-    (cd "$SCRIPT_DIR" && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$TMP/lightllama" ./cmd/lightllama)
+    build_source "$SCRIPT_DIR"
     finish "$TMP/lightllama"
   else
     # No Release yet / old binary without `update`: bootstrap from
@@ -205,12 +265,12 @@ if [ "${LIGHTLLAMA_NO_SOURCE:-}" != "1" ] && command -v go >/dev/null 2>&1; then
     if fetch "https://codeload.github.com/dunkelness/lightllama/tar.gz/refs/heads/main" "$TMP/main.tar.gz"; then
       mkdir -p "$TMP/src"
       tar -xzf "$TMP/main.tar.gz" -C "$TMP/src" --strip-components=1
-      (cd "$TMP/src" && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$TMP/lightllama" ./cmd/lightllama)
+      build_source "$TMP/src"
       finish "$TMP/lightllama"
     elif command -v git >/dev/null 2>&1; then
       echo "Tarball failed; git clone fallback..."
       git clone --depth 1 https://github.com/dunkelness/lightllama.git "$TMP/src"
-      (cd "$TMP/src" && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$TMP/lightllama" ./cmd/lightllama)
+      build_source "$TMP/src"
       finish "$TMP/lightllama"
     fi
   fi
