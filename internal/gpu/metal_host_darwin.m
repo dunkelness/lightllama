@@ -378,7 +378,7 @@ static int ll_metal_encode_parallel(ll_metal_handle *h, id<MTLComputeCommandEnco
     id<MTLBuffer> out, size_t oo, const unsigned char *p, unsigned int groups);
 static int ll_metal_moe_concurrent(ll_metal_handle *h, const unsigned long long *ids, int count,
     const char *g, const char *u, const char *d, const unsigned char *params,
-    unsigned int inter, const float *x, size_t x_count, float *out, size_t out_count,
+    unsigned int inter, const float *x, size_t hidden, int distinct_inputs, float *out, size_t out_count,
     char *err, int cap);
 static int ll_metal_projection_parallel_strict(void) {
     const char *mode = getenv("LIGHTLLAMA_METAL_PROJECTIONS_PARALLEL");
@@ -389,14 +389,14 @@ static int ll_metal_projection_parallel_enabled(void) {
     return !mode || strcmp(mode,"0") != 0;
 }
 
-int ll_metal_run_batch(void *vh, const char *kernel,
+int ll_metal_run_batch(void *vh, const char *kernel, int kernel_stride,
                        const unsigned long long *ids, const unsigned int *rows,
                        const unsigned char *params, int count,
                        const float *x, size_t x_count, float *out, size_t out_count,
                        char *err, int cap) {
     ll_metal_handle *h = vh;
     @autoreleasepool {
-        if (!h || count < 2 || count > 64 || !x_count || !out_count) {
+        if (!h || !kernel || (kernel_stride!=0 && kernel_stride!=64) || count < 2 || count > 64 || !x_count || !out_count) {
             ll_metal_set_err(err, cap, @"invalid grouped matvec shape");
             return 0;
         }
@@ -430,7 +430,7 @@ int ll_metal_run_batch(void *vh, const char *kernel,
                     int ok=1;
                     size_t off=0;
                     for (int i=0;i<count && ok;i++) {
-                        ok=ll_metal_encode_parallel(h,enc,kernel,ll_metal_resident(h,ids[i]),0,
+                        ok=ll_metal_encode_parallel(h,enc,kernel+i*kernel_stride,ll_metal_resident(h,ids[i]),0,
                             bx,0,bo,off*sizeof(float),params+i*48,rows[i]);
                         off+=rows[i];
                     }
@@ -450,7 +450,7 @@ int ll_metal_run_batch(void *vh, const char *kernel,
                 ll_metal_set_err(err, cap, @"grouped matvec output bounds/alignment");
                 return 0;
             }
-            if (!ll_metal_encode(h, cmd, kernel, ll_metal_resident(h, ids[i]),
+            if (!ll_metal_encode(h, cmd, kernel+i*kernel_stride, ll_metal_resident(h, ids[i]),
                     bx, bo, offset * sizeof(float), params + i * 48,
                     rows[i], err, cap))
                 return 0; // command never submitted, no partial output
@@ -485,7 +485,7 @@ int ll_metal_run_ffn(void *vh,
             if (@available(macOS 10.14, *)) {
                 const unsigned long long ids[3]={gate_id,up_id,down_id};
                 if (ll_metal_moe_concurrent(h,ids,1,gate_kernel,up_kernel,down_kernel,
-                    params,inter,x,x_count,out,out_count,err,cap)) return 1;
+                    params,inter,x,x_count,0,out,out_count,err,cap)) return 1;
                 h->ffn_concurrent_failed=1;
                 if (ll_metal_projection_parallel_strict()) { ll_metal_set_err(err,cap,@"concurrent FFN failed (strict test)"); return 0; }
             }
@@ -544,8 +544,9 @@ static int ll_metal_encode_parallel(ll_metal_handle *h, id<MTLComputeCommandEnco
 
 static int ll_metal_moe_concurrent(ll_metal_handle *h, const unsigned long long *ids, int count,
     const char *g, const char *u, const char *d, const unsigned char *params,
-    unsigned int inter, const float *x, size_t x_count, float *out, size_t out_count,
+    unsigned int inter, const float *x, size_t hidden, int distinct_inputs, float *out, size_t out_count,
     char *err, int cap) {
+    size_t x_count = distinct_inputs ? hidden*(size_t)count : hidden;
     size_t stride = (size_t)inter * sizeof(float), all = stride * (size_t)count;
     id<MTLBuffer> bx = ll_metal_scratch(h,&h->scratch_b,&h->scratch_b_cap,x_count*sizeof(float));
     id<MTLBuffer> bg = ll_metal_scratch(h,&h->scratch_gate,&h->scratch_gate_cap,all);
@@ -561,18 +562,31 @@ static int ll_metal_moe_concurrent(ll_metal_handle *h, const unsigned long long 
     for (int i=0;i<count && ok;i++) {
         const unsigned char *p=params+i*192;
         size_t off=(size_t)i*stride;
-        ok=ll_metal_encode_parallel(h,enc,g,ll_metal_resident(h,ids[3*i]),0,bx,0,bg,off,p,inter)
-           && ll_metal_encode_parallel(h,enc,u,ll_metal_resident(h,ids[3*i+1]),0,bx,0,bu,off,p+48,inter);
+        size_t inoff=distinct_inputs ? (size_t)i*hidden*sizeof(float) : 0;
+        ok=ll_metal_encode_parallel(h,enc,g,ll_metal_resident(h,ids[3*i]),0,bx,inoff,bg,off,p,inter)
+           && ll_metal_encode_parallel(h,enc,u,ll_metal_resident(h,ids[3*i+1]),0,bx,inoff,bu,off,p+48,inter);
+    }
+    if (ok) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    const char *activation_mode=getenv("LIGHTLLAMA_METAL_MOE_ACTIVATION_BATCH");
+    if (ok && (!activation_mode || strcmp(activation_mode,"0")!=0)) {
+        // The intermediate slices are contiguous. One elementwise
+        // launch covers the entire group instead of N small launches.
+        unsigned char activation[48];
+        memcpy(activation,params+96,48);
+        unsigned int n=inter*(unsigned int)count;
+        memcpy(activation,&n,sizeof(n));
+        memcpy(activation+4,&n,sizeof(n));
+        ok=ll_metal_encode_parallel(h,enc,"ll_silu_mul",bg,0,bu,0,bm,0,activation,(n+255)/256);
+    } else {
+        for (int i=0;i<count && ok;i++) {
+            size_t off=(size_t)i*stride;
+            ok=ll_metal_encode_parallel(h,enc,"ll_silu_mul",bg,off,bu,off,bm,off,params+i*192+96,(inter+255)/256);
+        }
     }
     if (ok) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
     for (int i=0;i<count && ok;i++) {
         size_t off=(size_t)i*stride;
-        ok=ll_metal_encode_parallel(h,enc,"ll_silu_mul",bg,off,bu,off,bm,off,params+i*192+96,(inter+255)/256);
-    }
-    if (ok) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-    for (int i=0;i<count && ok;i++) {
-        size_t off=(size_t)i*stride;
-        ok=ll_metal_encode_parallel(h,enc,d,ll_metal_resident(h,ids[3*i+2]),0,bm,off,bo,(size_t)i*x_count*sizeof(float),params+i*192+144,(unsigned int)x_count);
+        ok=ll_metal_encode_parallel(h,enc,d,ll_metal_resident(h,ids[3*i+2]),0,bm,off,bo,(size_t)i*hidden*sizeof(float),params+i*192+144,(unsigned int)hidden);
     }
     [enc endEncoding];
     if (!ok) return 0;
@@ -594,7 +608,7 @@ int ll_metal_run_moe(void *vh, const unsigned long long *ids, int count,
         const char *mode = getenv("LIGHTLLAMA_METAL_MOE_PARALLEL");
         if (!h->moe_concurrent_failed && (!mode || strcmp(mode,"0") != 0) && inter % 4 == 0) {
             if (@available(macOS 10.14, *)) {
-                if (ll_metal_moe_concurrent(h,ids,count,gate_kernel,up_kernel,down_kernel,params,inter,x,x_count,out,out_count,err,cap)) return 1;
+                if (ll_metal_moe_concurrent(h,ids,count,gate_kernel,up_kernel,down_kernel,params,inter,x,x_count,0,out,out_count,err,cap)) return 1;
                 // A failed command is discarded; recompute every expert using
                 // the known serial implementation, no partial output accepted.
                 h->moe_concurrent_failed=1;
@@ -662,6 +676,30 @@ int ll_metal_run_multi(void *vh, unsigned long long buffer_id, const char *kerne
             if(ll_metal_projection_parallel_strict()) {ll_metal_set_err(err,cap,@"concurrent multi-vector failed (strict test)");return 0;}
         }
         return 0;
+    }
+}
+
+int ll_metal_run_ffn_multi(void *vh, const unsigned long long *ids,
+    const char *g,const char *u,const char *d,const unsigned char *params,
+    unsigned int inter,unsigned int hidden,int count,const float *x,size_t x_count,
+    float *out,size_t out_count,char *err,int cap) {
+    ll_metal_handle *h=vh;
+    @autoreleasepool {
+        if (!h || count<2 || count>16 || !inter || !hidden || inter%4 || hidden%4 ||
+            inter>65535 || hidden>65535 || x_count!=(size_t)count*hidden || out_count!=x_count ||
+            !ll_metal_projection_parallel_enabled()) {
+            ll_metal_set_err(err,cap,@"unsupported multi-position FFN shape");return 0;
+        }
+        if (@available(macOS 10.14,*)) {
+            unsigned long long repeated[48];
+            unsigned char packed[16*192];
+            for(int i=0;i<count;i++) {
+                memcpy(repeated+i*3,ids,3*sizeof(unsigned long long));
+                memcpy(packed+i*192,params,192);
+            }
+            return ll_metal_moe_concurrent(h,repeated,count,g,u,d,packed,inter,x,hidden,1,out,out_count,err,cap);
+        }
+        ll_metal_set_err(err,cap,@"multi-position FFN unavailable");return 0;
     }
 }
 

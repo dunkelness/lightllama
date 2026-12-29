@@ -121,6 +121,8 @@ type gpuDispatcher struct {
 	unsupportedTypes [64]atomic.Int64
 	moeMismatch atomic.Int64
 	multiFailed atomic.Bool
+ multiFFNFailed atomic.Bool
+ multiFFNGroups,multiFFNPositions atomic.Int64
 	multiGroups,multiPositions atomic.Int64
 	fallbackSmall       atomic.Int64
 	fallbackBudget      atomic.Int64
@@ -460,6 +462,51 @@ func (d *gpuDispatcher) tryMulti(q *quantMatrix,xs [][]float32)([][]float32,bool
     return results,true
 }
 
+
+func (d *gpuDispatcher) tryMultiFFN(g,u,down *quantMatrix,xs [][]float32)([][]float32,bool) {
+ b,ok:=d.backend.(gpu.ResidentMultiFFNBackend)
+ if !ok || d.backend.Kind()!=gpu.KindMetal || d.disabled.Load() || d.multiFFNFailed.Load() ||
+  !speedEnvEnabled("LIGHTLLAMA_METAL_PREFILL_FFN") || !speedEnvEnabled("LIGHTLLAMA_METAL_FUSION") ||
+  !speedEnvEnabled("LIGHTLLAMA_METAL_PROJECTIONS_PARALLEL") || len(xs)<2 || g==nil || u==nil || down==nil {return nil,false}
+ if g.rows<=0 || g.cols<=0 || g.rows%4!=0 || g.cols%4!=0 || u.rows!=g.rows || u.cols!=g.cols ||
+  down.rows!=g.cols || down.cols!=g.rows {return nil,false}
+ for _,x:=range xs {if len(x)!=g.cols{return nil,false}}
+ entries,ok:=d.acquireGroup([]*quantMatrix{g,u,down});if !ok{return nil,false}
+ defer d.releaseEntries(entries)
+ result:=make([][]float32,len(xs))
+ batch:=max(2,min(16,int(gpuEnvInt64("LIGHTLLAMA_METAL_PREFILL_POSITIONS",8))))
+ for start:=0;start<len(xs); {
+  n:=min(batch,len(xs)-start)
+  flatX,flatOut:=make([]float32,n*g.cols),make([]float32,n*down.rows)
+  for i:=0;i<n;i++{copy(flatX[i*g.cols:],xs[start+i])}
+  begin:=time.Now()
+  var err error
+  if n==1 {
+   grouped,ok:=d.grouped();if !ok{return nil,false}
+   err=grouped.FusedFFNQ(context.Background(),entries[0].mat,entries[1].mat,entries[2].mat,flatX,flatOut)
+  } else {err=b.FusedFFNMultiQ(context.Background(),entries[0].mat,entries[1].mat,entries[2].mat,flatX,flatOut,n)}
+  elapsed:=time.Since(begin);d.commandWallNS.Add(int64(elapsed))
+  if err!=nil {d.multiFFNFailed.Store(true);return nil,false}
+  if !d.verifyOnce(gpuVerificationKey{op:9,g:g.typ,u:u.typ,down:down.typ},func()bool{
+   gate,up:=make([]float32,g.rows),make([]float32,u.rows)
+   for i:=0;i<n;i++{
+    g.matvecCPUInto(xs[start+i],gate,0);u.matvecCPUInto(xs[start+i],up,0)
+    for j:=range gate {gate[j]=silu(gate[j])*up[j]}
+    if !gpuCheckRows(down,gate,flatOut[i*down.rows:(i+1)*down.rows]){return false}
+   }
+   return true
+  }) {return nil,false}
+  for i:=0;i<n;i++{result[start+i]=flatOut[i*down.rows:(i+1)*down.rows:(i+1)*down.rows]}
+  d.dispatched.Add(int64(n*3));d.commands.Add(1);d.fusedFFN.Add(int64(n))
+  if n>1 {d.multiFFNGroups.Add(1);d.multiFFNPositions.Add(int64(n))}
+  recordCompute(elapsed,int64(n)*int64(g.rows)*int64(g.cols)*3)
+  start+=n
+ }
+ // No separate matvec verification has run on these entries; only
+ // the fused multi-position operation is certified by the check above.
+ return result,true
+}
+
 type gpuVerificationKey struct {
 	op         byte
 	g, u, down uint32
@@ -742,7 +789,7 @@ func (d *gpuDispatcher) runTrunkBatch(ws []weightMatrix,x []float32)([][]float32
  total:=0
  mats:=make([]gpu.ResidentMatrix,len(ws))
  for i,e:=range entries {
-  if len(x)!=ws[i].cols || e.key.typ!=entries[0].key.typ || total%4!=0 {d.releaseEntries(entries);return nil,false}
+  if len(x)!=ws[i].cols || total%4!=0 {d.releaseEntries(entries);return nil,false}
   total+=ws[i].rows;mats[i]=e.mat
  }
  flat:=make([]float32,total)
@@ -752,15 +799,22 @@ func (d *gpuDispatcher) runTrunkBatch(ws []weightMatrix,x []float32)([][]float32
  if !d.finishTrunk(entries,err){return nil,false}
  // A grouped projection is a different command path from individual
  // projections; first use checks every member, not only the endpoints.
- if !d.verifyOnce(gpuVerificationKey{op:8,g:entries[0].key.typ},func()bool{
-  off:=0
-  for _,w:=range ws {
-   host,err:=w.trunk.load()
-   if err!=nil || host.q==nil || !gpuCheckRows(host.q,x,flat[off:off+w.rows]) {return false}
-   off+=w.rows
-  }
-  return true
- }) {return nil,false}
+ seen:=map[uint32]bool{}
+ for _,entry:=range entries {
+  typ:=entry.key.typ
+  if seen[typ]{continue};seen[typ]=true
+  if !d.verifyOnce(gpuVerificationKey{op:10,g:typ},func()bool{
+   off:=0
+   for i,w:=range ws {
+    if entries[i].key.typ==typ {
+     host,err:=w.trunk.load()
+     if err!=nil || host.q==nil || !gpuCheckRows(host.q,x,flat[off:off+w.rows]){return false}
+    }
+    off+=w.rows
+   }
+   return true
+  }) {return nil,false}
+ }
  d.batchedMatVec.Add(1)
  out:=make([][]float32,len(ws));offset:=0
  for i,w:=range ws {out[i]=flat[offset:offset+w.rows:offset+w.rows];offset+=w.rows}
@@ -1324,6 +1378,29 @@ func runGPUSelfTest(w io.Writer, requested string) error {
 		if err := check("grouped fused FFN", got, want); err != nil {
 			return err
 		}
+
+        // Mixed kernel families, different input positions and a single
+        // fused activation dispatch all have a real hardware identity gate.
+        mixed:=make([]float32,2*inter)
+        if err:=grouped.MatVecBatchQ(ctx,[]gpu.ResidentMatrix{gm,um},x,mixed);err!=nil{return fmt.Errorf("gpu-selftest mixed projections: %w",err)}
+        if err:=check("mixed IQ1_S projection",mixed[:inter],g);err!=nil{return err}
+        if err:=check("mixed IQ2_XS projection",mixed[inter:],u);err!=nil{return err}
+        if multi,ok:=b.(gpu.ResidentMultiFFNBackend);ok && speedEnvEnabled("LIGHTLLAMA_METAL_PROJECTIONS_PARALLEL") {
+            const positions=4
+            inputs:=randX(positions*hidden)
+            actual:=make([]float32,positions*hidden)
+            if err:=multi.FusedFFNMultiQ(ctx,gm,um,dm,inputs,actual,positions);err!=nil{return fmt.Errorf("gpu-selftest multi-position FFN: %w",err)}
+            for i:=0;i<positions;i++ {
+                a,bv,mv:=make([]float32,inter),make([]float32,inter),make([]float32,inter)
+                expected:=make([]float32,hidden)
+                input:=inputs[i*hidden:(i+1)*hidden]
+                if err:=ref.MatVecQ(ctx,gpu.TypeIQ1_S,gw,inter,hidden,input,a);err!=nil{return err}
+                if err:=ref.MatVecQ(ctx,gpu.TypeIQ2_XS,uw,inter,hidden,input,bv);err!=nil{return err}
+                if err:=ref.SiLUMul(ctx,a,bv,mv);err!=nil{return err}
+                if err:=ref.MatVecQ(ctx,gpu.TypeIQ2_XS,dw,hidden,inter,mv,expected);err!=nil{return err}
+                if err:=check(fmt.Sprintf("prefill fused FFN position %d",i),actual[i*hidden:(i+1)*hidden],expected);err!=nil{return err}
+            }
+        }
 		// Distinct gate, up and down weights catch scratch/output
 		// aliasing between independent experts in the concurrent path.
 		if moe, ok := b.(gpu.ResidentMoEBackend); ok && moe.MoESupported() {

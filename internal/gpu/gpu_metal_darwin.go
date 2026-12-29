@@ -181,7 +181,7 @@ func (r *metalRunner) runResidentBatch(ids []uint64, kernel string, params []Par
 		rows[i] = p.Rows
 	}
 	errBuf := make([]byte, 512)
-	ok := C.ll_metal_run_batch(r.h, ck, (*C.ulonglong)(unsafe.Pointer(&ids[0])),
+	ok := C.ll_metal_run_batch(r.h, ck, 0, (*C.ulonglong)(unsafe.Pointer(&ids[0])),
 		(*C.uint)(unsafe.Pointer(&rows[0])), (*C.uchar)(unsafe.Pointer(&packed[0])), C.int(len(ids)),
 		(*C.float)(unsafe.Pointer(&x[0])), C.size_t(len(x)),
 		(*C.float)(unsafe.Pointer(&out[0])), C.size_t(len(out)),
@@ -190,6 +190,25 @@ func (r *metalRunner) runResidentBatch(ids []uint64, kernel string, params []Par
 		return fmt.Errorf("gpu: metal grouped matvec: %s", cstrMetal(errBuf))
 	}
 	return nil
+}
+
+
+func (r *metalRunner) runResidentMixed(ids []uint64,kernels []string,params []Params,x,out []float32) error {
+ if len(ids)<2 || len(ids)!=len(params) || len(ids)!=len(kernels) || len(x)==0 || len(out)==0{return ErrUnsupported}
+ const stride=64
+ names:=make([]byte,len(ids)*stride)
+ packed:=make([]byte,len(ids)*ParamsBytes);rows:=make([]uint32,len(ids))
+ for i,p:=range params {
+  if len(kernels[i])==0 || len(kernels[i])>=stride{return ErrUnsupported}
+  copy(names[i*stride:],kernels[i]);raw:=p.MarshalBinary();copy(packed[i*ParamsBytes:],raw[:]);rows[i]=p.Rows
+ }
+ errBuf:=make([]byte,512)
+ ok:=C.ll_metal_run_batch(r.h,(*C.char)(unsafe.Pointer(&names[0])),C.int(stride),(*C.ulonglong)(unsafe.Pointer(&ids[0])),
+  (*C.uint)(unsafe.Pointer(&rows[0])),(*C.uchar)(unsafe.Pointer(&packed[0])),C.int(len(ids)),
+  (*C.float)(unsafe.Pointer(&x[0])),C.size_t(len(x)),(*C.float)(unsafe.Pointer(&out[0])),C.size_t(len(out)),
+  (*C.char)(unsafe.Pointer(&errBuf[0])),C.int(len(errBuf)))
+ if ok==0{return fmt.Errorf("gpu: metal mixed projections: %s",cstrMetal(errBuf))}
+ return nil
 }
 
 func (r *metalRunner) runResidentFFN(ids [3]uint64, kernels [3]string, params [3]Params, silu Params, x, out []float32) error {
@@ -247,6 +266,22 @@ func (r *metalRunner) runResidentMoE(ids []uint64, kernels [3]string, params []P
 		return fmt.Errorf("gpu: metal grouped MoE: %s", cstrMetal(errBuf))
 	}
 	return nil
+}
+
+
+func (r *metalRunner) runResidentFFNMulti(ids [3]uint64,kernels [3]string,params [3]Params,silu Params,x,out []float32,positions int) error {
+ if positions<2 || positions>16 || len(x)==0 || len(out)==0{return ErrUnsupported}
+ g,u,d:=C.CString(kernels[0]),C.CString(kernels[1]),C.CString(kernels[2])
+ defer C.free(unsafe.Pointer(g));defer C.free(unsafe.Pointer(u));defer C.free(unsafe.Pointer(d))
+ var packed [4*ParamsBytes]byte
+ for i,p:=range []Params{params[0],params[1],silu,params[2]} {raw:=p.MarshalBinary();copy(packed[i*ParamsBytes:],raw[:])}
+ errBuf:=make([]byte,512)
+ ok:=C.ll_metal_run_ffn_multi(r.h,(*C.ulonglong)(unsafe.Pointer(&ids[0])),g,u,d,
+  (*C.uchar)(unsafe.Pointer(&packed[0])),C.uint(params[0].Rows),C.uint(params[0].Cols),C.int(positions),
+  (*C.float)(unsafe.Pointer(&x[0])),C.size_t(len(x)),(*C.float)(unsafe.Pointer(&out[0])),C.size_t(len(out)),
+  (*C.char)(unsafe.Pointer(&errBuf[0])),C.int(len(errBuf)))
+ if ok==0{return fmt.Errorf("gpu: metal multi-position FFN: %s",cstrMetal(errBuf))}
+ return nil
 }
 
 func (r *metalRunner) runResidentMulti(id uint64,kernel string,p Params,x,out []float32,positions int) error {

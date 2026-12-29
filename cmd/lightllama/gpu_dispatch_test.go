@@ -718,3 +718,51 @@ func TestGPUTrunkDirectGroupedAndFFN(t *testing.T) {
  closeEnough(t,out,want)
  if !d.disabled.Load()||reads!=before+3 {t.Fatal("failed command did not recover entire FFN")}
 }
+
+type fakeMultiFFNBackend struct { *fakeGroupedBackend; batches int; failMulti bool }
+func (f *fakeMultiFFNBackend) FusedFFNMultiQ(ctx context.Context,g,u,d gpu.ResidentMatrix,x,out []float32,positions int)error {
+ f.batches++
+ if f.failMulti {out[0]=123456;return errors.New("injected partial FFN")}
+ width:=len(x)/positions
+ for i:=0;i<positions;i++{if err:=f.FusedFFNQ(ctx,g,u,d,x[i*width:(i+1)*width],out[i*width:(i+1)*width]);err!=nil{return err}}
+ return nil
+}
+func TestGPUPrefillFusedFFNMulti(t *testing.T) {
+ t.Setenv("LIGHTLLAMA_METAL_PREFILL_FFN","1")
+ t.Setenv("LIGHTLLAMA_METAL_FUSION","1")
+ t.Setenv("LIGHTLLAMA_METAL_PROJECTIONS_PARALLEL","1")
+ t.Setenv("LIGHTLLAMA_METAL_PREFILL_POSITIONS","4")
+ fake:=&fakeMultiFFNBackend{fakeGroupedBackend:&fakeGroupedBackend{fakeResidentBackend:&fakeResidentBackend{Reference:gpu.NewReference()},inter:256}}
+ d,err:=newGPUDispatcher(fake,"multi-ffn",1,16<<20);if err!=nil{t.Fatal(err)}
+ d.verify=true
+ g,x:=testQ4KMatrix(t,256,512,271);u,_:=testQ4KMatrix(t,256,512,272);down,_:=testQ4KMatrix(t,512,256,273)
+ xs:=make([][]float32,9);for i:=range xs{xs[i]=append([]float32(nil),x...);xs[i][i]+=float32(i+1)/4}
+ got,ok:=d.tryMultiFFN(g,u,down,xs);if !ok{t.Fatal("multi FFN refused")}
+ for i,v:=range xs {
+  a,b:=make([]float32,256),make([]float32,256)
+  g.matvecCPUInto(v,a,1);u.matvecCPUInto(v,b,1)
+  for j:=range a{a[j]=silu(a[j])*b[j]}
+  want:=make([]float32,512);down.matvecCPUInto(a,want,1);closeEnough(t,got[i],want)
+ }
+ if d.commands.Load()!=3||fake.batches!=2||fake.uploads!=3||d.multiFFNPositions.Load()!=8{t.Fatal("wrong grouped counts")}
+ fake.failMulti=true
+ if got,ok:=d.tryMultiFFN(g,u,down,xs);ok||got!=nil||!d.multiFFNFailed.Load()||d.disabled.Load(){t.Fatal("partial output accepted or entire backend disabled")}
+ if _,ok:=d.tryMultiFFN(g,u,down,xs);ok{t.Fatal("failed path retried")}
+}
+
+func TestGPUMergedHeadWholeResidentCommand(t *testing.T) {
+ t.Setenv("LIGHTLLAMA_METAL_STABLE_WEIGHTS","1")
+ t.Setenv("LIGHTLLAMA_METAL_HEAD_WIDE","1")
+ fake:=&fakeGroupedBackend{fakeResidentBackend:&fakeResidentBackend{Reference:gpu.NewReference()}}
+ d,err:=newGPUDispatcher(fake,"wide merged",1,16<<20);if err!=nil{t.Fatal(err)}
+ q,x:=testQ4KMatrix(t,128,512,291)
+ ranges:=lmHeadChunkRanges(128,1)
+ reads:=0
+ fetch:=func(start,count int)([]byte,error){reads++;rb:=len(q.data)/q.rows;return q.data[start*rb:(start+count)*rb],nil}
+ run:=func()[]float32{out,err:=mergedLMHeadQuantized(d,x,make([]float32,128),ranges,q.typ,q.cols,int64(len(q.data)/q.rows),1,fetch,991);if err!=nil{t.Fatal(err)};return out}
+ want:=make([]float32,128);q.matvecCPUInto(x,want,1)
+ closeEnough(t,run(),want)
+ if reads!=128||d.commands.Load()!=2{t.Fatalf("cold reads=%d commands=%d",reads,d.commands.Load())}
+ closeEnough(t,run(),want)
+ if reads!=128||d.commands.Load()!=3{t.Fatalf("warm reads=%d commands=%d",reads,d.commands.Load())}
+}

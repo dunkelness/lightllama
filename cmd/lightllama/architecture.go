@@ -1386,6 +1386,27 @@ func mergedLMHeadQuantized(d *gpuDispatcher,h,logits []float32,ranges []rowRange
  if !ok||gi.blockElems<=0||hidden%gi.blockElems!=0||chunkBytes<=0 {return nil,fmt.Errorf("lm-head merged: unsupported geometry")}
  rowBytes:=hidden/gi.blockElems*gi.blockBytes
  groupSize:=min(64,max(1,int((64<<20)/chunkBytes)))
+ // Once every merged extent is resident, combine the entire LM head
+ // into one command. No extra weight upload, no extra logits copy.
+ if ns!=0 && speedEnvEnabled("LIGHTLLAMA_METAL_HEAD_WIDE") && len(ranges)>groupSize {
+  wide:=make([]rowRange,0,(len(ranges)+groupSize-1)/groupSize)
+  contiguous:=true
+  for base:=0;base<len(ranges);base+=groupSize {
+   group:=ranges[base:min(base+groupSize,len(ranges))]
+   first,last:=group[0],group[len(group)-1]
+   merged:=rowRange{start:first.start,count:last.start+last.count-first.start}
+   if len(wide)>0 && wide[len(wide)-1].start+wide[len(wide)-1].count!=merged.start {contiguous=false;break}
+   wide=append(wide,merged)
+  }
+  if contiguous && len(wide)>1 && len(wide)<=64 && wide[0].start==0 && wide[len(wide)-1].start+wide[len(wide)-1].count==len(logits) {
+   started:=time.Now()
+   if d.tryResidentHead(ns,typ,hidden,wide,h,logits) {
+    mergedHeadGroups.Add(int64(len(wide)));mergedHeadRows.Add(int64(len(logits)))
+    recordCompute(time.Since(started),int64(len(logits))*int64(hidden))
+    return logits,nil
+   }
+  }
+ }
  for base:=0;base<len(ranges);base+=groupSize {
   group:=ranges[base:min(base+groupSize,len(ranges))]
   first,last:=group[0],group[len(group)-1]

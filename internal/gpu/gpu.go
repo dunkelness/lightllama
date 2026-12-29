@@ -351,6 +351,10 @@ type ResidentGroupedBackend interface {
 // ResidentMoEBackend batches independent expert FFNs over the same input.
 // ResidentMultiVecBackend runs independent inputs against one immutable
 // resident matrix. Input/output are position-major, with no approximations.
+// Optional one-command, multi-position SwiGLU FFN.
+type ResidentMultiFFNBackend interface {
+    FusedFFNMultiQ(ctx context.Context,gate,up,down ResidentMatrix,x,out []float32,positions int) error
+}
 type ResidentMultiVecBackend interface {
     MatVecMultiQ(ctx context.Context, mat ResidentMatrix, x,out []float32, positions int) error
 }
@@ -409,6 +413,12 @@ type groupedResidentRunner interface {
 	runResidentFFN(ids [3]uint64, kernels [3]string, params [3]Params, silu Params, x, out []float32) error
 }
 
+type mixedProjectionResidentRunner interface {
+ runResidentMixed(ids []uint64,kernels []string,params []Params,x,out []float32) error
+}
+type multiFFNResidentRunner interface {
+    runResidentFFNMulti(ids [3]uint64,kernels [3]string,params [3]Params,silu Params,x,out []float32,positions int) error
+}
 type multiResidentRunner interface {
     runResidentMulti(id uint64,kernel string,p Params,x,out []float32,positions int) error
 }
@@ -689,6 +699,26 @@ func (b *nativeBackend) checkedResidentLocked(mat ResidentMatrix) (*nativeReside
 	return m, nil
 }
 
+
+func (b *nativeBackend) FusedFFNMultiQ(_ context.Context,gate,up,down ResidentMatrix,x,out []float32,positions int) error {
+ if !b.GroupedSupported() || positions<2 || positions>16 {return ErrUnsupported}
+ b.mu.Lock();defer b.mu.Unlock()
+ rr,ok:=b.runner.(multiFFNResidentRunner);if !ok{return ErrUnsupported}
+ var mats [3]*nativeResident
+ for i,m:=range []ResidentMatrix{gate,up,down}{
+  v,err:=b.checkedResidentLocked(m);if err!=nil{return err};mats[i]=v
+ }
+ g,u,d:=mats[0],mats[1],mats[2]
+ if g.rows<=0 || g.cols<=0 || g.rows%4!=0 || g.cols%4!=0 ||
+  u.rows!=g.rows || u.cols!=g.cols || d.rows!=g.cols || d.cols!=g.rows ||
+  len(x)!=positions*g.cols || len(out)!=positions*d.rows ||
+  uint32(g.rows)>b.kind.Caps().MaxGridX || uint32(d.rows)>b.kind.Caps().MaxGridX {return ErrUnsupported}
+ silu,err:=elementwiseShape(OpSiLUMul,g.rows,0,0);if err!=nil{return err}
+ defer b.recordGPUTimeLocked()
+ return rr.runResidentFFNMulti([3]uint64{g.id,u.id,d.id},[3]string{g.kernel,u.kernel,d.kernel},
+  [3]Params{g.params,u.params,d.params},silu,x,out,positions)
+}
+
 func (b *nativeBackend) MatVecMultiQ(_ context.Context, mat ResidentMatrix, x,out []float32, positions int) error {
     if b.kind!=KindMetal || positions<2 || positions>16 {return ErrUnsupported}
     b.mu.Lock();defer b.mu.Unlock()
@@ -712,18 +742,18 @@ func (b *nativeBackend) MatVecBatchQ(_ context.Context, matrices []ResidentMatri
 	}
 	ids := make([]uint64, len(matrices))
 	params := make([]Params, len(matrices))
-	var kernel string
+	kernels:=make([]string,len(matrices))
+ mixed:=false
 	rows := 0
 	for i, mat := range matrices {
 		m, err := b.checkedResidentLocked(mat)
 		if err != nil {
 			return err
 		}
-		if i == 0 {
-			kernel = m.kernel
-		}
+		kernels[i]=m.kernel
+        if i>0 && m.kernel!=kernels[0] {mixed=true}
 		// 16-byte aligned output offsets, identical input/kernel.
-		if m.cols != len(x) || m.kernel != kernel || rows%4 != 0 ||
+		if m.cols != len(x) || rows%4 != 0 ||
 			m.rows <= 0 || uint32(m.rows) > b.kind.Caps().MaxGridX || m.rows > len(out)-rows {
 			return ErrUnsupported
 		}
@@ -734,7 +764,11 @@ func (b *nativeBackend) MatVecBatchQ(_ context.Context, matrices []ResidentMatri
 		return ErrUnsupported
 	}
 	defer b.recordGPUTimeLocked()
-	return rr.runResidentBatch(ids, kernel, params, x, out)
+	if mixed {
+  mr,ok:=b.runner.(mixedProjectionResidentRunner);if !ok{return ErrUnsupported}
+  return mr.runResidentMixed(ids,kernels,params,x,out)
+ }
+ return rr.runResidentBatch(ids,kernels[0],params,x,out)
 }
 
 func (b *nativeBackend) FusedFFNQ(_ context.Context, gate, up, down ResidentMatrix, x, out []float32) error {

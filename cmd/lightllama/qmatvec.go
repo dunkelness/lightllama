@@ -1274,6 +1274,10 @@ func ffnWeightMatricesBatchW(xs [][]float32, gate, up, down weightMatrix, hidden
 		if err != nil { return nil, err }
 		return [][]float32{out}, nil
 	}
+	if gate.q!=nil && up.q!=nil && down.q!=nil && gate.q.rows==inter && gate.q.cols==hidden &&
+		up.q.rows==inter && up.q.cols==hidden && down.q.rows==hidden && down.q.cols==inter {
+		if d:=gpuDispatcherFor();d!=nil {if out,ok:=d.tryMultiFFN(gate.q,up.q,down.q,xs);ok{return out,nil}}
+	}
 	g, err := gate.matmatW(xs, inter, hidden, maxWorkers)
 	if err != nil {
 		return nil, fmt.Errorf("ffn gate: %w", err)
