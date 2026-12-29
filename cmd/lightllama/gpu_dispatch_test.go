@@ -766,3 +766,31 @@ func TestGPUMergedHeadWholeResidentCommand(t *testing.T) {
  closeEnough(t,run(),want)
  if reads!=128||d.commands.Load()!=3{t.Fatalf("warm reads=%d commands=%d",reads,d.commands.Load())}
 }
+
+type fakeSSMPairBackend struct{*fakeGroupedBackend; firstRows int}
+func (f *fakeSSMPairBackend) MatVecBatchQ(ctx context.Context,mats []gpu.ResidentMatrix,x,out []float32)error{
+ if len(mats)!=2{return gpu.ErrUnsupported}
+ if err:=mats[0].MatVecQ(ctx,x,out[:f.firstRows]);err!=nil{return err}
+ return mats[1].MatVecQ(ctx,x,out[f.firstRows:])
+}
+func TestGPUSSMIndependentPairIncludesSmall(t *testing.T) {
+ t.Setenv("LIGHTLLAMA_METAL_SSM_PAIR","1")
+ t.Setenv("LIGHTLLAMA_METAL_STABLE_WEIGHTS","1")
+ fake:=&fakeSSMPairBackend{fakeGroupedBackend:&fakeGroupedBackend{fakeResidentBackend:&fakeResidentBackend{Reference:gpu.NewReference()}},firstRows:256}
+ d,err:=newGPUDispatcher(fake,"SSM pair",50000,16<<20);if err!=nil{t.Fatal(err)}
+ d.verify=true
+ a,x:=testQ4KMatrix(t,256,512,391);b,_:=testQ4KMatrix(t,64,512,392)
+ a.gpuIdentity=gpuWeightIdentity{111,0,-1,0};b.gpuIdentity=gpuWeightIdentity{111,0,-1,1}
+ wa,wb:=weightMatrix{q:a,rows:256,cols:512},weightMatrix{q:b,rows:64,cols:512}
+ v,w,ok:=d.trySSMPair(&wa,&wb,x);if !ok{t.Fatal("pair refused")}
+ av,bv:=make([]float32,256),make([]float32,64);a.matvecCPUInto(x,av,1);b.matvecCPUInto(x,bv,1)
+ closeEnough(t,v,av);closeEnough(t,w,bv)
+ if fake.uploads!=2||d.commands.Load()!=1||d.fallbackSmall.Load()!=0{t.Fatal("small projection not grouped")}
+ reads:=0
+ proxy:=func(q *quantMatrix)*weightMatrix{
+  return &weightMatrix{rows:q.rows,cols:q.cols,trunk:&gpuTrunkWeight{d:d,id:q.gpuIdentity,load:func()(weightMatrix,error){reads++;return weightMatrix{q:q,rows:q.rows,cols:q.cols},nil}}}
+ }
+ v,w,ok=d.trySSMPair(proxy(a),proxy(b),x);if !ok||reads!=0{t.Fatal("resident pair reloaded")}
+ closeEnough(t,v,av);closeEnough(t,w,bv)
+ if fake.uploads!=2||d.commands.Load()!=2{t.Fatal("wrong resident pair counts")}
+}

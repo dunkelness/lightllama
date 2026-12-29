@@ -571,13 +571,14 @@ func (l *ssmLayer) Step(x []float32, state *ssmState) ([]float32, error) {
 		return nil, err
 	}
 
-	qkvz, err := ssmMatvec(w.QQKVZ, w.QKVZ, x, cfg.qkvzDim(), cfg.Hidden)
-	if err != nil {
-		return nil, err
+	var qkvz,ba []float32
+	if w.QQKVZ!=nil && w.QBetaAlpha!=nil && speedEnvEnabled("LIGHTLLAMA_METAL_SSM_PAIR") {
+		if d:=gpuDispatcherFor();d!=nil {qkvz,ba,_=d.trySSMPair(w.QQKVZ,w.QBetaAlpha,x)}
 	}
-	ba, err := ssmMatvec(w.QBetaAlpha, w.BetaAlpha, x, 2*cfg.ValueHeads, cfg.Hidden)
-	if err != nil {
-		return nil, err
+	if qkvz==nil {
+		var err error
+		qkvz,err=ssmMatvec(w.QQKVZ,w.QKVZ,x,cfg.qkvzDim(),cfg.Hidden);if err!=nil{return nil,err}
+		ba,err=ssmMatvec(w.QBetaAlpha,w.BetaAlpha,x,2*cfg.ValueHeads,cfg.Hidden);if err!=nil{return nil,err}
 	}
 	o := l.stepCore(qkvz, ba, state)
 	return ssmMatvec(w.QOut, w.Out, o, cfg.Hidden, cfg.valueDim())

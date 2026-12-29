@@ -50,7 +50,7 @@ type perfSnapshot struct {
  pleFetchNS,pleJoinNS,pleRows int64
  cdnClassCount,cdnClassBytes [6]int64
  multiGroups,multiPositions int64
- multiFFNGroups,multiFFNPositions int64
+ multiFFNGroups,multiFFNPositions,ssmPairGroups int64
  prefillPositions,prefillChunks,prefillReused,prefillNS,farPlanNS int64
  farPredicted,farHits,farScheduled [maxExpertLookahead+1]int64
 }
@@ -59,6 +59,7 @@ func capturePerfSnapshot() perfSnapshot {
  p.fastPlans,p.planRecordNS,p.planPredictNS,p.planScheduleNS=expertPlanFast.Load(),expertPlanRecordNS.Load(),expertPlanPredictNS.Load(),expertPlanScheduleNS.Load()
  p.headMergedGroups,p.headMergedRows=mergedHeadGroups.Load(),mergedHeadRows.Load()
  p.trunkHits,p.trunkBytes,p.trunkFallbacks,p.trunkPrefetchSkipped=gpuTrunkHits.Load(),gpuTrunkBytes.Load(),gpuTrunkFallbacks.Load(),gpuTrunkPrefetchSkipped.Load()
+ p.ssmPairGroups=gpuSSMPairGroups.Load()
  p.cpuSeconds,_=processCPUSeconds()
  p.routeJoinNS=routePlanJoinNS.Load()
  p.localMissHits,p.localMissProbes=localGGUFMissHits.Load(),localGGUFMissProbes.Load()
@@ -99,7 +100,7 @@ func formatPerfReport(t *turnStats, a,b perfSnapshot) string {
  fmt.Fprintln(&s)
  fmt.Fprintf(&s,"[perf] local_negative_hits=%d local_path_probes=%d ple_rows=%d ple_fetch_sum_s=%.3f ple_join_s=%.3f\n",b.localMissHits-a.localMissHits,b.localMissProbes-a.localMissProbes,b.pleRows-a.pleRows,time.Duration(b.pleFetchNS-a.pleFetchNS).Seconds(),time.Duration(b.pleJoinNS-a.pleJoinNS).Seconds())
  fmt.Fprintf(&s,"[perf] predict_hits=%d predicted=%d routed=%d prefetch_used_mb=%.2f prefetch_wasted_mb=%.2f plan_calls=%d plan_s=%.3f staged=%d ready=%d used=%d dropped=%d not_local=%d\n",t.Cache.PredictHits,t.Cache.PredictTotal,t.Cache.PredictActual,float64(t.Cache.PrefetchUsedBytes)/(1<<20),float64(t.Cache.PrefetchWastedBytes)/(1<<20),b.plans-a.plans,time.Duration(b.planNS-a.planNS).Seconds(),b.requested-a.requested,b.ready-a.ready,b.used-a.used,b.dropped-a.dropped,b.misses-a.misses)
- fmt.Fprintf(&s,"[perf] gpu_prefill_ffn_groups=%d gpu_prefill_ffn_positions=%d\n",b.multiFFNGroups-a.multiFFNGroups,b.multiFFNPositions-a.multiFFNPositions)
+ fmt.Fprintf(&s,"[perf] gpu_prefill_ffn_groups=%d gpu_prefill_ffn_positions=%d gpu_ssm_pair_groups=%d\n",b.multiFFNGroups-a.multiFFNGroups,b.multiFFNPositions-a.multiFFNPositions,b.ssmPairGroups-a.ssmPairGroups)
  fmt.Fprintf(&s,"[perf] trunk_gpu_hits=%d trunk_host_weight_mib_avoided=%.2f trunk_host_fallbacks=%d trunk_prefetch_skips=%d\n",b.trunkHits-a.trunkHits,float64(b.trunkBytes-a.trunkBytes)/(1<<20),b.trunkFallbacks-a.trunkFallbacks,b.trunkPrefetchSkipped-a.trunkPrefetchSkipped)
  fmt.Fprintf(&s,"[perf] plan_fast=%d plan_record_s=%.3f plan_predict_s=%.3f plan_schedule_s=%.3f head_merged_groups=%d head_merged_rows=%d\n",b.fastPlans-a.fastPlans,time.Duration(b.planRecordNS-a.planRecordNS).Seconds(),time.Duration(b.planPredictNS-a.planPredictNS).Seconds(),time.Duration(b.planScheduleNS-a.planScheduleNS).Seconds(),b.headMergedGroups-a.headMergedGroups,b.headMergedRows-a.headMergedRows)
  fmt.Fprintf(&s,"[perf] prefill_tokens=%d prefill_chunks=%d reused_prompt_tokens=%d prefill_s=%.3f lookahead_plan_s=%.3f route_plan_join_s=%.3f gpu_prefill_groups=%d gpu_prefill_positions=%d",b.prefillPositions-a.prefillPositions,b.prefillChunks-a.prefillChunks,b.prefillReused-a.prefillReused,time.Duration(b.prefillNS-a.prefillNS).Seconds(),time.Duration(b.farPlanNS-a.farPlanNS).Seconds(),time.Duration(b.routeJoinNS-a.routeJoinNS).Seconds(),b.multiGroups-a.multiGroups,b.multiPositions-a.multiPositions)

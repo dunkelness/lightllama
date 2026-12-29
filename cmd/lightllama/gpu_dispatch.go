@@ -822,6 +822,54 @@ func (d *gpuDispatcher) runTrunkBatch(ws []weightMatrix,x []float32)([][]float32
  return out,true
 }
 
+
+var gpuSSMPairGroups atomic.Int64
+// QKVZ and beta/alpha are independent projections of the same SSM
+// input. A small beta matrix can ride the large GPU command without
+// paying a separate launch or CPU/GPU synchronization.
+func (d *gpuDispatcher) trySSMPair(a,b *weightMatrix,x []float32)([]float32,[]float32,bool) {
+ grouped,ok:=d.grouped()
+ if !ok||d.backend.Kind()!=gpu.KindMetal||a==nil||b==nil||
+   !speedEnvEnabled("LIGHTLLAMA_METAL_SSM_PAIR")||a.cols!=len(x)||b.cols!=len(x)||
+   a.rows<=0||b.rows<=0||a.rows%4!=0 {return nil,nil,false}
+ ws:=[]weightMatrix{*a,*b}
+ entries:=make([]*gpuCacheEntry,0,2)
+ for _,w:=range ws {
+  if w.trunk!=nil {
+   pinned,ok:=d.pinTrunk([]weightMatrix{w},false)
+   if !ok {d.releaseEntries(entries);return nil,nil,false}
+   entries=append(entries,pinned[0])
+  } else {
+   q:=w.q
+   if q==nil || q.rows!=w.rows || q.cols!=w.cols || !gpu.MatVecSupportedTypeFor(d.backend.Kind(),q.typ) {
+    d.releaseEntries(entries);return nil,nil,false
+   }
+   e,ok:=d.acquire(q);if !ok{d.releaseEntries(entries);return nil,nil,false}
+   entries=append(entries,e)
+  }
+ }
+ flat:=make([]float32,a.rows+b.rows)
+ start:=time.Now()
+ err:=grouped.MatVecBatchQ(context.Background(),[]gpu.ResidentMatrix{entries[0].mat,entries[1].mat},x,flat)
+ elapsed:=time.Since(start);d.commandWallNS.Add(int64(elapsed))
+ if !d.releaseGroup(entries,err){return nil,nil,false}
+ if !d.verifyOnce(gpuVerificationKey{op:11,g:entries[0].key.typ,u:entries[1].key.typ},func()bool{
+  off:=0
+  for _,w:=range ws{
+   if w.trunk!=nil {host,err:=w.trunk.load();if err!=nil{return false};w=host}
+   if w.q==nil||!gpuCheckRows(w.q,x,flat[off:off+w.rows]){return false};off+=w.rows
+  }
+  return true
+ }){return nil,nil,false}
+ for i,e:=range entries{
+  e.validated.Store(true)
+  if ws[i].trunk!=nil{gpuTrunkHits.Add(1);gpuTrunkBytes.Add(int64(e.key.length))}
+ }
+ gpuSSMPairGroups.Add(1);d.commands.Add(1);d.dispatched.Add(2);d.batchedMatVec.Add(1)
+ recordCompute(elapsed,int64(len(flat))*int64(len(x)))
+ return flat[:a.rows:a.rows],flat[a.rows:],true
+}
+
 func (d *gpuDispatcher) runTrunkFFN(g,u,down weightMatrix,x []float32)([]float32,bool) {
  b,ok:=d.grouped();if !ok||!speedEnvEnabled("LIGHTLLAMA_METAL_FUSION") {return nil,false}
  if len(x)!=g.cols || g.cols!=u.cols || g.rows!=u.rows || down.cols!=g.rows || down.rows!=g.cols {return nil,false}
@@ -1385,6 +1433,14 @@ func runGPUSelfTest(w io.Writer, requested string) error {
         if err:=grouped.MatVecBatchQ(ctx,[]gpu.ResidentMatrix{gm,um},x,mixed);err!=nil{return fmt.Errorf("gpu-selftest mixed projections: %w",err)}
         if err:=check("mixed IQ1_S projection",mixed[:inter],g);err!=nil{return err}
         if err:=check("mixed IQ2_XS projection",mixed[inter:],u);err!=nil{return err}
+        smallW:=randWeights(gpu.TypeQ5_K,64,hidden)
+        small,err:=rb.UploadMatVecQ(gpu.TypeQ5_K,smallW,64,hidden);if err!=nil{return err};defer small.Close()
+        uneven:=make([]float32,inter+64);smallWant:=make([]float32,64)
+        if err:=ref.MatVecQ(ctx,gpu.TypeQ5_K,smallW,64,hidden,x,smallWant);err!=nil{return err}
+        if err:=grouped.MatVecBatchQ(ctx,[]gpu.ResidentMatrix{gm,small},x,uneven);err!=nil{return err}
+        if err:=check("mixed unequal large projection",uneven[:inter],g);err!=nil{return err}
+        if err:=check("mixed unequal small projection",uneven[inter:],smallWant);err!=nil{return err}
+
         if multi,ok:=b.(gpu.ResidentMultiFFNBackend);ok && speedEnvEnabled("LIGHTLLAMA_METAL_PROJECTIONS_PARALLEL") {
             const positions=4
             inputs:=randX(positions*hidden)
