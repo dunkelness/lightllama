@@ -18,6 +18,13 @@ jobs:
           CGO_ENABLED: '0'
           LIGHTLLAMA_BACKEND: cpu
         run: go test ./cmd/lightllama ./internal/gpu ./internal/iqgrid -run 'Test(Fused|GPU|MetalIQ|IQBackend|ResourceCoordinator|CDNGate|Qwen4|Matmat|MoE|ChatDecoder|ChatTemplate|ToolPayload|ServeToolRepairs|Agent|Think|SplitThink|ChatThink|Shard|CDNExpertSource|Top|Telemetry|GenStatus|FormatGenStatus|Progress|ChatSpeed)' -count=1
+      - name: Metal host syntax (mock headers)
+        run: |
+          if command -v clang >/dev/null 2>&1; then
+            sh scripts/metal-syntax-check.sh
+          else
+            echo "clang unavailable; mock syntax not checked"
+          fi
       - name: Portable Apple Silicon cross-compile
         env:
           CGO_ENABLED: '0'
@@ -36,6 +43,11 @@ jobs:
         env:
           CGO_ENABLED: '1'
         run: go build -tags lightllama_metal -o /tmp/lightllama-metal ./cmd/lightllama
+      - name: Metal CLI selftest (when hardware available)
+        run: |
+          if /tmp/lightllama-metal doctor | grep -q 'Metal device present'; then
+            /tmp/lightllama-metal gpu-selftest metal
+          fi
       - name: GPU reference tests (hardware cases skip if unavailable)
         env:
           CGO_ENABLED: '1'

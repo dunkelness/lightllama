@@ -71,6 +71,7 @@ type gpuCacheEntry struct {
 	bytes   int64
 	refs    int
 	protected bool
+	frequent bool
 	lru       *list.Element // only present while refs == 0
 }
 
@@ -87,13 +88,16 @@ type gpuDispatcher struct {
 	cache    map[gpuCacheKey]*gpuCacheEntry
 	bytes    int64
 	hotBytes int64
-	hotLRU, transientLRU list.List
+	frequentBytes int64
+	hotLRU, transientLRU, frequentLRU list.List
 	verify   bool
 	checks   sync.Map // string -> *gpuVerification, per-op/type first use
 	disabled atomic.Bool
 
 	dispatched          atomic.Int64
 	fusedFFN            atomic.Int64
+	moeGroups           atomic.Int64
+	moeExperts          atomic.Int64
 	batchedMatVec       atomic.Int64
 	commands            atomic.Int64
 	cacheHits           atomic.Int64
@@ -149,8 +153,20 @@ func (d *gpuDispatcher) acquire(q *quantMatrix) (*gpuCacheEntry, bool) {
 			d.unlinkLocked(e)
 		}
 		if !q.gpuTransient && !e.protected {
+			if e.frequent {
+				e.frequent = false
+				d.frequentBytes -= e.bytes
+			}
 			e.protected = true
 			d.hotBytes += e.bytes
+		} else if q.gpuTransient && !e.protected && !e.frequent && speedEnvEnabled("LIGHTLLAMA_METAL_HOT_EXPERTS") {
+			// A second actual use (never prediction alone) earns a
+			// bounded frequent tier. Old frequent entries demote by LRU.
+			d.demoteFrequentLocked(d.budget/4 - e.bytes)
+			if e.bytes <= d.budget/4-d.frequentBytes {
+				e.frequent = true
+				d.frequentBytes += e.bytes
+			}
 		}
 		e.refs++
 		d.cacheHits.Add(1)
@@ -204,14 +220,29 @@ func (d *gpuDispatcher) unlinkLocked(e *gpuCacheEntry) {
 	}
 	if e.protected {
 		d.hotLRU.Remove(e.lru)
+	} else if e.frequent {
+		d.frequentLRU.Remove(e.lru)
 	} else {
 		d.transientLRU.Remove(e.lru)
 	}
 	e.lru = nil
 }
 
+func (d *gpuDispatcher) demoteFrequentLocked(target int64) {
+	for d.frequentBytes > max64(0, target) {
+		elem := d.frequentLRU.Back()
+		if elem == nil { break } // referenced entries cannot move yet
+		e := elem.Value.(*gpuCacheEntry)
+		d.unlinkLocked(e)
+		e.frequent = false
+		d.frequentBytes -= e.bytes
+		e.lru = d.transientLRU.PushBack(e)
+	}
+}
+
 func (d *gpuDispatcher) evictOneLocked(allowProtected bool) bool {
 	elem := d.transientLRU.Back()
+	if elem == nil { elem = d.frequentLRU.Back() }
 	if elem == nil && allowProtected {
 		elem = d.hotLRU.Back()
 	}
@@ -225,6 +256,7 @@ func (d *gpuDispatcher) evictOneLocked(allowProtected bool) bool {
 	if victim.protected {
 		d.hotBytes -= victim.bytes
 	}
+	if victim.frequent { d.frequentBytes -= victim.bytes }
 	d.evictions.Add(1)
 	_ = victim.mat.Close()
 	return true
@@ -239,6 +271,7 @@ func (d *gpuDispatcher) resizeBudget(target int64) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.budget = max64(0, target)
+	d.demoteFrequentLocked(d.budget/4)
 	d.trimLocked(d.budget)
 }
 
@@ -248,10 +281,13 @@ func (d *gpuDispatcher) release(e *gpuCacheEntry) {
 	if e.refs == 0 {
 		if e.protected {
 			e.lru = d.hotLRU.PushFront(e)
+		} else if e.frequent {
+			e.lru = d.frequentLRU.PushFront(e)
 		} else {
 			e.lru = d.transientLRU.PushFront(e)
 		}
 	}
+	d.demoteFrequentLocked(d.budget/4)
 	target := d.budget
 	if d.disabled.Load() {
 		target = 0
@@ -457,6 +493,53 @@ func (d *gpuDispatcher) tryBatch(qs []*quantMatrix, x, out []float32) bool {
 	return true
 }
 
+func (d *gpuDispatcher) moeSupported() bool {
+	b, ok := d.backend.(gpu.ResidentMoEBackend)
+	return ok && b.MoESupported() && !d.disabled.Load() &&
+		speedEnvEnabled("LIGHTLLAMA_METAL_FUSION") && speedEnvEnabled("LIGHTLLAMA_METAL_MOE_BATCH")
+}
+
+func (d *gpuDispatcher) tryMoE(ws []expertFFNWeights, x []float32) ([][]float32, bool) {
+	if !d.moeSupported() || len(ws) < 2 || len(ws) > 8 { return nil, false }
+	qs := make([]*quantMatrix, 0, len(ws)*3)
+	for _, w := range ws {
+		if !w.quantized() || w.QGate.q == nil || w.QUp.q == nil || w.QDown.q == nil ||
+			w.Hidden != len(x) || !w.shapesOK() { return nil, false }
+		for i, q := range []*quantMatrix{w.QGate.q, w.QUp.q, w.QDown.q} {
+			if len(qs) >= 3 && (q.typ != qs[i].typ || q.rows != qs[i].rows || q.cols != qs[i].cols) {
+				return nil, false
+			}
+			qs = append(qs, q)
+		}
+	}
+	entries, ok := d.acquireGroup(qs)
+	if !ok { return nil, false }
+	mats := make([]gpu.ResidentMatrix, len(entries))
+	for i, e := range entries { mats[i] = e.mat }
+	flat := make([]float32, len(x)*len(ws))
+	err := d.backend.(gpu.ResidentMoEBackend).MoEFFNQ(context.Background(), mats, x, flat)
+	if !d.releaseGroup(entries, err) { return nil, false }
+	if !d.verifyOnce(gpuVerificationKey{op: 4, g: qs[0].typ, u: qs[1].typ, down: qs[2].typ}, func() bool {
+		for i := range ws {
+			gate, up, down := qs[3*i], qs[3*i+1], qs[3*i+2]
+			g, u := make([]float32, gate.rows), make([]float32, up.rows)
+			gate.matvecCPUInto(x, g, 0)
+			up.matvecCPUInto(x, u, 0)
+			for j := range g { g[j] = silu(g[j])*u[j] }
+			if !gpuCheckRows(down, g, flat[i*len(x):(i+1)*len(x)]) { return false }
+		}
+		return true
+	}) { return nil, false }
+	out := make([][]float32, len(ws))
+	for i := range out { out[i] = flat[i*len(x):(i+1)*len(x)] }
+	d.dispatched.Add(int64(len(qs)))
+	d.fusedFFN.Add(int64(len(ws)))
+	d.moeGroups.Add(1)
+	d.moeExperts.Add(int64(len(ws)))
+	d.commands.Add(1)
+	return out, true
+}
+
 func gpuTryFFN(gate, up, down *quantMatrix, x []float32) ([]float32, bool) {
 	d := gpuDispatcherFor()
 	if d == nil || !speedEnvEnabled("LIGHTLLAMA_METAL_FUSION") {
@@ -474,14 +557,14 @@ func gpuTryFFN(gate, up, down *quantMatrix, x []float32) ([]float32, bool) {
 
 func (d *gpuDispatcher) statsLine() string {
 	d.mu.Lock()
-	entries, bytes, budget, hotBytes := len(d.cache), d.bytes, d.budget, d.hotBytes
+	entries, bytes, budget, hotBytes, frequentBytes := len(d.cache), d.bytes, d.budget, d.hotBytes, d.frequentBytes
 	d.mu.Unlock()
-	return fmt.Sprintf("%s dispatched=%d cache_hits=%d uploads=%d evictions=%d resident=%d entries/%dMiB estimated_host+device budget=%dMiB min_elems=%d fallback[unsupported=%d small=%d budget=%d admission=%d error=%d] disabled=%v commands=%d fused_ffn=%d batched_matvec=%d protected_mib=%d",
+	return fmt.Sprintf("%s dispatched=%d cache_hits=%d uploads=%d evictions=%d resident=%d entries/%dMiB estimated_host+device budget=%dMiB min_elems=%d fallback[unsupported=%d small=%d budget=%d admission=%d error=%d] disabled=%v commands=%d fused_ffn=%d batched_matvec=%d protected_mib=%d moe_groups=%d moe_experts=%d frequent_mib=%d",
 		d.backend.Kind(), d.dispatched.Load(), d.cacheHits.Load(),
 		d.uploads.Load(), d.evictions.Load(), entries, bytes>>20,
 		budget>>20, d.minElems, d.fallbackUnsupported.Load(),
 		d.fallbackSmall.Load(), d.fallbackBudget.Load(), d.fallbackAdmission.Load(),
-		d.fallbackError.Load(), d.disabled.Load(), d.commands.Load(), d.fusedFFN.Load(), d.batchedMatVec.Load(), hotBytes>>20)
+		d.fallbackError.Load(), d.disabled.Load(), d.commands.Load(), d.fusedFFN.Load(), d.batchedMatVec.Load(), hotBytes>>20, d.moeGroups.Load(), d.moeExperts.Load(), frequentBytes>>20)
 }
 
 // --- process-wide dispatcher (env-driven, lazy) --------------------
@@ -858,6 +941,22 @@ func runGPUSelfTest(w io.Writer, requested string) error {
 		}
 		if err := check("grouped fused FFN", got, want); err != nil {
 			return err
+		}
+		// Use different down weights in the second expert to catch stale
+		// scratch/output offsets in the multi-expert command.
+		if moe, ok := b.(gpu.ResidentMoEBackend); ok && moe.MoESupported() {
+			dw2 := randWeights(gpu.TypeQ4_K, hidden, inter)
+			dm2, err := rb.UploadMatVecQ(gpu.TypeQ4_K, dw2, hidden, inter)
+			if err != nil { return err }
+			defer dm2.Close()
+			want2 := make([]float32, hidden)
+			if err := ref.MatVecQ(ctx, gpu.TypeQ4_K, dw2, hidden, inter, mid, want2); err != nil { return err }
+			batch := make([]float32, 2*hidden)
+			if err := moe.MoEFFNQ(ctx, []gpu.ResidentMatrix{gm, um, dm, gm, um, dm2}, x, batch); err != nil {
+				return fmt.Errorf("gpu-selftest grouped MoE: %w", err)
+			}
+			if err := check("grouped MoE expert 0", batch[:hidden], want); err != nil { return err }
+			if err := check("grouped MoE expert 1", batch[hidden:], want2); err != nil { return err }
 		}
 		// Two identical projections exercise offset output binding
 		// and reuse without another weight upload.

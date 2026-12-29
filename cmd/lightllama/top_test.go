@@ -623,3 +623,17 @@ func TestTelemetryRecentAndMeanRate(t *testing.T) {
 		t.Fatalf("TTFT must be 2: %v %v", ttft, ok)
 	}
 }
+
+func TestTopHardwareVisible(t *testing.T) {
+	now := time.Now()
+	s := sampleSnapshot(now)
+	duty := 42.0
+	s.GPU = telemetryGPU{Backend:"metal", State:"executing with CPU fallback", Commands:123, Projections:360, MoEGroups:9, MoEExperts:36, CommandDuty:&duty, ResidentKnown:true, ResidentBytes:1<<30, BudgetBytes:4<<30}
+	s.Process.FootprintBytes = 6<<30
+	s.System.MemTotal = 16<<30
+	s.System.CPUs = 8
+	frame := renderTopFrame([]telemetrySnapshot{s}, now)
+	for _, want := range []string{"HARDWARE / EXECUTION","CPU  process","RAM  footprint","GPU  metal | command duty~ 42%","MoE groups=9 experts=36","resident charge"} {
+		if !strings.Contains(frame,want) { t.Fatalf("missing %q",want) }
+	}
+}

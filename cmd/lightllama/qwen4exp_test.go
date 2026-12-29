@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // --- typed metadata arrays --------------------------------------------------
@@ -665,4 +666,55 @@ func TestQwen4RealGeometryConfig(t *testing.T) {
 	if nRec != 30 || nQSA != 10 {
 		t.Fatalf("recurrent=%d qsa=%d, want 30/10", nRec, nQSA)
 	}
+}
+
+func TestQwen4PrefetchCompletesNextWave(t *testing.T) {
+	t.Setenv("LIGHTLLAMA_PREFETCH", "1")
+	released := make(chan struct{})
+	started := make(chan string, 3)
+	c := newQwen4RawCache(func(name string)(TensorInfo,[]byte,error) {
+		started <- name
+		if name == "a" { <-released }
+		return TensorInfo{Name:name}, []byte{1}, nil
+	}, 1024)
+	c.sem = make(chan struct{},1)
+	c.prefetch(0,[]string{"a","b","c"})
+	select {
+	case name:= <-started: if name!="a" { t.Fatal(name) }
+	case <-time.After(time.Second): t.Fatal("no prefetch")
+	}
+	close(released)
+	for _, want := range []string{"b","c"} {
+		select {
+		case got := <-started: if got!=want { t.Fatalf("got %s want %s",got,want) }
+		case <-time.After(time.Second): t.Fatalf("prefetch dropped %s",want)
+		}
+	}
+	for _, name := range []string{"a","b","c"} {
+		if _,_,err := c.get(name); err != nil { t.Fatal(err) }
+	}
+}
+
+func TestQwen4StablePromptCheckpoint(t *testing.T) {
+	t.Setenv("LIGHTLLAMA_PROMPT_CACHE","1")
+	t.Setenv("LIGHTLLAMA_PROMPT_CHECKPOINT","1")
+	t.Setenv("LIGHTLLAMA_PROMPT_CHECKPOINT_MB","128")
+	old := qwen4PrefillChunkSize
+	qwen4PrefillChunkSize = 2
+	defer func(){qwen4PrefillChunkSize=old}()
+	m:=qwen4SyntheticModel(t,qwen4SyntheticInfo())
+	cfg:=SamplerConfig{Temperature:0,RepeatPenalty:1}
+	for _, prompt:=range [][]int{{1,2,3,4,5,6},{1,2,3,4,5,6,7,8}} {
+		if _,_,err:=m.Generate(prompt,0,cfg,nil,nil);err!=nil {t.Fatal(err)}
+	}
+	if len(m.cachedStableIDs)!=4 {t.Fatalf("stable IDs=%v",m.cachedStableIDs)}
+	prompt:=[]int{1,2,3,4,9,10}
+	before:=phaseStatsSnapshot()
+	got,_,err:=m.Generate(prompt,3,cfg,nil,nil)
+	if err!=nil {t.Fatal(err)}
+	delta:=diffPhase(before,phaseStatsSnapshot())
+	if delta.PromptCacheReusedToks!=4 {t.Fatalf("reused=%d want 4",delta.PromptCacheReusedToks)}
+	fresh:=qwen4SyntheticModel(t,qwen4SyntheticInfo())
+	want,_,err:=fresh.Generate(prompt,3,cfg,nil,nil)
+	if err!=nil || !slices.Equal(got,want) {t.Fatalf("got=%v want=%v err=%v",got,want,err)}
 }

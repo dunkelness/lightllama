@@ -206,6 +206,38 @@ func (r *metalRunner) runResidentFFN(ids [3]uint64, kernels [3]string, params [3
 	return nil
 }
 
+func (r *metalRunner) gpuCommandNanoseconds() uint64 {
+	return uint64(C.ll_metal_gpu_ns(r.h))
+}
+
+func (r *metalRunner) runResidentMoE(ids []uint64, kernels [3]string, params []Params, silu Params, x, out []float32) error {
+	count := len(ids)/3
+	if count < 2 || count > 8 || len(params) != len(ids) || len(x) == 0 || len(out) == 0 {
+		return ErrUnsupported
+	}
+	g, u, d := C.CString(kernels[0]), C.CString(kernels[1]), C.CString(kernels[2])
+	defer C.free(unsafe.Pointer(g))
+	defer C.free(unsafe.Pointer(u))
+	defer C.free(unsafe.Pointer(d))
+	packed := make([]byte, count*4*ParamsBytes)
+	for i := 0; i < count; i++ {
+		for j, p := range []Params{params[3*i], params[3*i+1], silu, params[3*i+2]} {
+			raw := p.MarshalBinary()
+			copy(packed[(4*i+j)*ParamsBytes:], raw[:])
+		}
+	}
+	errBuf := make([]byte, 512)
+	ok := C.ll_metal_run_moe(r.h, (*C.ulonglong)(unsafe.Pointer(&ids[0])), C.int(count),
+		g, u, d, (*C.uchar)(unsafe.Pointer(&packed[0])), C.uint(params[0].Rows),
+		(*C.float)(unsafe.Pointer(&x[0])), C.size_t(len(x)),
+		(*C.float)(unsafe.Pointer(&out[0])), C.size_t(len(out)),
+		(*C.char)(unsafe.Pointer(&errBuf[0])), C.int(len(errBuf)))
+	if ok == 0 {
+		return fmt.Errorf("gpu: metal grouped MoE: %s", cstrMetal(errBuf))
+	}
+	return nil
+}
+
 func (r *metalRunner) freeResident(id uint64) error {
 	if r.h != nil {
 		C.ll_metal_free_buffer(r.h, C.ulonglong(id))

@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 // fetchStats accounts expert slice traffic. Bytes counts slice bytes served
@@ -277,6 +278,26 @@ func moeForwardLogitsBatchOnRoute(xs, logitsAll [][]float32, topK, layer int, cf
 	}
 	perStats := make([]fetchStats, len(distinct))
 	perErr := make([]error, len(distinct))
+	// Decode is one input shared by all routed experts. Submit ready
+	// experts in small batches while remaining fetches continue in parallel.
+	if len(xs) == 1 && len(distinct) >= 2 && len(distinct) <= 16 {
+		if d := gpuDispatcherFor(); d != nil && d.moeSupported() {
+			ws, results, errors := moeReadyExpertBatches(d, xs[0], layer, distinct, src)
+			var firstErr error
+			for di, expert := range distinct {
+				stats.add(ws[di])
+				if errors[di] != nil {
+					if firstErr == nil { firstErr = errors[di] }
+					continue
+				}
+				for _, a := range groups[expert] { outs[a.pos][a.choice] = results[di] }
+			}
+			if firstErr != nil { return nil, choicesAll, stats, firstErr }
+			out := make([]float32, hidden)
+			for ci, c := range choicesAll[0] { axpyF32(out, c.Weight, outs[0][ci]) }
+			return [][]float32{out}, choicesAll, stats, nil
+		}
+	}
 	workers := fetchParallelWorkers()
 	if workers > len(distinct) {
 		workers = len(distinct)
@@ -349,6 +370,80 @@ func moeForwardLogitsBatchOnRoute(xs, logitsAll [][]float32, topK, layer int, cf
 		}
 	}
 	return out, choicesAll, stats, nil
+}
+
+// Only a bounded number of experts are fetched. A short coalescing
+// window avoids waiting for a slow CDN request before dispatching ready
+// work. Output and errors are stored by route index, not arrival order.
+func moeReadyExpertBatches(d *gpuDispatcher, x []float32, layer int, experts []int, src expertSource) ([]fetchStats, [][]float32, []error) {
+	type readyExpert struct { index int; weights expertFFNWeights }
+	n := len(experts)
+	stats := make([]fetchStats, n)
+	results := make([][]float32, n)
+	errs := make([]error, n)
+	ready := make(chan readyExpert, n)
+	jobs := make(chan int, n)
+	for i := range experts { jobs <- i }
+	close(jobs)
+	var fetchWG sync.WaitGroup
+	for i := 0; i < min(n, fetchParallelWorkers()); i++ {
+		fetchWG.Add(1)
+		go func() {
+			defer fetchWG.Done()
+			for j := range jobs {
+				w, st, err := src(layer, experts[j])
+				stats[j] = st
+				if err == nil && (w.Hidden != len(x) || !w.shapesOK()) {
+					err = fmt.Errorf("invalid expert weight shapes")
+				}
+				if err != nil {
+					errs[j] = fmt.Errorf("layer %d expert %d: %w", layer, experts[j], err)
+					continue
+				}
+				ready <- readyExpert{j, w}
+			}
+		}()
+	}
+	go func() { fetchWG.Wait(); close(ready) }()
+	maxBatch := int(gpuEnvInt64("LIGHTLLAMA_METAL_MOE_BATCH_SIZE", 4))
+	maxBatch = max(2, min(8, maxBatch))
+	flush := func(batch []readyExpert) {
+		weights := make([]expertFFNWeights, len(batch))
+		for i, e := range batch { weights[i] = e.weights }
+		if out, ok := d.tryMoE(weights, x); ok {
+			for i, e := range batch { results[e.index] = out[i] }
+			return
+		}
+		var wg sync.WaitGroup
+		workers := max(1, computeWorkers()/len(batch))
+		for _, e := range batch {
+			wg.Add(1)
+			go func(e readyExpert) {
+				defer wg.Done()
+				out, err := e.weights.runW(x, workers)
+				results[e.index] = out
+				if err != nil { errs[e.index] = fmt.Errorf("layer %d expert %d: %w", layer, experts[e.index], err) }
+			}(e)
+		}
+		wg.Wait()
+	}
+	for first := range ready {
+		batch := []readyExpert{first}
+		timer := time.NewTimer(time.Millisecond)
+	collect:
+		for len(batch) < maxBatch {
+			select {
+			case e, ok := <-ready:
+				if !ok { break collect }
+				batch = append(batch, e)
+			case <-timer.C:
+				break collect
+			}
+		}
+		timer.Stop()
+		flush(batch)
+	}
+	return stats, results, errs
 }
 
 // prefetchExperts warms the SSD cache for predicted choices (router-trace

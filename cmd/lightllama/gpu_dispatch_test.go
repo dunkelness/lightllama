@@ -366,3 +366,70 @@ func TestGPUGroupedCommandsAndFailure(t *testing.T) {
 		t.Fatal("partially written batch was accepted or not released")
 	}
 }
+
+func (f *fakeGroupedBackend) MoESupported() bool { return true }
+func (f *fakeGroupedBackend) MoEFFNQ(ctx context.Context, mats []gpu.ResidentMatrix, x, out []float32) error {
+	for i := 0; i < len(mats)/3; i++ {
+		if err := f.FusedFFNQ(ctx, mats[3*i], mats[3*i+1], mats[3*i+2], x, out[i*len(x):(i+1)*len(x)]); err != nil { return err }
+	}
+	return nil
+}
+
+func TestGPUMoEBatchAndFallback(t *testing.T) {
+	t.Setenv("LIGHTLLAMA_METAL_FUSION", "1")
+	t.Setenv("LIGHTLLAMA_METAL_MOE_BATCH", "1")
+	fake := &fakeGroupedBackend{fakeResidentBackend: &fakeResidentBackend{Reference: gpu.NewReference()}, inter: 256}
+	d, err := newGPUDispatcher(fake, "test", 1, 16<<20)
+	if err != nil { t.Fatal(err) }
+	ws := make([]expertFFNWeights, 2)
+	var x []float32
+	for i := range ws {
+		g, input := testQ4KMatrix(t, 256, 512, uint32(11+i))
+		x = input
+		u, _ := testQ4KMatrix(t, 256, 512, uint32(21+i))
+		down, _ := testQ4KMatrix(t, 512, 256, uint32(31+i))
+		ws[i] = expertFFNWeights{Hidden: 512, Inter: 256,
+			QGate: &weightMatrix{q:g, rows:256, cols:512},
+			QUp: &weightMatrix{q:u, rows:256, cols:512},
+			QDown: &weightMatrix{q:down, rows:512, cols:256}}
+	}
+	got, ok := d.tryMoE(ws, x)
+	if !ok || d.commands.Load() != 1 || d.dispatched.Load() != 6 || d.moeExperts.Load() != 2 {
+		t.Fatalf("group failed: %s", d.statsLine())
+	}
+	for i, w := range ws {
+		g,u,mid := make([]float32,256),make([]float32,256),make([]float32,256)
+		w.QGate.q.matvecCPUInto(x,g,1)
+		w.QUp.q.matvecCPUInto(x,u,1)
+		_ = fake.Reference.SiLUMul(context.Background(),g,u,mid)
+		want := make([]float32,512)
+		w.QDown.q.matvecCPUInto(mid,want,1)
+		closeEnough(t,got[i],want)
+	}
+	fake.failGroup = true
+	if got, ok := d.tryMoE(ws,x); ok || got != nil || !d.disabled.Load() || d.bytes != 0 {
+		t.Fatal("partial output accepted or resident buffers leaked")
+	}
+}
+
+func TestGPUFrequentExpertTier(t *testing.T) {
+	t.Setenv("LIGHTLLAMA_METAL_HOT_EXPERTS", "1")
+	fake := &fakeResidentBackend{Reference: gpu.NewReference()}
+	hot,x := testQ4KMatrix(t,64,512,1)
+	hot.gpuTransient = true
+	cost := 2*int64(len(hot.data))
+	d,_ := newGPUDispatcher(fake,"test",1,4*cost)
+	out := make([]float32,64)
+	if !d.tryMatVec(hot,x,out) || !d.tryMatVec(hot,x,out) || d.frequentBytes != cost {
+		t.Fatal("second actual use did not promote")
+	}
+	for i:=0;i<8;i++ {
+		cold,_ := testQ4KMatrix(t,64,512,uint32(i+11))
+		cold.gpuTransient = true
+		if !d.tryMatVec(cold,x,out) { t.Fatal("cold expert not dispatched") }
+	}
+	before := fake.uploads
+	if !d.tryMatVec(hot,x,out) || fake.uploads != before { t.Fatal("hot expert lost to one-hit scan") }
+	d.resizeBudget(0)
+	if d.frequentBytes != 0 || d.bytes != 0 { t.Fatal("pressure failed to release hot expert") }
+}

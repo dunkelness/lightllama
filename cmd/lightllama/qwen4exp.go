@@ -161,6 +161,8 @@ type qwen4Model struct {
 	// QSA arrays are append-only; only mutable SSM/PLE data is copied.
 	cachedPromptIDs []int
 	cachedPromptSnap *qwen4StateSnapshot
+	cachedStableIDs []int
+	cachedStableSnap *qwen4StateSnapshot
 }
 
 // --- config parsing ---------------------------------------------------------
@@ -1381,6 +1383,7 @@ type qwen4RawCache struct {
 	budget int64
 	adaptive bool
 	sem    chan struct{} // bounds concurrent prefetch fetches
+	prefetchStop chan struct{} // cancels queued work for an obsolete layer
 
 	mu        sync.Mutex
 	entries   map[string]*qwen4RawEntry
@@ -1489,29 +1492,42 @@ func (c *qwen4RawCache) get(name string) (TensorInfo, []byte, error) {
 // surface when get waits on the entry, exactly as an on-demand fetch
 // error would.
 func (c *qwen4RawCache) prefetch(layer int, names []string) {
-	if c.adaptive && nativeResources.level.Load() >= 2 { return }
 	c.mu.Lock()
+	if c.prefetchStop != nil { close(c.prefetchStop) }
+	stop := make(chan struct{})
+	c.prefetchStop = stop
 	c.keepLayer = layer
 	c.mu.Unlock()
-	for _, name := range names {
-		// Reserve a worker BEFORE publishing an in-flight cache
-		// entry; demand must never join a job waiting in the
-		// speculative queue behind unrelated tensors.
-		select {
-		case c.sem <- struct{}{}:
-		default:
-			return
+	if c.adaptive && nativeResources.level.Load() >= 2 { return }
+	if !prefetchEnabled() { return }
+	// Keep filling the next layer as workers free up, instead of
+	// dropping every tensor after the first wave. Cancel unstarted
+	// work when a newer layer arrives. Demand never waits on a
+	// queued task: only a task with its worker reserved enters the cache.
+	go func() {
+		for _, name := range names {
+			if c.adaptive && nativeResources.level.Load() >= 2 { return }
+			select {
+			case c.sem <- struct{}{}:
+			case <-stop: return
+			}
+			select {
+			case <-stop:
+				<-c.sem
+				return
+			default:
+			}
+			e, created := c.entryFor(name, layer)
+			if !created {
+				<-c.sem
+				continue
+			}
+			go func(name string, e *qwen4RawEntry) {
+				defer func() { <-c.sem }()
+				c.fill(name, e)
+			}(name, e)
 		}
-		e, created := c.entryFor(name, layer)
-		if !created {
-			<-c.sem
-			continue
-		}
-		go func(name string, e *qwen4RawEntry) {
-			defer func() { <-c.sem }()
-			c.fill(name, e)
-		}(name, e)
-	}
+	}()
 }
 
 func (c *qwen4RawCache) statsLine() string {
@@ -2352,8 +2368,30 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 		reused = len(m.cachedPromptIDs)
 		prefill = prompt[reused:]
 		recordPromptCache(reused)
+	} else if cacheOn && m.cachedState != nil && m.cachedStableSnap != nil &&
+		len(m.cachedStableIDs) > 0 && len(prompt) > len(m.cachedStableIDs) &&
+		hasPrefixIDs(prompt, m.cachedStableIDs) {
+		st = m.cachedState
+		m.restoreState(st, m.cachedStableSnap)
+		reused = len(m.cachedStableIDs)
+		prefill = prompt[reused:]
+		recordPromptCache(reused)
 	} else {
 		st = m.NewState()
+	}
+	// Keep a second, earlier exact checkpoint when the memory budget
+	// permits. It survives small changes at the agent/template boundary.
+	var stableIDs []int
+	var stableSnap *qwen4StateSnapshot
+	if cacheOn && reused > 0 {
+		for _, candidate := range []struct{ ids []int; snap *qwen4StateSnapshot }{
+			{m.cachedPromptIDs, m.cachedPromptSnap}, {m.cachedStableIDs, m.cachedStableSnap},
+		} {
+			if candidate.snap != nil && len(candidate.ids) > len(stableIDs) &&
+				len(candidate.ids) <= reused && hasPrefixIDs(prompt, candidate.ids) {
+				stableIDs, stableSnap = candidate.ids, candidate.snap
+			}
+		}
 	}
 	var checkpointIDs []int
 	var checkpointSnap *qwen4StateSnapshot
@@ -2374,10 +2412,19 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 			return
 		}
 		checkpointIDs = append([]int(nil), prompt[:st.Pos]...)
+		// Retain the prior exact prefix only if both snapshots fit the
+		// existing budget; never keep a duplicate at the same position.
+		limit := speedEnvMB("LIGHTLLAMA_PROMPT_CHECKPOINT_MB", 128)
+		if stableSnap != nil && (floats*8 > limit || len(stableIDs) >= st.Pos) {
+			stableIDs, stableSnap = nil, nil
+		}
 		checkpointSnap = m.snapshotState(st, nil)
 	}
 	// Drop the old rollback copy once it has been consumed.
-	if cacheOn { m.cachedPromptIDs, m.cachedPromptSnap = nil, nil }
+	if cacheOn {
+		m.cachedPromptIDs, m.cachedPromptSnap = nil, nil
+		m.cachedStableIDs, m.cachedStableSnap = nil, nil
+	}
 	// fedIDs/step always describe the state exactly (for the cache
 	// write-back); stateOK=false after any mid-forward error.
 	fedIDs := append([]int(nil), prompt[:reused]...)
@@ -2389,9 +2436,15 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 		if stateOK && len(fedIDs) > 0 && len(fedIDs) <= promptCacheMaxTokens() {
 			m.cachedState, m.cachedIDs, m.cachedStep = st, append([]int(nil), fedIDs...), step
 			m.cachedPromptIDs, m.cachedPromptSnap = checkpointIDs, checkpointSnap
+			if checkpointSnap == nil && stableSnap != nil {
+				m.cachedPromptIDs, m.cachedPromptSnap = stableIDs, stableSnap
+			} else {
+				m.cachedStableIDs, m.cachedStableSnap = stableIDs, stableSnap
+			}
 		} else {
 			m.cachedState, m.cachedIDs, m.cachedStep = nil, nil, qwen4Step{}
 			m.cachedPromptIDs, m.cachedPromptSnap = nil, nil
+			m.cachedStableIDs, m.cachedStableSnap = nil, nil
 		}
 	}
 	if len(prefill) > 0 {

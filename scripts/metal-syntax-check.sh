@@ -97,6 +97,8 @@ enum { MTLResourceStorageModeShared = 0 };
 - (id<MTLComputeCommandEncoder>)computeCommandEncoder;
 - (void)commit;
 - (void)waitUntilCompleted;
+- (double)GPUStartTime;
+- (double)GPUEndTime;
 - (NSError *)error;
 @end
 @protocol MTLCommandQueue <NSObject>

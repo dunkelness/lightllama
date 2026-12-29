@@ -36,6 +36,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 // Kind identifies a compute stack.
@@ -325,6 +326,18 @@ type ResidentGroupedBackend interface {
 	FusedFFNQ(ctx context.Context, gate, up, down ResidentMatrix, x, out []float32) error
 }
 
+// ResidentMoEBackend batches independent expert FFNs over the same input.
+type ResidentMoEBackend interface {
+	MoESupported() bool
+	MoEFFNQ(ctx context.Context, matrices []ResidentMatrix, x, out []float32) error
+}
+
+// GPUCommandTiming exposes accumulated device command execution time, not
+// whole-system GPU utilization. Unknown timestamps are explicitly false.
+type GPUCommandTiming interface {
+	GPUCommandNanoseconds() (uint64, bool)
+}
+
 // SupportsResident is the caller-side check (false for a plain
 // Backend without the resident path).
 func SupportsResident(b Backend) bool {
@@ -366,6 +379,13 @@ type groupedResidentRunner interface {
 	residentRunner
 	runResidentBatch(ids []uint64, kernel string, params []Params, x, out []float32) error
 	runResidentFFN(ids [3]uint64, kernels [3]string, params [3]Params, silu Params, x, out []float32) error
+}
+
+type moeResidentRunner interface {
+	runResidentMoE(ids []uint64, kernels [3]string, params []Params, silu Params, x, out []float32) error
+}
+type timedRunner interface {
+	gpuCommandNanoseconds() uint64
 }
 
 var (
@@ -470,9 +490,21 @@ type nativeBackend struct {
 	mu         sync.Mutex
 	runner     runner
 	generation uint64 // changes whenever the runner is recreated
+	gpuNS atomic.Uint64
 }
 
 func (b *nativeBackend) Kind() Kind { return b.kind }
+
+func (b *nativeBackend) recordGPUTimeLocked() {
+	if t, ok := b.runner.(timedRunner); ok {
+		b.gpuNS.Store(t.gpuCommandNanoseconds())
+	}
+}
+
+func (b *nativeBackend) GPUCommandNanoseconds() (uint64, bool) {
+	n := b.gpuNS.Load()
+	return n, n > 0
+}
 
 func (b *nativeBackend) Available() (bool, string) {
 	b.probeOnce.Do(func() { b.avail, b.detail = b.factory.probe() })
@@ -510,6 +542,7 @@ func (b *nativeBackend) launch(kernel string, a []byte, x, out []float32, p Para
 	if b.kind == KindVulkan {
 		a = PackU32LE(a)
 	}
+	defer b.recordGPUTimeLocked()
 	return b.runner.run(kernel, a, x, out, p, gridX, gridY)
 }
 
@@ -591,6 +624,7 @@ func (m *nativeResident) MatVecQ(_ context.Context, x, out []float32) error {
 	if !ok {
 		return fmt.Errorf("%w: %s runner is not resident-capable", ErrUnsupported, b.kind)
 	}
+	defer b.recordGPUTimeLocked()
 	return rr.runResident(m.id, m.kernel, x, out, m.params, gridX, gridY)
 }
 
@@ -657,6 +691,7 @@ func (b *nativeBackend) MatVecBatchQ(_ context.Context, matrices []ResidentMatri
 	if rows != len(out) {
 		return ErrUnsupported
 	}
+	defer b.recordGPUTimeLocked()
 	return rr.runResidentBatch(ids, kernel, params, x, out)
 }
 
@@ -688,8 +723,52 @@ func (b *nativeBackend) FusedFFNQ(_ context.Context, gate, up, down ResidentMatr
 	if err != nil {
 		return err
 	}
+	defer b.recordGPUTimeLocked()
 	return rr.runResidentFFN([3]uint64{g.id, u.id, d.id},
 		[3]string{g.kernel, u.kernel, d.kernel}, [3]Params{g.params, u.params, d.params}, silu, x, out)
+}
+
+// The Metal implementation uses one command and a single scratch activation
+// triplet, retaining every expert weight until completion.
+func (b *nativeBackend) MoESupported() bool {
+	return b.kind == KindMetal && b.GroupedSupported()
+}
+
+func (b *nativeBackend) MoEFFNQ(_ context.Context, matrices []ResidentMatrix, x, out []float32) error {
+	if !b.MoESupported() || len(matrices)%3 != 0 || len(matrices) < 6 || len(matrices) > 24 {
+		return ErrUnsupported
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	rr, ok := b.runner.(moeResidentRunner)
+	if !ok {
+		return ErrUnsupported
+	}
+	ids := make([]uint64, len(matrices))
+	params := make([]Params, len(matrices))
+	var kernels [3]string
+	var inter, hidden int
+	for i, mat := range matrices {
+		m, err := b.checkedResidentLocked(mat)
+		if err != nil { return err }
+		slot := i%3
+		if i == 0 { inter, hidden = m.rows, m.cols }
+		if i < 3 { kernels[slot] = m.kernel }
+		rows, cols := inter, hidden
+		if slot == 2 { rows, cols = hidden, inter }
+		if m.rows != rows || m.cols != cols || m.kernel != kernels[slot] ||
+			m.rows <= 0 || uint32(m.rows) > b.kind.Caps().MaxGridX {
+			return ErrUnsupported
+		}
+		ids[i], params[i] = m.id, m.params
+	}
+	if hidden <= 0 || hidden%4 != 0 || len(x) != hidden || len(out) != hidden*(len(matrices)/3) {
+		return ErrUnsupported
+	}
+	silu, err := elementwiseShape(OpSiLUMul, inter, 0, 0)
+	if err != nil { return err }
+	defer b.recordGPUTimeLocked()
+	return rr.runResidentMoE(ids, kernels, params, silu, x, out)
 }
 
 func (b *nativeBackend) MatVecQ(_ context.Context, typ uint32, weights []byte, rows, cols int, x, out []float32) error {

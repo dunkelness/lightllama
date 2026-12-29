@@ -15,6 +15,7 @@ typedef struct {
     NSMutableDictionary *pipelines;       // +1; name -> pipeline
     NSMutableDictionary *buffers;         // +1; NSNumber id -> MTLBuffer
     unsigned long long next_id;
+    unsigned long long gpu_ns;
     // Reusable per-launch scratch (x in, out): grow-only, released
     // in ll_metal_destroy. Launches are serialised by the Go
     // nativeBackend mutex, so one pair serves every launch; decode
@@ -148,6 +149,19 @@ void *ll_metal_create(const char *source, const char *names_csv,
 // (grow-only). The launch is synchronous (waitUntilCompleted), so
 // reusing scratch across launches cannot race a running kernel, and
 // the Go side serialises launches on one mutex.
+// Metal command timestamps describe device execution, not occupancy of
+// the whole GPU. Record only available, positive intervals.
+static void ll_metal_record_time(ll_metal_handle *h, id<MTLCommandBuffer> cmd) {
+    if (@available(macOS 10.15, *)) {
+        double start = [cmd GPUStartTime], end = [cmd GPUEndTime];
+        if (start > 0 && end > start) h->gpu_ns += (unsigned long long)((end - start) * 1e9);
+    }
+}
+unsigned long long ll_metal_gpu_ns(void *vh) {
+    ll_metal_handle *h = vh;
+    return h ? h->gpu_ns : 0;
+}
+
 static int ll_metal_run_common(ll_metal_handle *h, const char *kernel,
                                id<MTLBuffer> buf_a,
                                const float *b, size_t b_count,
@@ -200,6 +214,7 @@ static int ll_metal_run_common(ll_metal_handle *h, const char *kernel,
         [enc endEncoding];
         [cmd commit];
         [cmd waitUntilCompleted];
+        ll_metal_record_time(h, cmd);
         int ok = 1;
         if ([cmd error]) {
             ll_metal_set_err(err, cap,
@@ -311,10 +326,11 @@ static int ll_metal_encode(ll_metal_handle *h, id<MTLCommandBuffer> cmd,
     return 1;
 }
 
-static int ll_metal_group_finish(id<MTLCommandBuffer> cmd, id<MTLBuffer> result,
+static int ll_metal_group_finish(ll_metal_handle *h, id<MTLCommandBuffer> cmd, id<MTLBuffer> result,
                                 float *out, size_t count, char *err, int cap) {
     [cmd commit];
     [cmd waitUntilCompleted];
+    ll_metal_record_time(h, cmd);
     if ([cmd error]) {
         ll_metal_set_err(err, cap,
             [NSString stringWithFormat:@"grouped Metal command failed: %@",
@@ -366,7 +382,7 @@ int ll_metal_run_batch(void *vh, const char *kernel,
             ll_metal_set_err(err, cap, @"grouped matvec output size mismatch");
             return 0;
         }
-        return ll_metal_group_finish(cmd, bo, out, out_count, err, cap);
+        return ll_metal_group_finish(h, cmd, bo, out, out_count, err, cap);
     }
 }
 
@@ -410,7 +426,48 @@ int ll_metal_run_ffn(void *vh,
             !ll_metal_encode(h, cmd, down_kernel, ll_metal_resident(h, down_id),
                 bm, bo, 0, params + 144, (unsigned int)out_count, err, cap))
             return 0;
-        return ll_metal_group_finish(cmd, bo, out, out_count, err, cap);
+        return ll_metal_group_finish(h, cmd, bo, out, out_count, err, cap);
+    }
+}
+
+// One command for 2..8 independent experts. Separate tracked encoders
+// keep each expert's gate/up/mid alive until down consumes it; the same
+// scratch triplet is then reused by the next expert. Outputs remain
+// separate to preserve the engine's exact router-weighted sum order.
+int ll_metal_run_moe(void *vh, const unsigned long long *ids, int count,
+    const char *gate_kernel, const char *up_kernel, const char *down_kernel,
+    const unsigned char *params, unsigned int inter,
+    const float *x, size_t x_count, float *out, size_t out_count,
+    char *err, int cap) {
+    ll_metal_handle *h = vh;
+    @autoreleasepool {
+        if (!h || count < 2 || count > 8 || !inter || !x_count ||
+            x_count > 65535 || x_count % 4 || out_count != x_count * (size_t)count) {
+            ll_metal_set_err(err, cap, @"invalid MoE group shape");
+            return 0;
+        }
+        size_t mid_bytes = (size_t)inter * sizeof(float);
+        id<MTLBuffer> bx = ll_metal_scratch(h, &h->scratch_b, &h->scratch_b_cap, x_count*sizeof(float));
+        id<MTLBuffer> bg = ll_metal_scratch(h, &h->scratch_gate, &h->scratch_gate_cap, mid_bytes);
+        id<MTLBuffer> bu = ll_metal_scratch(h, &h->scratch_up, &h->scratch_up_cap, mid_bytes);
+        id<MTLBuffer> bm = ll_metal_scratch(h, &h->scratch_mid, &h->scratch_mid_cap, mid_bytes);
+        id<MTLBuffer> bo = ll_metal_scratch(h, &h->scratch_out, &h->scratch_out_cap, out_count*sizeof(float));
+        if (!bx || !bg || !bu || !bm || !bo) {
+            ll_metal_set_err(err, cap, @"MoE group scratch allocation failed");
+            return 0;
+        }
+        memcpy([bx contents], x, x_count*sizeof(float));
+        id<MTLCommandBuffer> cmd = [h->queue commandBuffer];
+        for (int i = 0; i < count; ++i) {
+            const unsigned char *p = params + i*192;
+            const unsigned long long *w = ids + i*3;
+            if (!ll_metal_encode(h, cmd, gate_kernel, ll_metal_resident(h, w[0]), bx, bg, 0, p, inter, err, cap) ||
+                !ll_metal_encode(h, cmd, up_kernel, ll_metal_resident(h, w[1]), bx, bu, 0, p+48, inter, err, cap) ||
+                !ll_metal_encode(h, cmd, "ll_silu_mul", bg, bu, bm, 0, p+96, (inter+255)/256, err, cap) ||
+                !ll_metal_encode(h, cmd, down_kernel, ll_metal_resident(h, w[2]), bm, bo, (size_t)i*x_count*sizeof(float), p+144, (unsigned int)x_count, err, cap))
+                return 0;
+        }
+        return ll_metal_group_finish(h, cmd, bo, out, out_count, err, cap);
     }
 }
 

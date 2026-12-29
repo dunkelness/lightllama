@@ -61,6 +61,8 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"github.com/dunkelness/lightllama/internal/gpu"
 )
 
 const (
@@ -128,6 +130,8 @@ type telemetryActivity struct {
 	GeneratedTokens   int      `json:"generated_tokens"`
 	MaxNew            int      `json:"max_new,omitempty"`
 	ContextTokens     int      `json:"context_tokens,omitempty"`
+	PromptCacheHits int64 `json:"prompt_cache_hits,omitempty"`
+	PromptCacheReused int64 `json:"prompt_cache_reused_tokens,omitempty"`
 	ActiveRequests    int      `json:"active_requests"`
 	PhaseElapsedS     float64  `json:"phase_elapsed_s"`
 	GenerationElapsed float64  `json:"generation_elapsed_s,omitempty"`
@@ -221,6 +225,7 @@ type telemetryIndex struct {
 }
 
 type telemetryProcess struct {
+	FootprintBytes int64 `json:"footprint_bytes,omitempty"` // macOS physical footprint incl. unified allocations
 	RSSBytes     int64    `json:"rss_bytes,omitempty"`      // Linux /proc; 0 = n/d
 	PeakRSSBytes int64    `json:"peak_rss_bytes,omitempty"` // VmHWM or ru_maxrss
 	HeapAlloc    uint64   `json:"heap_alloc_bytes"`
@@ -252,6 +257,25 @@ type telemetrySystem struct {
 	SwapUsed        int64     `json:"swap_used_bytes,omitempty"`     // Linux only
 }
 
+type telemetryGPU struct {
+	Requested string `json:"requested,omitempty"`
+	Backend string `json:"backend,omitempty"`
+	State string `json:"state,omitempty"`
+	Commands int64 `json:"commands,omitempty"`
+	Projections int64 `json:"projections,omitempty"`
+	MoEGroups int64 `json:"moe_groups,omitempty"`
+	MoEExperts int64 `json:"moe_experts,omitempty"`
+	Uploads int64 `json:"uploads,omitempty"`
+	CacheHits int64 `json:"cache_hits,omitempty"`
+	Evictions int64 `json:"evictions,omitempty"`
+	ResidentKnown bool `json:"resident_known,omitempty"`
+	ResidentBytes int64 `json:"resident_charge_bytes,omitempty"`
+	BudgetBytes int64 `json:"budget_charge_bytes,omitempty"`
+	FrequentBytes int64 `json:"frequent_charge_bytes,omitempty"`
+	CommandNS uint64 `json:"command_gpu_ns,omitempty"`
+	CommandDuty *float64 `json:"command_duty_percent,omitempty"` // approximate, this process only
+}
+
 type telemetryDisk struct {
 	Known            bool  `json:"known"`
 	FreeBytes        int64 `json:"free_bytes,omitempty"`
@@ -278,6 +302,7 @@ type telemetrySnapshot struct {
 	Index             telemetryIndex     `json:"index"`
 	Process           telemetryProcess   `json:"process"`
 	System            telemetrySystem    `json:"system"`
+	GPU               telemetryGPU       `json:"gpu,omitempty"`
 	Disk              telemetryDisk      `json:"disk"`
 }
 
@@ -609,6 +634,7 @@ type telemetryPublisher struct {
 	prevSysTotal uint64
 	prevSysIdle  uint64
 	prevCores    []procCPU
+	prevGPUNS    uint64
 	havePrev     bool
 }
 
@@ -751,6 +777,8 @@ func (p *telemetryPublisher) snapshot(now time.Time) telemetrySnapshot {
 	if eta, ok := st.etaLocked(now); ok {
 		act.ETAS = &eta
 	}
+	ph := phaseStatsSnapshot()
+	act.PromptCacheHits, act.PromptCacheReused = ph.PromptCacheHits, ph.PromptCacheReusedToks
 	act.Current, act.Chunk, act.ExpertLayer, act.Experts = sharedActivitySnapshot(now)
 	snap.Activity = act
 
@@ -826,12 +854,14 @@ func (p *telemetryPublisher) snapshot(now time.Time) telemetrySnapshot {
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
 	rss, hwm, swap, threads := procSelfStatus()
+	darwinSys, darwinRSS, footprint := readDarwinTelemetry()
+	if darwinRSS > 0 { rss = darwinRSS }
 	cpuSec, peakRSS := processCPUSeconds()
 	if hwm > peakRSS {
 		peakRSS = hwm
 	}
 	snap.Process = telemetryProcess{
-		RSSBytes: rss, PeakRSSBytes: peakRSS,
+		RSSBytes: rss, PeakRSSBytes: peakRSS, FootprintBytes: footprint,
 		HeapAlloc: ms.HeapAlloc, HeapSys: ms.HeapSys,
 		Goroutines: runtime.NumGoroutine(), Threads: threads,
 		CPUSeconds: cpuSec, SwapBytes: swap,
@@ -841,6 +871,7 @@ func (p *telemetryPublisher) snapshot(now time.Time) telemetrySnapshot {
 	// via the existing ramBytes helper, cached so sysctl runs once).
 	telemetryRAMOnce.Do(func() { telemetryRAMBytes = ramBytes() })
 	sys := readProcSystem()
+	if runtime.GOOS == "darwin" { sys = darwinSys }
 	snap.System = telemetrySystem{
 		CPUs: runtime.NumCPU(), MemTotal: telemetryRAMBytes,
 		MemAvailable: sys.memAvailable, MemFree: sys.memFree,
@@ -856,9 +887,16 @@ func (p *telemetryPublisher) snapshot(now time.Time) telemetrySnapshot {
 		snap.System.MemTotal = sys.memTotal
 	}
 
+	snap.GPU = snapshotGPUDispatch()
 	// Rates versus the previous publish.
 	if p.havePrev {
 		if dt := now.Sub(p.prevAt).Seconds(); dt > 0 {
+			if p.prevGPUNS > 0 && snap.GPU.CommandNS >= p.prevGPUNS {
+				// Timestamp accounting is completed-command based. A
+				// command crossing an interval can overrun one bucket.
+				pct := min(100.0, float64(snap.GPU.CommandNS-p.prevGPUNS)/1e9/dt*100)
+				snap.GPU.CommandDuty = &pct
+			}
 			if d := snap.CDN.Bytes - p.prevCDNBytes; d >= 0 {
 				snap.CDN.RateBps = float64(d) / dt
 			}
@@ -880,6 +918,7 @@ func (p *telemetryPublisher) snapshot(now time.Time) telemetrySnapshot {
 	p.prevAt, p.prevCDNBytes, p.prevCPU = now, snap.CDN.Bytes, cpuSec
 	p.prevSysTotal, p.prevSysIdle = sys.total, sys.idle
 	p.prevCores = sys.cores
+	p.prevGPUNS = snap.GPU.CommandNS
 	p.havePrev = true
 
 	// Disk: free/total on the home volume, reserve, cache stored,
@@ -1246,6 +1285,9 @@ func sanitizeSnapshot(s *telemetrySnapshot) {
 		s.Activity.Experts = s.Activity.Experts[:64]
 	}
 	s.Index.Status = clean(s.Index.Status)
+	s.GPU.Requested = clean(s.GPU.Requested)
+	s.GPU.Backend = clean(s.GPU.Backend)
+	s.GPU.State = clean(s.GPU.State)
 	clampPct := func(p *float64) {
 		if p != nil && (math.IsNaN(*p) || *p < 0) {
 			*p = 0
@@ -1257,6 +1299,8 @@ func sanitizeSnapshot(s *telemetrySnapshot) {
 	clampPct(s.Activity.RecentTokPerS)
 	clampPct(s.Activity.TTFTS)
 	clampPct(s.Activity.ETAS)
+	clampPct(s.GPU.CommandDuty)
+	if s.GPU.CommandDuty != nil && *s.GPU.CommandDuty > 100 { *s.GPU.CommandDuty = 100 }
 	if s.CDN.RateBps < 0 || math.IsNaN(s.CDN.RateBps) {
 		s.CDN.RateBps = 0
 	}
@@ -1577,10 +1621,43 @@ func renderTopFrameOpts(snaps []telemetrySnapshot, now time.Time, o topRenderOpt
 		orDash(s.Model.Engine), fmtBytesOrND(s.Model.SizeBytesEst), s.Model.Layers)
 	tokRate := topTokenRate(a.TokPerS, nil)
 	add("speed %s avg | %s recent | TTFT %s", tokRate, topTokenRate(a.RecentTokPerS, nil), fmtETA(a.TTFTS))
+	if a.PromptCacheHits > 0 { add("context cache: %d hits | %d tokens reused (session)", a.PromptCacheHits, a.PromptCacheReused) }
 	add("phase %s for %s  layer %s  prompt %d/%d  generated %d/%d  context %d  active %d",
 		a.Phase, fmtETA(ptrFloat(a.PhaseElapsedS)), layerLabel(a),
 		a.PromptPos, a.PromptTokens, a.GeneratedTokens, a.MaxNew,
 		a.ContextTokens, a.ActiveRequests)
+	// Put hardware metrics above the long cache and activity sections.
+	lines = append(lines, o.paint("1", "HARDWARE / EXECUTION"))
+	cpuMachine := "n/d"
+	if s.Process.CPUPercent != nil && s.System.CPUs > 0 {
+		cpuMachine = fmt.Sprintf("%.1f%%", *s.Process.CPUPercent/float64(s.System.CPUs))
+	}
+	add("CPU  process %s of machine | %s of one core | system %s",
+		cpuMachine, fmtPct(s.Process.CPUPercent), fmtPct(s.System.CPUPercent))
+	ram := s.Process.FootprintBytes
+	ramKind := "footprint"
+	if ram <= 0 { ram, ramKind = s.Process.RSSBytes, "RSS" }
+	ramPct := "n/d"
+	if frac, ok := fracOf(ram, s.System.MemTotal); ok && ram > 0 {
+		ramPct = fmt.Sprintf("%.1f%%", frac*100)
+	}
+	add("RAM  %s %s / %s (%s) | heap %s", ramKind, fmtBytesOrND(ram),
+		fmtBytesOrND(s.System.MemTotal), ramPct, formatBytes(int64(s.Process.HeapAlloc)))
+	if s.System.MemTotal > 0 && s.System.MemAvailable > 0 && s.System.MemAvailable <= s.System.MemTotal {
+		frac := 1-float64(s.System.MemAvailable)/float64(s.System.MemTotal)
+		add("RAM  system used~ %s %.0f%% | available~ %s", o.bar(frac, o.barWidth(18)), frac*100,
+			formatBytes(s.System.MemAvailable))
+	}
+	if s.GPU.State != "" {
+		add("GPU  %s | command duty~ %s | %s", s.GPU.Backend, fmtPct(s.GPU.CommandDuty), s.GPU.State)
+		add("GPU  commands=%d projections=%d MoE groups=%d experts=%d", s.GPU.Commands, s.GPU.Projections, s.GPU.MoEGroups, s.GPU.MoEExperts)
+		if s.GPU.ResidentKnown {
+			add("GPU  resident charge %s/%s | hot experts %s", formatBytes(s.GPU.ResidentBytes), formatBytes(s.GPU.BudgetBytes), formatBytes(s.GPU.FrequentBytes))
+		}
+		add("GPU  uploads=%d cache hits=%d evictions=%d", s.GPU.Uploads, s.GPU.CacheHits, s.GPU.Evictions)
+	} else {
+		add("GPU  n/d (publisher does not report GPU metrics)")
+	}
 	if a.Layers > 0 && a.Layer >= 0 {
 		frac := float64(a.Layer+1) / float64(a.Layers)
 		add("  layer   %s %d/%d (%.0f%%)", o.bar(frac, o.barWidth(30)),
@@ -2237,6 +2314,32 @@ func runTop(opts topOptions, out io.Writer, in io.Reader, isTTY bool, dir string
 }
 
 // Prefer a recent rate, with the mean as a compatibility fallback.
+// Read counters without initializing Metal, blocking its submission lock
+// or claiming that a compiled/detected GPU is executing model kernels.
+func snapshotGPUDispatch() telemetryGPU {
+	requested := strings.ToLower(strings.TrimSpace(os.Getenv("LIGHTLLAMA_BACKEND")))
+	if requested == "" { requested = "auto" }
+	g := telemetryGPU{Requested: requested, Backend: "n/d", State: "native GPU not active (requested: " + requested + ")"}
+	if d := activeGPUDispatcher.Load(); d != nil {
+		g.Backend = string(d.backend.Kind())
+		g.State = "ready; no successful projection"
+		g.Commands, g.Projections = d.commands.Load(), d.dispatched.Load()
+		g.MoEGroups, g.MoEExperts = d.moeGroups.Load(), d.moeExperts.Load()
+		g.Uploads, g.CacheHits, g.Evictions = d.uploads.Load(), d.cacheHits.Load(), d.evictions.Load()
+		if g.Projections > 0 { g.State = "executing with CPU fallback" }
+		if d.disabled.Load() { g.State = "disabled; CPU fallback" }
+		if d.mu.TryLock() {
+			g.ResidentKnown = true
+			g.ResidentBytes, g.BudgetBytes, g.FrequentBytes = d.bytes, d.budget, d.frequentBytes
+			d.mu.Unlock()
+		}
+		if t, ok := d.backend.(gpu.GPUCommandTiming); ok {
+			g.CommandNS, _ = t.GPUCommandNanoseconds()
+		}
+	}
+	return g
+}
+
 func topTokenRate(rate, fallback *float64) string {
 	if rate == nil {
 		rate = fallback

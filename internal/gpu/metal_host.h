@@ -9,6 +9,13 @@ void *ll_metal_create(const char *source, const char *names_csv,
 
 void ll_metal_destroy(void *vh);
 
+// Same input and shape, three resident matrices per expert.
+int ll_metal_run_moe(void *vh, const unsigned long long *ids, int count,
+    const char *gate_kernel, const char *up_kernel, const char *down_kernel,
+    const unsigned char *params, unsigned int inter,
+    const float *x, size_t x_count, float *out, size_t out_count,
+    char *err, int cap);
+unsigned long long ll_metal_gpu_ns(void *vh);
 void ll_metal_free_buffer(void *vh, unsigned long long buf_id);
 
 int ll_metal_probe(char *name, int name_cap, char *err, int cap);
