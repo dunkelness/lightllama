@@ -321,3 +321,27 @@ func TestTruncatedQwenSalvageReportedAndProseKept(t *testing.T) {
 		t.Fatalf("coder salvage: %+v err=%v", res, err)
 	}
 }
+
+func TestToolJSONLiteralProtocolMarkersAndDuplicateKeys(t *testing.T) {
+	protocol := "<think>literal</think></tool_call> [TOOL_CALLS] <function=quoted> You can call tools."
+	raw, _ := json.Marshal(map[string]any{"name":"search", "arguments":map[string]string{"query":protocol}})
+	res, err := Parse("<tool_call>"+string(raw)+"</tool_call>", testTools, Options{Parallel:true, Repair:true})
+	if err != nil || len(res.Calls) != 1 {
+		t.Fatalf("quoted markup rejected: %+v %v", res, err)
+	}
+	var args map[string]string
+	if err := json.Unmarshal(res.Calls[0].Arguments, &args); err != nil || args["query"] != protocol {
+		t.Fatalf("argument changed: %q, err=%v", args["query"], err)
+	}
+	for _, bad := range []string{
+		`<tool_call>{"name":"search","arguments":{"query":"safe","query":"other"}}</tool_call>`,
+		`<tool_call>{"name":"search","name":"ping","arguments":{}}</tool_call>`,
+		`<tool_call>{"name":"search","arguments":{"query":"x"}}</tool_call><tool_call>{"name":"search","arguments":{"query":"unfinished`,
+		`<tool_call>{"name":"ping","arguments":{}} [TOOL_CALLS] [{"name":"ping","arguments":{}}]`,
+	} {
+		res, err := Parse(bad, testTools, Options{Parallel:true, Repair:true})
+		if err == nil || len(res.Calls) != 0 {
+			t.Fatalf("ambiguous/incomplete batch accepted: %s => %+v %v", bad, res, err)
+		}
+	}
+}

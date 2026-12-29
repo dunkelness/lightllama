@@ -61,3 +61,19 @@ func TestCDNGateAdaptiveConcurrency(t *testing.T) {
 		t.Fatal("cold start changed")
 	}
 }
+
+func TestResourceCoordinatorTelemetryFailureShrinks(t *testing.T) {
+	var r resourceCoordinator
+	for i := 0; i < 3; i++ {
+		r.observeFailure()
+	}
+	if r.level.Load() != 1 {
+		t.Fatal("missing telemetry did not constrain auto allocation")
+	}
+	for i := 0; i < 3; i++ {
+		r.observeFailure()
+	}
+	if r.level.Load() != 2 {
+		t.Fatal("prolonged telemetry failure did not shrink caches")
+	}
+}

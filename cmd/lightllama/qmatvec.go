@@ -42,6 +42,9 @@ type quantMatrix struct {
 	data []byte // rows*cols values in GGML encoding, row-major
 	rows int
 	cols int
+	// Routed expert slices have lower residency priority than the
+	// deterministic trunk/head; CPU recomputes when GPU admission is full.
+	gpuTransient bool
 	// Cached at construction so the per-row hot path does no map or
 	// switch lookups: geometry, block decoder (nil for scalar types)
 	// and the scalar flag.
@@ -734,6 +737,13 @@ func (q *quantMatrix) matvecW(x []float32, maxWorkers int) ([]float32, error) {
 	if gpuTryMatVec(q, x, out) {
 		return out, nil
 	}
+	q.matvecCPUInto(x, out, maxWorkers)
+	return out, nil
+}
+
+// matvecCPUInto is also the recovery path for an entire failed
+// grouped GPU operation: never use partially written GPU results.
+func (q *quantMatrix) matvecCPUInto(x, out []float32, maxWorkers int) {
 	workers := workersFor(q.rows, q.rows*q.cols, maxWorkers)
 	scratchLen := max(q.info.blockElems, scalarChunkElems)
 	// Scratch comes from a pool: decode issues ~800 matvecs/token
@@ -752,7 +762,6 @@ func (q *quantMatrix) matvecW(x []float32, maxWorkers int) ([]float32, error) {
 	parallelRowRanges(q.rows, q.cols, workers, func(w, s, e int) {
 		q.rowRangeDot(s, e, x, out, sc[w][0], sc[w][1])
 	})
-	return out, nil
 }
 
 // transposeBatch lays xs out column-major ([cols][n]) so the matmat
@@ -1190,6 +1199,13 @@ func ffnWeightMatrices(x []float32, gate, up, down weightMatrix, hidden, inter i
 }
 
 func ffnWeightMatricesW(x []float32, gate, up, down weightMatrix, hidden, inter, maxWorkers int) ([]float32, error) {
+	if gate.q != nil && up.q != nil && down.q != nil &&
+		len(x) == hidden && gate.q.rows == inter && gate.q.cols == hidden &&
+		up.q.rows == inter && up.q.cols == hidden && down.q.rows == hidden && down.q.cols == inter {
+		if out, ok := gpuTryFFN(gate.q, up.q, down.q, x); ok {
+			return out, nil
+		}
+	}
 	g, err := gate.matvecW(x, inter, hidden, maxWorkers)
 	if err != nil {
 		return nil, fmt.Errorf("ffn gate: %w", err)

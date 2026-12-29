@@ -129,6 +129,20 @@ type ramCacheDefaults struct {
 	FetchMB  int64 // LIGHTLLAMA_EXPERT_RAM_CACHE_MB default (head+hot slices)
 }
 
+// Apple Silicon 16 GiB performance envelope. All budgets remain
+// ceilings, not reservations; the shared pressure coordinator shrinks
+// auto caches and the fetch controller checks available RAM before growth.
+func apple16GiBPerformance(goos, goarch string, memBytes int64) bool {
+	return goos == "darwin" && goarch == "arm64" && memBytes >= 15<<30 && memBytes < 24<<30
+}
+
+func nativeCacheEnvelopeBytes(goos, goarch string, memBytes int64) int64 {
+	if apple16GiBPerformance(goos, goarch, memBytes) {
+		return memBytes * 3 / 4 // ~12 GiB charged; at least ~4 GiB unbudgeted
+	}
+	return memBytes / 2
+}
+
 func ramCacheDefaultsMB(goos, goarch string, memBytes int64) ramCacheDefaults {
 	// Only hosts hostProfile can actually probe get scaled tiers;
 	// memBytes is already cgroup-capped on linux.
@@ -141,6 +155,8 @@ func ramCacheDefaultsMB(goos, goarch string, memBytes int64) ramCacheDefaults {
 		return ramCacheDefaults{TrunkMB: 128, ExpertMB: 128, FetchMB: 0}
 	}
 	switch {
+	case apple16GiBPerformance(goos, goarch, memBytes):
+		return ramCacheDefaults{TrunkMB: 1536, ExpertMB: 2048, FetchMB: 4096}
 	case memBytes >= 24<<30: // 24 GB+: trunk+head+wide expert hot set
 		return ramCacheDefaults{TrunkMB: 1536, ExpertMB: 1536, FetchMB: 3072}
 	case memBytes >= 15<<30: // 16 GB (M1): trunk 1.20 GiB + head resident
@@ -256,6 +272,14 @@ func applyMemoryLimitDefaults() int64 {
 		// live plus activations/state, with headroom before GC
 		// pressure; the rest stays for macOS/apps/page cache.
 		appleMemLimitApplied = mem * 3 / 8
+		if apple16GiBPerformance(runtime.GOOS, runtime.GOARCH, mem) {
+			appleMemLimitApplied = mem * 5 / 8
+			if explicitGPURequested() {
+				// Device allocations are outside the Go heap. Budget
+				// separately for up to ~2 GiB of Metal weight buffers.
+				appleMemLimitApplied = mem / 2
+			}
+		}
 		debug.SetMemoryLimit(appleMemLimitApplied)
 	})
 	return appleMemLimitApplied

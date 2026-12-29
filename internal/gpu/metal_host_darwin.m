@@ -23,6 +23,10 @@ typedef struct {
     id<MTLBuffer> scratch_out;            // +1, owned, may be nil
     size_t scratch_b_cap;                 // bytes
     size_t scratch_out_cap;               // bytes
+    // FFN intermediates remain in unified GPU memory across the four
+    // encoders of one command; no GPU->CPU->GPU activation copies.
+    id<MTLBuffer> scratch_gate, scratch_up, scratch_mid;
+    size_t scratch_gate_cap, scratch_up_cap, scratch_mid_cap;
     // Last-kernel pipeline cache: avoids an NSString alloc +
     // dictionary hash per launch (decode repeats a handful of
     // kernel names). Borrowed from the pipelines dictionary.
@@ -276,6 +280,140 @@ int ll_metal_run_resident(void *vh, unsigned long long buf_id,
     }
 }
 
+// Encode one projection into an existing command. Separate compute
+// encoders preserve Metal's normal tracked-resource ordering between
+// gate/up, SiLU and down. All buffers use the default tracked hazard
+// mode and remain retained until the synchronous command completes.
+static int ll_metal_encode(ll_metal_handle *h, id<MTLCommandBuffer> cmd,
+                           const char *kernel, id<MTLBuffer> a,
+                           id<MTLBuffer> b, id<MTLBuffer> out,
+                           size_t out_offset, const unsigned char *params,
+                           unsigned int groups, char *err, int cap) {
+    id<MTLComputePipelineState> pipe = [h->pipelines
+        objectForKey:[NSString stringWithUTF8String:kernel]];
+    if (!pipe || !a || !b || !out || !cmd || groups == 0) {
+        ll_metal_set_err(err, cap, @"grouped Metal command has invalid resources");
+        return 0;
+    }
+    id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+    if (!enc) {
+        ll_metal_set_err(err, cap, @"grouped Metal encoder allocation failed");
+        return 0;
+    }
+    [enc setComputePipelineState:pipe];
+    [enc setBuffer:a offset:0 atIndex:0];
+    [enc setBuffer:b offset:0 atIndex:1];
+    [enc setBuffer:out offset:out_offset atIndex:2];
+    [enc setBytes:params length:48 atIndex:3];
+    [enc dispatchThreadgroups:MTLSizeMake(groups, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    [enc endEncoding];
+    return 1;
+}
+
+static int ll_metal_group_finish(id<MTLCommandBuffer> cmd, id<MTLBuffer> result,
+                                float *out, size_t count, char *err, int cap) {
+    [cmd commit];
+    [cmd waitUntilCompleted];
+    if ([cmd error]) {
+        ll_metal_set_err(err, cap,
+            [NSString stringWithFormat:@"grouped Metal command failed: %@",
+                                      [[cmd error] localizedDescription]]);
+        return 0;
+    }
+    memcpy(out, [result contents], count * sizeof(float));
+    return 1;
+}
+
+static id<MTLBuffer> ll_metal_resident(ll_metal_handle *h, unsigned long long ident) {
+    return [h->buffers objectForKey:[NSNumber numberWithUnsignedLongLong:ident]];
+}
+
+int ll_metal_run_batch(void *vh, const char *kernel,
+                       const unsigned long long *ids, const unsigned int *rows,
+                       const unsigned char *params, int count,
+                       const float *x, size_t x_count, float *out, size_t out_count,
+                       char *err, int cap) {
+    ll_metal_handle *h = vh;
+    @autoreleasepool {
+        if (!h || count < 2 || count > 64 || !x_count || !out_count) {
+            ll_metal_set_err(err, cap, @"invalid grouped matvec shape");
+            return 0;
+        }
+        id<MTLBuffer> bx = ll_metal_scratch(h, &h->scratch_b,
+            &h->scratch_b_cap, x_count * sizeof(float));
+        id<MTLBuffer> bo = ll_metal_scratch(h, &h->scratch_out,
+            &h->scratch_out_cap, out_count * sizeof(float));
+        if (!bx || !bo) {
+            ll_metal_set_err(err, cap, @"grouped matvec scratch allocation failed");
+            return 0;
+        }
+        memcpy([bx contents], x, x_count * sizeof(float));
+        id<MTLCommandBuffer> cmd = [h->queue commandBuffer];
+        size_t offset = 0;
+        for (int i = 0; i < count; ++i) {
+            if (offset > out_count || rows[i] > out_count - offset || offset % 4) {
+                ll_metal_set_err(err, cap, @"grouped matvec output bounds/alignment");
+                return 0;
+            }
+            if (!ll_metal_encode(h, cmd, kernel, ll_metal_resident(h, ids[i]),
+                    bx, bo, offset * sizeof(float), params + i * 48,
+                    rows[i], err, cap))
+                return 0; // command never submitted, no partial output
+            offset += rows[i];
+        }
+        if (offset != out_count) {
+            ll_metal_set_err(err, cap, @"grouped matvec output size mismatch");
+            return 0;
+        }
+        return ll_metal_group_finish(cmd, bo, out, out_count, err, cap);
+    }
+}
+
+int ll_metal_run_ffn(void *vh,
+                     unsigned long long gate_id, unsigned long long up_id,
+                     unsigned long long down_id,
+                     const char *gate_kernel, const char *up_kernel,
+                     const char *down_kernel,
+                     const unsigned char *params, unsigned int inter,
+                     const float *x, size_t x_count, float *out, size_t out_count,
+                     char *err, int cap) {
+    ll_metal_handle *h = vh;
+    @autoreleasepool {
+        if (!h || !inter || !x_count || !out_count || out_count > 65535) {
+            ll_metal_set_err(err, cap, @"invalid fused FFN shape");
+            return 0;
+        }
+        size_t mid_bytes = (size_t)inter * sizeof(float);
+        id<MTLBuffer> bx = ll_metal_scratch(h, &h->scratch_b,
+            &h->scratch_b_cap, x_count * sizeof(float));
+        id<MTLBuffer> bg = ll_metal_scratch(h, &h->scratch_gate,
+            &h->scratch_gate_cap, mid_bytes);
+        id<MTLBuffer> bu = ll_metal_scratch(h, &h->scratch_up,
+            &h->scratch_up_cap, mid_bytes);
+        id<MTLBuffer> bm = ll_metal_scratch(h, &h->scratch_mid,
+            &h->scratch_mid_cap, mid_bytes);
+        id<MTLBuffer> bo = ll_metal_scratch(h, &h->scratch_out,
+            &h->scratch_out_cap, out_count * sizeof(float));
+        if (!bx || !bg || !bu || !bm || !bo) {
+            ll_metal_set_err(err, cap, @"fused FFN scratch allocation failed");
+            return 0;
+        }
+        memcpy([bx contents], x, x_count * sizeof(float));
+        id<MTLCommandBuffer> cmd = [h->queue commandBuffer];
+        if (!ll_metal_encode(h, cmd, gate_kernel, ll_metal_resident(h, gate_id),
+                bx, bg, 0, params, inter, err, cap) ||
+            !ll_metal_encode(h, cmd, up_kernel, ll_metal_resident(h, up_id),
+                bx, bu, 0, params + 48, inter, err, cap) ||
+            !ll_metal_encode(h, cmd, "ll_silu_mul", bg, bu, bm, 0,
+                params + 96, (inter + 255) / 256, err, cap) ||
+            !ll_metal_encode(h, cmd, down_kernel, ll_metal_resident(h, down_id),
+                bm, bo, 0, params + 144, (unsigned int)out_count, err, cap))
+            return 0;
+        return ll_metal_group_finish(cmd, bo, out, out_count, err, cap);
+    }
+}
+
 void ll_metal_free_buffer(void *vh, unsigned long long buf_id) {
     ll_metal_handle *h = vh;
     @autoreleasepool {
@@ -290,6 +428,9 @@ void ll_metal_destroy(void *vh) {
     @autoreleasepool {
         [h->scratch_b release];
         [h->scratch_out release];
+        [h->scratch_gate release];
+        [h->scratch_up release];
+        [h->scratch_mid release];
         [h->buffers release];
         [h->pipelines release];
         [h->queue release];

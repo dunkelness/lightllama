@@ -850,3 +850,37 @@ func TestNativeRoutingUsesLegacy(t *testing.T) {
 		t.Fatal("engine=llama is the explicit operator choice")
 	}
 }
+
+func TestServeToolRepairsDisableThinkingAndRespectChoice(t *testing.T) {
+	cliTestEnv(t)
+	valid := `<tool_call>{"name":"get_weather","arguments":{"city":"Valencia"}}</tool_call>`
+	fake := &scriptedBackend{replies: []string{
+		"<think>pensando</think>",
+		`<tool_call>{"name":"get_weather","arguments":{}}</tool_call>`,
+		valid,
+	}}
+	rec := serveReq(newServeMuxBackend(fake), http.MethodPost, "/v1/chat/completions",
+		`{"model":"qwen2.5:0.5b","tool_choice":"required","parallel_tool_calls":false,"tools":[`+weatherTool+`],"messages":[{"role":"user","content":"weather?"}]}`)
+	if rec.Code != 200 || fake.calls() != 3 || !strings.Contains(rec.Body.String(),"get_weather") {
+		t.Fatalf("bounded repair failed: status=%d calls=%d %s",rec.Code,fake.calls(),rec.Body)
+	}
+	for _, req := range fake.reqs[1:] {
+		if req.Think != "off" || !strings.Contains(req.Messages[len(req.Messages)-1].Content,"parallel_tool_calls=false") {
+			t.Fatalf("repair lost constraints: %+v",req)
+		}
+	}
+	fake = &scriptedBackend{replies: []string{valid,"respuesta directa"}}
+	rec = serveReq(newServeMuxBackend(fake), http.MethodPost, "/v1/chat/completions",
+		`{"model":"qwen2.5:0.5b","tool_choice":"none","tools":[`+weatherTool+`],"messages":[{"role":"user","content":"hola"}]}`)
+	if rec.Code != 200 || fake.calls() != 2 || !strings.Contains(rec.Body.String(),"respuesta directa") || strings.Contains(rec.Body.String(),"tool_calls") {
+		t.Fatalf("tool_choice none not enforced: %d %s",rec.Code,rec.Body)
+	}
+}
+
+func TestToolPayloadSurvivesReasoningAndAgentCleaning(t *testing.T) {
+	raw := `<tool_call>{"name":"write_file","arguments":{"path":"example.html","content":"<think>literal</think></tool_call> You can call tools."}}</tool_call>`
+	thinking, content := splitThinking("<think>plan</think>"+raw)
+	if thinking != "plan" || content != raw || cleanAgentReply(content) != raw {
+		t.Fatalf("tool data was altered: think=%q content=%q",thinking,content)
+	}
+}

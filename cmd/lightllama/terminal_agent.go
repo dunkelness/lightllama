@@ -27,6 +27,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -309,7 +310,7 @@ func agentSystemPrompt(ws *agentWorkspace, perm agentPermission, model Model) st
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s Granted directory: %s. Use tools to read/search/write/edit files there and run shell (cwd=that dir). "+
 		"File tools cannot leave it. Permission=%s. Inspect before editing; after any change, verify it (read/search back or run the relevant test/command) before finishing. "+
-		"Never output file contents as your answer and never repeat a tool call whose result you already have. "+
+		"Never output file contents as your answer and never repeat a tool call whose result you already have. For long source files prefer several small edits with complete arguments, not truncated tool JSON. "+
 		"When the task is complete or genuinely blocked, call the finish tool alone with summary+verification evidence (or reply starting with FINAL:). "+
 		"If denied/failed, adapt; never repeat a denied call.",
 		agentSystemMarker, ws.root, perm)
@@ -954,6 +955,8 @@ func (s *chatSession) agentTurn() error {
 	}
 	s.refreshAgentSystem()
 	state := s.beginAgentTask()
+	s.agentNewLimit = 0
+	defer func() { s.agentNewLimit = 0 }()
 	maxSteps := agentMaxSteps() // 0 = unlimited
 
 	// repair sends a non-progress reply back for another try, or
@@ -965,9 +968,8 @@ func (s *chatSession) agentTurn() error {
 				"model made no progress %d times in a row (last: %s)", state.RepairStreak, reason))
 		}
 		fmt.Fprintf(s.errOut, "[agent] repair %d/%d: %s\n", state.RepairStreak, agentMaxRepairStreak, reason)
-		if state.RepairStreak >= 2 {
-			s.thinkForceOff = true // escalate: stop thinking, emit the tool call
-		}
+		// A correction is an action, not another long reasoning step.
+		s.thinkForceOff = true
 		if strings.Contains(reason, "verify") || strings.Contains(reason, "failed (exit=") {
 			state.VerificationAsked = true
 		}
@@ -1028,11 +1030,15 @@ func (s *chatSession) agentTurn() error {
 			Parallel: true, MaxCalls: 8, Repair: true,
 		})
 		if perr != nil && res.Attempted {
-			if salvaged, ok := salvageToolCalls(reply, s.opts.model); ok {
-				res, perr = salvaged, nil
+			var protocolErr *toolcall.Error
+			if errors.As(perr, &protocolErr) && protocolErr.Kind == toolcall.ErrUnterminated &&
+				strings.TrimSpace(os.Getenv("LIGHTLLAMA_MAX_NEW")) == "" {
+				// Give genuinely truncated source/tool JSON a larger
+				// bounded allowance on the next attempt, not more
+				// thinking. Explicit operator caps remain exact.
+				s.agentNewLimit = min(2048, max(512, s.agentNewLimit)*2)
+				fmt.Fprintf(s.errOut, "[agent] truncated tool reply; next max_new=%d\n", s.agentNewLimit)
 			}
-		}
-		if perr != nil && res.Attempted {
 			fmt.Fprintf(s.errOut, "[agent] invalid tool call: %v; asking model to repair\n", perr)
 			if rerr := repair("invalid tool call: " + perr.Error()); rerr != nil {
 				return rerr
@@ -1171,6 +1177,7 @@ func (s *chatSession) agentTurn() error {
 		}
 		if progress && !batchFailed {
 			state.RepairStreak = 0
+			s.agentNewLimit = 0
 			s.thinkForceOff = false
 		} else if !progress {
 			// Whole batch was duplicates/failures: stall accounting.
@@ -1189,32 +1196,6 @@ func (s *chatSession) agentTurn() error {
 	// Only reachable with an explicit user-set cap.
 	return s.pauseAgentTask(state, fmt.Sprintf(
 		"explicit LIGHTLLAMA_AGENT_MAX_STEPS=%d reached for this turn", maxSteps))
-}
-
-// salvageToolCalls rescues a complete JSON tool call whose closing
-// markup was truncated/echoed around (small models do this): find
-// <tool_call>{...} with a balanced JSON object and re-parse it
-// through the same validator. Never invents arguments.
-func salvageToolCalls(reply string, model Model) (toolcall.Result, bool) {
-	idx := strings.Index(reply, "<tool_call>")
-	if idx < 0 {
-		return toolcall.Result{}, false
-	}
-	rest := strings.TrimSpace(reply[idx+len("<tool_call>"):])
-	dec := json.NewDecoder(strings.NewReader(rest))
-	var obj json.RawMessage
-	if err := dec.Decode(&obj); err != nil {
-		return toolcall.Result{}, false
-	}
-	synthetic := "<tool_call>" + string(obj) + "</tool_call>"
-	res, err := toolcall.Parse(synthetic, agentTools(), toolcall.Options{
-		Family:   toolcall.DetectFamily("", model.Architecture, model.Name),
-		Parallel: true, MaxCalls: 8, Repair: true,
-	})
-	if err != nil || len(res.Calls) == 0 {
-		return toolcall.Result{}, false
-	}
-	return res, true
 }
 
 // parseFilesDirective recognises `/files:<path> [task...]` and
@@ -1419,25 +1400,27 @@ func (s *chatSession) agentCommand(line string, fields []string) error {
 // transcript-prompt backends (llama.cpp fallback) sometimes repeat
 // before the actual tool call or answer.
 func cleanAgentReply(text string) string {
-	if idx := strings.Index(text, "<tool_call>"); idx > 0 {
-		text = text[idx:]
+	// Never trim structured data or pick one call out of a malformed
+	// batch. The validator, not a string heuristic, owns tool syntax.
+	probe := toolcall.MaskJSONToolPayloads(text)
+	if probe != text || strings.Contains(probe, "<tool_call>") ||
+		strings.Contains(probe, "<function=") || strings.Contains(probe, "[TOOL_CALLS]") ||
+		strings.Contains(probe, "DSML｜") || strings.Contains(probe, "<|tool_call|>") ||
+		strings.Contains(probe, "<start_function_call>") || strings.Contains(probe, "<function_calls>") ||
+		strings.Contains(probe, "<|python_tag|>") || strings.Contains(probe, "<｜tool▁call") {
+		return strings.TrimSpace(text)
 	}
 	if idx := strings.Index(text, "You can call tools."); idx >= 0 {
-		if end := strings.Index(text, "</tool_call>"); end >= 0 && end < idx {
-			text = text[:end+len("</tool_call>")]
-		} else if idx == 0 || strings.TrimSpace(text[:idx]) == "" {
-			// Pure echo with no call: keep only text after the
-			// instruction block if any recognisable answer follows.
+		if idx == 0 || strings.TrimSpace(text[:idx]) == "" {
 			if nl := strings.LastIndex(text, "\n\n"); nl >= 0 {
 				tail := strings.TrimSpace(text[nl:])
 				if tail != "" && !strings.Contains(tail, "arguments schema") {
 					return tail
 				}
 			}
-			return text
-		} else {
-			text = strings.TrimSpace(text[:idx])
+			return strings.TrimSpace(text)
 		}
+		return strings.TrimSpace(text[:idx])
 	}
 	return strings.TrimSpace(text)
 }

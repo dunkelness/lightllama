@@ -29,6 +29,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/dunkelness/lightllama/cmd/lightllama/toolcall"
 )
 
 func thinkModeFromEnv() string {
@@ -205,13 +207,15 @@ func splitThinkReply(raw string, startsInThink bool) (reasoning, content string,
 	inThink := startsInThink
 	sawThink := startsInThink
 	rest := raw
+	probe := toolcall.MaskJSONToolPayloads(raw)
 	for {
-		i, tag, open := nextThinkTag(rest)
+		i, tag, open := nextThinkTag(probe)
 		if i < 0 {
 			break
 		}
 		seg := rest[:i]
 		rest = rest[i+len(tag):]
+		probe = toolcall.MaskJSONToolPayloads(rest)
 		switch {
 		case open && inThink:
 			thinkParts = append(thinkParts, seg+tag) // nested opener: literal

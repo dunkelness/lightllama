@@ -92,7 +92,7 @@ func TestNativeOpsVsReferenceHardwareGate(t *testing.T) {
 		// model-like magnitudes, tight tolerance.
 		for blk := 0; blk < len(w); blk += blockBytes {
 			switch typ {
-			case TypeQ8_0, TypeIQ1_S, TypeIQ3_S:
+			case TypeF16, TypeQ4_0, TypeIQ4_NL, TypeQ8_0, TypeIQ1_S, TypeIQ3_S:
 				w[blk], w[blk+1] = 0x00, 0x2c
 			case TypeQ4_K:
 				w[blk], w[blk+1] = 0x00, 0x2c
@@ -134,7 +134,8 @@ func TestNativeOpsVsReferenceHardwareGate(t *testing.T) {
 			typ        uint32
 			rows, cols int
 		}{{TypeF32, 37, 130}, {TypeQ8_0, 33, 64}, {TypeQ4_K, 17, 512},
-			{TypeQ6_K, 17, 512}, {TypeQ4_K, 512, 2048}, {TypeIQ1_S, 19, 512}, {TypeIQ3_S, 19, 512}} {
+			{TypeQ6_K, 17, 512}, {TypeQ4_K, 512, 2048}, {TypeIQ1_S, 19, 512}, {TypeIQ3_S, 19, 512},
+			{TypeF16, 37, 130}, {TypeQ4_0, 33, 512}, {TypeIQ4_NL, 33, 2048}} {
 			if !MatVecSupportedTypeFor(kind, tc.typ) {
 				continue
 			}

@@ -17,7 +17,6 @@ import (
 	"fmt"
 	"math"
 	"os"
-	"regexp"
 	"strconv"
 	"strings"
 
@@ -91,31 +90,11 @@ func formatInstruction(f *serveFormat) string {
 	return "\n\nRespond with ONLY a valid JSON value, no markdown fences, no commentary."
 }
 
-var thinkBlockRe = regexp.MustCompile(`(?s)<think>(.*?)</think>`)
-
-// splitThinking separates <think>...</think> reasoning from visible
-// content. A leading unclosed <think> (generation prompt opened it,
-// max tokens hit inside) makes the rest thinking.
+// Use the chat splitter as the single final-reply authority; it
+// preserves protocol-like text inside JSON tool arguments.
 func splitThinking(text string) (thinking, content string) {
-	var thinkParts []string
-	rest := thinkBlockRe.ReplaceAllStringFunc(text, func(m string) string {
-		sub := thinkBlockRe.FindStringSubmatch(m)
-		thinkParts = append(thinkParts, sub[1])
-		return ""
-	})
-	if i := strings.Index(rest, "<think>"); i >= 0 {
-		thinkParts = append(thinkParts, rest[i+len("<think>"):])
-		rest = rest[:i]
-	}
-	// A stray closing tag (prompt opened think, backend did not
-	// synthesise the opener) splits the same way.
-	if len(thinkParts) == 0 {
-		if i := strings.Index(rest, "</think>"); i >= 0 {
-			thinkParts = append(thinkParts, rest[:i])
-			rest = rest[i+len("</think>"):]
-		}
-	}
-	return strings.TrimSpace(strings.Join(thinkParts, "\n")), strings.TrimSpace(rest)
+	thinking, content, _ = splitThinkReply(text, false)
+	return thinking, content
 }
 
 // thinkStreamParser incrementally splits a token stream into thinking

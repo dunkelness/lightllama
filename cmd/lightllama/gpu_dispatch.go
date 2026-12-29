@@ -34,11 +34,14 @@ package main
 // (no engine path does this).
 
 import (
+	"container/list"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -67,7 +70,8 @@ type gpuCacheEntry struct {
 	mat     gpu.ResidentMatrix
 	bytes   int64
 	refs    int
-	lastUse uint64
+	protected bool
+	lru       *list.Element // only present while refs == 0
 }
 
 type gpuDispatcher struct {
@@ -82,16 +86,23 @@ type gpuDispatcher struct {
 	mu       sync.Mutex
 	cache    map[gpuCacheKey]*gpuCacheEntry
 	bytes    int64
-	seq      uint64
+	hotBytes int64
+	hotLRU, transientLRU list.List
+	verify   bool
+	checks   sync.Map // string -> *gpuVerification, per-op/type first use
 	disabled atomic.Bool
 
 	dispatched          atomic.Int64
+	fusedFFN            atomic.Int64
+	batchedMatVec       atomic.Int64
+	commands            atomic.Int64
 	cacheHits           atomic.Int64
 	uploads             atomic.Int64
 	evictions           atomic.Int64
 	fallbackUnsupported atomic.Int64
 	fallbackSmall       atomic.Int64
 	fallbackBudget      atomic.Int64
+	fallbackAdmission   atomic.Int64
 	fallbackError       atomic.Int64
 }
 
@@ -133,10 +144,15 @@ func (d *gpuDispatcher) acquire(q *quantMatrix) (*gpuCacheEntry, bool) {
 	if d.disabled.Load() {
 		return nil, false
 	}
-	d.seq++
 	if e, ok := d.cache[key]; ok {
+		if e.refs == 0 {
+			d.unlinkLocked(e)
+		}
+		if !q.gpuTransient && !e.protected {
+			e.protected = true
+			d.hotBytes += e.bytes
+		}
 		e.refs++
-		e.lastUse = d.seq
 		d.cacheHits.Add(1)
 		return e, true
 	}
@@ -145,10 +161,20 @@ func (d *gpuDispatcher) acquire(q *quantMatrix) (*gpuCacheEntry, bool) {
 		d.fallbackBudget.Add(1)
 		return nil, false
 	}
-	// Evict least-recently-used unreferenced entries until it fits.
+	if q.gpuTransient && charge > d.budget-d.hotBytes {
+		d.fallbackAdmission.Add(1)
+		return nil, false
+	}
+	// A routed expert can replace another routed expert, never
+	// evict the always-used head/trunk just to upload a cold pick.
+	// Pressure shrink may still evict all unreferenced matrices.
 	for d.bytes+charge > d.budget {
-		if !d.evictOneLocked() {
-			d.fallbackBudget.Add(1)
+		if !d.evictOneLocked(!q.gpuTransient) {
+			if q.gpuTransient {
+				d.fallbackAdmission.Add(1)
+			} else {
+				d.fallbackBudget.Add(1)
+			}
 			return nil, false
 		}
 	}
@@ -160,32 +186,52 @@ func (d *gpuDispatcher) acquire(q *quantMatrix) (*gpuCacheEntry, bool) {
 		return nil, false
 	}
 	e := &gpuCacheEntry{key: key, data: q.data, mat: mat,
-		bytes: charge, refs: 1, lastUse: d.seq}
+		bytes: charge, refs: 1, protected: !q.gpuTransient}
 	d.cache[key] = e
 	d.bytes += e.bytes
+	if e.protected {
+		d.hotBytes += e.bytes
+	}
 	d.uploads.Add(1)
 	return e, true
 }
 
-func (d *gpuDispatcher) evictOneLocked() bool {
-	var victim *gpuCacheEntry
-	for _, e := range d.cache {
-		if e.refs == 0 && (victim == nil || e.lastUse < victim.lastUse) {
-			victim = e
-		}
+// Unreferenced entries live on one of two O(1) LRU lists. In-flight
+// matrices are never evictable, including during a fused command.
+func (d *gpuDispatcher) unlinkLocked(e *gpuCacheEntry) {
+	if e.lru == nil {
+		return
 	}
-	if victim == nil {
+	if e.protected {
+		d.hotLRU.Remove(e.lru)
+	} else {
+		d.transientLRU.Remove(e.lru)
+	}
+	e.lru = nil
+}
+
+func (d *gpuDispatcher) evictOneLocked(allowProtected bool) bool {
+	elem := d.transientLRU.Back()
+	if elem == nil && allowProtected {
+		elem = d.hotLRU.Back()
+	}
+	if elem == nil {
 		return false
 	}
+	victim := elem.Value.(*gpuCacheEntry)
+	d.unlinkLocked(victim)
 	delete(d.cache, victim.key)
 	d.bytes -= victim.bytes
+	if victim.protected {
+		d.hotBytes -= victim.bytes
+	}
 	d.evictions.Add(1)
 	_ = victim.mat.Close()
 	return true
 }
 
 func (d *gpuDispatcher) trimLocked(target int64) {
-	for d.bytes > target && d.evictOneLocked() {
+	for d.bytes > target && d.evictOneLocked(true) {
 	}
 }
 
@@ -199,6 +245,13 @@ func (d *gpuDispatcher) resizeBudget(target int64) {
 func (d *gpuDispatcher) release(e *gpuCacheEntry) {
 	d.mu.Lock()
 	e.refs--
+	if e.refs == 0 {
+		if e.protected {
+			e.lru = d.hotLRU.PushFront(e)
+		} else {
+			e.lru = d.transientLRU.PushFront(e)
+		}
+	}
 	target := d.budget
 	if d.disabled.Load() {
 		target = 0
@@ -233,20 +286,202 @@ func (d *gpuDispatcher) tryMatVec(q *quantMatrix, x, out []float32) bool {
 		d.resizeBudget(0)
 		return false
 	}
+	if !d.verifyOnce(gpuVerificationKey{op: 1, g: q.typ}, func() bool {
+		return gpuCheckRows(q, x, out)
+	}) {
+		return false
+	}
 	d.dispatched.Add(1)
+	d.commands.Add(1)
 	return true
+}
+
+type gpuVerificationKey struct {
+	op         byte
+	g, u, down uint32
+}
+
+type gpuVerification struct {
+	once  sync.Once
+	valid bool
+}
+
+// Spot-check actual model weights on first use of each kernel family.
+// The hardware selftest is still required; this cheap runtime gate
+// catches bad codebooks/driver results and falls back without emitting
+// a corrupt token. It is not a proof of token identity.
+func (d *gpuDispatcher) verifyOnce(key gpuVerificationKey, check func() bool) bool {
+	if !d.verify {
+		return !d.disabled.Load()
+	}
+	value, ok := d.checks.Load(key)
+	if !ok {
+		value, _ = d.checks.LoadOrStore(key, &gpuVerification{})
+	}
+	v := value.(*gpuVerification)
+	v.once.Do(func() {
+		v.valid = check()
+		if !v.valid {
+			d.fallbackError.Add(1)
+			d.disable(fmt.Errorf("numerical first-use check failed: %v", key))
+			d.resizeBudget(0)
+		}
+	})
+	return v.valid && !d.disabled.Load()
+}
+
+func gpuCheckRows(q *quantMatrix, x, out []float32) bool {
+	if q.rows == 0 || len(out) != q.rows || len(x) != q.cols {
+		return false
+	}
+	scratch := make([]float32, max(q.info.blockElems, scalarChunkElems))
+	var maxErr, maxWant float64
+	for _, row := range []int{0, q.rows / 4, q.rows / 2, q.rows - 1} {
+		want := float64(q.rowDot(row, x, scratch))
+		got := float64(out[row])
+		if math.IsNaN(want) || math.IsNaN(got) || math.IsInf(want, 0) || math.IsInf(got, 0) {
+			return false
+		}
+		maxErr = math.Max(maxErr, math.Abs(got-want))
+		maxWant = math.Max(maxWant, math.Abs(want))
+	}
+	return maxErr <= 1e-3*math.Max(1, maxWant)
+}
+
+// Grouped operations hold every resident reference until the command
+// completes. A failed or unsupported group is fully recomputed on CPU/
+// ordinary matvec, never accepts a partial GPU output.
+func (d *gpuDispatcher) acquireGroup(qs []*quantMatrix) ([]*gpuCacheEntry, bool) {
+	for _, q := range qs {
+		if q == nil || !gpu.MatVecSupportedTypeFor(d.backend.Kind(), q.typ) ||
+			int64(q.rows)*int64(q.cols) < d.minElems {
+			return nil, false
+		}
+	}
+	var entries []*gpuCacheEntry
+	for _, q := range qs {
+		e, ok := d.acquire(q)
+		if !ok {
+			for _, held := range entries {
+				d.release(held)
+			}
+			return nil, false
+		}
+		entries = append(entries, e)
+	}
+	return entries, true
+}
+
+func (d *gpuDispatcher) releaseGroup(entries []*gpuCacheEntry, err error) bool {
+	for _, e := range entries {
+		d.release(e)
+	}
+	if err != nil {
+		if !errors.Is(err, gpu.ErrUnsupported) {
+			d.fallbackError.Add(1)
+			d.disable(err)
+			d.resizeBudget(0)
+		}
+		return false
+	}
+	return true
+}
+
+func (d *gpuDispatcher) grouped() (gpu.ResidentGroupedBackend, bool) {
+	b, ok := d.backend.(gpu.ResidentGroupedBackend)
+	return b, ok && b.GroupedSupported() && !d.disabled.Load()
+}
+
+func (d *gpuDispatcher) tryFFN(gate, up, down *quantMatrix, x, out []float32) bool {
+	b, ok := d.grouped()
+	if !ok || !speedEnvEnabled("LIGHTLLAMA_METAL_FUSION") {
+		return false
+	}
+	entries, ok := d.acquireGroup([]*quantMatrix{gate, up, down})
+	if !ok {
+		return false
+	}
+	err := b.FusedFFNQ(context.Background(), entries[0].mat, entries[1].mat, entries[2].mat, x, out)
+	if !d.releaseGroup(entries, err) {
+		return false
+	}
+	if !d.verifyOnce(gpuVerificationKey{op: 2, g: gate.typ, u: up.typ, down: down.typ}, func() bool {
+		g, u := make([]float32, gate.rows), make([]float32, up.rows)
+		gate.matvecCPUInto(x, g, 0)
+		up.matvecCPUInto(x, u, 0)
+		for i := range g {
+			g[i] = silu(g[i]) * u[i]
+		}
+		return gpuCheckRows(down, g, out)
+	}) {
+		return false
+	}
+	d.dispatched.Add(3)
+	d.fusedFFN.Add(1)
+	d.commands.Add(1)
+	return true
+}
+
+func (d *gpuDispatcher) tryBatch(qs []*quantMatrix, x, out []float32) bool {
+	b, ok := d.grouped()
+	if !ok || len(qs) < 2 {
+		return false
+	}
+	entries, ok := d.acquireGroup(qs)
+	if !ok {
+		return false
+	}
+	mats := make([]gpu.ResidentMatrix, len(entries))
+	for i, e := range entries {
+		mats[i] = e.mat
+	}
+	err := b.MatVecBatchQ(context.Background(), mats, x, out)
+	if !d.releaseGroup(entries, err) {
+		return false
+	}
+	if !d.verifyOnce(gpuVerificationKey{op: 3, g: qs[0].typ}, func() bool {
+		offset := 0
+		for i, q := range qs {
+			if (i == 0 || i == len(qs)-1) && !gpuCheckRows(q, x, out[offset:offset+q.rows]) {
+				return false
+			}
+			offset += q.rows
+		}
+		return true
+	}) {
+		return false
+	}
+	d.dispatched.Add(int64(len(qs)))
+	d.batchedMatVec.Add(1)
+	d.commands.Add(1)
+	return true
+}
+
+func gpuTryFFN(gate, up, down *quantMatrix, x []float32) ([]float32, bool) {
+	d := gpuDispatcherFor()
+	if d == nil || !speedEnvEnabled("LIGHTLLAMA_METAL_FUSION") {
+		return nil, false
+	}
+	if _, ok := d.grouped(); !ok {
+		return nil, false
+	}
+	out := make([]float32, down.rows)
+	if !d.tryFFN(gate, up, down, x, out) {
+		return nil, false
+	}
+	return out, true
 }
 
 func (d *gpuDispatcher) statsLine() string {
 	d.mu.Lock()
-	entries, bytes, budget := len(d.cache), d.bytes, d.budget
+	entries, bytes, budget, hotBytes := len(d.cache), d.bytes, d.budget, d.hotBytes
 	d.mu.Unlock()
-	return fmt.Sprintf("%s dispatched=%d cache_hits=%d uploads=%d evictions=%d resident=%d entries/%dMiB estimated_host+device budget=%dMiB min_elems=%d fallback[unsupported=%d small=%d budget=%d error=%d] disabled=%v",
+	return fmt.Sprintf("%s dispatched=%d cache_hits=%d uploads=%d evictions=%d resident=%d entries/%dMiB estimated_host+device budget=%dMiB min_elems=%d fallback[unsupported=%d small=%d budget=%d admission=%d error=%d] disabled=%v commands=%d fused_ffn=%d batched_matvec=%d protected_mib=%d",
 		d.backend.Kind(), d.dispatched.Load(), d.cacheHits.Load(),
 		d.uploads.Load(), d.evictions.Load(), entries, bytes>>20,
 		budget>>20, d.minElems, d.fallbackUnsupported.Load(),
-		d.fallbackSmall.Load(), d.fallbackBudget.Load(),
-		d.fallbackError.Load(), d.disabled.Load())
+		d.fallbackSmall.Load(), d.fallbackBudget.Load(), d.fallbackAdmission.Load(),
+		d.fallbackError.Load(), d.disabled.Load(), d.commands.Load(), d.fusedFFN.Load(), d.batchedMatVec.Load(), hotBytes>>20)
 }
 
 // --- process-wide dispatcher (env-driven, lazy) --------------------
@@ -276,6 +511,24 @@ func gpuDefaultBudgetMiBForHost(memBytes int64) int64 {
 		return gpuDefaultBudgetMiB
 	}
 	return mb
+}
+
+// 4096 MiB charge = up to 2048 MiB of Metal buffers plus retained
+// Go slices. The 16 GiB profile's shared envelope includes this
+// full amount, and pressure can shrink it in two stages.
+func gpuAutoBudgetMiB(goos, goarch string, memBytes int64) int64 {
+	if apple16GiBPerformance(goos, goarch, memBytes) {
+		return 4096
+	}
+	return gpuDefaultBudgetMiBForHost(memBytes)
+}
+
+func explicitGPURequested() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("LIGHTLLAMA_BACKEND"))) {
+	case "metal", "cuda", "vulkan":
+		return true
+	}
+	return false
 }
 
 func gpuEnvInt64(name string, def int64) int64 {
@@ -320,12 +573,13 @@ func gpuDispatcherFor() *gpuDispatcher {
 		}
 		d, err := newGPUDispatcher(b, note,
 			gpuEnvInt64("LIGHTLLAMA_GPU_MIN_ELEMS", gpuDefaultMinElems),
-			gpuEnvInt64("LIGHTLLAMA_GPU_BUDGET_MB", gpuDefaultBudgetMiBForHost(func() int64 { mem, _ := hostProfile(); return mem }()))<<20)
+			gpuEnvInt64("LIGHTLLAMA_GPU_BUDGET_MB", gpuAutoBudgetMiB(runtime.GOOS, runtime.GOARCH, func() int64 { mem, _ := hostProfile(); return mem }()))<<20)
 		if err != nil {
 			_ = b.Close()
 			gpuDispatchNote = err.Error()
 			return
 		}
+		d.verify = speedEnvEnabled("LIGHTLLAMA_METAL_VERIFY")
 		d.adaptiveBudget = automaticResourceBudget("LIGHTLLAMA_GPU_BUDGET_MB")
 		if d.adaptiveBudget {
 			d.resizeBudget(resourceScaledBudget(d.baseBudget, nativeResources.level.Load()))
@@ -439,7 +693,7 @@ func runGPUSelfTest(w io.Writer, requested string) error {
 		// enough to catch a wrong kernel, not just a crash.
 		for blk := 0; blk < len(wts); blk += info.blockBytes {
 			switch typ {
-			case gpu.TypeQ8_0, gpu.TypeIQ1_S, gpu.TypeIQ3_S:
+			case gpu.TypeF16, gpu.TypeQ4_0, gpu.TypeIQ4_NL, gpu.TypeQ8_0, gpu.TypeIQ1_S, gpu.TypeIQ3_S:
 				wts[blk], wts[blk+1] = 0x00, 0x2c
 			case gpu.TypeQ4_K:
 				wts[blk], wts[blk+1] = 0x00, 0x2c
@@ -477,6 +731,9 @@ func runGPUSelfTest(w io.Writer, requested string) error {
 		rows, cols int
 	}{
 		{gpu.TypeF32, 37, 130},
+		{gpu.TypeF16, 37, 130},
+		{gpu.TypeQ4_0, 33, 512},
+		{gpu.TypeIQ4_NL, 33, 2048},
 		{gpu.TypeQ8_0, 33, 64},
 		{gpu.TypeQ4_K, 17, 512},
 		{gpu.TypeQ6_K, 17, 512},
@@ -557,6 +814,60 @@ func runGPUSelfTest(w io.Writer, requested string) error {
 	_ = ref.SiLUMul(ctx, gate, up, want)
 	if err := check("silu_mul n=10007", got, want); err != nil {
 		return err
+	}
+
+	// Real grouped hardware gate. The same resident buffers are used
+	// by both the ordinary path and the grouped command so only
+	// grouping/activation lifetime is being validated.
+	if grouped, ok := b.(gpu.ResidentGroupedBackend); ok && grouped.GroupedSupported() {
+		rb := b.(gpu.ResidentBackend)
+		const hidden, inter = 512, 256
+		gw, uw, dw := randWeights(gpu.TypeQ4_K, inter, hidden), randWeights(gpu.TypeIQ3_S, inter, hidden), randWeights(gpu.TypeQ4_K, hidden, inter)
+		gm, err := rb.UploadMatVecQ(gpu.TypeQ4_K, gw, inter, hidden)
+		if err != nil {
+			return err
+		}
+		defer gm.Close()
+		um, err := rb.UploadMatVecQ(gpu.TypeIQ3_S, uw, inter, hidden)
+		if err != nil {
+			return err
+		}
+		defer um.Close()
+		dm, err := rb.UploadMatVecQ(gpu.TypeQ4_K, dw, hidden, inter)
+		if err != nil {
+			return err
+		}
+		defer dm.Close()
+		x := randX(hidden)
+		g, u, mid := make([]float32, inter), make([]float32, inter), make([]float32, inter)
+		if err := ref.MatVecQ(ctx, gpu.TypeQ4_K, gw, inter, hidden, x, g); err != nil {
+			return err
+		}
+		if err := ref.MatVecQ(ctx, gpu.TypeIQ3_S, uw, inter, hidden, x, u); err != nil {
+			return err
+		}
+		if err := ref.SiLUMul(ctx, g, u, mid); err != nil {
+			return err
+		}
+		want, got := make([]float32, hidden), make([]float32, hidden)
+		if err := ref.MatVecQ(ctx, gpu.TypeQ4_K, dw, hidden, inter, mid, want); err != nil {
+			return err
+		}
+		if err := grouped.FusedFFNQ(ctx, gm, um, dm, x, got); err != nil {
+			return fmt.Errorf("gpu-selftest fused FFN: %w", err)
+		}
+		if err := check("grouped fused FFN", got, want); err != nil {
+			return err
+		}
+		// Two identical projections exercise offset output binding
+		// and reuse without another weight upload.
+		want, got = append(append([]float32(nil), g...), g...), make([]float32, 2*inter)
+		if err := grouped.MatVecBatchQ(ctx, []gpu.ResidentMatrix{gm, gm}, x, got); err != nil {
+			return fmt.Errorf("gpu-selftest batched matvec: %w", err)
+		}
+		if err := check("grouped matvec offsets", got, want); err != nil {
+			return err
+		}
 	}
 
 	// Timing: resident Q4_K 2048x2048, backend vs CPU reference.

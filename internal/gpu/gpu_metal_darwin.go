@@ -133,6 +133,59 @@ func (r *metalRunner) runResident(id uint64, kernel string, b, out []float32, p 
 	return nil
 }
 
+// Each grouped operation passes only C-compatible scalars and
+// temporary primitive arrays, and returns after command completion.
+// No Go pointer is retained by a Metal object.
+func (r *metalRunner) runResidentBatch(ids []uint64, kernel string, params []Params, x, out []float32) error {
+	if len(ids) == 0 || len(ids) != len(params) || len(x) == 0 || len(out) == 0 {
+		return ErrUnsupported
+	}
+	ck := C.CString(kernel)
+	defer C.free(unsafe.Pointer(ck))
+	packed := make([]byte, len(params)*ParamsBytes)
+	rows := make([]uint32, len(params))
+	for i, p := range params {
+		raw := p.MarshalBinary()
+		copy(packed[i*ParamsBytes:], raw[:])
+		rows[i] = p.Rows
+	}
+	errBuf := make([]byte, 512)
+	ok := C.ll_metal_run_batch(r.h, ck, (*C.ulonglong)(unsafe.Pointer(&ids[0])),
+		(*C.uint)(unsafe.Pointer(&rows[0])), (*C.uchar)(unsafe.Pointer(&packed[0])), C.int(len(ids)),
+		(*C.float)(unsafe.Pointer(&x[0])), C.size_t(len(x)),
+		(*C.float)(unsafe.Pointer(&out[0])), C.size_t(len(out)),
+		(*C.char)(unsafe.Pointer(&errBuf[0])), C.int(len(errBuf)))
+	if ok == 0 {
+		return fmt.Errorf("gpu: metal grouped matvec: %s", cstrMetal(errBuf))
+	}
+	return nil
+}
+
+func (r *metalRunner) runResidentFFN(ids [3]uint64, kernels [3]string, params [3]Params, silu Params, x, out []float32) error {
+	if len(x) == 0 || len(out) == 0 {
+		return ErrUnsupported
+	}
+	g, u, d := C.CString(kernels[0]), C.CString(kernels[1]), C.CString(kernels[2])
+	defer C.free(unsafe.Pointer(g))
+	defer C.free(unsafe.Pointer(u))
+	defer C.free(unsafe.Pointer(d))
+	var packed [4 * ParamsBytes]byte
+	for i, p := range []Params{params[0], params[1], silu, params[2]} {
+		raw := p.MarshalBinary()
+		copy(packed[i*ParamsBytes:], raw[:])
+	}
+	errBuf := make([]byte, 512)
+	ok := C.ll_metal_run_ffn(r.h, C.ulonglong(ids[0]), C.ulonglong(ids[1]), C.ulonglong(ids[2]),
+		g, u, d, (*C.uchar)(unsafe.Pointer(&packed[0])), C.uint(params[0].Rows),
+		(*C.float)(unsafe.Pointer(&x[0])), C.size_t(len(x)),
+		(*C.float)(unsafe.Pointer(&out[0])), C.size_t(len(out)),
+		(*C.char)(unsafe.Pointer(&errBuf[0])), C.int(len(errBuf)))
+	if ok == 0 {
+		return fmt.Errorf("gpu: metal fused FFN: %s", cstrMetal(errBuf))
+	}
+	return nil
+}
+
 func (r *metalRunner) freeResident(id uint64) error {
 	if r.h != nil {
 		C.ll_metal_free_buffer(r.h, C.ulonglong(id))

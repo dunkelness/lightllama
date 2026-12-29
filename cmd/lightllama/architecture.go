@@ -47,6 +47,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/dunkelness/lightllama/internal/gpu"
 )
 
 // archConfig is everything the forward pass needs that is not a weight.
@@ -1264,6 +1266,15 @@ func chunkedLMHeadQuantized(h []float32, vocab, hidden, chunkRows int, typ uint3
 		chunkBytes = int64(chunkRows) * int64(hidden/gi.blockElems) * int64(gi.blockBytes)
 	}
 	workers := lmHeadChunkWorkers(chunkBytes, len(ranges))
+	// The old parallel head path bypassed GPU dispatch completely.
+	// Keep the identical chunk/cache keys, but encode several resident
+	// projections into one Metal command and write contiguous logits.
+	if d := gpuDispatcherFor(); d != nil && speedEnvEnabled("LIGHTLLAMA_METAL_HEAD_BATCH") {
+		if _, ok := d.grouped(); ok && gpu.MatVecSupportedTypeFor(d.backend.Kind(), typ) &&
+			chunkBytes > 0 && int64(chunkRows)*int64(hidden) >= d.minElems {
+			return groupedLMHeadQuantized(d, h, logits, ranges, typ, hidden, chunkBytes, workers, fetchRaw)
+		}
+	}
 	if workers <= 1 {
 		// One chunk ahead: fetch of chunk i+1 runs while chunk i dots.
 		type chunkResult struct {
@@ -1355,6 +1366,64 @@ func chunkedLMHeadQuantized(h []float32, vocab, hidden, chunkRows int, typ uint3
 		if err != nil {
 			return nil, err
 		}
+	}
+	return logits, nil
+}
+
+// groupedLMHeadQuantized preserves the prewarm/fetch chunk boundaries,
+// bounds transient reads to 64 MiB, and uses at most 16 projections
+// per GPU command. A refused batch is recomputed from its already
+// fetched weights on CPU; errors never leave half a logits vector.
+func groupedLMHeadQuantized(d *gpuDispatcher, h, logits []float32, ranges []rowRange,
+	typ uint32, hidden int, chunkBytes int64, workers int, fetchRaw rawRowFetcher) ([]float32, error) {
+	groupSize := min(16, max(1, int((64<<20)/chunkBytes)))
+	for base := 0; base < len(ranges); base += groupSize {
+		group := ranges[base:min(base+groupSize, len(ranges))]
+		mats := make([]*quantMatrix, len(group))
+		errs := make([]error, len(group))
+		// The fetch cache already deduplicates reads and bounds CDN
+		// concurrency; this group has an independent per-head worker cap.
+		jobs := make(chan int)
+		var wg sync.WaitGroup
+		for i := 0; i < min(workers, len(group)); i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for j := range jobs {
+					r := group[j]
+					data, err := fetchRaw(r.start, r.count)
+					if err == nil {
+						mats[j], err = newQuantMatrix(typ, data, r.count, hidden)
+					}
+					errs[j] = err
+				}
+			}()
+		}
+		for j := range group {
+			jobs <- j
+		}
+		close(jobs)
+		wg.Wait()
+		for _, err := range errs {
+			if err != nil {
+				return nil, err
+			}
+		}
+		lo := group[0].start
+		last := group[len(group)-1]
+		dst := logits[lo:last.start+last.count]
+		start := time.Now()
+		ok := len(mats) > 1 && d.tryBatch(mats, h, dst)
+		if len(mats) == 1 {
+			ok = d.tryMatVec(mats[0], h, dst)
+		}
+		if !ok {
+			for j, q := range mats {
+				r := group[j]
+				q.matvecCPUInto(h, logits[r.start:r.start+r.count], 0)
+			}
+		}
+		recordCompute(time.Since(start), int64(len(dst))*int64(hidden))
 	}
 	return logits, nil
 }

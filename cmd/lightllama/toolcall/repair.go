@@ -60,6 +60,58 @@ func repairJSON(s string, allow bool) (json.RawMessage, []string, error) {
 	return json.RawMessage(cur), notes, nil
 }
 
+// rejectDuplicateJSONKeys prevents last-key-wins from silently
+// changing paths, commands or other arguments. json.Valid above
+// established syntax; traverse tokens without materializing values.
+func rejectDuplicateJSONKeys(raw json.RawMessage) error {
+	dec := json.NewDecoder(strings.NewReader(string(raw)))
+	dec.UseNumber()
+	var read func(int) error
+	read = func(depth int) error {
+		if depth > 128 {
+			return fmt.Errorf("tool JSON exceeds nesting limit")
+		}
+		token, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		switch token {
+		case json.Delim('{'):
+			keys := make(map[string]bool)
+			for dec.More() {
+				keyToken, err := dec.Token()
+				if err != nil {
+					return err
+				}
+				key, ok := keyToken.(string)
+				if !ok {
+					return fmt.Errorf("invalid JSON object key")
+				}
+				if keys[key] {
+					return fmt.Errorf("duplicate JSON key %q", key)
+				}
+				keys[key] = true
+				if err := read(depth+1); err != nil {
+					return err
+				}
+			}
+			_, err = dec.Token()
+			return err
+		case json.Delim('['):
+			for dec.More() {
+				if err := read(depth+1); err != nil {
+					return err
+				}
+			}
+			_, err = dec.Token()
+			return err
+		default:
+			return nil
+		}
+	}
+	return read(0)
+}
+
 // mapOutsideStrings applies fn to the parts of s outside double-quoted
 // strings (escapes honoured), leaving string contents byte-identical.
 func mapOutsideStrings(s string, fn func(string) string) string {

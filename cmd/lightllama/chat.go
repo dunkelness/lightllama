@@ -332,6 +332,7 @@ type chatSession struct {
 	agentWS         *agentWorkspace
 	agentPerm       agentPermission
 	agentFirstChunk atomic.Bool
+	agentNewLimit   int // temporary bounded expansion after truncated tool JSON
 	// Live one-line progress (progress_ux.go): statusPrefix is set
 	// by agentTurn ("[agent] step 2/20"); live is the current
 	// turn's renderer, nil between turns.
@@ -405,6 +406,9 @@ func (s *chatSession) errPrintf(format string, args ...any) {
 // back so the next turn does not send two user messages in a row.
 func (s *chatSession) turn() error {
 	maxNew := maxNewFromEnv(512)
+	if s.agentWS != nil && strings.TrimSpace(os.Getenv("LIGHTLLAMA_MAX_NEW")) == "" && s.agentNewLimit > maxNew {
+		maxNew = s.agentNewLimit
+	}
 	plan := s.plan()
 	if budget := plan.ContextTokens - maxNew - 64; budget > 0 {
 		var dropped int

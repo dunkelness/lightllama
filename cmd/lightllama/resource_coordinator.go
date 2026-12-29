@@ -16,14 +16,16 @@ type resourceCoordinator struct {
 	healthy int
 	prevSwap int64
 	haveSwap bool
+	probeFailures int
 }
 
 // observe is serialized by the sampler. Readers only access level.
 func (r *resourceCoordinator) observe(s adaptiveRAMSample) int32 {
 	current := r.level.Load()
-	if s.TotalBytes <= 0 {
-		return current
+	if s.TotalBytes <= 0 || (!s.AvailableKnown && !s.PressureKnown) {
+		return r.observeFailure()
 	}
+	r.probeFailures = 0
 	reserve := s.TotalBytes / 8
 	growingSwap := s.SwapKnown && r.haveSwap && s.SwapUsedBytes-r.prevSwap > max64(64<<20, s.TotalBytes/200)
 	r.prevSwap, r.haveSwap = s.SwapUsedBytes, s.SwapKnown
@@ -59,6 +61,19 @@ func (r *resourceCoordinator) observe(s adaptiveRAMSample) int32 {
 	return r.level.Load()
 }
 
+// With the performance envelope, losing pressure telemetry must
+// not silently leave several GiB of speculative residency enabled.
+func (r *resourceCoordinator) observeFailure() int32 {
+	r.probeFailures++
+	r.healthy = 0
+	if r.probeFailures >= 6 {
+		r.level.Store(2)
+	} else if r.probeFailures >= 3 && r.level.Load() < 1 {
+		r.level.Store(1)
+	}
+	return r.level.Load()
+}
+
 func resourceScaledBudget(base int64, level int32) int64 {
 	switch level {
 	case 2:
@@ -84,17 +99,22 @@ func startResourceCoordinator() {
 		return
 	}
 	resourceOnce.Do(func() {
-		go func() {
-			probe := defaultAdaptiveRAMProbe()
-			tick := func() {
-				if s, err := probe(); err == nil {
-					level := nativeResources.observe(s)
-					if d := activeGPUDispatcher.Load(); d != nil && d.adaptiveBudget {
-						d.resizeBudget(resourceScaledBudget(d.baseBudget, level))
-					}
-				}
+		probe := defaultAdaptiveRAMProbe()
+		tick := func() {
+			var level int32
+			if s, err := probe(); err == nil {
+				level = nativeResources.observe(s)
+			} else {
+				level = nativeResources.observeFailure()
 			}
-			tick()
+			if d := activeGPUDispatcher.Load(); d != nil && d.adaptiveBudget {
+				d.resizeBudget(resourceScaledBudget(d.baseBudget, level))
+			}
+		}
+		// Prime the pressure signal before the first large residency
+		// allocation; subsequent samples are cheap periodic probes.
+		tick()
+		go func() {
 			t := time.NewTicker(5*time.Second)
 			defer t.Stop()
 			for range t.C {

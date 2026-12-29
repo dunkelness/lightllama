@@ -259,6 +259,7 @@ func Parse(content string, tools []Tool, opts Options) (Result, error) {
 	if opts.Choice == "none" {
 		return res, &Error{Kind: ErrChoice, Format: format, Message: "tool_choice=none but a tool call was emitted"}
 	}
+	validated := make([]Call, 0, len(raws))
 	for _, rc := range raws {
 		call, err := p.validate(rc, format)
 		if err != nil {
@@ -267,8 +268,9 @@ func Parse(content string, tools []Tool, opts Options) (Result, error) {
 		if opts.Choice != "" && opts.Choice != "auto" && opts.Choice != "required" && opts.Choice != "none" && call.Name != opts.Choice {
 			return res, &Error{Kind: ErrChoice, Format: format, Tool: call.Name, Message: fmt.Sprintf("tool_choice requires %q", opts.Choice)}
 		}
-		res.Calls = append(res.Calls, call)
+		validated = append(validated, call)
 	}
+	res.Calls = validated
 	res.Repairs = p.repairs
 	return res, nil
 }
@@ -318,6 +320,9 @@ func (p *parser) normalizeArgs(args json.RawMessage, format, tool string) (json.
 	fixed, notes, err := repairJSON(string(args), p.opts.Repair)
 	if err != nil {
 		return nil, &Error{Kind: ErrInvalidArgs, Format: format, Tool: tool, Message: "arguments must be a JSON object: " + err.Error()}
+	}
+	if err := rejectDuplicateJSONKeys(fixed); err != nil {
+		return nil, &Error{Kind: ErrInvalidArgs, Format: format, Tool: tool, Message: err.Error()}
 	}
 	p.repairs = append(p.repairs, notes...)
 	var obj map[string]json.RawMessage
@@ -400,6 +405,12 @@ func HasPartialMarker(s string) bool {
 // original reply is truncated; the model is told the exact error, the
 // allowed tools, and to re-emit only native markup.
 func RepairPrompt(err error, tools []Tool, fam Family, original string) string {
+	return RepairPromptWithOptions(err, tools, fam, original, "auto", true)
+}
+
+// RepairPromptWithOptions preserves the client's tool choice and
+// parallelism constraints on every correction round.
+func RepairPromptWithOptions(err error, tools []Tool, fam Family, original, choice string, parallel bool) string {
 	if len(original) > 2000 {
 		original = original[:2000] + "…[truncated]"
 	}
@@ -408,6 +419,9 @@ func RepairPrompt(err error, tools []Tool, fam Family, original string) string {
 		names = append(names, t.Name)
 	}
 	sort.Strings(names)
+	if choice == "none" {
+		return fmt.Sprintf("Your previous reply was invalid: %v. Answer the user's question directly. Do NOT call any tool or emit tool-call markup.", err)
+	}
 	return fmt.Sprintf("Your previous reply contained an invalid tool call.\nError: %s\nAllowed tools: %s\nPrevious reply:\n%s\nRe-emit the tool call correctly, using ONLY the native tool-call format and arguments matching the schema. Do not add commentary, do not invent tools or argument values.%s",
-		err.Error(), strings.Join(names, ", "), original, Instruction(fam, tools, "", true))
+		err.Error(), strings.Join(names, ", "), original, Instruction(fam, tools, choice, parallel))
 }

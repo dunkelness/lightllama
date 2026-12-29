@@ -254,3 +254,115 @@ func TestGPUDefaultBudgetForHost(t *testing.T) {
 		}
 	}
 }
+
+func TestGPUApple16PerformanceEnvelope(t *testing.T) {
+	const mem = int64(16 << 30)
+	def := ramCacheDefaultsMB("darwin", "arm64", mem)
+	budget := gpuAutoBudgetMiB("darwin", "arm64", mem)
+	if def.TrunkMB != 1536 || def.ExpertMB != 2048 || def.FetchMB != 4096 || budget != 4096 {
+		t.Fatalf("profile=%+v gpu=%d", def, budget)
+	}
+	if (def.TrunkMB+def.ExpertMB+def.FetchMB+budget)<<20 > nativeCacheEnvelopeBytes("darwin", "arm64", mem) {
+		t.Fatal("automatic budgets exceed shared memory envelope")
+	}
+	if gpuAutoBudgetMiB("darwin", "arm64", 8<<30) != 256 || gpuAutoBudgetMiB("linux", "amd64", mem) != 512 {
+		t.Fatal("other host profiles changed")
+	}
+}
+
+func TestGPUProtectedTrunkAdmissionAndLRU(t *testing.T) {
+	fake := &fakeResidentBackend{Reference: gpu.NewReference()}
+	trunk, x := testQ4KMatrix(t, 64, 512, 1)
+	expert, _ := testQ4KMatrix(t, 64, 512, 2)
+	expert.gpuTransient = true
+	cost := 2 * int64(len(trunk.data))
+	d, _ := newGPUDispatcher(fake, "test", 1, cost)
+	out := make([]float32, trunk.rows)
+	if !d.tryMatVec(trunk, x, out) {
+		t.Fatal("trunk not dispatched")
+	}
+	if d.tryMatVec(expert, x, out) || d.fallbackAdmission.Load() != 1 || d.evictions.Load() != 0 {
+		t.Fatal("expert evicted protected trunk")
+	}
+	if !d.tryMatVec(trunk, x, out) || fake.uploads != 1 {
+		t.Fatal("trunk cache hit lost")
+	}
+	d.resizeBudget(0)
+	if d.hotBytes != 0 || d.bytes != 0 || fake.closes != 1 {
+		t.Fatal("pressure could not evict protected trunk")
+	}
+}
+
+type fakeGroupedBackend struct {
+	*fakeResidentBackend
+	inter int
+	failGroup bool
+}
+
+func (f *fakeGroupedBackend) GroupedSupported() bool { return true }
+func (f *fakeGroupedBackend) MatVecBatchQ(ctx context.Context, mats []gpu.ResidentMatrix, x, out []float32) error {
+	if f.failGroup {
+		out[0] = 123456
+		return errors.New("batch failed")
+	}
+	rows := len(out)/len(mats)
+	for i, m := range mats {
+		if err := m.MatVecQ(ctx, x, out[i*rows:(i+1)*rows]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+func (f *fakeGroupedBackend) FusedFFNQ(ctx context.Context, gate, up, down gpu.ResidentMatrix, x, out []float32) error {
+	if f.failGroup {
+		out[0] = 123456
+		return errors.New("ffn failed")
+	}
+	g, u, mid := make([]float32, f.inter), make([]float32, f.inter), make([]float32, f.inter)
+	if err := gate.MatVecQ(ctx, x, g); err != nil {
+		return err
+	}
+	if err := up.MatVecQ(ctx, x, u); err != nil {
+		return err
+	}
+	if err := f.Reference.SiLUMul(ctx, g, u, mid); err != nil {
+		return err
+	}
+	return down.MatVecQ(ctx, mid, out)
+}
+
+func TestGPUGroupedCommandsAndFailure(t *testing.T) {
+	t.Setenv("LIGHTLLAMA_METAL_FUSION", "1")
+	fake := &fakeGroupedBackend{fakeResidentBackend: &fakeResidentBackend{Reference: gpu.NewReference()}, inter: 256}
+	d, err := newGPUDispatcher(fake, "test", 1, 16<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, x := testQ4KMatrix(t, 256, 512, 11)
+	u, _ := testQ4KMatrix(t, 256, 512, 12)
+	down, _ := testQ4KMatrix(t, 512, 256, 13)
+	batch := make([]float32, 512)
+	if !d.tryBatch([]*quantMatrix{g,u}, x, batch) {
+		t.Fatal("batch fallback")
+	}
+	want := make([]float32, 512)
+	if err := fake.Reference.MatVecQ(context.Background(), g.typ, g.data, g.rows, g.cols, x, want[:256]); err != nil {
+		t.Fatal(err)
+	}
+	if err := fake.Reference.MatVecQ(context.Background(), u.typ, u.data, u.rows, u.cols, x, want[256:]); err != nil {
+		t.Fatal(err)
+	}
+	closeEnough(t, batch, want)
+	out := make([]float32, 512)
+	if !d.tryFFN(g,u,down,x,out) || d.commands.Load() != 2 || d.dispatched.Load() != 5 || fake.uploads != 3 {
+		t.Fatalf("group counts: %s", d.statsLine())
+	}
+	mid := make([]float32, 256)
+	_ = fake.Reference.SiLUMul(context.Background(), want[:256], want[256:], mid)
+	_ = fake.Reference.MatVecQ(context.Background(), down.typ, down.data, down.rows, down.cols, mid, want)
+	closeEnough(t, out, want)
+	fake.failGroup = true
+	if d.tryBatch([]*quantMatrix{g,u}, x, batch) || !d.disabled.Load() || d.bytes != 0 {
+		t.Fatal("partially written batch was accepted or not released")
+	}
+}

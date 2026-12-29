@@ -37,6 +37,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/dunkelness/lightllama/cmd/lightllama/toolcall"
 )
 
 // GGUF token_type values.
@@ -743,10 +745,10 @@ func (t *Tokenizer) decodeBytes(ids []int, skipSpecial bool) ([]byte, error) {
 	return t.decodeBytesMode(ids, skipSpecial, false)
 }
 
-// Chat parsers need the reasoning delimiters even when GGUF marks
+// Chat parsers need reasoning/tool delimiters even when GGUF marks
 // them CONTROL or USER_DEFINED. Keep only these protocol markers;
 // ordinary decoding and raw completion still skip special tokens.
-func (t *Tokenizer) decodeBytesMode(ids []int, skipSpecial, keepThinkTags bool) ([]byte, error) {
+func (t *Tokenizer) decodeBytesMode(ids []int, skipSpecial, keepProtocolTags bool) ([]byte, error) {
 	var buf []byte
 	for _, id := range ids {
 		if id < 0 || id >= len(t.Tokens) {
@@ -754,7 +756,7 @@ func (t *Tokenizer) decodeBytesMode(ids []int, skipSpecial, keepThinkTags bool) 
 		}
 		tok := t.Tokens[id]
 		if t.isSpecial(id) {
-			if !skipSpecial || (keepThinkTags && isThinkDelimiter(tok)) {
+			if !skipSpecial || (keepProtocolTags && isChatProtocolTag(tok)) {
 				buf = append(buf, tok...)
 			}
 			continue
@@ -810,7 +812,7 @@ func (t *Tokenizer) Piece(id int) string {
 type IncrementalDecoder struct {
 	tok           *Tokenizer
 	skipSpecial   bool
-	keepThinkTags bool
+	keepProtocolTags bool
 	pending       []byte
 	started       bool
 }
@@ -819,14 +821,38 @@ func (t *Tokenizer) NewIncrementalDecoder(skipSpecial bool) *IncrementalDecoder 
 	return &IncrementalDecoder{tok: t, skipSpecial: skipSpecial}
 }
 
-// NewChatIncrementalDecoder retains reasoning delimiters for the
-// downstream chat/serve parser, not for unfiltered display.
+// isChatProtocolTag is deliberately an allowlist: preserve actual
+// tool/think syntax, never role separators, EOS, BOS, or arbitrary
+// CONTROL tokens. Raw completion and user input remain unchanged.
+func isChatProtocolTag(token string) bool {
+	if isThinkDelimiter(token) {
+		return true
+	}
+	switch token {
+	case "<tool_call>", "</tool_call>", "<tool_calls>", "</tool_calls>",
+		"<function=", "</function>", "<parameter=", "</parameter>",
+		"<arg_key>", "</arg_key>", "<arg_value>", "</arg_value>",
+		"<function_calls>", "</function_calls>", "<invoke", "</invoke>", "<parameter",
+		"[TOOL_CALLS]", "[ARGS]", "<|tool_call|>", "<|python_tag|>",
+		"<start_function_call>", "<end_function_call>",
+		"<｜tool▁calls▁begin｜>", "<｜tool▁calls▁end｜>",
+		"<｜tool▁call▁begin｜>", "<｜tool▁call▁end｜>", "<｜tool▁sep｜>",
+		"<｜DSML｜function_calls>", "</｜DSML｜function_calls>",
+		"<｜DSML｜invoke", "<｜DSML｜invoke ", "</｜DSML｜invoke>",
+		"<｜DSML｜parameter", "<｜DSML｜parameter ", "</｜DSML｜parameter>":
+		return true
+	}
+	return false
+}
+
+// NewChatIncrementalDecoder retains reasoning and tool delimiters
+// for the downstream parser, not for unfiltered raw completions.
 func (t *Tokenizer) NewChatIncrementalDecoder() *IncrementalDecoder {
-	return &IncrementalDecoder{tok: t, skipSpecial: true, keepThinkTags: true}
+	return &IncrementalDecoder{tok: t, skipSpecial: true, keepProtocolTags: true}
 }
 
 func (d *IncrementalDecoder) Push(ids []int) (string, error) {
-	raw, err := d.tok.decodeBytesMode(ids, d.skipSpecial, d.keepThinkTags)
+	raw, err := d.tok.decodeBytesMode(ids, d.skipSpecial, d.keepProtocolTags)
 	if err != nil {
 		return "", err
 	}
@@ -884,6 +910,34 @@ type chatSegment struct {
 
 func structure(s string) chatSegment { return chatSegment{s, true} }
 func content(s string) chatSegment   { return chatSegment{s, false} }
+
+// Assistant tool protocol produced by the model is encoded using
+// the same special delimiters on replay, improving prefix reuse and
+// tool semantics. Only allowlisted markers outside JSON arguments
+// are special; a quoted role separator or user/tool result stays
+// ordinary text and cannot inject a new chat role.
+func (t *Tokenizer) assistantToolSegments(text string) []chatSegment {
+	probe := toolcall.MaskJSONToolPayloads(text)
+	if probe == text && !strings.Contains(probe, "<tool_call>") {
+		return []chatSegment{content(text)}
+	}
+	var segments []chatSegment
+	last := 0
+	for at := 0; at < len(probe); {
+		i, token := t.findSpecial(probe[at:])
+		if i < 0 {
+			break
+		}
+		i += at
+		at = i+len(token)
+		if !isChatProtocolTag(token) || isThinkDelimiter(token) {
+			continue
+		}
+		segments = append(segments, content(text[last:i]), structure(token))
+		last = at
+	}
+	return append(segments, content(text[last:]))
+}
 
 // ChatFamily names the detected template family, or "" if unknown.
 func (t *Tokenizer) ChatFamily() string {
@@ -994,15 +1048,18 @@ func (t *Tokenizer) renderChatML(messages []ChatMessage, opts ChatOptions, qwen4
 			segs = append(segs,
 				structure("<|im_start|>assistant\n<think>"),
 				content(strings.TrimSpace(m.Reasoning)),
-				structure("</think>"),
-				content(strings.TrimSpace(m.Content)),
-				structure("<|im_end|>\n"))
+				structure("</think>"))
+			segs = append(segs, t.assistantToolSegments(strings.TrimSpace(m.Content))...)
+			segs = append(segs, structure("<|im_end|>\n"))
 			continue
 		}
-		segs = append(segs,
-			structure("<|im_start|>"+role+"\n"),
-			content(m.Content),
-			structure("<|im_end|>\n"))
+		segs = append(segs, structure("<|im_start|>"+role+"\n"))
+		if role == "assistant" {
+			segs = append(segs, t.assistantToolSegments(m.Content)...)
+		} else {
+			segs = append(segs, content(m.Content))
+		}
+		segs = append(segs, structure("<|im_end|>\n"))
 	}
 	if opts.AddGenerationPrompt {
 		gen := "<|im_start|>assistant\n"

@@ -10,7 +10,8 @@ go version
 xcode-select -p
 echo "=== CPU NEON / IQ / memory and download policies ==="
 LIGHTLLAMA_BACKEND=cpu CGO_ENABLED=0 go test ./cmd/lightllama ./internal/gpu ./internal/iqgrid \
-    -run 'Test(Fused|GPU|MetalIQ|IQBackend|ResourceCoordinator|CDNGate|Qwen4|Matmat|MoE)' -count=1
+    -run 'Test(Fused|GPU|MetalIQ|IQBackend|ResourceCoordinator|CDNGate|Qwen4|Matmat|MoE|ChatDecoder|ToolPayload|ServeToolRepairs)' -count=1
+LIGHTLLAMA_BACKEND=cpu CGO_ENABLED=0 go test ./cmd/lightllama/toolcall -count=1
 echo "=== Scalar fallback ==="
 LIGHTLLAMA_BACKEND=cpu CGO_ENABLED=0 go test -tags noasm ./cmd/lightllama \
     -run 'Test(GPUReferenceMatchesEngineDequant|Matmat|Qwen4)' -count=1

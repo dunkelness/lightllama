@@ -52,10 +52,13 @@ const (
 // GGUF headers / cmd/lightllama ggmlTypes).
 const (
 	TypeF32   uint32 = 0
+	TypeF16   uint32 = 1
+	TypeQ4_0  uint32 = 2
 	TypeQ8_0  uint32 = 8
 	TypeQ4_K  uint32 = 12
 	TypeQ6_K  uint32 = 14
 	TypeIQ1_S uint32 = 19
+	TypeIQ4_NL uint32 = 20
 	TypeIQ3_S uint32 = 21
 )
 
@@ -148,6 +151,10 @@ func blockGeometry(typ uint32) (elems, bytes int, ok bool) {
 	switch typ {
 	case TypeF32:
 		return 1, 4, true
+	case TypeF16:
+		return 1, 2, true
+	case TypeQ4_0, TypeIQ4_NL:
+		return 32, 18, true
 	case TypeQ8_0:
 		return 32, 34, true
 	case TypeQ4_K:
@@ -279,7 +286,7 @@ func MatVecSupportedType(typ uint32) bool {
 // MatVecSupportedTypeFor reports the actual kernel set of a backend.
 // The reference and Metal implement IQ1_S/IQ3_S; the other stacks do not.
 func MatVecSupportedTypeFor(kind Kind, typ uint32) bool {
-	if typ == TypeIQ1_S || typ == TypeIQ3_S {
+	if typ == TypeIQ1_S || typ == TypeIQ3_S || typ == TypeIQ4_NL || typ == TypeF16 || typ == TypeQ4_0 {
 		return kind == KindMetal || kind == KindCPU
 	}
 	return MatVecSupportedType(typ)
@@ -306,6 +313,16 @@ type ResidentBackend interface {
 	Backend
 	ResidentSupported() bool
 	UploadMatVecQ(typ uint32, weights []byte, rows, cols int) (ResidentMatrix, error)
+}
+
+// ResidentGroupedBackend optionally encodes multiple projections in
+// one command buffer. MatVecBatchQ concatenates outputs in matrix
+// order (same input); FusedFFNQ computes down@(SiLU(gate@x)*(up@x)).
+// On error callers must discard the entire output.
+type ResidentGroupedBackend interface {
+	GroupedSupported() bool
+	MatVecBatchQ(ctx context.Context, matrices []ResidentMatrix, x, out []float32) error
+	FusedFFNQ(ctx context.Context, gate, up, down ResidentMatrix, x, out []float32) error
 }
 
 // SupportsResident is the caller-side check (false for a plain
@@ -341,6 +358,14 @@ type residentRunner interface {
 	uploadResident(a []byte) (uint64, error)
 	runResident(id uint64, kernel string, b, out []float32, p Params, gridX, gridY uint32) error
 	freeResident(id uint64) error
+}
+
+// groupedResidentRunner is optional; the Metal binding supports
+// it without changing CUDA/Vulkan or the reference backend.
+type groupedResidentRunner interface {
+	residentRunner
+	runResidentBatch(ids []uint64, kernel string, params []Params, x, out []float32) error
+	runResidentFFN(ids [3]uint64, kernels [3]string, params [3]Params, silu Params, x, out []float32) error
 }
 
 var (
@@ -442,8 +467,9 @@ type nativeBackend struct {
 	avail     bool
 	detail    string
 
-	mu     sync.Mutex
-	runner runner
+	mu         sync.Mutex
+	runner     runner
+	generation uint64 // changes whenever the runner is recreated
 }
 
 func (b *nativeBackend) Kind() Kind { return b.kind }
@@ -464,6 +490,7 @@ func (b *nativeBackend) ensureRunnerLocked() error {
 		return fmt.Errorf("gpu: %s init: %w", b.kind, err)
 	}
 	b.runner = r
+	b.generation++
 	return nil
 }
 
@@ -525,7 +552,7 @@ func (b *nativeBackend) UploadMatVecQ(typ uint32, weights []byte, rows, cols int
 		return nil, fmt.Errorf("gpu: %s upload %dx%d: %w", b.kind, rows, cols, err)
 	}
 	return &nativeResident{backend: b, id: id, kernel: kernel, params: p,
-		rows: rows, cols: cols, bytes: len(weights)}, nil
+		rows: rows, cols: cols, bytes: len(weights), generation: b.generation}, nil
 }
 
 type nativeResident struct {
@@ -537,8 +564,10 @@ type nativeResident struct {
 	cols    int
 	bytes   int
 
-	mu     sync.Mutex
-	closed bool
+	// Lifetime is protected by backend.mu so multi-resident commands
+	// can validate all handles atomically without lock-order hazards.
+	generation uint64
+	closed     bool
 }
 
 func (m *nativeResident) Bytes() int { return m.bytes }
@@ -552,16 +581,11 @@ func (m *nativeResident) MatVecQ(_ context.Context, x, out []float32) error {
 	if err != nil {
 		return err
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.closed {
-		return fmt.Errorf("gpu: resident matrix already closed")
-	}
 	b := m.backend
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if err := b.ensureRunnerLocked(); err != nil {
-		return err
+	if m.closed || b.runner == nil || m.generation != b.generation {
+		return fmt.Errorf("gpu: resident matrix already closed or backend replaced")
 	}
 	rr, ok := b.runner.(residentRunner)
 	if !ok {
@@ -571,16 +595,14 @@ func (m *nativeResident) MatVecQ(_ context.Context, x, out []float32) error {
 }
 
 func (m *nativeResident) Close() error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	b := m.backend
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	if m.closed {
 		return nil
 	}
 	m.closed = true
-	b := m.backend
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.runner == nil {
+	if b.runner == nil || m.generation != b.generation {
 		return nil // backend already closed; device buffers died with it
 	}
 	rr, ok := b.runner.(residentRunner)
@@ -588,6 +610,86 @@ func (m *nativeResident) Close() error {
 		return nil
 	}
 	return rr.freeResident(m.id)
+}
+
+func (b *nativeBackend) GroupedSupported() bool {
+	return b.kind == KindMetal && b.factory.resident
+}
+
+func (b *nativeBackend) checkedResidentLocked(mat ResidentMatrix) (*nativeResident, error) {
+	m, ok := mat.(*nativeResident)
+	if !ok || m == nil || m.backend != b || m.closed || b.runner == nil || m.generation != b.generation {
+		return nil, fmt.Errorf("%w: invalid or stale resident matrix", ErrUnsupported)
+	}
+	return m, nil
+}
+
+func (b *nativeBackend) MatVecBatchQ(_ context.Context, matrices []ResidentMatrix, x, out []float32) error {
+	if len(matrices) < 2 || len(matrices) > 64 || !b.GroupedSupported() {
+		return ErrUnsupported
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	rr, ok := b.runner.(groupedResidentRunner)
+	if !ok {
+		return ErrUnsupported
+	}
+	ids := make([]uint64, len(matrices))
+	params := make([]Params, len(matrices))
+	var kernel string
+	rows := 0
+	for i, mat := range matrices {
+		m, err := b.checkedResidentLocked(mat)
+		if err != nil {
+			return err
+		}
+		if i == 0 {
+			kernel = m.kernel
+		}
+		// 16-byte aligned output offsets, identical input/kernel.
+		if m.cols != len(x) || m.kernel != kernel || rows%4 != 0 ||
+			m.rows <= 0 || uint32(m.rows) > b.kind.Caps().MaxGridX || m.rows > len(out)-rows {
+			return ErrUnsupported
+		}
+		ids[i], params[i] = m.id, m.params
+		rows += m.rows
+	}
+	if rows != len(out) {
+		return ErrUnsupported
+	}
+	return rr.runResidentBatch(ids, kernel, params, x, out)
+}
+
+func (b *nativeBackend) FusedFFNQ(_ context.Context, gate, up, down ResidentMatrix, x, out []float32) error {
+	if !b.GroupedSupported() {
+		return ErrUnsupported
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	rr, ok := b.runner.(groupedResidentRunner)
+	if !ok {
+		return ErrUnsupported
+	}
+	var mats [3]*nativeResident
+	for i, mat := range []ResidentMatrix{gate, up, down} {
+		m, err := b.checkedResidentLocked(mat)
+		if err != nil {
+			return err
+		}
+		mats[i] = m
+	}
+	g, u, d := mats[0], mats[1], mats[2]
+	if g.cols != len(x) || u.cols != g.cols || g.rows != u.rows ||
+		d.cols != g.rows || d.rows != len(out) || g.rows <= 0 || d.rows <= 0 ||
+		uint32(g.rows) > b.kind.Caps().MaxGridX || uint32(d.rows) > b.kind.Caps().MaxGridX {
+		return ErrUnsupported
+	}
+	silu, err := elementwiseShape(OpSiLUMul, g.rows, 0, 0)
+	if err != nil {
+		return err
+	}
+	return rr.runResidentFFN([3]uint64{g.id, u.id, d.id},
+		[3]string{g.kernel, u.kernel, d.kernel}, [3]Params{g.params, u.params, d.params}, silu, x, out)
 }
 
 func (b *nativeBackend) MatVecQ(_ context.Context, typ uint32, weights []byte, rows, cols int, x, out []float32) error {
@@ -653,6 +755,12 @@ func matVecKernel(typ uint32) (string, bool) {
 	switch typ {
 	case TypeF32:
 		return "ll_matvec_f32", true
+	case TypeF16:
+		return "ll_matvec_f16", true
+	case TypeQ4_0:
+		return "ll_matvec_q4_0", true
+	case TypeIQ4_NL:
+		return "ll_matvec_iq4_nl", true
 	case TypeQ8_0:
 		return "ll_matvec_q8_0", true
 	case TypeQ4_K:
@@ -675,11 +783,11 @@ func KernelNames() []string {
 }
 
 // KernelNamesFor keeps the common list stable for CUDA and adds
-// the two codebook kernels only to Metal's compiled pipeline set.
+// extra Apple Silicon kernels only to Metal's compiled pipeline set.
 func KernelNamesFor(kind Kind) []string {
 	names := KernelNames()
 	if kind == KindMetal {
-		names = append(names, "ll_matvec_iq1_s", "ll_matvec_iq3_s")
+		names = append(names, "ll_matvec_iq1_s", "ll_matvec_iq3_s", "ll_matvec_iq4_nl", "ll_matvec_f16", "ll_matvec_q4_0")
 	}
 	return names
 }

@@ -469,6 +469,7 @@ func expertWeightsFromSlices(tensors []TensorInfo, slices [][]byte, hidden, inte
 	for i, t := range tensors {
 		rows, cols := shapes[i][0], shapes[i][1]
 		if q, err := newQuantMatrix(t.Type, slices[i], rows, cols); err == nil {
+			q.gpuTransient = true
 			mats[i] = weightMatrix{q: q, rows: rows, cols: cols}
 			continue
 		}

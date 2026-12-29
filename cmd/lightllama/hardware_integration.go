@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"runtime"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -231,8 +232,15 @@ func startAdaptiveRAMCache(c *expertFetchCache) {
 		defaults := defaultRAMCaches()
 		trunk := speedEnvMB("LIGHTLLAMA_QWEN4_CACHE_MB", defaults.TrunkMB)
 		experts := speedEnvMB("LIGHTLLAMA_QWEN4_EXPERT_CACHE_MB", defaults.ExpertMB)
-		gpuBudget := gpuEnvInt64("LIGHTLLAMA_GPU_BUDGET_MB", gpuDefaultBudgetMiBForHost(total)) << 20
-		maxBytes = max64(64<<20, total/2-trunk-experts-gpuBudget)
+		var gpuBudget int64
+		if explicitGPURequested() {
+			gpuBudget = gpuEnvInt64("LIGHTLLAMA_GPU_BUDGET_MB", gpuAutoBudgetMiB(runtime.GOOS, runtime.GOARCH, total)) << 20
+		}
+		maxBytes = max64(64<<20, nativeCacheEnvelopeBytes(runtime.GOOS, runtime.GOARCH, total)-trunk-experts-gpuBudget)
+		if initial > maxBytes {
+			initial = maxBytes
+			c.ResizeMem(initial)
+		}
 	}
 	ctrl := newAdaptiveRAMController(adaptiveRAMConfig{
 		InitialBytes:     initial,

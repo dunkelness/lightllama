@@ -34,4 +34,20 @@ unsigned long long ll_metal_upload(void *vh,
                                           size_t a_bytes,
                                           char *err, int cap);
 
+/* Grouped launches: one synchronous command buffer, same weights as
+ * ordinary resident matvec. Params are packed 48-byte records. */
+int ll_metal_run_batch(void *vh, const char *kernel,
+                       const unsigned long long *ids, const unsigned int *rows,
+                       const unsigned char *params, int count,
+                       const float *x, size_t x_count, float *out, size_t out_count,
+                       char *err, int cap);
+
+int ll_metal_run_ffn(void *vh,
+                     unsigned long long gate_id, unsigned long long up_id,
+                     unsigned long long down_id,
+                     const char *gate_kernel, const char *up_kernel,
+                     const char *down_kernel,
+                     const unsigned char *params, unsigned int inter,
+                     const float *x, size_t x_count, float *out, size_t out_count,
+                     char *err, int cap);
 #endif

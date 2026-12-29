@@ -65,6 +65,19 @@ func dequantBlock(typ uint32, block []byte, out []float32) {
 	switch typ {
 	case TypeF32:
 		out[0] = math.Float32frombits(binary.LittleEndian.Uint32(block))
+	case TypeF16:
+		out[0] = f16ToF32(binary.LittleEndian.Uint16(block))
+	case TypeQ4_0, TypeIQ4_NL:
+		d := f16ToF32(binary.LittleEndian.Uint16(block))
+		codebook := [16]int8{-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113}
+		for i := 0; i < 32; i++ {
+			code := (block[2+i%16] >> uint(4*(i/16))) & 15
+			if typ == TypeIQ4_NL {
+				out[i] = d * float32(codebook[code])
+			} else {
+				out[i] = d * float32(int(code)-8)
+			}
+		}
 	case TypeQ8_0:
 		d := f16ToF32(binary.LittleEndian.Uint16(block))
 		for i := 0; i < 32; i++ {

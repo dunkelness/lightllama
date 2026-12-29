@@ -28,7 +28,10 @@ var (
 // silently picking one could execute a call the model quoted as an
 // example of another format.
 func (p *parser) extract(content string) ([]rawCall, string, string, bool, error) {
-	if m := trailingPartialMarker(content); m != "" {
+	// Tool arguments frequently contain source code with literal XML
+	// markers. Detect protocol only outside complete JSON payloads.
+	probe := MaskJSONToolPayloads(content)
+	if m := trailingPartialMarker(probe); m != "" {
 		return nil, "", "unterminated", true, &Error{Kind: ErrUnterminated, Format: m, Message: "reply ends mid tool-call marker (truncated reply? increase max_tokens)"}
 	}
 	type hit struct {
@@ -36,17 +39,17 @@ func (p *parser) extract(content string) ([]rawCall, string, string, bool, error
 		found  bool
 	}
 	probes := []hit{
-		{"deepseek-dsml", strings.Contains(content, "DSML｜invoke")},
-		{"deepseek-tokens", strings.Contains(content, "<｜tool▁call▁begin｜>")},
-		{"mistral", strings.Contains(content, "[TOOL_CALLS]")},
-		{"granite", strings.Contains(content, "<|tool_call|>")},
-		{"gemma", strings.Contains(content, "<start_function_call>")},
-		{"invoke", strings.Contains(content, "<function_calls>") || invokeRe.MatchString(content)},
-		{"llama-python-tag", strings.Contains(content, "<|python_tag|>")},
-		{"qwen-coder", strings.Contains(content, "<function=") && strings.Contains(content, "<parameter=")},
-		{"llama-function", strings.Contains(content, "<function=")},
-		{"glm", strings.Contains(content, "<tool_call>") && strings.Contains(content, "<arg_key>")},
-		{"hermes", strings.Contains(content, "<tool_call>")},
+		{"deepseek-dsml", strings.Contains(probe, "DSML｜invoke")},
+		{"deepseek-tokens", strings.Contains(probe, "<｜tool▁call▁begin｜>")},
+		{"mistral", strings.Contains(probe, "[TOOL_CALLS]")},
+		{"granite", strings.Contains(probe, "<|tool_call|>")},
+		{"gemma", strings.Contains(probe, "<start_function_call>")},
+		{"invoke", strings.Contains(probe, "<function_calls>") || invokeRe.MatchString(probe)},
+		{"llama-python-tag", strings.Contains(probe, "<|python_tag|>")},
+		{"qwen-coder", strings.Contains(probe, "<function=") && strings.Contains(probe, "<parameter=")},
+		{"llama-function", strings.Contains(probe, "<function=")},
+		{"glm", strings.Contains(probe, "<tool_call>") && strings.Contains(probe, "<arg_key>")},
+		{"hermes", strings.Contains(probe, "<tool_call>")},
 	}
 	var formats []string
 	for _, h := range probes {
@@ -98,11 +101,52 @@ func (p *parser) extract(content string) ([]rawCall, string, string, bool, error
 	}
 	// Unterminated explicit markup: attempted, never prose.
 	for _, m := range []string{"<tool_call>", "<function=", "[TOOL_CALLS]", "<|tool_call|>", "<start_function_call>", "<function_calls>", "<｜tool▁calls▁begin｜>"} {
-		if strings.Contains(content, m) {
+		if strings.Contains(probe, m) {
 			return nil, "", "unterminated", true, &Error{Kind: ErrUnterminated, Format: m, Message: "unterminated tool call block (truncated reply? increase max_tokens)"}
 		}
 	}
 	return p.extractBare(content)
+}
+
+// MaskJSONToolPayloads returns a same-byte-length structural view.
+// It masks complete JSON values after Hermes openers, plus a whole
+// bare JSON reply, so tags quoted inside arguments cannot be mistaken
+// for another tool format or a reasoning delimiter. Original bytes
+// are always used for parsing/execution.
+func MaskJSONToolPayloads(content string) string {
+	masked := []byte(content)
+	mask := func(start, end int) {
+		for i := start; i < end; i++ {
+			masked[i] = ' '
+		}
+	}
+	trim := strings.TrimLeft(content, " \t\r\n")
+	start := len(content) - len(trim)
+	if strings.HasPrefix(trim, "{") || strings.HasPrefix(trim, "[") {
+		if raw, end, err := scanJSONValue(trim); err == nil && json.Valid(raw) && strings.TrimSpace(trim[end:]) == "" {
+			mask(start, start+end)
+			return string(masked)
+		}
+	}
+	const open = "<tool_call>"
+	for at := 0; at < len(content); {
+		i := strings.Index(content[at:], open)
+		if i < 0 {
+			break
+		}
+		begin := at + i + len(open)
+		body := strings.TrimLeft(content[begin:], " \t\r\n")
+		start := len(content) - len(body)
+		if strings.HasPrefix(body, "{") {
+			if _, end, err := scanJSONValue(body); err == nil {
+				mask(start, start+end)
+				at = start+end
+				continue
+			}
+		}
+		at = begin
+	}
+	return string(masked)
 }
 
 func contains(s []string, v string) bool {
@@ -123,6 +167,9 @@ func stripBlocks(content string, re *regexp.Regexp) string {
 func (p *parser) callFromJSON(s, format string) (rawCall, error) {
 	fixed, notes, err := repairJSON(strings.TrimSpace(s), p.opts.Repair)
 	if err != nil {
+		return rawCall{}, &Error{Kind: ErrInvalidJSON, Format: format, Message: err.Error()}
+	}
+	if err := rejectDuplicateJSONKeys(fixed); err != nil {
 		return rawCall{}, &Error{Kind: ErrInvalidJSON, Format: format, Message: err.Error()}
 	}
 	p.repairs = append(p.repairs, notes...)
@@ -189,6 +236,34 @@ func (p *parser) extractHermes(content string) ([]rawCall, string, string, bool,
 			break
 		}
 		before, tail := rest[:i], rest[i+len("<tool_call>"):]
+		body := strings.TrimSpace(tail)
+		// Find the close only after the balanced JSON object. A literal
+		// "</tool_call>" in an HTML/file argument is not the delimiter.
+		if raw, end, err := scanJSONValue(body); err == nil {
+			after := strings.TrimLeft(body[end:], " \t\r\n")
+			if strings.HasPrefix(after, "</tool_call>") {
+				rc, err := p.callFromJSON(string(raw), "hermes")
+				if err != nil {
+					return nil, "", "hermes", true, err
+				}
+				raws = append(raws, rc)
+				rest = before + after[len("</tool_call>"):]
+				continue
+			}
+			if p.opts.Repair && strings.TrimSpace(after) == "" {
+				rc, err := p.callFromJSON(string(raw), "hermes")
+				if err != nil {
+					return nil, "", "hermes", true, err
+				}
+				raws = append(raws, rc)
+				p.repair("closed missing </tool_call> (truncated reply, JSON complete)")
+				rest = before
+				break
+			}
+			return nil, "", "hermes", true, &Error{Kind: ErrUnterminated, Format: "hermes", Message: "complete JSON followed by invalid or missing tool-call closing marker"}
+		}
+		// Bounded repair for an object missing braces but with an actual
+		// closing tag; no arbitrary tail or second call is discarded.
 		if j := strings.Index(tail, "</tool_call>"); j >= 0 {
 			rc, err := p.callFromJSON(tail[:j], "hermes")
 			if err != nil {
@@ -199,19 +274,8 @@ func (p *parser) extractHermes(content string) ([]rawCall, string, string, bool,
 			continue
 		}
 		// Unclosed trailing block.
-		body := strings.TrimSpace(tail)
 		if !p.opts.Repair || body == "" {
 			return nil, "", "hermes", true, &Error{Kind: ErrUnterminated, Format: "hermes", Message: "unterminated <tool_call> block (truncated reply? increase max_tokens)"}
-		}
-		if raw, end, err := scanJSONValue(body); err == nil {
-			rc, err := p.callFromJSON(string(raw), "hermes")
-			if err != nil {
-				return nil, "", "hermes", true, err
-			}
-			raws = append(raws, rc)
-			p.repair("closed missing </tool_call> (truncated reply, JSON complete)")
-			rest = before + body[end:]
-			break
 		}
 		if _, _, err := repairJSON(body, true); err != nil {
 			return nil, "", "hermes", true, &Error{Kind: ErrUnterminated, Format: "hermes", Message: "unterminated <tool_call> block, JSON truncated mid-value (increase max_tokens)"}

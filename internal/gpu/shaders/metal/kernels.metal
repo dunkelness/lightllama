@@ -111,6 +111,53 @@ kernel void ll_matvec_f32(LL_MATVEC_ARGS) {
     if (tid == 0u) out[row] = total;
 }
 
+// F16 and 32-value nibble formats: all 8 SIMD groups work on
+// independent blocks, without a shared-scale barrier per block.
+kernel void ll_matvec_f16(LL_MATVEC_ARGS) {
+    uint row = tgid.y * tpg.x + tgid.x;
+    if (row >= p.rows) return;
+    device const half *w = reinterpret_cast<device const half *>(a) + ulong(row) * p.cols;
+    float acc = 0.0f;
+    for (uint c = tid; c < p.cols; c += 256u) acc += float(w[c]) * b[c];
+    threadgroup float red[256];
+    float total = ll_reduce_sum(red, tid, acc);
+    if (tid == 0u) out[row] = total;
+}
+
+constant int ll_iq4nl_codebook[16] = {-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
+
+kernel void ll_matvec_iq4_nl(LL_MATVEC_ARGS) {
+    uint row = tgid.y * tpg.x + tgid.x;
+    if (row >= p.rows) return;
+    device const uchar *rowp = a + ulong(row) * p.row_stride_bytes;
+    uint lane = tid % 32u;
+    float acc = 0.0f;
+    for (uint blk = tid / 32u; blk < p.blocks_per_row; blk += 8u) {
+        device const uchar *q = rowp + ulong(blk) * 18u;
+        uint code = (uint(q[2u + lane%16u]) >> (4u*(lane/16u))) & 15u;
+        acc += (ll_f16(q) * float(ll_iq4nl_codebook[code])) * b[32u*blk+lane];
+    }
+    threadgroup float red[256];
+    float total = ll_reduce_sum(red, tid, acc);
+    if (tid == 0u) out[row] = total;
+}
+
+kernel void ll_matvec_q4_0(LL_MATVEC_ARGS) {
+    uint row = tgid.y * tpg.x + tgid.x;
+    if (row >= p.rows) return;
+    device const uchar *rowp = a + ulong(row) * p.row_stride_bytes;
+    uint lane = tid % 32u;
+    float acc = 0.0f;
+    for (uint blk = tid / 32u; blk < p.blocks_per_row; blk += 8u) {
+        device const uchar *q = rowp + ulong(blk) * 18u;
+        uint code = (uint(q[2u + lane%16u]) >> (4u*(lane/16u))) & 15u;
+        acc += (ll_f16(q) * float(int(code)-8)) * b[32u*blk+lane];
+    }
+    threadgroup float red[256];
+    float total = ll_reduce_sum(red, tid, acc);
+    if (tid == 0u) out[row] = total;
+}
+
 kernel void ll_matvec_q8_0(LL_MATVEC_ARGS) {
     uint row = tgid.y * tpg.x + tgid.x;
     if (row >= p.rows) return;
@@ -788,25 +835,20 @@ kernel void ll_matvec_iq1_s(LL_MATVEC_ARGS) {
     if (row >= p.rows) return;
     device const uchar *rowp = a + ulong(row) * p.row_stride_bytes;
     uint g = tid / 32u, lane = (tid / 8u) % 4u, j = tid % 8u;
-    threadgroup float scales[8];
-    threadgroup float deltas[8];
-    threadgroup uint highs[8];
+    // Each SIMD group reads its own shared-format scale. Trading
+    // a uniform lane load for two full-group barriers per block
+    // removes synchronisation from the inner decode loop.
     float acc = 0.0f;
     for (uint blk = 0u; blk < p.blocks_per_row; ++blk) {
         device const uchar *q = rowp + ulong(blk) * 50u;
-        if (tid < 8u) {
-            uint high = uint(q[34u+2u*tid]) | (uint(q[35u+2u*tid]) << 8u);
-            highs[tid] = high;
-            scales[tid] = ll_f16(q) * float(2u*((high >> 12u)&7u)+1u);
-            deltas[tid] = (high & 0x8000u) ? -0.125f : 0.125f;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        uint index = uint(q[2u+4u*g+lane]) | (((highs[g] >> (3u*lane)) & 7u) << 8u);
+        uint high = uint(q[34u+2u*g]) | (uint(q[35u+2u*g]) << 8u);
+        float scale = ll_f16(q) * float(2u*((high >> 12u)&7u)+1u);
+        float delta = (high & 0x8000u) ? -0.125f : 0.125f;
+        uint index = uint(q[2u+4u*g+lane]) | (((high >> (3u*lane)) & 7u) << 8u);
         uint word = ll_iq1s_grid[2u*index+j/4u];
         uint code = (word >> (8u*(j%4u))) & 255u;
         int value = code < 128u ? int(code) : int(code)-256;
-        acc += (scales[g] * (float(value) + deltas[g])) * b[blk*256u+tid];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        acc += (scale * (float(value) + delta)) * b[blk*256u+tid];
     }
     threadgroup float red[256];
     float total = ll_reduce_sum(red, tid, acc);
@@ -819,22 +861,17 @@ kernel void ll_matvec_iq3_s(LL_MATVEC_ARGS) {
     device const uchar *rowp = a + ulong(row) * p.row_stride_bytes;
     uint g = tid / 32u, i = tid / 8u, j = tid % 8u;
     uint lane = i % 4u, halfrow = j / 4u;
-    threadgroup float scales[8];
     float acc = 0.0f;
     for (uint blk = 0u; blk < p.blocks_per_row; ++blk) {
         device const uchar *q = rowp + ulong(blk) * 110u;
-        if (tid < 8u) {
-            uint local = (uint(q[106u+tid/2u]) >> (4u*(tid%2u))) & 15u;
-            scales[tid] = ll_f16(q) * float(1u+2u*local);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint local = (uint(q[106u+g/2u]) >> (4u*(g%2u))) & 15u;
+        float scale = ll_f16(q) * float(1u+2u*local);
         uint index = uint(q[2u+2u*i+halfrow]) |
             (((uint(q[66u+g]) >> (2u*lane+halfrow)) & 1u) << 8u);
         uint code = (ll_iq3s_grid[index] >> (8u*(j%4u))) & 255u;
-        float w = scales[g] * float(code);
+        float w = scale * float(code);
         if ((uint(q[74u+i]) >> j) & 1u) w = -w;
         acc += w * b[blk*256u+tid];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     threadgroup float red[256];
     float total = ll_reduce_sum(red, tid, acc);

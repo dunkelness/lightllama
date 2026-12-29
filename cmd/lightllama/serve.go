@@ -1704,6 +1704,14 @@ func (pg *parsedGen) effectiveRequest() serveGenRequest {
 	var instruction string
 	if len(pg.tools) > 0 && pg.toolChoice != "none" {
 		instruction += toolInstructionFor(pg.req.Model, pg.tools, pg.toolChoice, pg.parallel)
+		if req.Think == "" {
+			req.Think = "low"
+			if pg.toolChoice != "auto" {
+				req.Think = "off" // explicitly required action
+			}
+		}
+	} else if len(pg.tools) > 0 && req.Think == "" {
+		req.Think = "off"
 	}
 	instruction += formatInstruction(pg.format)
 	if req.Mode != "chat" {
@@ -1753,7 +1761,7 @@ func (pg *parsedGen) effectiveRequest() serveGenRequest {
 }
 
 func (pg *parsedGen) buffered() bool {
-	return pg.format != nil || (len(pg.tools) > 0 && pg.toolChoice != "none")
+	return pg.format != nil || len(pg.tools) > 0
 }
 
 // --- generation execution ------------------------------------------------
@@ -1830,13 +1838,20 @@ func (s *serveMux) runGeneration(ctx context.Context, pg *parsedGen, emitDelta f
 	out := &genOutcome{finishReason: "stop", loadDuration: loadDuration}
 	attempt := func(req serveGenRequest) (serveGenResult, error) {
 		parser := &thinkStreamParser{}
+		contentStarted := false
 		emit := func(chunk string) error {
 			if emitDelta == nil {
 				return nil
 			}
 			for _, d := range parser.push(chunk) {
 				if pg.buffered() {
+					contentStarted = contentStarted || d.Content != ""
 					d.Content = "" // validated content ships whole, later
+					if contentStarted {
+						// A tag inside a quoted code argument is not
+						// new reasoning to stream as a separate field.
+						d.Thinking = ""
+					}
 				}
 				if d.Thinking == "" && d.Content == "" {
 					continue
@@ -1851,7 +1866,11 @@ func (s *serveMux) runGeneration(ctx context.Context, pg *parsedGen, emitDelta f
 		if err == nil && emitDelta != nil {
 			for _, d := range parser.flush() {
 				if pg.buffered() {
+					contentStarted = contentStarted || d.Content != ""
 					d.Content = ""
+					if contentStarted {
+						d.Thinking = ""
+					}
 				}
 				if d.Thinking == "" && d.Content == "" {
 					continue
@@ -1894,7 +1913,7 @@ func (s *serveMux) runGeneration(ctx context.Context, pg *parsedGen, emitDelta f
 		// a tool call is a valid turn and the format constrains only
 		// text answers (validating the <tool_call> block as JSON
 		// first made the combination unusable).
-		if len(pg.tools) > 0 && pg.toolChoice != "none" {
+		if len(pg.tools) > 0 {
 			calls, rest, attempted, perr := parseToolCallsFor(pg.req.Model, content, pg.tools, pg.toolChoice, pg.parallel)
 			switch {
 			case perr != nil && attempted:
@@ -1923,6 +1942,9 @@ func (s *serveMux) runGeneration(ctx context.Context, pg *parsedGen, emitDelta f
 				invalidCode = "invalid_tool_call"
 			}
 		}
+		if invalid == nil && len(pg.tools) > 0 && len(out.toolCalls) == 0 && strings.TrimSpace(content) == "" {
+			invalid, invalidCode = fmt.Errorf("model produced no final reply or tool call"), "invalid_tool_call"
+		}
 		if invalid == nil && len(out.toolCalls) == 0 && pg.format != nil {
 			canonical, perr := parseStructured(content, pg.format)
 			if perr != nil {
@@ -1937,14 +1959,23 @@ func (s *serveMux) runGeneration(ctx context.Context, pg *parsedGen, emitDelta f
 		if res.FinishReason == "length" {
 			invalid = fmt.Errorf("%w (reply hit max_tokens=%d; increase max_tokens)", invalid, pg.req.MaxTokens)
 		}
-		if round >= 1 {
+		maxRepairs := 1
+		if invalidCode == "invalid_tool_call" {
+			maxRepairs = 2 // bounded retry, never execute a rejected call
+		}
+		if round >= maxRepairs {
 			return nil, &serveError{http.StatusBadGateway, invalidCode,
-				fmt.Sprintf("%v (after one repair attempt; raw reply: %.500s)", invalid, content)}
+				fmt.Sprintf("%v (after %d repair attempt(s); raw reply: %.500s)", invalid, maxRepairs, content)}
 		}
 		repair := req
 		correction := fmt.Sprintf("Your previous reply was invalid: %v. Reply again correctly, following the instructions exactly, with no extra commentary.", invalid)
 		if invalidCode == "invalid_tool_call" {
-			correction = toolcall.RepairPrompt(invalid, toToolcallTools(pg.tools), toolFamily(pg.req.Model), content)
+			repair.Think = "off"
+			repair.PreferNative = true
+			correction = toolcall.RepairPromptWithOptions(invalid, toToolcallTools(pg.tools), toolFamily(pg.req.Model), content, pg.toolChoice, pg.parallel)
+			if pg.toolChoice == "auto" && strings.TrimSpace(content) == "" {
+				correction = "Your previous reply had no final answer. Answer directly or emit a complete valid tool call if needed. Do not output only reasoning."
+			}
 		}
 		if repair.Mode == "chat" {
 			repair.Messages = append(append([]serveMessage{}, req.Messages...),
