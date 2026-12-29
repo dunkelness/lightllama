@@ -527,6 +527,12 @@ func TestGPUResidentExpertsSkipHostLoadAndFallback(t *testing.T) {
  _,got,errs:=moeReadyExpertBatches(d,x,2,[]int{0,1},src,8)
  if reads.Load()!=0 || d.residentExpertHits.Load()!=2 {t.Fatalf("reads=%d cached=%d",reads.Load(),d.residentExpertHits.Load())}
  for i,e:=range errs {if e!=nil {t.Fatal(e)};closeEnough(t,got[i],want[i])}
+ // A lone verified GPU expert must not fall through to the host source.
+ _,single,singleErrs:=moeReadyExpertBatches(d,x,2,[]int{1},src,8)
+ if singleErrs[0]!=nil || reads.Load()!=0 || d.residentExpertHits.Load()!=3 {
+  t.Fatalf("singleton resident reads=%d hits=%d errs=%v",reads.Load(),d.residentExpertHits.Load(),singleErrs)
+ }
+ closeEnough(t,single[0],want[1])
  fake.failGroup=true
  _,got,errs=moeReadyExpertBatches(d,x,2,[]int{0,1},src,8)
  if reads.Load()!=2 {t.Fatalf("failed resident command did not fetch both experts: %d",reads.Load())}

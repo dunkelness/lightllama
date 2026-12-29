@@ -735,7 +735,7 @@ func (b *nativeBackend) MoESupported() bool {
 }
 
 func (b *nativeBackend) MoEFFNQ(_ context.Context, matrices []ResidentMatrix, x, out []float32) error {
-	if !b.MoESupported() || len(matrices)%3 != 0 || len(matrices) < 6 || len(matrices) > 24 {
+	if !b.MoESupported() || len(matrices)%3 != 0 || len(matrices) < 3 || len(matrices) > 24 {
 		return ErrUnsupported
 	}
 	b.mu.Lock()

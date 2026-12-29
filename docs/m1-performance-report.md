@@ -78,3 +78,26 @@ LIGHTLLAMA_PREFILL_PIPELINE=0 LIGHTLLAMA_ADAPTIVE_PREFILL=0 lightllama run qwen4
 `LIGHTLLAMA_LOOKAHEAD_LAYERS=2|3|4` limits distance (default 4).
 `LIGHTLLAMA_PREFILL_CHUNK=1..128` overrides automatic chunk size;
 `LIGHTLLAMA_ADAPTIVE_EXPERT_RESIDENCY=0` keeps the prior fixed speculative share.
+
+## Wider Metal groups and independent projections
+
+The default expert batch target is now eight (previously four), matching
+Qwen4's eight active experts. A verified singleton can remain on the
+same resident MoE path; no host fetch is required. Independent grouped
+matvec projections and the gate/up phase of a shape-compatible fused
+FFN use concurrent dispatch, with disjoint output ranges and phase
+barriers. Each path falls back independently to the ordered implementation
+if Metal rejects its command. No router weighting or summation order
+changes.
+
+Strict hardware check (also exercises 1, 2 and 8 expert slots):
+```sh
+LIGHTLLAMA_METAL_MOE_PARALLEL=force LIGHTLLAMA_METAL_PROJECTIONS_PARALLEL=force lightllama gpu-selftest metal
+```
+
+A/B switches: `LIGHTLLAMA_METAL_MOE_BATCH_SIZE=4` restores the previous
+batch target; `LIGHTLLAMA_METAL_PROJECTIONS_PARALLEL=0` disables the new
+concurrent projection/FFN path. Compare warm decode speed and
+`gpu_call_sum_s`, `gpu_device_s`, `moe_experts` and `moe_groups`.
+Larger groups can be less beneficial if IO is slow or memory pressure
+is high. Numerical first-use checks and fallback remain enabled by default.

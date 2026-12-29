@@ -17,6 +17,8 @@ typedef struct {
     unsigned long long next_id;
     unsigned long long gpu_ns;
     int moe_concurrent_failed;
+    int batch_concurrent_failed;
+    int ffn_concurrent_failed;
     // Reusable per-launch scratch (x in, out): grow-only, released
     // in ll_metal_destroy. Launches are serialised by the Go
     // nativeBackend mutex, so one pair serves every launch; decode
@@ -346,6 +348,23 @@ static id<MTLBuffer> ll_metal_resident(ll_metal_handle *h, unsigned long long id
     return [h->buffers objectForKey:[NSNumber numberWithUnsignedLongLong:ident]];
 }
 
+// Independent projections write non-overlapping output ranges.
+static int ll_metal_encode_parallel(ll_metal_handle *h, id<MTLComputeCommandEncoder> enc,
+    const char *kernel, id<MTLBuffer> a, size_t ao, id<MTLBuffer> b, size_t bi,
+    id<MTLBuffer> out, size_t oo, const unsigned char *p, unsigned int groups);
+static int ll_metal_moe_concurrent(ll_metal_handle *h, const unsigned long long *ids, int count,
+    const char *g, const char *u, const char *d, const unsigned char *params,
+    unsigned int inter, const float *x, size_t x_count, float *out, size_t out_count,
+    char *err, int cap);
+static int ll_metal_projection_parallel_strict(void) {
+    const char *mode = getenv("LIGHTLLAMA_METAL_PROJECTIONS_PARALLEL");
+    return mode && strcmp(mode,"force")==0;
+}
+static int ll_metal_projection_parallel_enabled(void) {
+    const char *mode = getenv("LIGHTLLAMA_METAL_PROJECTIONS_PARALLEL");
+    return !mode || strcmp(mode,"0") != 0;
+}
+
 int ll_metal_run_batch(void *vh, const char *kernel,
                        const unsigned long long *ids, const unsigned int *rows,
                        const unsigned char *params, int count,
@@ -366,6 +385,40 @@ int ll_metal_run_batch(void *vh, const char *kernel,
             return 0;
         }
         memcpy([bx contents], x, x_count * sizeof(float));
+        // Validate every range before encoding or submitting any work.
+        size_t checked = 0;
+        for (int i=0;i<count;i++) {
+            if (!rows[i] || checked > out_count || rows[i] > out_count-checked || checked%4) {
+                ll_metal_set_err(err,cap,@"grouped matvec output bounds/alignment");
+                return 0;
+            }
+            checked += rows[i];
+        }
+        if (checked != out_count) {
+            ll_metal_set_err(err,cap,@"grouped matvec output size mismatch");
+            return 0;
+        }
+        if (!h->batch_concurrent_failed && ll_metal_projection_parallel_enabled()) {
+            if (@available(macOS 10.14, *)) {
+                id<MTLCommandBuffer> parallel = [h->queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [parallel computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                if (enc) {
+                    int ok=1;
+                    size_t off=0;
+                    for (int i=0;i<count && ok;i++) {
+                        ok=ll_metal_encode_parallel(h,enc,kernel,ll_metal_resident(h,ids[i]),0,
+                            bx,0,bo,off*sizeof(float),params+i*48,rows[i]);
+                        off+=rows[i];
+                    }
+                    [enc endEncoding];
+                    if (ok && ll_metal_group_finish(h,parallel,bo,out,out_count,err,cap)) return 1;
+                }
+                // Failed parallel paths are disabled independently; the
+                // original ordered command recomputes the whole output.
+                h->batch_concurrent_failed=1;
+                if (ll_metal_projection_parallel_strict()) { ll_metal_set_err(err,cap,@"concurrent projections failed (strict test)"); return 0; }
+            }
+        }
         id<MTLCommandBuffer> cmd = [h->queue commandBuffer];
         size_t offset = 0;
         for (int i = 0; i < count; ++i) {
@@ -401,6 +454,18 @@ int ll_metal_run_ffn(void *vh,
             ll_metal_set_err(err, cap, @"invalid fused FFN shape");
             return 0;
         }
+        // Gate and up are independent even for a single/shared expert.
+        // Reuse the grouped three-phase encoder when its aligned shape fits.
+        if (!h->ffn_concurrent_failed && ll_metal_projection_parallel_enabled() &&
+            x_count==out_count && x_count%4==0 && inter%4==0) {
+            if (@available(macOS 10.14, *)) {
+                const unsigned long long ids[3]={gate_id,up_id,down_id};
+                if (ll_metal_moe_concurrent(h,ids,1,gate_kernel,up_kernel,down_kernel,
+                    params,inter,x,x_count,out,out_count,err,cap)) return 1;
+                h->ffn_concurrent_failed=1;
+                if (ll_metal_projection_parallel_strict()) { ll_metal_set_err(err,cap,@"concurrent FFN failed (strict test)"); return 0; }
+            }
+        }
         size_t mid_bytes = (size_t)inter * sizeof(float);
         id<MTLBuffer> bx = ll_metal_scratch(h, &h->scratch_b,
             &h->scratch_b_cap, x_count * sizeof(float));
@@ -431,7 +496,7 @@ int ll_metal_run_ffn(void *vh,
     }
 }
 
-// One command for 2..8 independent experts. Separate tracked encoders
+// One command for 1..8 independent experts. Separate tracked encoders
 // keep each expert's gate/up/mid alive until down consumes it; the same
 // scratch triplet is then reused by the next expert. Outputs remain
 // separate to preserve the engine's exact router-weighted sum order.
@@ -496,7 +561,7 @@ int ll_metal_run_moe(void *vh, const unsigned long long *ids, int count,
     char *err, int cap) {
     ll_metal_handle *h = vh;
     @autoreleasepool {
-        if (!h || count < 2 || count > 8 || !inter || !x_count ||
+        if (!h || count < 1 || count > 8 || !inter || !x_count ||
             x_count > 65535 || x_count % 4 || out_count != x_count * (size_t)count) {
             ll_metal_set_err(err, cap, @"invalid MoE group shape");
             return 0;

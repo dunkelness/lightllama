@@ -212,7 +212,7 @@ func (r *metalRunner) gpuCommandNanoseconds() uint64 {
 
 func (r *metalRunner) runResidentMoE(ids []uint64, kernels [3]string, params []Params, silu Params, x, out []float32) error {
 	count := len(ids)/3
-	if count < 2 || count > 8 || len(params) != len(ids) || len(x) == 0 || len(out) == 0 {
+	if count < 1 || count > 8 || len(params) != len(ids) || len(x) == 0 || len(out) == 0 {
 		return ErrUnsupported
 	}
 	g, u, d := C.CString(kernels[0]), C.CString(kernels[1]), C.CString(kernels[2])

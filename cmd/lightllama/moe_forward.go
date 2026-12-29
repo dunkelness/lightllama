@@ -415,7 +415,7 @@ func moeReadyExpertBatches(d *gpuDispatcher, x []float32, layer int, experts []i
 			}
 		}()
 	}
-	maxBatch := int(gpuEnvInt64("LIGHTLLAMA_METAL_MOE_BATCH_SIZE", 4))
+	maxBatch := int(gpuEnvInt64("LIGHTLLAMA_METAL_MOE_BATCH_SIZE", 8))
 	maxBatch = max(2, min(8, maxBatch))
 	// Misses fetch while cached experts compute. A refused resident group
 	// re-enters the original demand pipeline and is recomputed fully.

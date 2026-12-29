@@ -645,13 +645,9 @@ func (d *gpuDispatcher) runPinnedExperts(batch []pinnedGPUExpert,x []float32)([]
 	if d.disabled.Load(){for _,e:=range entries {d.release(e)};return nil,false}
 	out:=make([]float32,len(x)*len(batch))
 	start:=time.Now()
-	var err error
-	if len(batch)==1 {
-		if !entries[0].fusedChecked.Load() || !entries[1].fusedChecked.Load() || !entries[2].fusedChecked.Load() {for _,e:=range entries {d.release(e)};return nil,false}
-		if b,ok:=d.grouped();ok {err=b.FusedFFNQ(context.Background(),mats[0],mats[1],mats[2],x,out)} else {err=gpu.ErrUnsupported}
-	} else {
-		err=d.backend.(gpu.ResidentMoEBackend).MoEFFNQ(context.Background(),mats,x,out)
-	}
+	// A singleton can use the same verified MoE kernel as a larger group.
+	// Do not reload its immutable weights merely to get a fused-FFN check.
+	err:=d.backend.(gpu.ResidentMoEBackend).MoEFFNQ(context.Background(),mats,x,out)
 	d.commandWallNS.Add(int64(time.Since(start)))
 	if !d.releaseGroup(entries,err) {return nil,false}
 	// The same immutable weights have already passed numerical verification
@@ -1143,6 +1139,22 @@ func runGPUSelfTest(w io.Writer, requested string) error {
 			}
 			if err := check("grouped MoE expert 0", batch[:hidden], want); err != nil { return err }
 			if err := check("grouped MoE expert 1", batch[hidden:], want2); err != nil { return err }
+            single:=make([]float32,hidden)
+            if err:=moe.MoEFFNQ(ctx,[]gpu.ResidentMatrix{gm2,um2,dm2},x,single);err!=nil {return fmt.Errorf("gpu-selftest singleton MoE: %w",err)}
+            if err:=check("resident singleton MoE",single,want2);err!=nil {return err}
+            eight:=make([]gpu.ResidentMatrix,0,24)
+            for i:=0;i<4;i++ {eight=append(eight,gm,um,dm,gm2,um2,dm2)}
+            wide:=make([]float32,8*hidden)
+            if err:=moe.MoEFFNQ(ctx,eight,x,wide);err!=nil {return fmt.Errorf("gpu-selftest eight experts: %w",err)}
+            for i:=0;i<8;i++ {
+                expected:=want;if i%2!=0 {expected=want2}
+                if err:=check(fmt.Sprintf("grouped MoE 8 expert %d",i),wide[i*hidden:(i+1)*hidden],expected);err!=nil {return err}
+            }
+            projections:=make([]float32,2*inter)
+            if err:=grouped.MatVecBatchQ(ctx,[]gpu.ResidentMatrix{gm,gm2},x,projections);err!=nil {return err}
+            if err:=check("parallel distinct projection 0",projections[:inter],g);err!=nil {return err}
+            if err:=check("parallel distinct projection 1",projections[inter:],g2);err!=nil {return err}
+
 		}
 		// Two identical projections exercise offset output binding
 		// and reuse without another weight upload.
