@@ -120,14 +120,14 @@ func TestGPUDispatchCacheHitAndFallbacks(t *testing.T) {
 			fake.uploads, d.cacheHits.Load(), d.dispatched.Load())
 	}
 
-	// Unsupported type (Q5_K=13) falls back, counted.
-	info := ggmlTypes[13]
-	q5, err := newQuantMatrix(13, make([]byte, 8*(512/info.blockElems)*info.blockBytes), 8, 512)
+	// Unsupported type (Q2_K=10) falls back, counted.
+	info := ggmlTypes[10]
+	q5, err := newQuantMatrix(10, make([]byte, 8*(512/info.blockElems)*info.blockBytes), 8, 512)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if d.tryMatVec(q5, x, make([]float32, 8)) || d.fallbackUnsupported.Load() != 1 {
-		t.Fatal("Q5_K not counted as unsupported fallback")
+		t.Fatal("Q2_K not counted as unsupported fallback")
 	}
 	// Small shape under minElems falls back, counted.
 	d2, _ := newGPUDispatcher(fake, "test", 1<<40, 1<<30)
@@ -564,4 +564,27 @@ func TestGPUHeadWideResidentBatch(t *testing.T) {
  a:=run();before:=d.commands.Load()
  b:=run();closeEnough(t,a,b)
  if reads.Load()!=32 || d.commands.Load()-before!=1 {t.Fatalf("wide head: reads=%d commands=%d",reads.Load(),d.commands.Load()-before)}
+}
+
+type fakeMultiBackend struct { *fakeResidentBackend; batches int }
+func (f *fakeMultiBackend) MatVecMultiQ(ctx context.Context,m gpu.ResidentMatrix,x,out []float32,positions int) error {
+ f.batches++
+ inWidth,outWidth:=len(x)/positions,len(out)/positions
+ for i:=0;i<positions;i++ {if err:=m.MatVecQ(ctx,x[i*inWidth:(i+1)*inWidth],out[i*outWidth:(i+1)*outWidth]);err!=nil {return err}}
+ return nil
+}
+func TestGPUPrefillMultiResidentPositions(t *testing.T) {
+ t.Setenv("LIGHTLLAMA_METAL_PREFILL_MULTI","1")
+ t.Setenv("LIGHTLLAMA_METAL_PREFILL_POSITIONS","4")
+ fake:=&fakeMultiBackend{fakeResidentBackend:&fakeResidentBackend{Reference:gpu.NewReference()}}
+ d,_:=newGPUDispatcher(fake,"multi",1,16<<20)
+ q,x:=testQ4KMatrix(t,64,512,919)
+ xs:=make([][]float32,9)
+ for i:=range xs {xs[i]=append([]float32(nil),x...);xs[i][i]+=float32(i+1)}
+ got,ok:=d.tryMulti(q,xs)
+ if !ok {t.Fatal("multi-vector refused")}
+ for i,v:=range xs {want:=make([]float32,q.rows);q.matvecCPUInto(v,want,1);closeEnough(t,got[i],want)}
+ if fake.batches!=2 || fake.uploads!=1 || d.commands.Load()!=3 || d.multiPositions.Load()!=8 {
+  t.Fatalf("batches=%d uploads=%d commands=%d positions=%d",fake.batches,fake.uploads,d.commands.Load(),d.multiPositions.Load())
+ }
 }

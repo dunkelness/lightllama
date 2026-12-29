@@ -19,6 +19,7 @@ typedef struct {
     int moe_concurrent_failed;
     int batch_concurrent_failed;
     int ffn_concurrent_failed;
+    int multi_concurrent_failed;
     // Reusable per-launch scratch (x in, out): grow-only, released
     // in ll_metal_destroy. Launches are serialised by the Go
     // nativeBackend mutex, so one pair serves every launch; decode
@@ -598,6 +599,45 @@ int ll_metal_run_moe(void *vh, const unsigned long long *ids, int count,
                 return 0;
         }
         return ll_metal_group_finish(h, cmd, bo, out, out_count, err, cap);
+    }
+}
+
+// Multiple position vectors, one immutable matrix and one command.
+int ll_metal_run_multi(void *vh, unsigned long long buffer_id, const char *kernel,
+    const unsigned char *params, unsigned int rows, unsigned int cols, int count,
+    const float *x, size_t x_count, float *out, size_t out_count, char *err, int cap) {
+    ll_metal_handle *h=vh;
+    @autoreleasepool {
+        if (!h || count<2 || count>16 || !rows || !cols || rows%4 || cols%4 ||
+            x_count!=(size_t)count*cols || out_count!=(size_t)count*rows) {
+            ll_metal_set_err(err,cap,@"invalid multi-vector shape");return 0;
+        }
+        id<MTLBuffer> w=ll_metal_resident(h,buffer_id);
+        id<MTLBuffer> bx=ll_metal_scratch(h,&h->scratch_b,&h->scratch_b_cap,x_count*sizeof(float));
+        id<MTLBuffer> bo=ll_metal_scratch(h,&h->scratch_out,&h->scratch_out_cap,out_count*sizeof(float));
+        if(!w || !bx || !bo) {ll_metal_set_err(err,cap,@"multi-vector scratch allocation failed");return 0;}
+        memcpy([bx contents],x,x_count*sizeof(float));
+        // Retry with one ordered encoder if concurrent dispatch fails.
+        for(int pass=0;pass<2;pass++) {
+            int concurrent=(pass==0 && !h->multi_concurrent_failed && ll_metal_projection_parallel_enabled());
+            id<MTLCommandBuffer> cmd=[h->queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc=nil;
+            if(concurrent) {
+                if(@available(macOS 10.14,*)) enc=[cmd computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                else concurrent=0;
+            }
+            if(!concurrent) enc=[cmd computeCommandEncoder];
+            int ok=enc!=nil;
+            for(int i=0;i<count && ok;i++)
+                ok=ll_metal_encode_parallel(h,enc,kernel,w,0,bx,(size_t)i*cols*sizeof(float),
+                    bo,(size_t)i*rows*sizeof(float),params,rows);
+            if(enc) [enc endEncoding];
+            if(ok && ll_metal_group_finish(h,cmd,bo,out,out_count,err,cap)) return 1;
+            if(!concurrent) return 0;
+            h->multi_concurrent_failed=1;
+            if(ll_metal_projection_parallel_strict()) {ll_metal_set_err(err,cap,@"concurrent multi-vector failed (strict test)");return 0;}
+        }
+        return 0;
     }
 }
 

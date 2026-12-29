@@ -238,6 +238,18 @@ func (r *metalRunner) runResidentMoE(ids []uint64, kernels [3]string, params []P
 	return nil
 }
 
+func (r *metalRunner) runResidentMulti(id uint64,kernel string,p Params,x,out []float32,positions int) error {
+    if positions<2 || positions>16 || len(x)==0 || len(out)==0 {return ErrUnsupported}
+    k:=C.CString(kernel);defer C.free(unsafe.Pointer(k))
+    raw:=p.MarshalBinary();errBuf:=make([]byte,512)
+    ok:=C.ll_metal_run_multi(r.h,C.ulonglong(id),k,(*C.uchar)(unsafe.Pointer(&raw[0])),
+        C.uint(p.Rows),C.uint(p.Cols),C.int(positions),(*C.float)(unsafe.Pointer(&x[0])),
+        C.size_t(len(x)),(*C.float)(unsafe.Pointer(&out[0])),C.size_t(len(out)),
+        (*C.char)(unsafe.Pointer(&errBuf[0])),C.int(len(errBuf)))
+    if ok==0 {return fmt.Errorf("gpu: metal multi-vector: %s",cstrMetal(errBuf))}
+    return nil
+}
+
 func (r *metalRunner) freeResident(id uint64) error {
 	if r.h != nil {
 		C.ll_metal_free_buffer(r.h, C.ulonglong(id))

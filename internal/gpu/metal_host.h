@@ -57,4 +57,7 @@ int ll_metal_run_ffn(void *vh,
                      const unsigned char *params, unsigned int inter,
                      const float *x, size_t x_count, float *out, size_t out_count,
                      char *err, int cap);
+int ll_metal_run_multi(void *vh, unsigned long long buffer_id, const char *kernel,
+    const unsigned char *params, unsigned int rows, unsigned int cols, int count,
+    const float *x, size_t x_count, float *out, size_t out_count, char *err, int cap);
 #endif

@@ -349,6 +349,12 @@ type ResidentGroupedBackend interface {
 }
 
 // ResidentMoEBackend batches independent expert FFNs over the same input.
+// ResidentMultiVecBackend runs independent inputs against one immutable
+// resident matrix. Input/output are position-major, with no approximations.
+type ResidentMultiVecBackend interface {
+    MatVecMultiQ(ctx context.Context, mat ResidentMatrix, x,out []float32, positions int) error
+}
+
 type ResidentMoEBackend interface {
 	MoESupported() bool
 	MoEFFNQ(ctx context.Context, matrices []ResidentMatrix, x, out []float32) error
@@ -403,6 +409,9 @@ type groupedResidentRunner interface {
 	runResidentFFN(ids [3]uint64, kernels [3]string, params [3]Params, silu Params, x, out []float32) error
 }
 
+type multiResidentRunner interface {
+    runResidentMulti(id uint64,kernel string,p Params,x,out []float32,positions int) error
+}
 type moeResidentRunner interface {
 	runResidentMoE(ids []uint64, kernels [3]string, params []Params, silu Params, x, out []float32) error
 }
@@ -678,6 +687,17 @@ func (b *nativeBackend) checkedResidentLocked(mat ResidentMatrix) (*nativeReside
 		return nil, fmt.Errorf("%w: invalid or stale resident matrix", ErrUnsupported)
 	}
 	return m, nil
+}
+
+func (b *nativeBackend) MatVecMultiQ(_ context.Context, mat ResidentMatrix, x,out []float32, positions int) error {
+    if b.kind!=KindMetal || positions<2 || positions>16 {return ErrUnsupported}
+    b.mu.Lock();defer b.mu.Unlock()
+    rr,ok:=b.runner.(multiResidentRunner);if !ok {return ErrUnsupported}
+    m,err:=b.checkedResidentLocked(mat);if err!=nil {return err}
+    if m.cols<=0 || m.rows<=0 || m.cols%4!=0 || m.rows%4!=0 ||
+        uint32(m.rows)>b.kind.Caps().MaxGridX || len(x)!=positions*m.cols || len(out)!=positions*m.rows {return ErrUnsupported}
+    defer b.recordGPUTimeLocked()
+    return rr.runResidentMulti(m.id,m.kernel,m.params,x,out,positions)
 }
 
 func (b *nativeBackend) MatVecBatchQ(_ context.Context, matrices []ResidentMatrix, x, out []float32) error {

@@ -898,6 +898,12 @@ func (q *quantMatrix) matmat(xs [][]float32) ([][]float32, error) {
 }
 
 func (q *quantMatrix) matmatW(xs [][]float32, maxWorkers int) ([][]float32, error) {
+    if len(xs)>1 && speedEnvEnabled("LIGHTLLAMA_METAL_PREFILL_MULTI") {
+        if d:=gpuDispatcherFor();d!=nil {
+            started:=time.Now()
+            if out,ok:=d.tryMulti(q,xs);ok {recordCompute(time.Since(started),int64(q.rows)*int64(q.cols)*int64(len(xs)));return out,nil}
+        }
+    }
 	// Decode is a batch of one (hcMix/qsaStep/moeStep all route
 	// through their Batch forms): matmatAxpy over n<4 positions has
 	// main=n&^3=0, i.e. scalar Go with a function call per weight

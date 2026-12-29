@@ -120,6 +120,8 @@ type gpuDispatcher struct {
 	fallbackUnsupported atomic.Int64
 	unsupportedTypes [64]atomic.Int64
 	moeMismatch atomic.Int64
+	multiFailed atomic.Bool
+	multiGroups,multiPositions atomic.Int64
 	fallbackSmall       atomic.Int64
 	fallbackBudget      atomic.Int64
 	fallbackAdmission   atomic.Int64
@@ -393,6 +395,41 @@ func (d *gpuDispatcher) tryMatVec(q *quantMatrix, x, out []float32) bool {
 	d.dispatched.Add(1)
 	d.commands.Add(1)
 	return true
+}
+
+// Batch independent prompt positions on one resident projection. On
+// rejection discard the entire batch and retain the normal matmat path.
+func (d *gpuDispatcher) tryMulti(q *quantMatrix,xs [][]float32)([][]float32,bool) {
+    b,ok:=d.backend.(gpu.ResidentMultiVecBackend)
+    if !ok || d.backend.Kind()!=gpu.KindMetal || d.disabled.Load() || d.multiFailed.Load() ||
+        !speedEnvEnabled("LIGHTLLAMA_METAL_PREFILL_MULTI") || len(xs)<2 ||
+        q.rows%4!=0 || q.cols%4!=0 || int64(q.rows)*int64(q.cols)<d.minElems ||
+        !gpu.MatVecSupportedTypeFor(d.backend.Kind(),q.typ) {return nil,false}
+    for _,x:=range xs {if len(x)!=q.cols {return nil,false}}
+    e,ok:=d.acquire(q);if !ok {return nil,false}
+    defer d.release(e)
+    results:=make([][]float32,len(xs))
+    maxBatch:=max(2,min(16,int(gpuEnvInt64("LIGHTLLAMA_METAL_PREFILL_POSITIONS",8))))
+    for start:=0;start<len(xs); {
+        count:=min(maxBatch,len(xs)-start)
+        flatX,flatOut:=make([]float32,count*q.cols),make([]float32,count*q.rows)
+        for i:=0;i<count;i++ {copy(flatX[i*q.cols:],xs[start+i])}
+        begin:=time.Now()
+        var err error
+        if count==1 {err=e.mat.MatVecQ(context.Background(),flatX,flatOut)} else {err=b.MatVecMultiQ(context.Background(),e.mat,flatX,flatOut,count)}
+        d.commandWallNS.Add(int64(time.Since(begin)))
+        if err!=nil {d.multiFailed.Store(true);return nil,false}
+        if !d.verifyOnce(gpuVerificationKey{op:6,g:q.typ},func()bool{
+            for i:=0;i<count;i++ {if !gpuCheckRows(q,xs[start+i],flatOut[i*q.rows:(i+1)*q.rows]) {return false}}
+            return true
+        }) {return nil,false}
+        for i:=0;i<count;i++ {results[start+i]=flatOut[i*q.rows:(i+1)*q.rows]}
+        d.dispatched.Add(int64(count));d.commands.Add(1)
+        if count>1 {d.multiGroups.Add(1);d.multiPositions.Add(int64(count))}
+        start+=count
+    }
+    e.validated.Store(true)
+    return results,true
 }
 
 type gpuVerificationKey struct {
@@ -1185,6 +1222,20 @@ func runGPUSelfTest(w io.Writer, requested string) error {
 			return err
 		}
 	}
+
+    if multi,ok:=b.(gpu.ResidentMultiVecBackend);ok && b.Kind()==gpu.KindMetal {
+        rb:=b.(gpu.ResidentBackend)
+        const rows,cols,positions=64,512,4
+        weights:=randWeights(gpu.TypeQ5_K,rows,cols)
+        mat,err:=rb.UploadMatVecQ(gpu.TypeQ5_K,weights,rows,cols);if err!=nil {return err};defer mat.Close()
+        inputs:=randX(positions*cols)
+        got,want:=make([]float32,positions*rows),make([]float32,positions*rows)
+        if err:=multi.MatVecMultiQ(ctx,mat,inputs,got,positions);err!=nil {return fmt.Errorf("gpu-selftest multi-vector: %w",err)}
+        for i:=0;i<positions;i++ {
+            if err:=ref.MatVecQ(ctx,gpu.TypeQ5_K,weights,rows,cols,inputs[i*cols:(i+1)*cols],want[i*rows:(i+1)*rows]);err!=nil {return err}
+            if err:=check(fmt.Sprintf("prefill multivec position %d",i),got[i*rows:(i+1)*rows],want[i*rows:(i+1)*rows]);err!=nil {return err}
+        }
+    }
 
 	// Timing: resident Q4_K 2048x2048, backend vs CPU reference.
 	// Meaningful only when backend is a real GPU; on CPU both sides
