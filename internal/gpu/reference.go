@@ -124,6 +124,63 @@ func dequantBlock(typ uint32, block []byte, out []float32) {
 			}
 			out[pos] = w
 		}
+
+    case TypeIQ2_XXS,TypeIQ2_XS,TypeIQ2_S,TypeIQ3_XXS:
+        d:=f16ToF32(binary.LittleEndian.Uint16(block))
+        for pos:=0;pos<256;pos++ {
+            g,i,lane,j:=pos/32,pos/8,(pos/8)%4,pos%8
+            var scale float32
+            var code, signs uint8
+            switch typ {
+            case TypeIQ2_XXS:
+                aux:=binary.LittleEndian.Uint32(block[6+8*g:])
+                scale=d*(0.5+float32(aux>>28))*0.25
+                code=uint8(iqgrid.IQ2XXS[block[2+8*g+lane]]>>uint(8*j))
+                signs=iqgrid.SignsIQ2XS[(aux>>uint(7*lane))&127]
+            case TypeIQ2_XS:
+                word:=binary.LittleEndian.Uint16(block[2+2*i:])
+                scale=d*(0.5+float32((block[66+g]>>uint(4*(lane/2)))&15))*0.25
+                code=uint8(iqgrid.IQ2XS[word&511]>>uint(8*j))
+                signs=iqgrid.SignsIQ2XS[word>>9]
+            case TypeIQ2_S:
+                index:=int(block[2+i])|int((block[66+g]>>uint(2*lane))&3)<<8
+                scale=d*(0.5+float32((block[74+g]>>uint(4*(lane/2)))&15))*0.25
+                code=uint8(iqgrid.IQ2S[index]>>uint(8*j))
+                signs=block[34+i]
+            case TypeIQ3_XXS:
+                aux:=binary.LittleEndian.Uint32(block[66+4*g:])
+                scale=d*(0.5+float32(aux>>28))*0.5
+                code=uint8(iqgrid.IQ3XXS[block[2+2*i+j/4]]>>uint(8*(j%4)))
+                signs=iqgrid.SignsIQ2XS[(aux>>uint(7*lane))&127]
+            }
+            w:=scale*float32(code)
+            if signs&(1<<uint(j))!=0 {w=-w}
+            out[pos]=w
+        }
+    case TypeIQ1_M:
+        var words [4]uint16
+        var dbits uint16
+        for n:=range words {words[n]=binary.LittleEndian.Uint16(block[48+n*2:]);dbits|=(words[n]>>12)<<uint(4*n)}
+        d:=f16ToF32(dbits)
+        for pos:=0;pos<256;pos++ {
+            g,i,lane,j:=pos/32,pos/8,(pos/8)%4,pos%8
+            high:=block[32+i/2]>>uint(4*(i%2))
+            index:=int(block[i])|int(high&7)<<8
+            local:=(words[g/2]>>uint(6*(g%2)+3*(lane/2)))&7
+            scale:=d*float32(2*local+1)
+            delta:=float32(0.125);if high&8!=0 {delta=-delta}
+            out[pos]=scale*(float32(int8(iqgrid.IQ1S[index]>>uint(8*j)))+delta)
+        }
+    case TypeIQ4_XS:
+        d:=f16ToF32(binary.LittleEndian.Uint16(block))
+        hi:=binary.LittleEndian.Uint16(block[2:])
+        codebook:=[16]int8{-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113}
+        for pos:=0;pos<256;pos++ {
+            g,j:=pos/32,pos%32
+            local:=int((block[4+g/2]>>uint(4*(g%2)))&15)|int((hi>>uint(2*g))&3)<<4
+            code:=(block[8+16*g+j%16]>>uint(4*(j/16)))&15
+            out[pos]=d*float32(local-32)*float32(codebook[code])
+        }
 	case TypeQ6_K:
 		ql, qh, scales := block[0:128], block[128:192], block[192:208]
 		d := f16ToF32(binary.LittleEndian.Uint16(block[208:]))

@@ -61,6 +61,12 @@ const (
 	TypeIQ1_S uint32 = 19
 	TypeIQ4_NL uint32 = 20
 	TypeIQ3_S uint32 = 21
+	TypeIQ2_XXS uint32 = 16
+	TypeIQ2_XS uint32 = 17
+	TypeIQ3_XXS uint32 = 18
+	TypeIQ2_S uint32 = 22
+	TypeIQ4_XS uint32 = 23
+	TypeIQ1_M uint32 = 29
 )
 
 // Op codes; also written into Params.Op for the Vulkan single-entry
@@ -166,6 +172,18 @@ func blockGeometry(typ uint32) (elems, bytes int, ok bool) {
 		return 256, 50, true
 	case TypeIQ3_S:
 		return 256, 110, true
+	case TypeIQ2_XXS:
+		return 256, 66, true
+	case TypeIQ2_XS:
+		return 256, 74, true
+	case TypeIQ3_XXS:
+		return 256, 98, true
+	case TypeIQ2_S:
+		return 256, 82, true
+	case TypeIQ4_XS:
+		return 256, 136, true
+	case TypeIQ1_M:
+		return 256, 56, true
 	}
 	return 0, 0, false
 }
@@ -287,7 +305,7 @@ func MatVecSupportedType(typ uint32) bool {
 // MatVecSupportedTypeFor reports the actual kernel set of a backend.
 // The reference and Metal implement IQ1_S/IQ3_S; the other stacks do not.
 func MatVecSupportedTypeFor(kind Kind, typ uint32) bool {
-	if typ == TypeIQ1_S || typ == TypeIQ3_S || typ == TypeIQ4_NL || typ == TypeF16 || typ == TypeQ4_0 {
+	if typ == TypeIQ2_XXS || typ == TypeIQ2_XS || typ == TypeIQ3_XXS || typ == TypeIQ2_S || typ == TypeIQ4_XS || typ == TypeIQ1_M || typ == TypeIQ1_S || typ == TypeIQ3_S || typ == TypeIQ4_NL || typ == TypeF16 || typ == TypeQ4_0 {
 		return kind == KindMetal || kind == KindCPU
 	}
 	return MatVecSupportedType(typ)
@@ -850,6 +868,18 @@ func matVecKernel(typ uint32) (string, bool) {
 		return "ll_matvec_iq1_s", true
 	case TypeIQ3_S:
 		return "ll_matvec_iq3_s", true
+	case TypeIQ2_XXS:
+		return "ll_matvec_iq2_xxs", true
+	case TypeIQ2_XS:
+		return "ll_matvec_iq2_xs", true
+	case TypeIQ3_XXS:
+		return "ll_matvec_iq3_xxs", true
+	case TypeIQ2_S:
+		return "ll_matvec_iq2_s", true
+	case TypeIQ4_XS:
+		return "ll_matvec_iq4_xs", true
+	case TypeIQ1_M:
+		return "ll_matvec_iq1_m", true
 	}
 	return "", false
 }
@@ -866,7 +896,7 @@ func KernelNames() []string {
 func KernelNamesFor(kind Kind) []string {
 	names := KernelNames()
 	if kind == KindMetal {
-		names = append(names, "ll_matvec_iq1_s", "ll_matvec_iq3_s", "ll_matvec_iq4_nl", "ll_matvec_f16", "ll_matvec_q4_0")
+		names = append(names, "ll_matvec_iq1_s", "ll_matvec_iq3_s", "ll_matvec_iq4_nl", "ll_matvec_f16", "ll_matvec_q4_0", "ll_matvec_iq2_xxs", "ll_matvec_iq2_xs", "ll_matvec_iq3_xxs", "ll_matvec_iq2_s", "ll_matvec_iq4_xs", "ll_matvec_iq1_m")
 	}
 	return names
 }

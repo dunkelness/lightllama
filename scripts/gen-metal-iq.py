@@ -10,7 +10,7 @@ metal = root / "internal/gpu/shaders/metal/kernels.metal"
 
 def grid(name, count):
     body = re.search(r"var " + name + r" = \[\d+\]uint\d+\{(.*?)\n\}", go, re.S)
-    values = [int(x, 16) for x in re.findall(r"0x[0-9a-f]+", body.group(1))]
+    values = [int(x, 0) for x in re.findall(r"0x[0-9a-f]+|\d+", body.group(1))]
     if len(values) != count:
         raise ValueError(f"{name}: {len(values)} entries, expected {count}")
     return values
@@ -32,7 +32,7 @@ end = "// END GENERATED IQ GRID TABLES"
 src = metal.read_text()
 a = src.index(begin) + len(begin)
 b = src.index(end, a)
-expected = src[:a] + table("ll_iq1s_grid", iq1) + table("ll_iq3s_grid", iq3) + src[b:]
+expected = src[:a] + table("ll_iq1s_grid", iq1) + table("ll_iq3s_grid", iq3) + table("ll_iq2_signs", grid("SignsIQ2XS", 128)) + table("ll_iq2xxs_grid", [part for v in grid("IQ2XXS", 256) for part in (v & 0xFFFFFFFF, v >> 32)]) + table("ll_iq2xs_grid", [part for v in grid("IQ2XS", 512) for part in (v & 0xFFFFFFFF, v >> 32)]) + table("ll_iq2s_grid", [part for v in grid("IQ2S", 1024) for part in (v & 0xFFFFFFFF, v >> 32)]) + table("ll_iq3xxs_grid", grid("IQ3XXS", 256)) + src[b:]
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--check", action="store_true")
 args = parser.parse_args()

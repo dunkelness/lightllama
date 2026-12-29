@@ -118,6 +118,8 @@ type gpuDispatcher struct {
 	residentExpertHits atomic.Int64
 	evictions           atomic.Int64
 	fallbackUnsupported atomic.Int64
+	unsupportedTypes [64]atomic.Int64
+	moeMismatch atomic.Int64
 	fallbackSmall       atomic.Int64
 	fallbackBudget      atomic.Int64
 	fallbackAdmission   atomic.Int64
@@ -361,6 +363,7 @@ func (d *gpuDispatcher) tryMatVec(q *quantMatrix, x, out []float32) bool {
 	}
 	if !gpu.MatVecSupportedTypeFor(d.backend.Kind(), q.typ) {
 		d.fallbackUnsupported.Add(1)
+        if q.typ<64 {d.unsupportedTypes[q.typ].Add(1)}
 		return false
 	}
 	if int64(q.rows)*int64(q.cols) < d.minElems {
@@ -678,7 +681,7 @@ func (d *gpuDispatcher) tryMoE(ws []expertFFNWeights, x []float32) ([][]float32,
 		for i, q := range []*quantMatrix{w.QGate.q, w.QUp.q, w.QDown.q} {
 			if !gpu.MatVecSupportedTypeFor(d.backend.Kind(),q.typ) {d.moeRejectType.Add(1);return nil,false}
 			if int64(q.rows)*int64(q.cols)<d.minElems {d.moeRejectSize.Add(1);return nil,false}
-			if len(qs)>=3 && q.typ!=qs[i].typ {d.moeRejectType.Add(1);return nil,false}
+			if len(qs)>=3 && q.typ!=qs[i].typ {d.moeRejectType.Add(1);d.moeMismatch.Add(1);return nil,false}
 			if len(qs)>=3 && (q.rows!=qs[i].rows || q.cols!=qs[i].cols) {d.moeRejectShape.Add(1);return nil,false}
 			qs = append(qs, q)
 		}
@@ -950,9 +953,12 @@ func runGPUSelfTest(w io.Writer, requested string) error {
 		// enough to catch a wrong kernel, not just a crash.
 		for blk := 0; blk < len(wts); blk += info.blockBytes {
 			switch typ {
-			case gpu.TypeF16, gpu.TypeQ4_0, gpu.TypeIQ4_NL, gpu.TypeQ8_0, gpu.TypeIQ1_S, gpu.TypeIQ3_S:
+			case gpu.TypeF16, gpu.TypeQ4_0, gpu.TypeIQ4_NL, gpu.TypeQ8_0, gpu.TypeIQ1_S, gpu.TypeIQ3_S, gpu.TypeIQ2_XXS, gpu.TypeIQ2_XS, gpu.TypeIQ3_XXS, gpu.TypeIQ2_S, gpu.TypeIQ4_XS:
 				wts[blk], wts[blk+1] = 0x00, 0x2c
-			case gpu.TypeQ4_K:
+			case gpu.TypeIQ1_M:
+                // The four high nibbles encode a single f16 scale (0x2c00).
+                for k:=0;k<4;k++ {wts[blk+49+2*k]=(wts[blk+49+2*k]&15)|byte((0x2c00>>(4*k)&15)<<4)}
+            case gpu.TypeQ4_K:
 				wts[blk], wts[blk+1] = 0x00, 0x2c
 				wts[blk+2], wts[blk+3] = 0x00, 0x28
 			case gpu.TypeQ6_K:
@@ -997,6 +1003,12 @@ func runGPUSelfTest(w io.Writer, requested string) error {
 		{gpu.TypeQ4_K, 512, 2048},
 		{gpu.TypeIQ1_S, 19, 512},
 		{gpu.TypeIQ3_S, 19, 512},
+		{gpu.TypeIQ2_XXS, 19, 2048},
+		{gpu.TypeIQ2_XS, 19, 2048},
+		{gpu.TypeIQ3_XXS, 19, 2048},
+		{gpu.TypeIQ2_S, 19, 2048},
+		{gpu.TypeIQ4_XS, 19, 2048},
+		{gpu.TypeIQ1_M, 19, 2048},
 	}
 	for _, tc := range cases {
 		if !gpu.MatVecSupportedTypeFor(b.Kind(), tc.typ) {
@@ -1079,35 +1091,35 @@ func runGPUSelfTest(w io.Writer, requested string) error {
 	if grouped, ok := b.(gpu.ResidentGroupedBackend); ok && grouped.GroupedSupported() {
 		rb := b.(gpu.ResidentBackend)
 		const hidden, inter = 512, 256
-		gw, uw, dw := randWeights(gpu.TypeQ4_K, inter, hidden), randWeights(gpu.TypeIQ3_S, inter, hidden), randWeights(gpu.TypeQ4_K, hidden, inter)
-		gm, err := rb.UploadMatVecQ(gpu.TypeQ4_K, gw, inter, hidden)
+		gw, uw, dw := randWeights(gpu.TypeIQ1_S, inter, hidden), randWeights(gpu.TypeIQ2_XS, inter, hidden), randWeights(gpu.TypeIQ2_XS, hidden, inter)
+		gm, err := rb.UploadMatVecQ(gpu.TypeIQ1_S, gw, inter, hidden)
 		if err != nil {
 			return err
 		}
 		defer gm.Close()
-		um, err := rb.UploadMatVecQ(gpu.TypeIQ3_S, uw, inter, hidden)
+		um, err := rb.UploadMatVecQ(gpu.TypeIQ2_XS, uw, inter, hidden)
 		if err != nil {
 			return err
 		}
 		defer um.Close()
-		dm, err := rb.UploadMatVecQ(gpu.TypeQ4_K, dw, hidden, inter)
+		dm, err := rb.UploadMatVecQ(gpu.TypeIQ2_XS, dw, hidden, inter)
 		if err != nil {
 			return err
 		}
 		defer dm.Close()
 		x := randX(hidden)
 		g, u, mid := make([]float32, inter), make([]float32, inter), make([]float32, inter)
-		if err := ref.MatVecQ(ctx, gpu.TypeQ4_K, gw, inter, hidden, x, g); err != nil {
+		if err := ref.MatVecQ(ctx, gpu.TypeIQ1_S, gw, inter, hidden, x, g); err != nil {
 			return err
 		}
-		if err := ref.MatVecQ(ctx, gpu.TypeIQ3_S, uw, inter, hidden, x, u); err != nil {
+		if err := ref.MatVecQ(ctx, gpu.TypeIQ2_XS, uw, inter, hidden, x, u); err != nil {
 			return err
 		}
 		if err := ref.SiLUMul(ctx, g, u, mid); err != nil {
 			return err
 		}
 		want, got := make([]float32, hidden), make([]float32, hidden)
-		if err := ref.MatVecQ(ctx, gpu.TypeQ4_K, dw, hidden, inter, mid, want); err != nil {
+		if err := ref.MatVecQ(ctx, gpu.TypeIQ2_XS, dw, hidden, inter, mid, want); err != nil {
 			return err
 		}
 		if err := grouped.FusedFFNQ(ctx, gm, um, dm, x, got); err != nil {
@@ -1119,20 +1131,20 @@ func runGPUSelfTest(w io.Writer, requested string) error {
 		// Distinct gate, up and down weights catch scratch/output
 		// aliasing between independent experts in the concurrent path.
 		if moe, ok := b.(gpu.ResidentMoEBackend); ok && moe.MoESupported() {
-			gw2, uw2, dw2 := randWeights(gpu.TypeQ4_K, inter, hidden), randWeights(gpu.TypeIQ3_S, inter, hidden), randWeights(gpu.TypeQ4_K, hidden, inter)
-			gm2, err := rb.UploadMatVecQ(gpu.TypeQ4_K, gw2, inter, hidden)
+			gw2, uw2, dw2 := randWeights(gpu.TypeIQ1_S, inter, hidden), randWeights(gpu.TypeIQ2_XS, inter, hidden), randWeights(gpu.TypeIQ2_XS, hidden, inter)
+			gm2, err := rb.UploadMatVecQ(gpu.TypeIQ1_S, gw2, inter, hidden)
 			if err != nil { return err }; defer gm2.Close()
-			um2, err := rb.UploadMatVecQ(gpu.TypeIQ3_S, uw2, inter, hidden)
+			um2, err := rb.UploadMatVecQ(gpu.TypeIQ2_XS, uw2, inter, hidden)
 			if err != nil { return err }; defer um2.Close()
-			dm2, err := rb.UploadMatVecQ(gpu.TypeQ4_K, dw2, hidden, inter)
+			dm2, err := rb.UploadMatVecQ(gpu.TypeIQ2_XS, dw2, hidden, inter)
 			if err != nil { return err }
 			defer dm2.Close()
 			want2 := make([]float32, hidden)
 			g2,u2,mid2:=make([]float32,inter),make([]float32,inter),make([]float32,inter)
-			if err:=ref.MatVecQ(ctx,gpu.TypeQ4_K,gw2,inter,hidden,x,g2);err!=nil {return err}
-			if err:=ref.MatVecQ(ctx,gpu.TypeIQ3_S,uw2,inter,hidden,x,u2);err!=nil {return err}
+			if err:=ref.MatVecQ(ctx,gpu.TypeIQ1_S,gw2,inter,hidden,x,g2);err!=nil {return err}
+			if err:=ref.MatVecQ(ctx,gpu.TypeIQ2_XS,uw2,inter,hidden,x,u2);err!=nil {return err}
 			if err:=ref.SiLUMul(ctx,g2,u2,mid2);err!=nil {return err}
-			if err := ref.MatVecQ(ctx, gpu.TypeQ4_K, dw2, hidden, inter, mid2, want2); err != nil { return err }
+			if err := ref.MatVecQ(ctx, gpu.TypeIQ2_XS, dw2, hidden, inter, mid2, want2); err != nil { return err }
 			batch := make([]float32, 2*hidden)
 			if err := moe.MoEFFNQ(ctx, []gpu.ResidentMatrix{gm, um, dm, gm2, um2, dm2}, x, batch); err != nil {
 				return fmt.Errorf("gpu-selftest grouped MoE: %w", err)

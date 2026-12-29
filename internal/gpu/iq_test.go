@@ -41,7 +41,7 @@ func TestMetalIQCodebookWords(t *testing.T) {
 }
 
 func TestIQBackendCapabilities(t *testing.T) {
-	for _, typ := range []uint32{TypeIQ1_S, TypeIQ3_S} {
+	for _, typ := range []uint32{TypeIQ1_S, TypeIQ3_S, TypeIQ2_XXS, TypeIQ2_XS, TypeIQ3_XXS, TypeIQ2_S, TypeIQ4_XS, TypeIQ1_M} {
 		if !MatVecSupportedTypeFor(KindMetal, typ) || !MatVecSupportedTypeFor(KindCPU, typ) ||
 			MatVecSupportedTypeFor(KindCUDA, typ) || MatVecSupportedTypeFor(KindVulkan, typ) {
 			t.Fatalf("incorrect backend capability for type %d", typ)
