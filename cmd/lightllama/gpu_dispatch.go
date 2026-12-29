@@ -57,7 +57,13 @@ const (
 	gpuDefaultBudgetMiB = 512
 )
 
+// A namespace belongs to one immutable model/shard-set instance.
+// A range ID is independent of Go backing allocation addresses.
+type gpuWeightIdentity struct {namespace uint64;layer,expert,part int}
+var nextGPUWeightNamespace atomic.Uint64
+
 type gpuCacheKey struct {
+	identity gpuWeightIdentity
 	ptr        uintptr
 	length     int
 	typ        uint32
@@ -72,6 +78,7 @@ type gpuCacheEntry struct {
 	refs    int
 	protected bool
 	frequent bool
+	validated atomic.Bool // a full successful, verified GPU operation used this handle
 	lru       *list.Element // only present while refs == 0
 }
 
@@ -104,6 +111,7 @@ type gpuDispatcher struct {
 	uploadWallNS atomic.Int64
 	cacheHits           atomic.Int64
 	uploads             atomic.Int64
+	residentHeadHits atomic.Int64
 	evictions           atomic.Int64
 	fallbackUnsupported atomic.Int64
 	fallbackSmall       atomic.Int64
@@ -156,6 +164,8 @@ func (d *gpuDispatcher) acquire(q *quantMatrix) (*gpuCacheEntry, bool) {
 	}
 	key := gpuCacheKey{ptr: uintptr(unsafe.Pointer(&q.data[0])),
 		length: len(q.data), typ: q.typ, rows: q.rows, cols: q.cols}
+	stable:=d.backend.Kind()==gpu.KindMetal && q.gpuIdentity.namespace!=0 && speedEnvEnabled("LIGHTLLAMA_METAL_STABLE_WEIGHTS")
+	if stable {key.ptr=0;key.identity=q.gpuIdentity}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.disabled.Load() {
@@ -186,6 +196,7 @@ func (d *gpuDispatcher) acquire(q *quantMatrix) (*gpuCacheEntry, bool) {
 		return e, true
 	}
 	charge := 2 * int64(len(q.data)) // retained Go slice + Metal buffer
+	if stable {charge=int64(len(q.data))} // only the device copy is retained by this cache
 	if charge > d.budget {
 		d.fallbackBudget.Add(1)
 		return nil, false
@@ -230,8 +241,9 @@ func (d *gpuDispatcher) acquire(q *quantMatrix) (*gpuCacheEntry, bool) {
 		d.trimLocked(0)
 		return nil, false
 	}
-	e := &gpuCacheEntry{key: key, data: q.data, mat: mat,
+	e := &gpuCacheEntry{key: key, mat: mat,
 		bytes: charge, refs: 1, protected: !q.gpuTransient}
+	if !stable {e.data=q.data} // only pointer-keyed entries need a host pin
 	d.cache[key] = e
 	d.bytes += e.bytes
 	if e.protected {
@@ -368,6 +380,7 @@ func (d *gpuDispatcher) tryMatVec(q *quantMatrix, x, out []float32) bool {
 	}) {
 		return false
 	}
+	e.validated.Store(true)
 	d.dispatched.Add(1)
 	d.commands.Add(1)
 	return true
@@ -532,9 +545,42 @@ func (d *gpuDispatcher) tryBatch(qs []*quantMatrix, x, out []float32) bool {
 	}) {
 		return false
 	}
+	for _,e:=range entries {e.validated.Store(true)}
 	d.dispatched.Add(int64(len(qs)))
 	d.batchedMatVec.Add(1)
 	d.commands.Add(1)
+	return true
+}
+
+// The immutable head chunk identity also permits a cache-only dispatch.
+// All handles must already have completed a verified GPU operation; any
+// miss/error falls through to the normal fetch+compute path.
+func (d *gpuDispatcher) tryResidentHead(namespace uint64,typ uint32,hidden int,ranges []rowRange,x,out []float32) bool {
+	b,ok:=d.grouped()
+	if !ok || d.backend.Kind()!=gpu.KindMetal || namespace==0 || len(ranges)==0 || !speedEnvEnabled("LIGHTLLAMA_METAL_STABLE_WEIGHTS") {return false}
+	info,ok:=ggmlTypes[typ]
+	if !ok || hidden%info.blockElems!=0 {return false}
+	entries:=make([]*gpuCacheEntry,len(ranges))
+	d.mu.Lock()
+	if d.disabled.Load() {d.mu.Unlock();return false}
+	for i,r:=range ranges {
+		key:=gpuCacheKey{identity:gpuWeightIdentity{namespace,-1,r.start,0},typ:typ,rows:r.count,cols:hidden,length:r.count*(hidden/info.blockElems)*info.blockBytes}
+		e:=d.cache[key]
+		if e==nil || !e.validated.Load() {d.mu.Unlock();return false}
+		entries[i]=e
+	}
+	for _,e:=range entries {if e.refs==0 {d.unlinkLocked(e)};e.refs++;d.cacheHits.Add(1)}
+	d.mu.Unlock()
+	mats:=make([]gpu.ResidentMatrix,len(entries))
+	for i,e:=range entries {mats[i]=e.mat}
+	start:=time.Now()
+	var err error
+	if len(mats)==1 {err=mats[0].MatVecQ(context.Background(),x,out)} else {err=b.MatVecBatchQ(context.Background(),mats,x,out)}
+	d.commandWallNS.Add(int64(time.Since(start)))
+	if !d.releaseGroup(entries,err) {return false}
+	d.dispatched.Add(int64(len(mats)));d.commands.Add(1)
+	if len(mats)>1 {d.batchedMatVec.Add(1)}
+	d.residentHeadHits.Add(int64(len(mats)))
 	return true
 }
 

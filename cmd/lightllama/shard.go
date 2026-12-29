@@ -38,6 +38,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 // maxGGUFShards bounds name expansion so a corrupt/hostile registry
@@ -159,6 +160,7 @@ type shardSet struct {
 	// header-derived ranges/predictor (fallback, disabled, or
 	// not yet attached: analyze/inspect/prewarm paths).
 	index *indexWiring
+	gpuNamespace atomic.Uint64
 }
 
 func (s *shardSet) shardCount() int { return len(s.Files) }
@@ -498,6 +500,10 @@ func (s *shardSet) residentExpertSource() expertSource {
 }
 
 func (s *shardSet) expertSourceUsing(fetchPart func(string,int)([]byte,bool,error)) expertSource {
+	// Demand and local-only staging share the exact same model namespace.
+	// A new shard set is a new identity, even if paths or shapes match.
+	ns:=s.gpuNamespace.Load()
+	if ns==0 {s.gpuNamespace.CompareAndSwap(0,nextGPUWeightNamespace.Add(1));ns=s.gpuNamespace.Load()}
 	// Shared across all routed and predicted experts of this model.
 	// Parts are independent ranges; cap total concurrency rather than
 	// multiplying the network pool by three for every MoE worker.
@@ -570,6 +576,9 @@ func (s *shardSet) expertSourceUsing(fetchPart func(string,int)([]byte,bool,erro
 		w, err := expertWeightsFromSlices(tensors, parts, hidden, inter)
 		if err != nil {
 			return expertFFNWeights{}, stats, fmt.Errorf("expert %d: %w", expert, err)
+		}
+		for part,m:=range []*weightMatrix{w.QGate,w.QUp,w.QDown} {
+			if m!=nil && m.q!=nil {m.q.gpuIdentity=gpuWeightIdentity{ns,layer,expert,part}}
 		}
 		return w, stats, nil
 	}

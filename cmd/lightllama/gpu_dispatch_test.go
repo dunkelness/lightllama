@@ -7,6 +7,7 @@ import (
 	"math"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/dunkelness/lightllama/internal/gpu"
@@ -451,4 +452,51 @@ func TestGPULargeCacheReservesExpertShare(t *testing.T) {
 	if !d.tryMatVec(q2,x,make([]float32,64)) || d.hotBytes>d.trunkCapLocked() {t.Fatal("trunk exceeded its share")}
 	t.Setenv("LIGHTLLAMA_METAL_EXPERT_RESERVE","0")
 	if d.trunkCapLocked()!=d.budget {t.Fatal("reserve disable ignored")}
+}
+
+func TestGPUStableExpertReuseAcrossAllocations(t *testing.T) {
+ t.Setenv("LIGHTLLAMA_METAL_STABLE_WEIGHTS","1")
+ fake:=&fakeResidentBackend{Reference:gpu.NewReference()}
+ d,_:=newGPUDispatcher(fake,"test",1,1<<30)
+ q,x:=testQ4KMatrix(t,64,512,771)
+ q.gpuTransient=true
+ q.gpuIdentity=gpuWeightIdentity{namespace:1,layer:4,expert:7,part:0}
+ q2,err:=newQuantMatrix(q.typ,append([]byte(nil),q.data...),q.rows,q.cols)
+ if err!=nil {t.Fatal(err)}
+ q2.gpuIdentity,q2.gpuTransient=q.gpuIdentity,true
+ out:=make([]float32,q.rows)
+ if !d.tryMatVec(q,x,out) || !d.tryMatVec(q2,x,out) {t.Fatal("GPU dispatch failed")}
+ want,_:=q2.matvec(x);closeEnough(t,out,want)
+ if fake.uploads!=1 || d.bytes!=int64(len(q.data)) {t.Fatalf("uploads=%d charge=%d",fake.uploads,d.bytes)}
+ for _,entry:=range d.cache {if entry.data!=nil {t.Fatal("stable key unnecessarily pinned CPU data")}}
+ q3,_:=testQ4KMatrix(t,64,512,772)
+ q3.gpuIdentity=gpuWeightIdentity{namespace:2,layer:4,expert:7,part:0}
+ q3.gpuTransient=true
+ if !d.tryMatVec(q3,x,out) || fake.uploads!=2 {t.Fatal("different model namespace reused weights")}
+ want,_=q3.matvec(x);closeEnough(t,out,want)
+}
+
+func TestGPUResidentHeadSkipsHostFetch(t *testing.T) {
+ t.Setenv("LIGHTLLAMA_METAL_STABLE_WEIGHTS","1")
+ fake:=&fakeGroupedBackend{fakeResidentBackend:&fakeResidentBackend{Reference:gpu.NewReference()}}
+ d,_:=newGPUDispatcher(fake,"test",1,1<<30)
+ q,x:=testQ4KMatrix(t,32,512,919)
+ ranges:=lmHeadChunkRanges(32,16)
+ var reads atomic.Int64
+ fetch:=func(start,count int)([]byte,error) {
+  reads.Add(1)
+  rowBytes:=len(q.data)/q.rows
+  return append([]byte(nil),q.data[start*rowBytes:(start+count)*rowBytes]...),nil
+ }
+ run:=func(ns uint64) []float32 {
+  out,err:=groupedLMHeadQuantized(d,x,make([]float32,32),ranges,q.typ,q.cols,int64(len(q.data)/2),2,fetch,ns)
+  if err!=nil {t.Fatal(err)}
+  return out
+ }
+ a:=run(100)
+ if reads.Load()!=2 {t.Fatalf("first reads=%d",reads.Load())}
+ b:=run(100);closeEnough(t,b,a)
+ if reads.Load()!=2 || d.residentHeadHits.Load()!=2 {t.Fatalf("cached reads=%d head hits=%d",reads.Load(),d.residentHeadHits.Load())}
+ run(101)
+ if reads.Load()!=4 {t.Fatal("different model head reused old data")}
 }

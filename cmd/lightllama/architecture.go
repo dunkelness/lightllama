@@ -1252,7 +1252,7 @@ func tensorRawRowFetcher(m Model, info *GGUFInfo, t TensorInfo, hidden int) (raw
 // (parallel matvec per chunk) is kept. First error by chunk order
 // wins; no new chunk fetch starts after an error.
 func chunkedLMHeadQuantized(h []float32, vocab, hidden, chunkRows int, typ uint32,
-	fetchRaw rawRowFetcher) ([]float32, error) {
+	fetchRaw rawRowFetcher, namespace ...uint64) ([]float32, error) {
 	if chunkRows <= 0 {
 		chunkRows = lmHeadChunkRows
 	}
@@ -1272,7 +1272,7 @@ func chunkedLMHeadQuantized(h []float32, vocab, hidden, chunkRows int, typ uint3
 	if d := gpuDispatcherFor(); d != nil && speedEnvEnabled("LIGHTLLAMA_METAL_HEAD_BATCH") {
 		if _, ok := d.grouped(); ok && gpu.MatVecSupportedTypeFor(d.backend.Kind(), typ) &&
 			chunkBytes > 0 && int64(chunkRows)*int64(hidden) >= d.minElems {
-			return groupedLMHeadQuantized(d, h, logits, ranges, typ, hidden, chunkBytes, workers, fetchRaw)
+			return groupedLMHeadQuantized(d, h, logits, ranges, typ, hidden, chunkBytes, workers, fetchRaw,namespace...)
 		}
 	}
 	if workers <= 1 {
@@ -1375,10 +1375,14 @@ func chunkedLMHeadQuantized(h []float32, vocab, hidden, chunkRows int, typ uint3
 // per GPU command. A refused batch is recomputed from its already
 // fetched weights on CPU; errors never leave half a logits vector.
 func groupedLMHeadQuantized(d *gpuDispatcher, h, logits []float32, ranges []rowRange,
-	typ uint32, hidden int, chunkBytes int64, workers int, fetchRaw rawRowFetcher) ([]float32, error) {
+	typ uint32, hidden int, chunkBytes int64, workers int, fetchRaw rawRowFetcher,namespace ...uint64) ([]float32, error) {
+	var ns uint64;if len(namespace)>0 {ns=namespace[0]}
 	groupSize := min(16, max(1, int((64<<20)/chunkBytes)))
 	for base := 0; base < len(ranges); base += groupSize {
 		group := ranges[base:min(base+groupSize, len(ranges))]
+		lo:=group[0].start;last:=group[len(group)-1];dst:=logits[lo:last.start+last.count]
+		started:=time.Now()
+		if d.tryResidentHead(ns,typ,hidden,group,h,dst) {recordCompute(time.Since(started),int64(len(dst))*int64(hidden));continue}
 		mats := make([]*quantMatrix, len(group))
 		errs := make([]error, len(group))
 		// The fetch cache already deduplicates reads and bounds CDN
@@ -1394,6 +1398,7 @@ func groupedLMHeadQuantized(d *gpuDispatcher, h, logits []float32, ranges []rowR
 					data, err := fetchRaw(r.start, r.count)
 					if err == nil {
 						mats[j], err = newQuantMatrix(typ, data, r.count, hidden)
+						if err==nil && ns!=0 {mats[j].gpuIdentity=gpuWeightIdentity{ns,-1,r.start,0}}
 					}
 					errs[j] = err
 				}
@@ -1409,9 +1414,6 @@ func groupedLMHeadQuantized(d *gpuDispatcher, h, logits []float32, ranges []rowR
 				return nil, err
 			}
 		}
-		lo := group[0].start
-		last := group[len(group)-1]
-		dst := logits[lo:last.start+last.count]
 		start := time.Now()
 		ok := len(mats) > 1 && d.tryBatch(mats, h, dst)
 		if len(mats) == 1 {

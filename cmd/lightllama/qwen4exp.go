@@ -2703,6 +2703,7 @@ func loadQwen4ModelShards(set *shardSet) (*qwen4Model, error) {
 		},
 	}
 	if headRaw, headType, aligned := set.tensorRawRowFetcher("output.weight", cfg.Hidden); aligned {
+		headNamespace:=nextGPUWeightNamespace.Add(1)
 		var headOnce sync.Once
 		// Warm the SSD cache for all head chunks concurrently, in the
 		// background from the first forward: sequential chunk fetches
@@ -2729,7 +2730,7 @@ func loadQwen4ModelShards(set *shardSet) (*qwen4Model, error) {
 			})
 		}
 		src.lmHead = func(h []float32) ([]float32, error) {
-			return chunkedLMHeadQuantized(h, cfg.Vocab, cfg.Hidden, lmHeadChunkRows, headType, headRaw)
+			return chunkedLMHeadQuantized(h, cfg.Vocab, cfg.Hidden, lmHeadChunkRows, headType, headRaw,headNamespace)
 		}
 	} else {
 		headRows, err := set.tensorRowFetcher("output.weight", cfg.Hidden)

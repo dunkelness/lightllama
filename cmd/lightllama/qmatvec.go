@@ -45,6 +45,8 @@ type quantMatrix struct {
 	// Routed expert slices have lower residency priority than the
 	// deterministic trunk/head; CPU recomputes when GPU admission is full.
 	gpuTransient bool
+	// Nonzero only for immutable model ranges identified by their owner.
+	gpuIdentity gpuWeightIdentity
 	// Cached at construction so the per-row hot path does no map or
 	// switch lookups: geometry, block decoder (nil for scalar types)
 	// and the scalar flag.
