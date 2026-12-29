@@ -642,3 +642,17 @@ func TestGPUMergedHeadPreservesRowsAndReuses(t *testing.T) {
  run(124)
  if reads.Load()!=2*int64(len(ranges)) {t.Fatal("head reused across model namespaces")}
 }
+
+func TestGPUReleaseEntriesRepeatedPinsAndShrink(t *testing.T) {
+ fake := &fakeResidentBackend{Reference: gpu.NewReference()}
+ d,err:=newGPUDispatcher(fake,"test",1,1<<30);if err!=nil {t.Fatal(err)}
+ q,_:=testQ4KMatrix(t,64,512,9)
+ q2,_:=testQ4KMatrix(t,64,512,10)
+ entries,ok:=d.acquireGroup([]*quantMatrix{q,q,q2});if !ok {t.Fatal("acquire group")}
+ if entries[0]!=entries[1]||entries[0].refs!=2 {t.Fatal("duplicate pins not tracked")}
+ d.resizeBudget(0)
+ if fake.closes!=0 {t.Fatal("evicted pinned matrix")}
+ d.releaseEntries(entries)
+ if fake.closes!=2||d.bytes!=0||len(d.cache)!=0 {t.Fatalf("release closes=%d bytes=%d cache=%d",fake.closes,d.bytes,len(d.cache))}
+ if entries[0].refs!=0||entries[2].refs!=0 {t.Fatal("reference leak")}
+}

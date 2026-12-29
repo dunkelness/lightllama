@@ -346,8 +346,7 @@ func (d *gpuDispatcher) resizeBudget(target int64) {
 	d.trimLocked(d.budget)
 }
 
-func (d *gpuDispatcher) release(e *gpuCacheEntry) {
-	d.mu.Lock()
+func (d *gpuDispatcher) releaseEntryLocked(e *gpuCacheEntry) {
 	e.refs--
 	if e.refs == 0 {
 		if e.protected {
@@ -358,12 +357,31 @@ func (d *gpuDispatcher) release(e *gpuCacheEntry) {
 			e.lru = d.transientLRU.PushFront(e)
 		}
 	}
+}
+
+func (d *gpuDispatcher) finishReleaseLocked() {
 	d.demoteFrequentLocked(d.frequentCapLocked())
 	target := d.budget
 	if d.disabled.Load() {
 		target = 0
 	}
 	d.trimLocked(target)
+}
+
+func (d *gpuDispatcher) release(e *gpuCacheEntry) {
+	d.mu.Lock()
+	d.releaseEntryLocked(e)
+	d.finishReleaseLocked()
+	d.mu.Unlock()
+}
+
+// Release a completed command's pins atomically; duplicate entries represent
+// separate acquired references. Budget enforcement sees every newly idle entry.
+func (d *gpuDispatcher) releaseEntries(entries []*gpuCacheEntry) {
+	if len(entries) == 0 { return }
+	d.mu.Lock()
+	for _, e := range entries { d.releaseEntryLocked(e) }
+	d.finishReleaseLocked()
 	d.mu.Unlock()
 }
 
@@ -508,9 +526,7 @@ func (d *gpuDispatcher) acquireGroup(qs []*quantMatrix) ([]*gpuCacheEntry, bool)
 	for _, q := range qs {
 		e, ok := d.acquire(q)
 		if !ok {
-			for _, held := range entries {
-				d.release(held)
-			}
+			d.releaseEntries(entries)
 			return nil, false
 		}
 		entries = append(entries, e)
@@ -519,9 +535,7 @@ func (d *gpuDispatcher) acquireGroup(qs []*quantMatrix) ([]*gpuCacheEntry, bool)
 }
 
 func (d *gpuDispatcher) releaseGroup(entries []*gpuCacheEntry, err error) bool {
-	for _, e := range entries {
-		d.release(e)
-	}
+	d.releaseEntries(entries)
 	if err != nil {
 		if !errors.Is(err, gpu.ErrUnsupported) {
 			d.fallbackError.Add(1)
@@ -692,7 +706,7 @@ func (d *gpuDispatcher) runPinnedExperts(batch []pinnedGPUExpert,x []float32)([]
 	entries:=make([]*gpuCacheEntry,0,3*len(batch))
 	mats:=make([]gpu.ResidentMatrix,0,3*len(batch))
 	for _,p:=range batch {for _,e:=range p.entries {entries=append(entries,e);mats=append(mats,e.mat)}}
-	if d.disabled.Load(){for _,e:=range entries {d.release(e)};return nil,false}
+	if d.disabled.Load(){d.releaseEntries(entries);return nil,false}
 	out:=make([]float32,len(x)*len(batch))
 	start:=time.Now()
 	// A singleton can use the same verified MoE kernel as a larger group.
