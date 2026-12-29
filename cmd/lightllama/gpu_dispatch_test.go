@@ -616,3 +616,29 @@ func TestGPUMetalBudgetRebalance(t *testing.T) {
  t.Setenv("LIGHTLLAMA_EXPERT_RAM_CACHE_MB","4608")
  if got:=gpuPreferredBudgetMiB("darwin","arm64",mem);got!=4096 {t.Fatalf("fixed fetch budget ignored: %d",got)}
 }
+
+func TestGPUMergedHeadPreservesRowsAndReuses(t *testing.T) {
+ t.Setenv("LIGHTLLAMA_METAL_STABLE_WEIGHTS","1")
+ fake:=&fakeGroupedBackend{fakeResidentBackend:&fakeResidentBackend{Reference:gpu.NewReference()}}
+ d,_:=newGPUDispatcher(fake,"test",1,1<<30)
+ d.verify=true
+ q,x:=testQ4KMatrix(t,79,512,919)
+ ranges:=lmHeadChunkRanges(79,16)
+ var reads atomic.Int64
+ fetch:=func(start,count int)([]byte,error){
+  reads.Add(1);rb:=len(q.data)/q.rows
+  return append([]byte(nil),q.data[start*rb:(start+count)*rb]...),nil
+ }
+ run:=func(ns uint64)[]float32{
+  out,err:=mergedLMHeadQuantized(d,x,make([]float32,79),ranges,q.typ,q.cols,int64(16*len(q.data)/q.rows),4,fetch,ns)
+  if err!=nil {t.Fatal(err)}
+  return out
+ }
+ want:=make([]float32,79);q.matvecCPUInto(x,want,0)
+ a:=run(123);closeEnough(t,a,want)
+ if reads.Load()!=int64(len(ranges))||d.commands.Load()!=1 {t.Fatalf("first reads=%d commands=%d",reads.Load(),d.commands.Load())}
+ b:=run(123);closeEnough(t,b,want)
+ if reads.Load()!=int64(len(ranges))||d.commands.Load()!=2 {t.Fatal("merged head read again")}
+ run(124)
+ if reads.Load()!=2*int64(len(ranges)) {t.Fatal("head reused across model namespaces")}
+}

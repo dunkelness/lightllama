@@ -343,7 +343,37 @@ func (p *expertPredictor) predictProbs(layer int, current []ExpertChoice, limit 
 // sigmoid((score_i - t)/temp), t by bisection. Phantoms stand for
 // experts with no history that can still route; without them a
 // 2-candidate universe at topK=2 would claim p≈1 for both.
-func calibrateProbs(ranked []predictedExpert, expectedK int) {
+// Factoring the logistic around the highest score avoids exp() for
+// every expert at every bisection step. Preserve the same root and
+// phantom mass; extreme/nonfinite scores use the reference routine.
+func calibrateProbs(ranked []predictedExpert,expectedK int) {
+ if len(ranked)==0 || expectedK<=0 {return}
+ phantoms:=max(0,min(3*expectedK,3*expectedK-len(ranked)))
+ ref:=ranked[0].Score
+ lo,hi:=ranked[len(ranked)-1].Score-20,ref+20
+ if math.IsNaN(ref)||math.IsInf(ref,0)||hi-lo>600*predScoreTemp {calibrateProbsReference(ranked,expectedK);return}
+ exps:=make([]float64,len(ranked))
+ for i,p:=range ranked {
+  e:=math.Exp((p.Score-ref)/predScoreTemp)
+  if e==0 || math.IsInf(e,0) || math.IsNaN(e) {calibrateProbsReference(ranked,expectedK);return}
+  exps[i]=e
+ }
+ ph:=math.Exp((ranked[len(ranked)-1].Score-1.5-ref)/predScoreTemp)
+ target:=float64(expectedK)
+ for i:=0;i<80;i++ {
+  mid:=(lo+hi)/2
+  if mid==lo||mid==hi {break}
+  x:=math.Exp((mid-ref)/predScoreTemp)
+  sum:=float64(phantoms)*ph/(ph+x)
+  for _,e:=range exps {sum+=e/(e+x)}
+  if math.Abs(sum-target)<1e-10 {lo,hi=mid,mid;break}
+  if sum>target {lo=mid}else{hi=mid}
+ }
+ x:=math.Exp(((lo+hi)/2-ref)/predScoreTemp)
+ for i,e:=range exps {ranked[i].Prob=e/(e+x)}
+}
+
+func calibrateProbsReference(ranked []predictedExpert, expectedK int) {
 	if len(ranked) == 0 || expectedK <= 0 {
 		return
 	}

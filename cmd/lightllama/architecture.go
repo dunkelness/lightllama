@@ -1272,6 +1272,11 @@ func chunkedLMHeadQuantized(h []float32, vocab, hidden, chunkRows int, typ uint3
 	if d := gpuDispatcherFor(); d != nil && speedEnvEnabled("LIGHTLLAMA_METAL_HEAD_BATCH") {
 		if _, ok := d.grouped(); ok && gpu.MatVecSupportedTypeFor(d.backend.Kind(), typ) &&
 			chunkBytes > 0 && int64(chunkRows)*int64(hidden) >= d.minElems {
+			if len(namespace)>0 && namespace[0]!=0 && d.backend.Kind()==gpu.KindMetal &&
+                speedEnvEnabled("LIGHTLLAMA_METAL_HEAD_MERGE") && speedEnvEnabled("LIGHTLLAMA_METAL_STABLE_WEIGHTS") &&
+                nativeResources.level.Load()==0 && chunkBytes<=32<<20 && len(ranges)>1 {
+                return mergedLMHeadQuantized(d,h,logits,ranges,typ,hidden,chunkBytes,workers,fetchRaw,namespace[0])
+            }
 			return groupedLMHeadQuantized(d, h, logits, ranges, typ, hidden, chunkBytes, workers, fetchRaw,namespace...)
 		}
 	}
@@ -1368,6 +1373,55 @@ func chunkedLMHeadQuantized(h []float32, vocab, hidden, chunkRows int, typ uint3
 		}
 	}
 	return logits, nil
+}
+
+// Combine contiguous raw rows into a single resident matrix per group
+// rather than encoding dozens of tiny kernels. The original source
+// chunks/SSD keys are unchanged. Only the first invocation allocates
+// the merged bytes; stable identity avoids future CPU copies entirely.
+// The bounded cold allocation is at most 64 MiB and real output rows
+// always retain their original order.
+func mergedLMHeadQuantized(d *gpuDispatcher,h,logits []float32,ranges []rowRange,typ uint32,hidden int,chunkBytes int64,workers int,fetchRaw rawRowFetcher,ns uint64)([]float32,error) {
+ gi,ok:=ggmlTypes[typ]
+ if !ok||gi.blockElems<=0||hidden%gi.blockElems!=0||chunkBytes<=0 {return nil,fmt.Errorf("lm-head merged: unsupported geometry")}
+ rowBytes:=hidden/gi.blockElems*gi.blockBytes
+ groupSize:=min(64,max(1,int((64<<20)/chunkBytes)))
+ for base:=0;base<len(ranges);base+=groupSize {
+  group:=ranges[base:min(base+groupSize,len(ranges))]
+  first,last:=group[0],group[len(group)-1]
+  merged:=rowRange{start:first.start,count:last.start+last.count-first.start}
+  dst:=logits[merged.start:merged.start+merged.count]
+  started:=time.Now()
+  if d.tryResidentHead(ns,typ,hidden,[]rowRange{merged},h,dst) {
+   mergedHeadGroups.Add(1);mergedHeadRows.Add(int64(merged.count))
+   recordCompute(time.Since(started),int64(len(dst))*int64(hidden));continue
+  }
+  data:=make([]byte,merged.count*rowBytes)
+  errs:=make([]error,len(group))
+  var wg sync.WaitGroup
+  for w:=0;w<max(1,min(workers,len(group)));w++ {
+   wg.Add(1)
+   go func(w int){defer wg.Done();for j:=w;j<len(group);j+=max(1,min(workers,len(group))){
+    r:=group[j]
+    b,err:=fetchRaw(r.start,r.count)
+    if err==nil && len(b)!=r.count*rowBytes {err=fmt.Errorf("lm-head merged rows %d: %d bytes, want %d",r.start,len(b),r.count*rowBytes)}
+    if err!=nil {errs[j]=err;continue}
+    offset:=(r.start-merged.start)*rowBytes
+    copy(data[offset:offset+len(b)],b)
+   }}(w)
+  }
+  wg.Wait()
+  for _,err:=range errs {if err!=nil {return nil,err}}
+  q,err:=newQuantMatrix(typ,data,merged.count,hidden)
+  if err!=nil {return nil,err}
+  q.gpuIdentity=gpuWeightIdentity{ns,-1,merged.start,0}
+  started=time.Now()
+  gpuOK:=d.tryMatVec(q,h,dst)
+  if gpuOK {gpuOK=d.verifyOnce(gpuVerificationKey{op:7,g:typ},func()bool{return gpuCheckRows(q,h,dst)})}
+  if !gpuOK {q.matvecCPUInto(h,dst,0)} else {mergedHeadGroups.Add(1);mergedHeadRows.Add(int64(merged.count))}
+  recordCompute(time.Since(started),int64(len(dst))*int64(hidden))
+ }
+ return logits,nil
 }
 
 // groupedLMHeadQuantized preserves the prewarm/fetch chunk boundaries,

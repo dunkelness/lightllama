@@ -7,6 +7,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -228,4 +229,18 @@ func TestRouteProfileColdStart(t *testing.T) {
 	if _, err := newExpertPredictor().loadRouteProfile(path, "repo/model-q4.gguf"); err == nil {
 		t.Fatal("stale profile accepted")
 	}
+}
+
+func TestMoEPredictorCalibrationFastMatchesReference(t *testing.T) {
+ for _,n:=range []int{1,8,16,256} {
+  for _,k:=range []int{1,8,16} {
+   for _,span:=range []float64{0,4,50,1000} {
+    a:=make([]predictedExpert,n)
+    for i:=range a {a[i].Expert=i;a[i].Score=2-float64(i)*span/float64(max(1,n-1))}
+    b:=append([]predictedExpert(nil),a...)
+    calibrateProbs(a,k);calibrateProbsReference(b,k)
+    for i:=range a {if math.Abs(a[i].Prob-b[i].Prob)>1e-8 {t.Fatalf("n=%d k=%d span=%g i=%d: %g != %g",n,k,span,i,a[i].Prob,b[i].Prob)}}
+   }
+  }
+ }
 }

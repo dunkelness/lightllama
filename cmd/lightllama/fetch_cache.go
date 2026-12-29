@@ -1631,6 +1631,7 @@ func (s *shardSet) prefetchNextLayer(layer int, choices []ExpertChoice) int {
 func (s *shardSet) prefetchNextLayerPlan(layer int, choices []ExpertChoice, stage func(int,[]int),decode ...bool) int {
 	started:=time.Now(); defer func(){expertPlanCalls.Add(1);expertPlanNS.Add(int64(time.Since(started)))}()
 	c := defaultExpertFetchCache()
+	recordStart:=time.Now()
 	c.RecordChoices(layer, choices)
 	// Persistent index learners record every routing even when
 	// prefetch is off: learning is cheap, speculative bytes are
@@ -1641,8 +1642,17 @@ func (s *shardSet) prefetchNextLayerPlan(layer int, choices []ExpertChoice, stag
 	// mlpredictor_plan/deep plan EV+retention adapters are
 	// experimental and deliberately not called here.
 	s.recordIndexChoices(layer, choices)
+	expertPlanRecordNS.Add(int64(time.Since(recordStart)))
 	if !prefetchEnabled() {
 		return 0
+	}
+	predictStart:=time.Now()
+	fast:=false
+	if len(decode)>0 && decode[0] && s.index!=nil && speedEnvEnabled("LIGHTLLAMA_METAL_WARM_PLAN") {
+		if d:=activeGPUDispatcher.Load();d!=nil && d.moeSupported() {
+			c.mu.Lock();hits,misses:=c.metrics.Hits,c.metrics.Misses;c.mu.Unlock()
+			fast=s.index.fastWarmPlan(layer,hits,misses)
+		}
 	}
 	extra := prefetchExtraExperts()
 	// Learn whether lower-ranked guesses pay off. A weak marginal
@@ -1656,10 +1666,11 @@ func (s *shardSet) prefetchNextLayerPlan(layer int, choices []ExpertChoice, stag
 		}
 		if nativeResources.level.Load()>0 { extra=0 }
 	}
+	if fast {extra=0;expertPlanFast.Add(1)}
 	limit := len(choices) + extra
 	global := c.predictExpertsRanked(layer+1, choices, limit)
 	predicted := global
-	if s.index != nil {
+	if s.index != nil && !fast {
 		// Index is the principal predictor: the one ML learner +
 		// usage stats + learned layer (+ opt-in deep dense counts),
 		// blended with the global ranking, then EV-gated on exact
@@ -1672,11 +1683,22 @@ func (s *shardSet) prefetchNextLayerPlan(layer int, choices []ExpertChoice, stag
 		}
 	}
 	c.predictor.notePrediction(layer+1, predicted)
+	expertPlanPredictNS.Add(int64(time.Since(predictStart)))
+	scheduleStart:=time.Now()
+	defer func(){expertPlanScheduleNS.Add(int64(time.Since(scheduleStart)))}()
 	if len(decode)>0 && decode[0] {predicted=filterGPUResidentPredictions(s.gpuNamespace.Load(),layer+1,predicted)}
 	if stage!=nil && len(predicted)>0 {
-		stage(layer+1,predicted)
+		stageIDs:=predicted
+		if fast {stageIDs=stageIDs[:min(2,len(stageIDs))]}
+		stage(layer+1,stageIDs)
 	}
-	scheduled,_:=s.schedulePredictedExperts(layer+1,predicted,prefetchCallBudgetBytes())
+	budget:=prefetchCallBudgetBytes()
+	if fast {
+		_,waiting:=globalCDNGate.Load().load()
+		if waiting>0 {return 0}
+		if budget<0 || budget>2<<20 {budget=2<<20}
+	}
+	scheduled,_:=s.schedulePredictedExperts(layer+1,predicted,budget)
 	return scheduled
 }
 
@@ -1703,6 +1725,7 @@ func (s *shardSet) schedulePredictedExperts(target int,predicted []int,budget in
 		// against the owning shard's header.
 		parts[part] = sliceRef{sm: s.shardModel(st.Shard), t: st.Tensor, shard: st.Shard}
 	}
+	local:=make(localRangeSnapshot)
 	var spent int64
 	scheduled := 0
 	type missingSlice struct { ref sliceRef; key string; start,size int64 }
@@ -1717,15 +1740,15 @@ func (s *shardSet) schedulePredictedExperts(target int,predicted []int,budget in
 				ref.sm,ref.t,start,slice,err=ism,it,istart,islice,nil
 			}
 			if err!=nil { continue }
-			if localRangeAvailable(ref.sm,start,slice) {
+			key:=expertCacheKey(ref.sm,ref.t,expert,start,slice)
+			if c.hasStored(key,slice) {continue} // known cached, no filesystem scan
+			if local.available(ref.sm,start,slice) {
 				c.mu.Lock()
 				c.metrics.PrefetchLocalSkipped++
 				c.metrics.PrefetchLocalBytes+=slice
 				c.mu.Unlock()
 				continue
 			}
-			key:=expertCacheKey(ref.sm,ref.t,expert,start,slice)
-			if c.hasStored(key,slice) { continue } // zero CDN cost
 			c.mu.Lock(); pending:=c.prefetchQueued[key] || c.inflight[key]!=nil; c.mu.Unlock()
 			if pending { continue }
 			missing=append(missing,missingSlice{ref,key,start,slice})

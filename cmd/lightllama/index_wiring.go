@@ -151,6 +151,7 @@ type indexWiring struct {
 	prevPrevTokenLay map[int][]int // same layer, token before that
 	pending          map[int][]indexPendingPred
 	lastPredicted    map[int][]int
+	warmPlan warmIndexPlanState
 	// Lazily initialised once by ensureOptInsLocked on first
 	// generation/record/predict, so pull and the offline fallback
 	// never allocate them. mlAlt is opt-in; deep is default-on.
@@ -923,6 +924,7 @@ func (w *indexWiring) beginGeneration(messages []ChatMessage) {
 	w.flushDeepRouteLocked()
 	w.topic, w.conv = topic, conv
 	w.tokenPos, w.lastLayer = 0, -1
+	w.warmPlan=warmIndexPlanState{}
 	w.prevLayerIDs = nil
 	w.prevTokenByLay = map[int][]int{}
 	w.prevPrevTokenLay = map[int][]int{}
@@ -1669,6 +1671,36 @@ func (s *shardSet) recordIndexChoices(layer int, choices []ExpertChoice) {
 func (s *shardSet) recordChoices(layer int, choices []ExpertChoice) {
 	defaultExpertFetchCache().RecordChoices(layer, choices)
 	s.recordIndexChoices(layer, choices)
+}
+
+// Adapt the *cost of speculation*, never the model's real route. Every
+// actual choice trains the persistent learners. When recent demand is
+// >=99.5% cached, the learned global predictor is sufficient on 3 of 4
+// layers; periodically refresh the full blend and immediately recover
+// on a colder request window.
+type warmIndexPlanState struct {
+ hits,misses int64
+ calls int
+ initialized,active bool
+}
+func (p *warmIndexPlanState) fast(hits,misses int64,layer,token int) bool {
+ if !p.initialized || hits<p.hits || misses<p.misses {
+  *p=warmIndexPlanState{hits:hits,misses:misses,initialized:true}
+  return false
+ }
+ p.calls++
+ dh,dm:=hits-p.hits,misses-p.misses
+ // Re-enter full pricing quickly, even before a window ends.
+ if dm>=8 && dm*100>dh+dm {p.active=false}
+ if p.calls>=64 {
+  if dh+dm>=256 {p.active=dm*200<=dh+dm}
+  p.hits,p.misses,p.calls=hits,misses,0
+ }
+ return p.active && (layer+token)%4!=0
+}
+func (w *indexWiring) fastWarmPlan(layer int,hits,misses int64) bool {
+ w.mu.Lock();defer w.mu.Unlock()
+ return w.warmPlan.fast(hits,misses,layer,w.tokenPos)
 }
 
 // predictNextExperts is the single prediction route: it ranks

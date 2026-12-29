@@ -91,3 +91,13 @@ func TestMoERoutePlanQueueDoesNotBlockSecondLayer(t *testing.T) {
  select {case <-second: default:t.Fatal("second plan not drained")}
  if len(f.planPending)!=0 || f.planDone!=nil {t.Fatal("queue not drained")}
 }
+
+func TestMoEWarmPlanHysteresis(t *testing.T) {
+ var p warmIndexPlanState
+ if p.fast(0,0,1,0) {t.Fatal("cold plan")}
+ for i:=1;i<=64;i++ {p.fast(int64(i*8),0,1,0)}
+ if !p.fast(520,0,1,0) {t.Fatal("warm plan not enabled")}
+ if p.fast(528,0,0,0) {t.Fatal("periodic full prediction skipped")}
+ if p.fast(529,12,1,0) {t.Fatal("miss burst must resume full planning")}
+ if p.fast(0,0,1,0) {t.Fatal("reset must be cold")}
+}
