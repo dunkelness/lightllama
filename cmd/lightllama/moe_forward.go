@@ -454,7 +454,10 @@ func moeReadyExpertBatches(d *gpuDispatcher, x []float32, layer int, experts []i
 	}
 	for first := range ready {
 		batch := []readyExpert{first}
-		timer := time.NewTimer(time.Millisecond)
+		// A short configurable coalescing interval helps slow SSD reads
+		// arrive in one GPU command instead of many singletons.
+		coalesce:=min(int64(5000),gpuEnvInt64("LIGHTLLAMA_METAL_MOE_COALESCE_US",1800))
+		timer := time.NewTimer(time.Duration(coalesce)*time.Microsecond)
 	collect:
 		for len(batch) < maxBatch {
 			select {

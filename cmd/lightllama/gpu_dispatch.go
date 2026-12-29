@@ -107,6 +107,7 @@ type gpuDispatcher struct {
 	fusedFFN            atomic.Int64
 	moeGroups           atomic.Int64
 	moeExperts          atomic.Int64
+	moeAttempts,moeSingletons,moeRejectShape,moeRejectType,moeRejectSize,moeRejectCache,moeRejectLaunch atomic.Int64
 	batchedMatVec       atomic.Int64
 	commands            atomic.Int64
 	commandWallNS atomic.Int64
@@ -590,6 +591,23 @@ func (d *gpuDispatcher) tryResidentHead(namespace uint64,typ uint32,hidden int,r
 	return true
 }
 
+// Don't warm a second CPU/SSD copy of a verified GPU-resident decode
+// expert merely because the predictor selected it. Opportunistic lock:
+// speculation must not wait behind actual upload/compute work.
+var gpuSpeculationSkipped atomic.Int64
+func filterGPUResidentPredictions(namespace uint64,layer int,ids []int) []int {
+	d:=activeGPUDispatcher.Load()
+	if namespace==0 || d==nil || !d.moeSupported() || !speedEnvEnabled("LIGHTLLAMA_METAL_STABLE_WEIGHTS") || !d.mu.TryLock() {return ids}
+	defer d.mu.Unlock()
+	var out []int
+	for _,id:=range ids {
+		ready:=true
+		for part:=0;part<3;part++ {e:=d.byIdentity[gpuWeightIdentity{namespace,layer,id,part}];if e==nil || !e.moeChecked.Load(){ready=false;break}}
+		if ready {gpuSpeculationSkipped.Add(1)} else {out=append(out,id)}
+	}
+	return out
+}
+
 type pinnedGPUExpert struct {index int;entries [3]*gpuCacheEntry}
 
 // Only real router choices may acquire GPU-only expert handles. Pin all
@@ -653,27 +671,31 @@ func (d *gpuDispatcher) moeSupported() bool {
 }
 
 func (d *gpuDispatcher) tryMoE(ws []expertFFNWeights, x []float32) ([][]float32, bool) {
-	if !d.moeSupported() || len(ws) < 2 || len(ws) > 8 { return nil, false }
+	if !d.moeSupported() {return nil,false}
+	if len(ws)<2 {d.moeSingletons.Add(1);return nil,false}
+	d.moeAttempts.Add(1)
+	if len(ws)>8 {d.moeRejectShape.Add(1);return nil,false}
 	qs := make([]*quantMatrix, 0, len(ws)*3)
 	for _, w := range ws {
 		if !w.quantized() || w.QGate.q == nil || w.QUp.q == nil || w.QDown.q == nil ||
-			w.Hidden != len(x) || !w.shapesOK() { return nil, false }
+			w.Hidden != len(x) || !w.shapesOK() {d.moeRejectShape.Add(1);return nil,false}
 		for i, q := range []*quantMatrix{w.QGate.q, w.QUp.q, w.QDown.q} {
-			if len(qs) >= 3 && (q.typ != qs[i].typ || q.rows != qs[i].rows || q.cols != qs[i].cols) {
-				return nil, false
-			}
+			if !gpu.MatVecSupportedTypeFor(d.backend.Kind(),q.typ) {d.moeRejectType.Add(1);return nil,false}
+			if int64(q.rows)*int64(q.cols)<d.minElems {d.moeRejectSize.Add(1);return nil,false}
+			if len(qs)>=3 && q.typ!=qs[i].typ {d.moeRejectType.Add(1);return nil,false}
+			if len(qs)>=3 && (q.rows!=qs[i].rows || q.cols!=qs[i].cols) {d.moeRejectShape.Add(1);return nil,false}
 			qs = append(qs, q)
 		}
 	}
 	entries, ok := d.acquireGroup(qs)
-	if !ok { return nil, false }
+	if !ok {d.moeRejectCache.Add(1);return nil,false}
 	mats := make([]gpu.ResidentMatrix, len(entries))
 	for i, e := range entries { mats[i] = e.mat }
 	flat := make([]float32, len(x)*len(ws))
 	startedGPU := time.Now()
 	err := d.backend.(gpu.ResidentMoEBackend).MoEFFNQ(context.Background(), mats, x, flat)
 	d.commandWallNS.Add(int64(time.Since(startedGPU)))
-	if !d.releaseGroup(entries, err) { return nil, false }
+	if !d.releaseGroup(entries, err) {d.moeRejectLaunch.Add(1);return nil,false}
 	if !d.verifyOnce(gpuVerificationKey{op: 4, g: qs[0].typ, u: qs[1].typ, down: qs[2].typ}, func() bool {
 		for i := range ws {
 			gate, up, down := qs[3*i], qs[3*i+1], qs[3*i+2]
@@ -684,7 +706,7 @@ func (d *gpuDispatcher) tryMoE(ws []expertFFNWeights, x []float32) ([][]float32,
 			if !gpuCheckRows(down, g, flat[i*len(x):(i+1)*len(x)]) { return false }
 		}
 		return true
-	}) { return nil, false }
+	}) {d.moeRejectLaunch.Add(1);return nil,false}
 	out := make([][]float32, len(ws))
 	for i := range out { out[i] = flat[i*len(x):(i+1)*len(x)] }
 	for _,e:=range entries {e.validated.Store(true);e.moeChecked.Store(true)}

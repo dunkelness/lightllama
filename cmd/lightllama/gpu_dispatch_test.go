@@ -518,6 +518,10 @@ func TestGPUResidentExpertsSkipHostLoadAndFallback(t *testing.T) {
  }
  want,ok:=d.tryMoE(ws,x)
  if !ok {t.Fatal("normal group failed")}
+ old:=activeGPUDispatcher.Swap(d)
+ needed:=filterGPUResidentPredictions(8,2,[]int{0,99,1})
+ activeGPUDispatcher.Store(old)
+ if len(needed)!=1 || needed[0]!=99 {t.Fatalf("GPU-resident prediction filter: %v",needed)}
  var reads atomic.Int64
  src:=func(layer,id int)(expertFFNWeights,fetchStats,error){reads.Add(1);return ws[id],fetchStats{},nil}
  _,got,errs:=moeReadyExpertBatches(d,x,2,[]int{0,1},src,8)

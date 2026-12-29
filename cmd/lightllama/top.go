@@ -267,6 +267,12 @@ type telemetryGPU struct {
 	Projections int64 `json:"projections,omitempty"`
 	MoEGroups int64 `json:"moe_groups,omitempty"`
 	MoEExperts int64 `json:"moe_experts,omitempty"`
+	MoEState string `json:"moe_state,omitempty"`
+	MoEAttempts int64 `json:"moe_attempts,omitempty"`
+	MoESingletons int64 `json:"moe_singletons,omitempty"`
+	MoERejectShape,MoERejectType,MoERejectSize,MoERejectCache,MoERejectLaunch int64
+	FallbackSmall,FallbackUnsupported,FallbackBudget,FallbackAdmission,FallbackError int64
+	ResidentExpertHits,ResidentHeadHits int64
 	Uploads int64 `json:"uploads,omitempty"`
 	CacheHits int64 `json:"cache_hits,omitempty"`
 	Evictions int64 `json:"evictions,omitempty"`
@@ -1660,6 +1666,11 @@ func renderTopFrameOpts(snaps []telemetrySnapshot, now time.Time, o topRenderOpt
 	if s.GPU.State != "" {
 		add("GPU  %s | command duty~ %s | %s", s.GPU.Backend, fmtPct(s.GPU.CommandDuty), s.GPU.State)
 		add("GPU  commands=%d projections=%d MoE groups=%d experts=%d", s.GPU.Commands, s.GPU.Projections, s.GPU.MoEGroups, s.GPU.MoEExperts)
+		if s.GPU.MoEState!="" {
+			add("GPU  MoE %s | attempts=%d single=%d | resident experts=%d head=%d",s.GPU.MoEState,s.GPU.MoEAttempts,s.GPU.MoESingletons,s.GPU.ResidentExpertHits,s.GPU.ResidentHeadHits)
+			add("GPU  MoE refused: shape=%d type=%d small=%d cache=%d launch/check=%d",s.GPU.MoERejectShape,s.GPU.MoERejectType,s.GPU.MoERejectSize,s.GPU.MoERejectCache,s.GPU.MoERejectLaunch)
+			add("CPU  fallback: small=%d unsupported=%d budget=%d admission=%d errors=%d",s.GPU.FallbackSmall,s.GPU.FallbackUnsupported,s.GPU.FallbackBudget,s.GPU.FallbackAdmission,s.GPU.FallbackError)
+		}
 		if s.GPU.ResidentKnown {
 			add("GPU  resident charge %s/%s | hot experts %s", formatBytes(s.GPU.ResidentBytes), formatBytes(s.GPU.BudgetBytes), formatBytes(s.GPU.FrequentBytes))
 		}
@@ -2338,6 +2349,11 @@ func snapshotGPUDispatch() telemetryGPU {
 		g.Commands, g.Projections = d.commands.Load(), d.dispatched.Load()
 		g.Fallbacks = d.fallbackUnsupported.Load() + d.fallbackSmall.Load() + d.fallbackBudget.Load() + d.fallbackAdmission.Load() + d.fallbackError.Load()
 		g.MoEGroups, g.MoEExperts = d.moeGroups.Load(), d.moeExperts.Load()
+		g.FallbackSmall,g.FallbackUnsupported,g.FallbackBudget,g.FallbackAdmission,g.FallbackError=d.fallbackSmall.Load(),d.fallbackUnsupported.Load(),d.fallbackBudget.Load(),d.fallbackAdmission.Load(),d.fallbackError.Load()
+		g.MoEState="off (backend, switches or GPU disabled)";if d.moeSupported(){g.MoEState="enabled"}
+		g.MoEAttempts,g.MoESingletons=d.moeAttempts.Load(),d.moeSingletons.Load()
+		g.MoERejectShape,g.MoERejectType,g.MoERejectSize,g.MoERejectCache,g.MoERejectLaunch=d.moeRejectShape.Load(),d.moeRejectType.Load(),d.moeRejectSize.Load(),d.moeRejectCache.Load(),d.moeRejectLaunch.Load()
+		g.ResidentExpertHits,g.ResidentHeadHits=d.residentExpertHits.Load(),d.residentHeadHits.Load()
 		g.Uploads, g.CacheHits, g.Evictions = d.uploads.Load(), d.cacheHits.Load(), d.evictions.Load()
 		if g.Projections > 0 { g.State = "executing with CPU fallback" }
 		if d.disabled.Load() { g.State = "disabled; CPU fallback" }

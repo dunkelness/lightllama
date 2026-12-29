@@ -1627,7 +1627,7 @@ func (s *shardSet) prefetchNextLayer(layer int, choices []ExpertChoice) int {
 
 // One plan owns both speculative CDN requests and local RAM staging.
 // The optional consumer may read only RAM/SSD/local bytes for these IDs.
-func (s *shardSet) prefetchNextLayerPlan(layer int, choices []ExpertChoice, stage func(int,[]int)) int {
+func (s *shardSet) prefetchNextLayerPlan(layer int, choices []ExpertChoice, stage func(int,[]int),decode ...bool) int {
 	started:=time.Now(); defer func(){expertPlanCalls.Add(1);expertPlanNS.Add(int64(time.Since(started)))}()
 	c := defaultExpertFetchCache()
 	c.RecordChoices(layer, choices)
@@ -1671,6 +1671,7 @@ func (s *shardSet) prefetchNextLayerPlan(layer int, choices []ExpertChoice, stag
 		}
 	}
 	c.predictor.notePrediction(layer+1, predicted)
+	if len(decode)>0 && decode[0] {predicted=filterGPUResidentPredictions(s.gpuNamespace.Load(),layer+1,predicted)}
 	if stage!=nil && len(predicted)>0 {
 		stage(layer+1,predicted)
 	}
@@ -1747,18 +1748,21 @@ func (s *shardSet) schedulePredictedExperts(target int,predicted []int,budget in
 	return scheduled,spent
 }
 
-func (s *shardSet) prefetchLookahead(plans []lookaheadForecast, stage func(int,[]int),remaining int64) int64 {
+func (s *shardSet) prefetchLookahead(plans []lookaheadForecast, stage func(int,[]int),remaining int64,decode bool) int64 {
 	if len(plans)==0 || nativeResources.level.Load()!=0 || !prefetchEnabled() {return 0}
 	budget:=min(int64(24<<20),remaining)
 	if b:=prefetchCallBudgetBytes();b>=0 {budget=min(budget,b/4)}
 	initial:=budget
 	for _,p:=range plans {
 		if nativeResources.level.Load()!=0 {break}
-		if stage!=nil {stage(p.target,p.ids)}
+		ids:=p.ids
+		if decode {ids=filterGPUResidentPredictions(s.gpuNamespace.Load(),p.target,ids)}
+		if len(ids)==0 {continue}
+		if stage!=nil {stage(p.target,ids)}
 		// Far speculation must not compete with queued real demand.
 		_,waiting:=globalCDNGate.Load().load()
 		if waiting>0 || budget<=0 {continue}
-		n,spent:=s.schedulePredictedExperts(p.target,p.ids,budget)
+		n,spent:=s.schedulePredictedExperts(p.target,ids,budget)
 		budget-=spent
 		lookaheadScheduled[p.distance].Add(int64(n))
 	}

@@ -127,7 +127,8 @@ type qwen4Sources struct {
 	// warms the predicted experts of layer+1 (shard-aware SSD
 	// prefetch). Used only when no expert RAM cache is wired.
 	prefetchExperts func(layer int, choices []ExpertChoice)
-	prefetchFar func([]lookaheadForecast,int64)int64
+	prefetchExpertsMode func(layer int,choices []ExpertChoice,decode bool)
+	prefetchFar func([]lookaheadForecast,int64,bool)int64
 	// recordExperts, when set, records the LAST layer's routing
 	// into the persistent index learners (no next layer to warm).
 	recordExperts func(layer int, choices []ExpertChoice)
@@ -1578,7 +1579,7 @@ func (m *qwen4Model) prefetchLayer(layer int) {
 // the expert RAM cache the prediction lands in RAM; otherwise the
 // shard-aware SSD prefetch hook does it. Also appends to the router
 // trace when LIGHTLLAMA_EXPERT_TRACE is set.
-func (m *qwen4Model) afterMoE(layer int, choices []ExpertChoice) {
+func (m *qwen4Model) afterMoE(layer int, choices []ExpertChoice,decode ...bool) {
 	if len(choices) == 0 {
 		return
 	}
@@ -1595,7 +1596,7 @@ func (m *qwen4Model) afterMoE(layer int, choices []ExpertChoice) {
 	// so the RAM expert cache above does not double-pull CDN bytes.
 	// Last layer has no next layer to warm: record only.
 	if layer+1 < m.Cfg.Layers {
-		if m.src.prefetchExperts != nil {
+		if m.src.prefetchExpertsMode!=nil {m.src.prefetchExpertsMode(layer,choices,len(decode)>0 && decode[0])} else if m.src.prefetchExperts != nil {
 			m.src.prefetchExperts(layer, choices)
 		}
 	} else if m.src.recordExperts != nil {
@@ -1739,12 +1740,12 @@ func (m *qwen4Model) moeBatch(layer int, xs [][]float32, w qwen4MoEWeights, fram
 			go func() {
 				defer routeWG.Done()
 				if m.expCache!=nil {m.expCache.finishSpeculation(layer,choicesAll)}
-				m.afterMoE(layer, choices)
+				m.afterMoE(layer, choices,len(xs)==1)
 				if m.lookahead!=nil && len(frames)>0 && frames[0]!=nil {
 					plans:=m.lookahead.observe(frames[0],layer,choicesAll,prefetchEnabled() && nativeResources.level.Load()==0)
 					if m.src.prefetchFar!=nil {
 						capBytes:=int64(48<<20);if len(xs)>1 {capBytes=96<<20}
-						frames[0].cdnPlannedBytes+=m.src.prefetchFar(plans,max(0,capBytes-frames[0].cdnPlannedBytes))
+						frames[0].cdnPlannedBytes+=m.src.prefetchFar(plans,max(0,capBytes-frames[0].cdnPlannedBytes),len(xs)==1)
 					}
 				}
 			}()
@@ -2696,8 +2697,11 @@ func loadQwen4ModelShards(set *shardSet) (*qwen4Model, error) {
 		prefetchExperts: func(layer int, choices []ExpertChoice) {
 			if expCache != nil { set.prefetchNextLayerPlan(layer, choices, expCache.stagePredicted) } else { set.prefetchNextLayer(layer, choices) }
 		},
-		prefetchFar: func(plans []lookaheadForecast,remaining int64) int64 {
-			if expCache!=nil {return set.prefetchLookahead(plans,expCache.stagePredicted,remaining)};return set.prefetchLookahead(plans,nil,remaining)
+		prefetchExpertsMode:func(layer int,choices []ExpertChoice,decode bool){
+			if expCache!=nil {set.prefetchNextLayerPlan(layer,choices,expCache.stagePredicted,decode)} else {set.prefetchNextLayerPlan(layer,choices,nil,decode)}
+		},
+		prefetchFar: func(plans []lookaheadForecast,remaining int64,decode bool) int64 {
+			if expCache!=nil {return set.prefetchLookahead(plans,expCache.stagePredicted,remaining,decode)};return set.prefetchLookahead(plans,nil,remaining,decode)
 		},
 		recordExperts: func(layer int, choices []ExpertChoice) {
 			set.recordChoices(layer, choices)
