@@ -298,7 +298,7 @@ func loadSSMWeights(info *GGUFInfo, cfg ssmConfig, layer int, get tensorGetter) 
 // matrices loaded quantized-resident when getRaw is non-nil (raw GGML
 // bytes, qmatvec.go); vectors still dequantize through get. A nil
 // getRaw is exactly loadSSMWeights.
-func loadSSMWeightsRaw(info *GGUFInfo, cfg ssmConfig, layer int, get tensorGetter, getRaw rawTensorGetter) (ssmWeights, error) {
+func loadSSMWeightsRaw(info *GGUFInfo, cfg ssmConfig, layer int, get tensorGetter, getRaw rawTensorGetter, gpuNamespace ...uint64) (ssmWeights, error) {
 	if getRaw == nil {
 		return loadSSMWeights(info, cfg, layer, get)
 	}
@@ -312,12 +312,17 @@ func loadSSMWeightsRaw(info *GGUFInfo, cfg ssmConfig, layer int, get tensorGette
 		}
 	}
 	names := ssmLayerTensors(layer)
-	mat := func(name string, rows, cols int) (*weightMatrix, error) {
+	mat := func(name string, rows, cols, part int) (*weightMatrix, error) {
 		t, data, err := getRaw(name)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", name, err)
 		}
 		if q, qerr := newQuantMatrix(t.Type, data, rows, cols); qerr == nil {
+            // Same immutable projection across decode and prefill, even
+            // when the host cache reloads it at a different address.
+            if len(gpuNamespace)>0 && gpuNamespace[0]!=0 {
+                q.gpuIdentity=gpuWeightIdentity{gpuNamespace[0],layer,-1,part}
+            }
 			return &weightMatrix{q: q, rows: rows, cols: cols}, nil
 		}
 		vals, err := dequantTensor(t, data)
@@ -330,10 +335,10 @@ func loadSSMWeightsRaw(info *GGUFInfo, cfg ssmConfig, layer int, get tensorGette
 		return &weightMatrix{f32: vals, rows: rows, cols: cols}, nil
 	}
 	var err error
-	if w.QQKVZ, err = mat(names[0], cfg.qkvzDim(), cfg.Hidden); err != nil {
+	if w.QQKVZ, err = mat(names[0], cfg.qkvzDim(), cfg.Hidden, 0); err != nil {
 		return w, err
 	}
-	if w.QBetaAlpha, err = mat(names[1], 2*cfg.ValueHeads, cfg.Hidden); err != nil {
+	if w.QBetaAlpha, err = mat(names[1], 2*cfg.ValueHeads, cfg.Hidden, 1); err != nil {
 		return w, err
 	}
 	dst := []*[]float32{&w.Conv1D, &w.DtBias, &w.A, &w.Norm}
@@ -344,7 +349,7 @@ func loadSSMWeightsRaw(info *GGUFInfo, cfg ssmConfig, layer int, get tensorGette
 		}
 		*dst[i] = vals
 	}
-	if w.QOut, err = mat(names[6], cfg.Hidden, cfg.valueDim()); err != nil {
+	if w.QOut, err = mat(names[6], cfg.Hidden, cfg.valueDim(), 6); err != nil {
 		return w, err
 	}
 	if err := w.validate(cfg); err != nil {

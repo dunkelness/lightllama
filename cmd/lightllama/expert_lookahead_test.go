@@ -75,3 +75,19 @@ func TestMoERoutePlanOverlapOrder(t *testing.T) {
  f.waitRoutePlan()
  if !reflect.DeepEqual(order,[]int{1,2}) || f.planDone!=nil {t.Fatalf("route plan order/drain: %v",order)}
 }
+
+func TestMoERoutePlanQueueDoesNotBlockSecondLayer(t *testing.T) {
+ t.Setenv("LIGHTLLAMA_ROUTE_PLAN_QUEUE","1")
+ var f expertLookaheadFrame
+ started,release:=make(chan struct{}),make(chan struct{})
+ second:=make(chan struct{})
+ f.startRoutePlan(func(){close(started);<-release})
+ <-started
+ f.startRoutePlan(func(){close(second)})
+ select {case <-second: t.Fatal("second plan ran out of order");default:}
+ if len(f.planPending)!=2 {t.Fatal("expected a bounded two-plan queue")}
+ close(release)
+ f.waitRoutePlan()
+ select {case <-second: default:t.Fatal("second plan not drained")}
+ if len(f.planPending)!=0 || f.planDone!=nil {t.Fatal("queue not drained")}
+}

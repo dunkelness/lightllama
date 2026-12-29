@@ -200,6 +200,24 @@ func localRangePath(m Model, start, length int64) string {
 	return ""
 }
 
+// A prediction pass may inspect hundreds of slices in the same shard.
+ // Snapshot the maximum valid local prefix once per shard per pass.
+ // Demand still rechecks the filesystem and reads the requested bytes;
+ // neither stale hints nor a growing .part file can change model output.
+type localRangeSnapshot map[[2]string]int64
+
+func (snapshot localRangeSnapshot) available(m Model,start,length int64) bool {
+ if !localFirstEnabled() || start<0 || length<=0 {return false}
+ key:=[2]string{m.cacheID(),m.File}
+ size,ok:=snapshot[key]
+ if !ok {
+  size=-1
+  for _,p:=range localModelCandidates(m) {size=max64(size,localCandidateSize(p))}
+  snapshot[key]=size
+ }
+ return start<=size && length<=size-start
+}
+
 // localRangeAvailable is the stat-only probe prefetch/prewarm use to
 // skip work the local file already covers.
 func localRangeAvailable(m Model, start, length int64) bool {

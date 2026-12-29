@@ -296,3 +296,22 @@ func TestAnalyzePlanHybrid(t *testing.T) {
 		t.Fatal("format missing hybrid line")
 	}
 }
+
+func TestHybridPredictionLocalSnapshot(t *testing.T) {
+ t.Setenv("LIGHTLLAMA_HOME",t.TempDir())
+ t.Setenv("LIGHTLLAMA_LOCAL_FIRST","1")
+ dir:=t.TempDir()
+ t.Setenv("LIGHTLLAMA_LOCAL_MODELS",dir)
+ m:=Model{Name:"hybrid",Repo:"test/repo",File:"model.gguf"}
+ file:=filepath.Join(dir,"model.gguf.part")
+ writeHybridGGUF(t,file,64,3)
+ snapshot:=make(localRangeSnapshot)
+ if !snapshot.available(m,32,32) || snapshot.available(m,32,33) {t.Fatal("incorrect snapshot bounds")}
+ writeHybridGGUF(t,file,128,3)
+ if snapshot.available(m,64,64) {t.Fatal("snapshot should be stable within a pass")}
+ if _,ok:=localModelRange(m,64,64);!ok {t.Fatal("demand must see the newly available bytes")}
+ if !make(localRangeSnapshot).available(m,64,64) {t.Fatal("new pass must see growing file")}
+ if snapshot.available(m,-1,1) || snapshot.available(m,1,1<<62) {t.Fatal("invalid range")}
+ t.Setenv("LIGHTLLAMA_LOCAL_FIRST","0")
+ if snapshot.available(m,0,4) {t.Fatal("local-first switch ignored")}
+}

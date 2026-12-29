@@ -1749,8 +1749,8 @@ func (m *qwen4Model) moeBatch(layer int, xs [][]float32, w qwen4MoEWeights, fram
 			choices := append([]ExpertChoice(nil), choicesAll[len(choicesAll)-1]...)
 			// Index prediction/retention can be costly (local range
 			// probes, ranking, cache locks). Overlap it with demand
-			// fetch and compute, but join before the next layer so
-			// the route learner always observes layers in order.
+			// fetch and compute; the bounded queue keeps learning in
+			// layer order without waiting at every layer boundary.
 			work:=func() {
 				if m.expCache!=nil {m.expCache.finishSpeculation(layer,choicesAll)}
 				m.afterMoE(layer, choices,len(xs)==1)
@@ -1838,7 +1838,7 @@ func (m *qwen4Model) Forward(token int, st *qwen4State) (qwen4Step, error) {
 		}
 		var branch []float32
 		if cfg.Recurrent[layer] {
-			w, err := loadSSMWeightsRaw(nil, cfg.SSM, layer, m.src.get, m.src.getRaw)
+			w, err := loadSSMWeightsRaw(nil, cfg.SSM, layer, m.src.get, m.src.getRaw, m.gpuTrunkNamespace)
 			if err != nil {
 				return step, fmt.Errorf("layer %d: %w", layer, err)
 			}
@@ -2056,7 +2056,7 @@ func (m *qwen4Model) prefillBatchCollect(prompt []int, st *qwen4State, progress 
 			var ssm *ssmLayer
 			var qsaW qsaWeights
 			if cfg.Recurrent[layer] {
-				w, err := loadSSMWeightsRaw(nil, cfg.SSM, layer, m.src.get, m.src.getRaw)
+				w, err := loadSSMWeightsRaw(nil, cfg.SSM, layer, m.src.get, m.src.getRaw, m.gpuTrunkNamespace)
 				if err != nil {
 					return step, nil, fmt.Errorf("prefill layer %d: %w", layer, err)
 				}

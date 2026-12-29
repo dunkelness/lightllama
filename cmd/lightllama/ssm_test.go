@@ -272,3 +272,26 @@ func TestSSMGateNumerics(t *testing.T) {
 	ssmL2NormHeads(x, 1, 2, 0)
 	approxSSM(t, "l2", x, []float32{0.6, 0.8}, 1e-7)
 }
+
+func TestQwen4SSMStableGPUWeights(t *testing.T) {
+ cfg:=tinySSMLayer(t,ssmGateSigmoid).Cfg
+ names:=ssmLayerTensors(3)
+ sizes:=map[string]int{
+  names[0]:cfg.Hidden*cfg.qkvzDim(),
+  names[1]:cfg.Hidden*2*cfg.ValueHeads,
+  names[2]:cfg.ConvKernel*cfg.convChannels(),
+  names[3]:cfg.ValueHeads,names[4]:cfg.ValueHeads,names[5]:cfg.StateSize,
+  names[6]:cfg.Hidden*cfg.valueDim(),
+ }
+ get:=func(name string)([]float32,error){return make([]float32,sizes[name]),nil}
+ raw:=func(name string)(TensorInfo,[]byte,error){return TensorInfo{Name:name,Type:0},make([]byte,sizes[name]*4),nil}
+ a,err:=loadSSMWeightsRaw(nil,cfg,3,get,raw,123)
+ if err!=nil {t.Fatal(err)}
+ b,err:=loadSSMWeightsRaw(nil,cfg,3,get,raw,123)
+ if err!=nil {t.Fatal(err)}
+ for i,pair:=range [][2]*weightMatrix{{a.QQKVZ,b.QQKVZ},{a.QBetaAlpha,b.QBetaAlpha},{a.QOut,b.QOut}} {
+  part:=[]int{0,1,6}[i]
+  want:=gpuWeightIdentity{123,3,-1,part}
+  if pair[0].q==nil || pair[1].q==nil || pair[0].q.gpuIdentity!=want || pair[1].q.gpuIdentity!=want {t.Fatalf("projection %d identity not stable",i)}
+ }
+}

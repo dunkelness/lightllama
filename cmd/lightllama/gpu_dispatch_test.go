@@ -588,3 +588,17 @@ func TestGPUPrefillMultiResidentPositions(t *testing.T) {
   t.Fatalf("batches=%d uploads=%d commands=%d positions=%d",fake.batches,fake.uploads,d.commands.Load(),d.multiPositions.Load())
  }
 }
+
+func TestGPUAdaptiveFrequentExpertCap(t *testing.T) {
+ t.Setenv("LIGHTLLAMA_METAL_ADAPTIVE_HOT","1")
+ fake:=&fakeResidentBackend{Reference:gpu.NewReference()}
+ d,_:=newGPUDispatcher(fake,"test",1,4<<30)
+ d.hotBytes=2<<30
+ if got:=d.frequentCapLocked();got!=1536<<20 {t.Fatalf("frequent cap=%d",got)}
+ d.hotBytes=3<<30
+ if got:=d.frequentCapLocked();got!=1<<30 {t.Fatalf("full trunk cap=%d",got)}
+ d.hotBytes=3584<<20
+ if got:=d.frequentCapLocked();got!=512<<20 {t.Fatalf("pressure cap=%d",got)}
+ t.Setenv("LIGHTLLAMA_METAL_ADAPTIVE_HOT","0")
+ if got:=d.frequentCapLocked();got!=1<<30 {t.Fatalf("legacy cap=%d",got)}
+}

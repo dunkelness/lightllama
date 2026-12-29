@@ -166,6 +166,16 @@ func (d *gpuDispatcher) trunkCapLocked() int64 {
 	return d.budget
 }
 
+// Grow the frequent tier only out of otherwise available expert memory.
+ // Keep a transient window for cold actual routes; never enlarge the
+ // unified-memory budget or displace protected trunk weights.
+func (d *gpuDispatcher) frequentCapLocked() int64 {
+ base:=d.budget/4
+ if d.backend.Kind()!=gpu.KindMetal || d.budget<1<<30 || !speedEnvEnabled("LIGHTLLAMA_METAL_ADAPTIVE_HOT") {return base}
+ available:=max64(0,d.budget-d.hotBytes)
+ return min(available,max64(base,min(d.budget*3/8,available*3/4)))
+}
+
 func (d *gpuDispatcher) acquire(q *quantMatrix) (*gpuCacheEntry, bool) {
 	if len(q.data) == 0 {
 		return nil, false
@@ -193,8 +203,8 @@ func (d *gpuDispatcher) acquire(q *quantMatrix) (*gpuCacheEntry, bool) {
 		} else if q.gpuTransient && !e.protected && !e.frequent && speedEnvEnabled("LIGHTLLAMA_METAL_HOT_EXPERTS") {
 			// A second actual use (never prediction alone) earns a
 			// bounded frequent tier. Old frequent entries demote by LRU.
-			d.demoteFrequentLocked(d.budget/4 - e.bytes)
-			if e.bytes <= d.budget/4-d.frequentBytes {
+			d.demoteFrequentLocked(d.frequentCapLocked() - e.bytes)
+			if e.bytes <= d.frequentCapLocked()-d.frequentBytes {
 				e.frequent = true
 				d.frequentBytes += e.bytes
 			}
@@ -332,7 +342,7 @@ func (d *gpuDispatcher) resizeBudget(target int64) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.budget = max64(0, target)
-	d.demoteFrequentLocked(d.budget/4)
+	d.demoteFrequentLocked(d.frequentCapLocked())
 	d.trimLocked(d.budget)
 }
 
@@ -348,7 +358,7 @@ func (d *gpuDispatcher) release(e *gpuCacheEntry) {
 			e.lru = d.transientLRU.PushFront(e)
 		}
 	}
-	d.demoteFrequentLocked(d.budget/4)
+	d.demoteFrequentLocked(d.frequentCapLocked())
 	target := d.budget
 	if d.disabled.Load() {
 		target = 0
@@ -668,8 +678,8 @@ func (d *gpuDispatcher) reserveResidentExperts(namespace uint64, layer int, expe
 		for _,e:=range p.entries {
 			if e.refs==0 {d.unlinkLocked(e)}
 			if !e.protected && !e.frequent && speedEnvEnabled("LIGHTLLAMA_METAL_HOT_EXPERTS") {
-				d.demoteFrequentLocked(d.budget/4-e.bytes)
-				if e.bytes<=d.budget/4-d.frequentBytes {e.frequent=true;d.frequentBytes+=e.bytes}
+				d.demoteFrequentLocked(d.frequentCapLocked()-e.bytes)
+				if e.bytes<=d.frequentCapLocked()-d.frequentBytes {e.frequent=true;d.frequentBytes+=e.bytes}
 			}
 			e.refs++;d.cacheHits.Add(1)
 		}

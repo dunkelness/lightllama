@@ -28,21 +28,35 @@ type expertLookaheadFrame struct {
  pending map[int][]lookaheadForecast
  scheduled map[[2]int]bool
  cdnPlannedBytes int64
- planDone chan struct{} // owned by forward; worker never mutates this field
+ planDone chan struct{} // newest plan; owned by forward
+ planPending []chan struct{} // oldest first, at most two plans in flight
 }
 
-// One outstanding ordered plan per frame. The next layer's attention can
-// proceed while the previous plan finishes. Drain before reusing a frame
-// or returning, so no task outlives generation and learning stays ordered.
+// Keep two ordered plans in flight. One may be learning/retaining while
+// the following layer routes and executes. Bound backlog and drain before
+// reusing the frame: predictions never alter actual routing.
 var routePlanJoinNS atomic.Int64
 func (f *expertLookaheadFrame) waitRoutePlan() {
  if f.planDone==nil {return}
- started:=time.Now();<-f.planDone;routePlanJoinNS.Add(int64(time.Since(started)));f.planDone=nil
+ started:=time.Now();<-f.planDone;routePlanJoinNS.Add(int64(time.Since(started)))
+ f.planDone=nil; f.planPending=nil
 }
 func (f *expertLookaheadFrame) startRoutePlan(work func()) {
- f.waitRoutePlan()
+ limit:=2
+ if !speedEnvEnabled("LIGHTLLAMA_ROUTE_PLAN_QUEUE") {limit=1}
+ // Reap completed plans without charging them as blocking time.
+ for len(f.planPending)>0 {
+  select {case <-f.planPending[0]: f.planPending=f.planPending[1:];continue; default:}
+  break
+ }
+ if len(f.planPending)>=limit {
+  started:=time.Now();<-f.planPending[0];routePlanJoinNS.Add(int64(time.Since(started)))
+  f.planPending=f.planPending[1:]
+ }
+ prev:=f.planDone
  done:=make(chan struct{});f.planDone=done
- go func(){defer close(done);work()}()
+ f.planPending=append(f.planPending,done)
+ go func(){defer close(done);if prev!=nil {<-prev};work()}()
 }
 var prefillChunkCount,prefillPositionCount,prefillReusedCount,prefillTotalNS atomic.Int64
 var lookaheadPredicted, lookaheadHits, lookaheadScheduled [maxExpertLookahead+1]atomic.Int64

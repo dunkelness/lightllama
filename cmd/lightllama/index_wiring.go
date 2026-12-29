@@ -1858,6 +1858,7 @@ func (s *shardSet) evFilterExperts(layer int, preds []predictedExpert, topK int)
 			Layer: layer, Expert: p.Expert, Prob: prob,
 		})
 	}
+	local := make(localRangeSnapshot)
 	sizeOf := func(l, expert int) int64 {
 		var missing int64
 		for _, part := range []string{"gate", "up", "down", "gate_up"} {
@@ -1866,11 +1867,8 @@ func (s *shardSet) evFilterExperts(layer int, preds []predictedExpert, topK int)
 			if !ok {
 				continue
 			}
-			if localRangeAvailable(sm, start, slice) {
-				continue
-			}
 			key := expertCacheKey(sm, t, expert, start, slice)
-			if cache.hasStored(key, slice) {
+			if cache.hasStored(key, slice) || local.available(sm,start,slice) {
 				continue
 			}
 			missing += slice
@@ -1948,12 +1946,15 @@ func (s *shardSet) applyIndexRetention(layer int, preds []predictedExpert) {
 			prob[expert] = 0.08 // demote, retain SSD unless pressure needs space
 		}
 	}
+	local := make(localRangeSnapshot)
 	var promoted, demoted, evicted, evictedBytes int64
 	for expert, p := range prob {
+        // Mid-probability entries are deliberately unchanged by retention.
+        if p>=0.12 && p<0.35 {continue}
 		for _, part := range []string{"gate", "up", "down", "gate_up"} {
 			name := fmt.Sprintf("blk.%d.ffn_%s_exps.weight", layer, part)
 			sm, t, start, slice, ok := s.indexExpertSliceRange(name, expert)
-			if !ok || localRangeAvailable(sm, start, slice) {
+			if !ok || local.available(sm, start, slice) {
 				continue
 			}
 			key := expertCacheKey(sm, t, expert, start, slice)
