@@ -188,13 +188,3 @@ no tiene acceso al hardware M1 ni puede resolver GitHub desde el
 contenedor de pruebas. Por ello, ningún resultado M1, Metal o benchmark
 nuevo se declara ejecutado. Los cambios se incorporarán en pasos
 pequeños y se validarán en CI/arm64 o con el protocolo del equipo real.
-
-## Implemented follow-up: unified-memory-safe GPU cache default
-
-The explicit GPU cache default is now derived from host physical RAM:
-unknown RAM = 256 MiB; otherwise 1/32 of RAM, clamped to 128–512 MiB.
-On a 16 GiB M1 this is 512 MiB instead of the previous fixed 2048 MiB.
-`LIGHTLLAMA_GPU_BUDGET_MB` remains an explicit override. This is a
-conservative residency cap, not a claim that the current Metal kernels
-accelerate Qwen4: IQ1_S/IQ3_S remain unsupported by the GPU matvec path.
-The helper has host-independent unit cases for 4/8/16/32 GiB.

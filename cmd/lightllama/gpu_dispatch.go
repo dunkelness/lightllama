@@ -12,7 +12,7 @@ package main
 //     above LIGHTLLAMA_GPU_MIN_ELEMS (default 262144) so launch
 //     overhead cannot eat small projections, and only through
 //     resident device buffers (weights uploaded once, LRU-evicted
-//     under LIGHTLLAMA_GPU_BUDGET_MB, default 2048). Prefill matmat,
+//     under LIGHTLLAMA_GPU_BUDGET_MB, default 1/32 RAM capped at 512 MiB). Prefill matmat,
 //     attention, norms etc. stay on CPU for now.
 //   - Every non-dispatched matvec is counted by reason; any GPU
 //     error disables dispatch for the process, logs once to stderr,
