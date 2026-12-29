@@ -664,6 +664,19 @@ func (m *qwen4Model) getChecked(name string, want int) ([]float32, error) {
 // bytes are available (mirrors archLayer.loadOne: only a row-alignment
 // failure falls back to dequantizing the same bytes).
 func (m *qwen4Model) getMatrix(name string, rows, cols int) (weightMatrix, error) {
+	if m.src.getRaw!=nil && m.gpuTrunkNamespace!=0 {
+		m.gpuTrunkMu.Lock()
+		id,ok:=m.gpuTrunkIDs[name]
+		m.gpuTrunkMu.Unlock()
+		if ok {
+			if w,ready:=residentTrunkMatrix(gpuWeightIdentity{m.gpuTrunkNamespace,-2,id,0},rows,cols,
+				func()(weightMatrix,error){return m.getMatrixHost(name,rows,cols)});ready{return w,nil}
+		}
+	}
+	return m.getMatrixHost(name,rows,cols)
+}
+
+func (m *qwen4Model) getMatrixHost(name string, rows, cols int) (weightMatrix, error) {
 	if m.src.getRaw != nil {
 		t, data, err := m.src.getRaw(name)
 		if err != nil {
@@ -974,26 +987,30 @@ func (m *qwen4Model) qsaBatch(layer int, xs [][]float32, poss []int, st *qsaStat
 	}
 	var idxRawAll, qIdxAll [][]float32
 	var err error
+	// Independent projections of the same input can share one command.
+	// Keep the original single-projection path on any shape/type/cache miss.
 	if cfg.Compress[layer] > 0 {
-		if idxRawAll, err = w.IdxK.matmat(xs, cfg.IndexerDim, cfg.Hidden); err != nil {
-			return nil, err
+		group:=[]weightMatrix{w.IdxK,w.IdxQ}
+		if len(xs)==1 && group[0].trunk!=nil {
+			if out,ok:=group[0].trunk.d.runTrunkBatch(group,xs[0]);ok {
+				idxRawAll,qIdxAll=[][]float32{out[0]},[][]float32{out[1]}
+			}
 		}
-		if qIdxAll, err = w.IdxQ.matmat(xs, cfg.IndexerHeads*cfg.IndexerDim, cfg.Hidden); err != nil {
-			return nil, err
+		if idxRawAll==nil {
+			if idxRawAll, err = w.IdxK.matmat(xs, cfg.IndexerDim, cfg.Hidden); err != nil {return nil,err}
+			if qIdxAll, err = w.IdxQ.matmat(xs, cfg.IndexerHeads*cfg.IndexerDim, cfg.Hidden); err != nil {return nil,err}
 		}
 	}
-	// attn_q rows are [q|gate] interleaved per head.
-	qFullAll, err := w.Wq.matmat(xs, 2*cfg.NHead*cfg.HeadDim, cfg.Hidden)
-	if err != nil {
-		return nil, err
+	var qFullAll,kAll,vAll [][]float32
+	if len(xs)==1 && w.Wq.trunk!=nil {
+		if out,ok:=w.Wq.trunk.d.runTrunkBatch([]weightMatrix{w.Wq,w.Wk,w.Wv},xs[0]);ok {
+			qFullAll,kAll,vAll=[][]float32{out[0]},[][]float32{out[1]},[][]float32{out[2]}
+		}
 	}
-	kAll, err := w.Wk.matmat(xs, cfg.NKVHead*cfg.HeadDim, cfg.Hidden)
-	if err != nil {
-		return nil, err
-	}
-	vAll, err := w.Wv.matmat(xs, cfg.NKVHead*cfg.HeadDim, cfg.Hidden)
-	if err != nil {
-		return nil, err
+	if qFullAll==nil {
+		qFullAll,err=w.Wq.matmat(xs,2*cfg.NHead*cfg.HeadDim,cfg.Hidden);if err!=nil{return nil,err}
+		kAll,err=w.Wk.matmat(xs,cfg.NKVHead*cfg.HeadDim,cfg.Hidden);if err!=nil{return nil,err}
+		vAll,err=w.Wv.matmat(xs,cfg.NKVHead*cfg.HeadDim,cfg.Hidden);if err!=nil{return nil,err}
 	}
 	attnAll := make([][]float32, len(xs))
 	for p := range xs {
@@ -1580,6 +1597,27 @@ func (m *qwen4Model) prefetchLayer(layer int) {
 		return
 	}
 	names := m.layerTensorNames(layer)
+	// Don't read a duplicate host copy of a verified GPU-only trunk.
+	// If the buffer is evicted before demand, its proxy reloads exact bytes.
+	if m.gpuTrunkNamespace!=0 && speedEnvEnabled("LIGHTLLAMA_METAL_TRUNK_DIRECT") && speedEnvEnabled("LIGHTLLAMA_METAL_STABLE_WEIGHTS") {
+		if d:=activeGPUDispatcher.Load();d!=nil {
+			m.gpuTrunkMu.Lock()
+			keep:=make([]string,0,len(names))
+			var ssmNames []string
+			if m.Cfg.Recurrent[layer] {ssmNames=ssmLayerTensors(layer)}
+			for _,name:=range names {
+				id,ok:=m.gpuTrunkIDs[name]
+				identity:=gpuWeightIdentity{m.gpuTrunkNamespace,-2,id,0}
+				if !ok && len(ssmNames)>0 {
+					for _,part:=range []int{0,1,6} {if name==ssmNames[part] {identity=gpuWeightIdentity{m.gpuTrunkNamespace,layer,-1,part};ok=true;break}}
+				}
+				if ok && d.residentTrunkAvailable(identity,0,0) {gpuTrunkPrefetchSkipped.Add(1);continue}
+				keep=append(keep,name)
+			}
+			m.gpuTrunkMu.Unlock()
+			names=keep
+		}
+	}
 	if m.rawCache != nil {
 		m.rawCache.prefetch(layer, names)
 		return

@@ -1054,13 +1054,14 @@ func (q *quantMatrix) rowInto(row int, dst []float32) error {
 // (in-memory tensors, tests, unaligned-row fallback). Exactly one form
 // is set; the zero value means "absent" for optional tensors.
 type weightMatrix struct {
+	trunk *gpuTrunkWeight // optional GPU-only identity with exact host fallback
 	f32  []float32
 	q    *quantMatrix
 	rows int
 	cols int
 }
 
-func (w weightMatrix) present() bool { return w.q != nil || w.f32 != nil }
+func (w weightMatrix) present() bool { return w.q != nil || w.f32 != nil || w.trunk != nil }
 
 // residentBytes reports RAM held by the weights themselves.
 func (w weightMatrix) residentBytes() int {
@@ -1078,6 +1079,13 @@ func (w weightMatrix) matvec(x []float32, rows, cols int) ([]float32, error) {
 }
 
 func (w weightMatrix) matvecW(x []float32, rows, cols, maxWorkers int) ([]float32, error) {
+	if w.trunk!=nil {
+		if w.rows!=rows || w.cols!=cols || len(x)!=cols {return nil,fmt.Errorf("resident trunk projection shape mismatch")}
+		if out,ok:=w.trunk.d.runTrunkVec(w,x);ok {return out,nil}
+		gpuTrunkFallbacks.Add(1)
+		host,err:=w.trunk.load();if err!=nil{return nil,err}
+		return host.matvecW(x,rows,cols,maxWorkers)
+	}
 	if w.q != nil {
 		if w.q.rows != rows || w.q.cols != cols {
 			return nil, fmt.Errorf("weightMatrix %s stored %dx%d, caller wants %dx%d",
@@ -1107,6 +1115,11 @@ func (w weightMatrix) matmat(xs [][]float32, rows, cols int) ([][]float32, error
 }
 
 func (w weightMatrix) matmatW(xs [][]float32, rows, cols, maxWorkers int) ([][]float32, error) {
+	if w.trunk!=nil {
+		if len(xs)==1 {out,err:=w.matvecW(xs[0],rows,cols,maxWorkers);if err!=nil{return nil,err};return [][]float32{out},nil}
+		host,err:=w.trunk.load();if err!=nil{return nil,err}
+		return host.matmatW(xs,rows,cols,maxWorkers)
+	}
 	if w.q != nil {
 		if w.q.rows != rows || w.q.cols != cols {
 			return nil, fmt.Errorf("weightMatrix %s stored %dx%d, caller wants %dx%d",
@@ -1207,6 +1220,18 @@ func ffnWeightMatrices(x []float32, gate, up, down weightMatrix, hidden, inter i
 }
 
 func ffnWeightMatricesW(x []float32, gate, up, down weightMatrix, hidden, inter, maxWorkers int) ([]float32, error) {
+	if gate.trunk!=nil || up.trunk!=nil || down.trunk!=nil {
+		if gate.trunk!=nil && up.trunk!=nil && down.trunk!=nil && len(x)==hidden &&
+			gate.rows==inter && gate.cols==hidden && up.rows==inter && up.cols==hidden && down.rows==hidden && down.cols==inter {
+			if out,ok:=gate.trunk.d.runTrunkFFN(gate,up,down,x);ok {return out,nil}
+		}
+		for _,w:=range []*weightMatrix{&gate,&up,&down} {
+			if w.trunk!=nil {
+				gpuTrunkFallbacks.Add(1)
+				host,err:=w.trunk.load();if err!=nil{return nil,err};*w=host
+			}
+		}
+	}
 	if gate.q != nil && up.q != nil && down.q != nil &&
 		len(x) == hidden && gate.q.rows == inter && gate.q.cols == hidden &&
 		up.q.rows == inter && up.q.cols == hidden && down.q.rows == hidden && down.q.cols == inter {

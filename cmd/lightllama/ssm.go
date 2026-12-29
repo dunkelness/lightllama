@@ -312,7 +312,7 @@ func loadSSMWeightsRaw(info *GGUFInfo, cfg ssmConfig, layer int, get tensorGette
 		}
 	}
 	names := ssmLayerTensors(layer)
-	mat := func(name string, rows, cols, part int) (*weightMatrix, error) {
+	hostMat := func(name string, rows, cols, part int) (*weightMatrix, error) {
 		t, data, err := getRaw(name)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", name, err)
@@ -333,6 +333,15 @@ func loadSSMWeightsRaw(info *GGUFInfo, cfg ssmConfig, layer int, get tensorGette
 			return nil, fmt.Errorf("%s: %d values, want %dx%d", name, len(vals), rows, cols)
 		}
 		return &weightMatrix{f32: vals, rows: rows, cols: cols}, nil
+	}
+	mat:=func(name string,rows,cols,part int)(*weightMatrix,error){
+		if len(gpuNamespace)>0 && gpuNamespace[0]!=0 {
+			id:=gpuWeightIdentity{gpuNamespace[0],layer,-1,part}
+			if matrix,ok:=residentTrunkMatrix(id,rows,cols,func()(weightMatrix,error){
+				host,err:=hostMat(name,rows,cols,part);if err!=nil{return weightMatrix{},err};return *host,nil
+			});ok{return &matrix,nil}
+		}
+		return hostMat(name,rows,cols,part)
 	}
 	var err error
 	if w.QQKVZ, err = mat(names[0], cfg.qkvzDim(), cfg.Hidden, 0); err != nil {
@@ -481,34 +490,25 @@ func ssmDeltaStep(cfg ssmConfig, state *ssmState, q, k, v, beta, gate []float32)
 		vv := v[h*S : (h+1)*S]
 		st := state.Delta[h*S*S : (h+1)*S*S]
 		decay := float32(math.Exp(float64(gate[h])))
-		if decay != 1 {
-			for i := range st {
-				st[i] *= decay
-			}
-		}
-		// delta = beta * (v - S @ k), formed for all rows before the
-		// rank-1 update so the update cannot feed back into itself.
-		delta := make([]float32, S)
+		oo := out[h*S : (h+1)*S]
+		// Each row only depends on its own previous state. Keep the
+		// original float32 accumulation order, but fuse decay+dot and
+		// update+readout while the row is hot in L1.
 		for j := 0; j < S; j++ {
 			row := st[j*S : (j+1)*S]
 			var sk float32
-			for i := 0; i < S; i++ {
-				sk += row[i] * kk[i]
+			if decay != 1 {
+				for i := 0; i < S; i++ {
+					row[i] *= decay
+					sk += row[i] * kk[i]
+				}
+			} else {
+				for i := 0; i < S; i++ { sk += row[i] * kk[i] }
 			}
-			delta[j] = beta[h] * (vv[j] - sk)
-		}
-		for j := 0; j < S; j++ {
-			row := st[j*S : (j+1)*S]
-			d := delta[j]
-			for i := 0; i < S; i++ {
-				row[i] += d * kk[i]
-			}
-		}
-		oo := out[h*S : (h+1)*S]
-		for j := 0; j < S; j++ {
-			row := st[j*S : (j+1)*S]
+			d := beta[h] * (vv[j] - sk)
 			var sum float32
 			for i := 0; i < S; i++ {
+				row[i] += d * kk[i]
 				sum += row[i] * qq[i]
 			}
 			oo[j] = sum * scale
@@ -526,20 +526,13 @@ func ssmDeltaStep(cfg ssmConfig, state *ssmState, q, k, v, beta, gate []float32)
 		return out
 	}
 	var wg sync.WaitGroup
-	jobs := make(chan int, Hv)
 	for i := 0; i < workers; i++ {
 		wg.Add(1)
-		go func() {
+		go func(worker int) {
 			defer wg.Done()
-			for h := range jobs {
-				head(h)
-			}
-		}()
+			for h := worker; h < Hv; h += workers { head(h) }
+		}(i)
 	}
-	for h := 0; h < Hv; h++ {
-		jobs <- h
-	}
-	close(jobs)
 	wg.Wait()
 	return out
 }

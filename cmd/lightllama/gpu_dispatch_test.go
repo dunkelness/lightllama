@@ -656,3 +656,65 @@ func TestGPUReleaseEntriesRepeatedPinsAndShrink(t *testing.T) {
  if fake.closes!=2||d.bytes!=0||len(d.cache)!=0 {t.Fatalf("release closes=%d bytes=%d cache=%d",fake.closes,d.bytes,len(d.cache))}
  if entries[0].refs!=0||entries[2].refs!=0 {t.Fatal("reference leak")}
 }
+
+func TestGPUTrunkDirectFallbackAfterEviction(t *testing.T) {
+ t.Setenv("LIGHTLLAMA_METAL_STABLE_WEIGHTS","1")
+ t.Setenv("LIGHTLLAMA_METAL_TRUNK_DIRECT","1")
+ fake:=&fakeResidentBackend{Reference:gpu.NewReference()}
+ d,err:=newGPUDispatcher(fake,"test",1,16<<20);if err!=nil{t.Fatal(err)}
+ prev:=activeGPUDispatcher.Swap(d);defer activeGPUDispatcher.Store(prev)
+ q,x:=testQ4KMatrix(t,64,512,123)
+ q.gpuIdentity=gpuWeightIdentity{987,-2,1,0}
+ want:=make([]float32,q.rows);q.matvecCPUInto(x,want,0)
+ if !d.tryMatVec(q,x,make([]float32,q.rows)){t.Fatal("warm GPU")}
+ reads:=0
+ loader:=func()(weightMatrix,error){reads++;return weightMatrix{q:q,rows:q.rows,cols:q.cols},nil}
+ proxy,ok:=residentTrunkMatrix(q.gpuIdentity,q.rows,q.cols,loader)
+ if !ok||!proxy.present(){t.Fatal("missing proxy")}
+ if _,ok:=residentTrunkMatrix(gpuWeightIdentity{988,-2,1,0},q.rows,q.cols,loader);ok{t.Fatal("namespace leak")}
+ out,err:=proxy.matvec(x,q.rows,q.cols);if err!=nil{t.Fatal(err)}
+ closeEnough(t,out,want)
+ if reads!=0 {t.Fatal("host copy on resident hit")}
+ d.resizeBudget(0)
+ out,err=proxy.matvec(x,q.rows,q.cols);if err!=nil{t.Fatal(err)}
+ closeEnough(t,out,want)
+ if reads!=1 {t.Fatalf("expected one host fallback, got %d",reads)}
+}
+
+func TestGPUTrunkDirectGroupedAndFFN(t *testing.T) {
+ t.Setenv("LIGHTLLAMA_METAL_STABLE_WEIGHTS","1")
+ t.Setenv("LIGHTLLAMA_METAL_TRUNK_DIRECT","1")
+ t.Setenv("LIGHTLLAMA_METAL_FUSION","1")
+ fake:=&fakeGroupedBackend{fakeResidentBackend:&fakeResidentBackend{Reference:gpu.NewReference()},inter:256}
+ d,err:=newGPUDispatcher(fake,"test",1,16<<20);if err!=nil{t.Fatal(err)}
+ prev:=activeGPUDispatcher.Swap(d);defer activeGPUDispatcher.Store(prev)
+ g,x:=testQ4KMatrix(t,256,512,201)
+ u,_:=testQ4KMatrix(t,256,512,202)
+ down,_:=testQ4KMatrix(t,512,256,203)
+ qs:=[]*quantMatrix{g,u,down}
+ for i,q:=range qs {q.gpuIdentity=gpuWeightIdentity{999,-2,i+1,0}}
+ want:=make([]float32,512)
+ if !d.tryFFN(g,u,down,x,want){t.Fatal("initial FFN")}
+ reads:=0
+ ws:=make([]weightMatrix,len(qs))
+ for i,q:=range qs {
+  qq:=q
+  w,ok:=residentTrunkMatrix(q.gpuIdentity,q.rows,q.cols,func()(weightMatrix,error){reads++;return weightMatrix{q:qq,rows:qq.rows,cols:qq.cols},nil})
+  if !ok {t.Fatal("proxy")};ws[i]=w
+ }
+ out,err:=ffnWeightMatricesW(x,ws[0],ws[1],ws[2],512,256,0);if err!=nil{t.Fatal(err)}
+ closeEnough(t,out,want)
+ if reads!=0 {t.Fatal("FFN reloaded weights")}
+ // The grouped path has its own numerical first-use check. The next
+ // invocation does not touch host bytes (unless a cache miss occurs).
+ d.verify=true
+ batch,ok:=d.runTrunkBatch(ws[:2],x);if !ok{t.Fatal("batch")}
+ ref:=make([]float32,256);g.matvecCPUInto(x,ref,0);closeEnough(t,batch[0],ref)
+ u.matvecCPUInto(x,ref,0);closeEnough(t,batch[1],ref)
+ before:=reads
+ if _,ok:=d.runTrunkBatch(ws[:2],x);!ok||reads!=before{t.Fatal("batch reloaded weights")}
+ fake.failGroup=true
+ out,err=ffnWeightMatricesW(x,ws[0],ws[1],ws[2],512,256,0);if err!=nil{t.Fatal(err)}
+ closeEnough(t,out,want)
+ if !d.disabled.Load()||reads!=before+3 {t.Fatal("failed command did not recover entire FFN")}
+}

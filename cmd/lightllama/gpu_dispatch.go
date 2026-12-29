@@ -672,6 +672,116 @@ func filterGPUResidentPredictions(namespace uint64,layer int,ids []int) []int {
 	return out
 }
 
+
+ // A trunk proxy retains an immutable identity, not a Metal handle. Every
+ // execution pins the current entry, so eviction/pressure can never leave
+ // a dangling buffer. On any miss the original host loader is invoked.
+type gpuTrunkWeight struct {
+ d *gpuDispatcher
+ id gpuWeightIdentity
+ load func() (weightMatrix,error)
+}
+var gpuTrunkHits,gpuTrunkBytes,gpuTrunkFallbacks,gpuTrunkPrefetchSkipped atomic.Int64
+
+func (d *gpuDispatcher) residentTrunkAvailable(id gpuWeightIdentity,rows,cols int) bool {
+ if d==nil || d.backend.Kind()!=gpu.KindMetal || d.disabled.Load() || id.namespace==0 {return false}
+ d.mu.Lock();defer d.mu.Unlock()
+ e:=d.byIdentity[id]
+ return e!=nil && e.protected && e.validated.Load() &&
+  (rows==0 || e.key.rows==rows && e.key.cols==cols)
+}
+
+// A proxy is only created for a verified, currently resident projection.
+// It never obtains ownership until dispatch time.
+func residentTrunkMatrix(id gpuWeightIdentity,rows,cols int,load func()(weightMatrix,error)) (weightMatrix,bool) {
+ if !speedEnvEnabled("LIGHTLLAMA_METAL_TRUNK_DIRECT") || !speedEnvEnabled("LIGHTLLAMA_METAL_STABLE_WEIGHTS") {return weightMatrix{},false}
+ d:=activeGPUDispatcher.Load()
+ if !d.residentTrunkAvailable(id,rows,cols) {return weightMatrix{},false}
+ return weightMatrix{rows:rows,cols:cols,trunk:&gpuTrunkWeight{d:d,id:id,load:load}},true
+}
+
+func (d *gpuDispatcher) pinTrunk(ws []weightMatrix,fused bool) ([]*gpuCacheEntry,bool) {
+ d.mu.Lock();defer d.mu.Unlock()
+ if d.disabled.Load() {return nil,false}
+ entries:=make([]*gpuCacheEntry,len(ws))
+ for i,w:=range ws {
+  if w.trunk==nil || w.trunk.d!=d {return nil,false}
+  e:=d.byIdentity[w.trunk.id]
+  if e==nil || !e.protected || !e.validated.Load() || e.key.rows!=w.rows || e.key.cols!=w.cols ||
+    fused && !e.fusedChecked.Load() {return nil,false}
+  entries[i]=e
+ }
+ for _,e:=range entries {if e.refs==0 {d.unlinkLocked(e)};e.refs++;d.cacheHits.Add(1)}
+ return entries,true
+}
+
+func (d *gpuDispatcher) finishTrunk(entries []*gpuCacheEntry,err error) bool {
+ if !d.releaseGroup(entries,err) {return false}
+ d.dispatched.Add(int64(len(entries)));d.commands.Add(1)
+ for _,e:=range entries {gpuTrunkHits.Add(1);gpuTrunkBytes.Add(int64(e.key.length))}
+ return true
+}
+
+func (d *gpuDispatcher) runTrunkVec(w weightMatrix,x []float32)([]float32,bool) {
+ if len(x)!=w.cols {return nil,false}
+ entries,ok:=d.pinTrunk([]weightMatrix{w},false);if !ok{return nil,false}
+ out:=make([]float32,w.rows)
+ start:=time.Now()
+ err:=entries[0].mat.MatVecQ(context.Background(),x,out)
+ elapsed:=time.Since(start)
+ d.commandWallNS.Add(int64(elapsed))
+ if !d.finishTrunk(entries,err){return nil,false}
+ recordCompute(elapsed,int64(w.rows)*int64(w.cols))
+ return out,true
+}
+
+
+func (d *gpuDispatcher) runTrunkBatch(ws []weightMatrix,x []float32)([][]float32,bool) {
+ b,ok:=d.grouped();if !ok || len(ws)<2 || len(ws)>8{return nil,false}
+ entries,ok:=d.pinTrunk(ws,false);if !ok{return nil,false}
+ total:=0
+ mats:=make([]gpu.ResidentMatrix,len(ws))
+ for i,e:=range entries {
+  if len(x)!=ws[i].cols || e.key.typ!=entries[0].key.typ || total%4!=0 {d.releaseEntries(entries);return nil,false}
+  total+=ws[i].rows;mats[i]=e.mat
+ }
+ flat:=make([]float32,total)
+ start:=time.Now()
+ err:=b.MatVecBatchQ(context.Background(),mats,x,flat)
+ elapsed:=time.Since(start);d.commandWallNS.Add(int64(elapsed))
+ if !d.finishTrunk(entries,err){return nil,false}
+ // A grouped projection is a different command path from individual
+ // projections; first use checks every member, not only the endpoints.
+ if !d.verifyOnce(gpuVerificationKey{op:8,g:entries[0].key.typ},func()bool{
+  off:=0
+  for _,w:=range ws {
+   host,err:=w.trunk.load()
+   if err!=nil || host.q==nil || !gpuCheckRows(host.q,x,flat[off:off+w.rows]) {return false}
+   off+=w.rows
+  }
+  return true
+ }) {return nil,false}
+ d.batchedMatVec.Add(1)
+ out:=make([][]float32,len(ws));offset:=0
+ for i,w:=range ws {out[i]=flat[offset:offset+w.rows:offset+w.rows];offset+=w.rows}
+ recordCompute(elapsed,int64(total)*int64(len(x)))
+ return out,true
+}
+
+func (d *gpuDispatcher) runTrunkFFN(g,u,down weightMatrix,x []float32)([]float32,bool) {
+ b,ok:=d.grouped();if !ok||!speedEnvEnabled("LIGHTLLAMA_METAL_FUSION") {return nil,false}
+ if len(x)!=g.cols || g.cols!=u.cols || g.rows!=u.rows || down.cols!=g.rows || down.rows!=g.cols {return nil,false}
+ entries,ok:=d.pinTrunk([]weightMatrix{g,u,down},true);if !ok{return nil,false}
+ out:=make([]float32,down.rows)
+ start:=time.Now()
+ err:=b.FusedFFNQ(context.Background(),entries[0].mat,entries[1].mat,entries[2].mat,x,out)
+ elapsed:=time.Since(start);d.commandWallNS.Add(int64(elapsed))
+ if !d.finishTrunk(entries,err){return nil,false}
+ d.fusedFFN.Add(1)
+ recordCompute(elapsed,int64(g.rows)*int64(g.cols)*3)
+ return out,true
+}
+
 type pinnedGPUExpert struct {index int;entries [3]*gpuCacheEntry}
 
 // Only real router choices may acquire GPU-only expert handles. Pin all
