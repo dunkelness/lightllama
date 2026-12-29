@@ -432,6 +432,7 @@ func (s *chatSession) turn() error {
 	}
 	promptEst := estimateTokens(transcriptPrompt(s.history))
 	cacheBefore := expertFetchCacheMetrics()
+	perfBefore := capturePerfSnapshot()
 	tracker := startExpertTracking()
 	ioTracker := startIOWaitTracking()
 	rss := startRSSSampler(20 * time.Millisecond)
@@ -641,7 +642,7 @@ func (s *chatSession) turn() error {
 	if strings.TrimSpace(text) == "" && reasoning == "" && err == nil && !forceAgent {
 		s.errPrintf("run: model produced no output (immediate EOS?)\n")
 	}
-	s.recordTurnStats(engine, plan, promptEst, reasoning+text, err, turnStart, firstChunkAt, firstChunkAt > 0, cacheBefore, tracker, ioTracker, rss)
+	s.recordTurnStats(engine, plan, promptEst, reasoning+text, err, turnStart, firstChunkAt, firstChunkAt > 0, cacheBefore, tracker, ioTracker, rss, perfBefore)
 	if err != nil && strings.TrimSpace(text) == "" {
 		s.history = s.history[:len(s.history)-1] // roll back user turn
 		return err
@@ -677,7 +678,7 @@ func (s *chatSession) turn() error {
 // recordTurnStats builds the measured per-response statistics,
 // folds them into the session aggregate and, in debug mode, prints
 // the block to errOut (stdout stays the clean reply).
-func (s *chatSession) recordTurnStats(engine string, plan ContextPlan, promptEst int, text string, turnErr error, start time.Time, firstChunkAt time.Duration, streamed bool, cacheBefore fetchCacheMetrics, tracker *expertTracker, ioTracker *ioWaitTracker, rss *rssSampler) {
+func (s *chatSession) recordTurnStats(engine string, plan ContextPlan, promptEst int, text string, turnErr error, start time.Time, firstChunkAt time.Duration, streamed bool, cacheBefore fetchCacheMetrics, tracker *expertTracker, ioTracker *ioWaitTracker, rss *rssSampler, perfBefore perfSnapshot) {
 	total := time.Since(start)
 	tracker.stop()
 	ioTracker.stop()
@@ -767,9 +768,12 @@ func (s *chatSession) recordTurnStats(engine string, plan ContextPlan, promptEst
 	if t.DecodeKnown && t.DecodeTokPerS > 0 {
 		s.lastTokPerS = t.DecodeTokPerS
 	}
+	if native && os.Getenv("LIGHTLLAMA_PERF_REPORT") != "0" { t.PerfReport=formatPerfReport(t,perfBefore,capturePerfSnapshot()) }
 	s.stats.add(t)
 	if s.debug {
 		fmt.Fprint(s.errOut, formatTurnStats(t))
+	} else if t.PerfReport != "" && (statusLineEnabled(s.errOut) || envTruthy(os.Getenv("LIGHTLLAMA_PERF_REPORT"))) {
+		fmt.Fprint(s.errOut,t.PerfReport)
 	} else if t.DecodeKnown && t.DecodeTokPerS > 0 && !t.DecodeEstimated && statusLineEnabled(s.errOut) {
 		fmt.Fprintln(s.errOut, formatChatSpeed(t))
 	}

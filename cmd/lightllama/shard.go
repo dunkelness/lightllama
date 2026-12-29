@@ -458,6 +458,31 @@ func (s *shardSet) fetchExpertSlice(name string, expert int) ([]byte, bool, erro
 // contract for moeForward, but each of gate/up/down is fetched from its
 // owning shard.
 func (s *shardSet) expertSource() expertSource {
+	return s.expertSourceUsing(s.fetchExpertSlice)
+}
+
+// residentExpertSource may read local model bytes or an already cached
+// slice. It cannot issue CDN requests or credit speculative reads as
+// demand hits, even if a chunk is evicted between planning and execution.
+func (s *shardSet) residentExpertSource() expertSource {
+	return s.expertSourceUsing(func(name string,expert int)([]byte,bool,error){
+		sm,t,start,size,ok:=s.indexExpertSliceRange(name,expert)
+		if !ok {
+			st,found:=s.tensor(name)
+			if !found { return nil,false,fmt.Errorf("unknown expert part %s",name) }
+			var err error
+			sm,t=s.shardModel(st.Shard),st.Tensor
+			start,size,err=expertSliceGeometry(s.Shards[st.Shard],t,expert)
+			if err!=nil {return nil,false,err}
+		}
+		key:=expertCacheKey(sm,t,expert,start,size)
+		if data,hit:=defaultExpertFetchCache().readResidentOnly(key,size);hit { return data,true,nil }
+		if data,hit:=localModelRange(sm,start,size);hit {return data,true,nil}
+		return nil,false,fmt.Errorf("expert part not locally resident")
+	})
+}
+
+func (s *shardSet) expertSourceUsing(fetchPart func(string,int)([]byte,bool,error)) expertSource {
 	// Shared across all routed and predicted experts of this model.
 	// Parts are independent ranges; cap total concurrency rather than
 	// multiplying the network pool by three for every MoE worker.
@@ -507,7 +532,7 @@ func (s *shardSet) expertSource() expertSource {
 				defer wg.Done()
 				partSlots <- struct{}{}
 				defer func() { <-partSlots }()
-				parts[i], hits[i], errs[i] = s.fetchExpertSlice(name, expert)
+				parts[i], hits[i], errs[i] = fetchPart(name, expert)
 			}(i, name)
 		}
 		wg.Wait()

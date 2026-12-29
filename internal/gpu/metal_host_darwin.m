@@ -16,6 +16,7 @@ typedef struct {
     NSMutableDictionary *buffers;         // +1; NSNumber id -> MTLBuffer
     unsigned long long next_id;
     unsigned long long gpu_ns;
+    int moe_concurrent_failed;
     // Reusable per-launch scratch (x in, out): grow-only, released
     // in ll_metal_destroy. Launches are serialised by the Go
     // nativeBackend mutex, so one pair serves every launch; decode
@@ -434,6 +435,60 @@ int ll_metal_run_ffn(void *vh,
 // keep each expert's gate/up/mid alive until down consumes it; the same
 // scratch triplet is then reused by the next expert. Outputs remain
 // separate to preserve the engine's exact router-weighted sum order.
+// Three dependency phases, with independent experts dispatched concurrently.
+// All writes within a phase target disjoint byte ranges. Explicit buffer
+// barriers enforce gate/up -> activation -> down dependencies.
+static int ll_metal_encode_parallel(ll_metal_handle *h, id<MTLComputeCommandEncoder> enc,
+    const char *kernel, id<MTLBuffer> a, size_t ao, id<MTLBuffer> b, size_t bi,
+    id<MTLBuffer> out, size_t oo, const unsigned char *p, unsigned int groups) {
+    id<MTLComputePipelineState> pipe = [h->pipelines objectForKey:[NSString stringWithUTF8String:kernel]];
+    if (!pipe || !a || !b || !out || !enc || !groups) return 0;
+    [enc setComputePipelineState:pipe];
+    [enc setBuffer:a offset:ao atIndex:0];
+    [enc setBuffer:b offset:bi atIndex:1];
+    [enc setBuffer:out offset:oo atIndex:2];
+    [enc setBytes:p length:48 atIndex:3];
+    [enc dispatchThreadgroups:MTLSizeMake(groups,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
+    return 1;
+}
+
+static int ll_metal_moe_concurrent(ll_metal_handle *h, const unsigned long long *ids, int count,
+    const char *g, const char *u, const char *d, const unsigned char *params,
+    unsigned int inter, const float *x, size_t x_count, float *out, size_t out_count,
+    char *err, int cap) {
+    size_t stride = (size_t)inter * sizeof(float), all = stride * (size_t)count;
+    id<MTLBuffer> bx = ll_metal_scratch(h,&h->scratch_b,&h->scratch_b_cap,x_count*sizeof(float));
+    id<MTLBuffer> bg = ll_metal_scratch(h,&h->scratch_gate,&h->scratch_gate_cap,all);
+    id<MTLBuffer> bu = ll_metal_scratch(h,&h->scratch_up,&h->scratch_up_cap,all);
+    id<MTLBuffer> bm = ll_metal_scratch(h,&h->scratch_mid,&h->scratch_mid_cap,all);
+    id<MTLBuffer> bo = ll_metal_scratch(h,&h->scratch_out,&h->scratch_out_cap,out_count*sizeof(float));
+    if (!bx || !bg || !bu || !bm || !bo) return 0;
+    memcpy([bx contents],x,x_count*sizeof(float));
+    id<MTLCommandBuffer> cmd = [h->queue commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+    if (!enc) return 0;
+    int ok=1;
+    for (int i=0;i<count && ok;i++) {
+        const unsigned char *p=params+i*192;
+        size_t off=(size_t)i*stride;
+        ok=ll_metal_encode_parallel(h,enc,g,ll_metal_resident(h,ids[3*i]),0,bx,0,bg,off,p,inter)
+           && ll_metal_encode_parallel(h,enc,u,ll_metal_resident(h,ids[3*i+1]),0,bx,0,bu,off,p+48,inter);
+    }
+    if (ok) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    for (int i=0;i<count && ok;i++) {
+        size_t off=(size_t)i*stride;
+        ok=ll_metal_encode_parallel(h,enc,"ll_silu_mul",bg,off,bu,off,bm,off,params+i*192+96,(inter+255)/256);
+    }
+    if (ok) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    for (int i=0;i<count && ok;i++) {
+        size_t off=(size_t)i*stride;
+        ok=ll_metal_encode_parallel(h,enc,d,ll_metal_resident(h,ids[3*i+2]),0,bm,off,bo,(size_t)i*x_count*sizeof(float),params+i*192+144,(unsigned int)x_count);
+    }
+    [enc endEncoding];
+    if (!ok) return 0;
+    return ll_metal_group_finish(h,cmd,bo,out,out_count,err,cap);
+}
+
 int ll_metal_run_moe(void *vh, const unsigned long long *ids, int count,
     const char *gate_kernel, const char *up_kernel, const char *down_kernel,
     const unsigned char *params, unsigned int inter,
@@ -445,6 +500,15 @@ int ll_metal_run_moe(void *vh, const unsigned long long *ids, int count,
             x_count > 65535 || x_count % 4 || out_count != x_count * (size_t)count) {
             ll_metal_set_err(err, cap, @"invalid MoE group shape");
             return 0;
+        }
+        const char *mode = getenv("LIGHTLLAMA_METAL_MOE_PARALLEL");
+        if (!h->moe_concurrent_failed && (!mode || strcmp(mode,"0") != 0) && inter % 4 == 0) {
+            if (@available(macOS 10.14, *)) {
+                if (ll_metal_moe_concurrent(h,ids,count,gate_kernel,up_kernel,down_kernel,params,inter,x,x_count,out,out_count,err,cap)) return 1;
+                // A failed command is discarded; recompute every expert using
+                // the known serial implementation, no partial output accepted.
+                h->moe_concurrent_failed=1;
+            }
         }
         size_t mid_bytes = (size_t)inter * sizeof(float);
         id<MTLBuffer> bx = ll_metal_scratch(h, &h->scratch_b, &h->scratch_b_cap, x_count*sizeof(float));

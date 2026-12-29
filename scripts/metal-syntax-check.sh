@@ -74,6 +74,9 @@ static inline MTLSize MTLSizeMake(NSUInteger w, NSUInteger h, NSUInteger d) {
     MTLSize s; s.width = w; s.height = h; s.depth = d; return s;
 }
 typedef NSUInteger MTLResourceOptions;
+typedef NSUInteger MTLDispatchType;
+typedef NSUInteger MTLBarrierScope;
+enum { MTLDispatchTypeConcurrent = 1, MTLBarrierScopeBuffers = 1 };
 enum { MTLResourceStorageModeShared = 0 };
 @protocol MTLBuffer <NSObject>
 - (void *)contents;
@@ -91,10 +94,12 @@ enum { MTLResourceStorageModeShared = 0 };
 - (void)setBuffer:(id<MTLBuffer>)buf offset:(NSUInteger)off atIndex:(NSUInteger)i;
 - (void)setBytes:(const void *)bytes length:(NSUInteger)len atIndex:(NSUInteger)i;
 - (void)dispatchThreadgroups:(MTLSize)grid threadsPerThreadgroup:(MTLSize)tg;
+- (void)memoryBarrierWithScope:(MTLBarrierScope)scope;
 - (void)endEncoding;
 @end
 @protocol MTLCommandBuffer <NSObject>
 - (id<MTLComputeCommandEncoder>)computeCommandEncoder;
+- (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDispatchType:(MTLDispatchType)type;
 - (void)commit;
 - (void)waitUntilCompleted;
 - (double)GPUStartTime;

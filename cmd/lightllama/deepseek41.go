@@ -902,6 +902,7 @@ type ds41CacheEntry struct {
 	bytes   int64
 	layer   int
 	lastUse uint64
+	staged bool
 }
 
 // shardDS41Source routes every load to the owning shard. Matrices go
@@ -1764,6 +1765,9 @@ type ds41ExpertEntry struct {
 
 type ds41ExpertCache struct {
 	inner  expertSource
+	residentLoader expertSource
+	stagedBytes int64
+	stagePending map[[2]int]bool
 	budget int64
 	adaptive bool
 	sem    chan struct{}
@@ -1802,6 +1806,7 @@ func (c *ds41ExpertCache) get(layer, expert int) (*ds41ExpertEntry, bool) {
 	if ok {
 		c.clock++
 		e.lastUse = c.clock
+		if e.staged { e.staged=false; c.stagedBytes-=e.bytes; expertStageUsed.Add(1) }
 		return e, false
 	}
 	e = &ds41ExpertEntry{ready: make(chan struct{})}
@@ -1847,7 +1852,7 @@ func (c *ds41ExpertCache) evictLocked(except *ds41ExpertEntry) {
 			default:
 				continue
 			}
-			if victim == nil || cand.lastUse < victim.lastUse {
+			if victim == nil || (cand.staged && !victim.staged) || (cand.staged == victim.staged && cand.lastUse < victim.lastUse) {
 				victimKey, victim = k, cand
 			}
 		}
@@ -1856,6 +1861,7 @@ func (c *ds41ExpertCache) evictLocked(except *ds41ExpertEntry) {
 		}
 		delete(c.entries, victimKey)
 		c.bytes -= victim.bytes
+		if victim.staged { c.stagedBytes-=victim.bytes; expertStageDropped.Add(1) }
 	}
 }
 
@@ -1891,6 +1897,47 @@ func (c *ds41ExpertCache) record(layer int, choices []ExpertChoice) {
 	c.mu.Unlock()
 }
 
+// stagePredicted prepares only locally available weights. It never blocks
+// demand or starts a CDN fetch, and never evicts a confirmed expert to fit.
+func (c *ds41ExpertCache) stagePredicted(layer int, ids []int) {
+	if c.residentLoader == nil || nativeResources.level.Load() > 0 { return }
+	for _, id := range ids {
+		key := [2]int{layer,id}
+		c.mu.Lock()
+		_, exists := c.entries[key]
+		exists = exists || c.stagePending[key]
+		room := c.bytes < c.budget && c.stagedBytes < c.budget/4
+		c.mu.Unlock()
+		if exists || !room { continue }
+		select { case c.sem <- struct{}{}: default: return }
+		c.mu.Lock()
+		if c.stagePending==nil { c.stagePending=map[[2]int]bool{} }
+		if c.stagePending[key] || c.entries[key]!=nil { c.mu.Unlock(); <-c.sem; continue }
+		c.stagePending[key]=true
+		c.mu.Unlock()
+		expertStageRequests.Add(1)
+		go func(key [2]int) {
+			defer func(){ c.mu.Lock(); delete(c.stagePending,key); c.mu.Unlock(); <-c.sem }()
+			w, _, err := c.residentLoader(key[0],key[1])
+			if err != nil { expertStageMisses.Add(1); return }
+			size := expertWeightsBytes(w)
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			budget := c.budget
+			if c.adaptive { budget=resourceScaledBudget(budget,nativeResources.level.Load()) }
+			if c.entries[key]!=nil || size<=0 || c.bytes+size>budget || c.stagedBytes+size>budget/4 || nativeResources.level.Load()>0 {
+				expertStageDropped.Add(1); return
+			}
+			e := &ds41ExpertEntry{w:w,bytes:size,ready:make(chan struct{}),staged:true}
+			close(e.ready)
+			c.clock++; e.lastUse=c.clock
+			c.entries[key]=e
+			c.bytes+=size; c.stagedBytes+=size
+			expertStageReady.Add(1)
+		}(key)
+	}
+}
+
 // prefetchPredicted async-fetches the experts this layer chose on the
 // previous token (no-op before the first token completes the layer).
 func (c *ds41ExpertCache) prefetchPredicted(layer int) {
@@ -1900,6 +1947,7 @@ func (c *ds41ExpertCache) prefetchPredicted(layer int) {
 	c.mu.Lock()
 	ids := append([]int(nil), c.last[layer]...)
 	c.mu.Unlock()
+	if c.residentLoader != nil { c.stagePredicted(layer,ids); return }
 	for _, id := range ids {
 		// A predicted expert may not reserve a cache entry if all
 		// speculation workers are busy. Demand has its own path.

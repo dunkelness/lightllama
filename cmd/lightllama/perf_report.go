@@ -1,0 +1,44 @@
+package main
+
+import (
+ "fmt"
+ "strings"
+ "sync/atomic"
+ "time"
+)
+
+// Process counters are sampled at the beginning/end of each native turn.
+// Speculation may complete across turn boundaries; these are deltas, not
+// percentages of a single batch.
+var (
+ expertStageRequests atomic.Int64
+ expertStageReady atomic.Int64
+ expertStageUsed atomic.Int64
+ expertStageDropped atomic.Int64
+ expertStageMisses atomic.Int64
+ expertPlanNS atomic.Int64
+ expertPlanCalls atomic.Int64
+)
+type perfSnapshot struct {
+ gpu telemetryGPU
+ requested, ready, used, dropped, misses, planNS, plans int64
+}
+func capturePerfSnapshot() perfSnapshot {
+ return perfSnapshot{snapshotGPUDispatch(),expertStageRequests.Load(),expertStageReady.Load(),expertStageUsed.Load(),expertStageDropped.Load(),expertStageMisses.Load(),expertPlanNS.Load(),expertPlanCalls.Load()}
+}
+func formatPerfReport(t *turnStats, a,b perfSnapshot) string {
+ var s strings.Builder
+ decode, ttft := "n/d", "n/d"
+ if t.DecodeKnown { decode=fmt.Sprintf("%.2f",t.DecodeTokPerS) }
+ if t.TTFTKnown { ttft=fmt.Sprintf("%.3f",t.TTFT.Seconds()) }
+ fmt.Fprintf(&s,"[perf] tokens=%d decode_tok_s=%s ttft_s=%s total_s=%.3f backend=%s\n",t.GeneratedTokens,decode,ttft,t.Total.Seconds(),b.gpu.Backend)
+ gpuTime := "n/d"
+ if b.gpu.CommandNS>a.gpu.CommandNS { gpuTime=fmt.Sprintf("%.3f",float64(b.gpu.CommandNS-a.gpu.CommandNS)/1e9) }
+ fmt.Fprintf(&s,"[perf] gpu_device_s=%s commands=%d projections=%d moe_groups=%d moe_experts=%d uploads=%d gpu_hits=%d gpu_evictions=%d\n",gpuTime,b.gpu.Commands-a.gpu.Commands,b.gpu.Projections-a.gpu.Projections,b.gpu.MoEGroups-a.gpu.MoEGroups,b.gpu.MoEExperts-a.gpu.MoEExperts,b.gpu.Uploads-a.gpu.Uploads,b.gpu.CacheHits-a.gpu.CacheHits,b.gpu.Evictions-a.gpu.Evictions)
+ fmt.Fprintf(&s,"[perf] io_wall_s=%.3f network_sum_s=%.3f ssd_sum_s=%.3f local_sum_s=%.3f gate_sum_s=%.3f cdn_mb=%.2f cache_ram_hits=%d ssd_hits=%d misses=%d\n",t.IOWall.Seconds(),t.NetworkWait.Seconds(),t.SSDWait.Seconds(),t.LocalWait.Seconds(),t.GateWait.Seconds(),float64(t.Cache.CDNBytes)/(1<<20),t.Cache.MemHits,t.Cache.SSDHits,t.Cache.Misses)
+ fmt.Fprintf(&s,"[perf] predict_hits=%d predicted=%d routed=%d prefetch_used_mb=%.2f prefetch_wasted_mb=%.2f plan_calls=%d plan_s=%.3f staged=%d ready=%d used=%d dropped=%d not_local=%d\n",t.Cache.PredictHits,t.Cache.PredictTotal,t.Cache.PredictActual,float64(t.Cache.PrefetchUsedBytes)/(1<<20),float64(t.Cache.PrefetchWastedBytes)/(1<<20),b.plans-a.plans,time.Duration(b.planNS-a.planNS).Seconds(),b.requested-a.requested,b.ready-a.ready,b.used-a.used,b.dropped-a.dropped,b.misses-a.misses)
+ fmt.Fprintf(&s,"[perf] ram_rss_mib=%.1f peak_rss_mib=%.1f pressure=%d",float64(t.RSSBytes)/(1<<20),float64(t.PeakRSSBytes)/(1<<20),nativeResources.level.Load())
+ if b.gpu.ResidentKnown { fmt.Fprintf(&s," gpu_resident_charge_mib=%.1f gpu_budget_mib=%.1f",float64(b.gpu.ResidentBytes)/(1<<20),float64(b.gpu.BudgetBytes)/(1<<20)) }
+ s.WriteByte('\n')
+ return s.String()
+}

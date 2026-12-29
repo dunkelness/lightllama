@@ -133,6 +133,7 @@ type indexWiring struct {
 	tensors   map[string]indexEntry         // tensor-level entries by name
 	experts   map[indexExpertRef]indexEntry // expert sub-entries
 	numExpert map[int]int                   // layer -> expert count (from index)
+	routePositions map[int]map[int][]int // layer/expert -> mutable index positions
 	dirty     int                           // records since last save
 	lastSave  time.Time
 	saveErr   error     // last persistence failure (e.g. ENOSPC); dirty is kept for retry
@@ -610,6 +611,7 @@ func (w *indexWiring) indexEntriesLocked() {
 	w.tensors = map[string]indexEntry{}
 	w.experts = map[indexExpertRef]indexEntry{}
 	w.numExpert = map[int]int{}
+	w.buildRoutePositionsLocked()
 	for _, e := range w.idx.Entries {
 		if e.File != "" {
 			w.tensors[e.Name] = e
@@ -631,6 +633,33 @@ func (w *indexWiring) indexEntriesLocked() {
 			w.experts[indexExpertRef{e.Name, e.Expert}] = e
 			if e.Expert+1 > w.numExpert[e.Layer] {
 				w.numExpert[e.Layer] = e.Expert + 1
+			}
+		}
+	}
+}
+
+// Geometry is immutable after attachment. Keep position lists rather
+// than cloning/sorting tens of thousands of index entries on every route.
+func (w *indexWiring) buildRoutePositionsLocked() {
+	w.routePositions = map[int]map[int][]int{}
+	for i, e := range w.idx.Entries {
+		if e.Class != tensorClassExpertRoute || e.Expert < 0 { continue }
+		m := w.routePositions[e.Layer]
+		if m == nil { m = map[int][]int{}; w.routePositions[e.Layer] = m }
+		m[e.Expert] = append(m[e.Expert],i)
+	}
+}
+
+func (w *indexWiring) recordExpertUseLocked(layer int, ids []int, now int64) {
+	if w.routePositions == nil { w.buildRoutePositionsLocked() }
+	for _, expert := range ids {
+		for _, pos := range w.routePositions[layer][expert] {
+			e := &w.idx.Entries[pos]
+			e.UseCount++
+			e.LastUsedUnix = now
+			if w.topic != "" { e.Topic = w.topic }
+			for _, other := range ids {
+				if other != expert { e.addCoactive(other) }
 			}
 		}
 	}
@@ -1587,7 +1616,7 @@ func (s *shardSet) recordIndexChoices(layer int, choices []ExpertChoice) {
 			}
 		}
 	}
-	w.idx.recordExpertUse(layer, ids, w.topic, time.Now().Unix())
+	w.recordExpertUseLocked(layer, ids, time.Now().Unix())
 	// Exactly one ML learner trains on this routing: the opt-in
 	// mlPredictor replaces indexMLState, it does not add to it.
 	// (Usage stats / index learned layer / deep counts above are
@@ -1609,25 +1638,18 @@ func (s *shardSet) recordIndexChoices(layer int, choices []ExpertChoice) {
 	// promotion matters; counts/coactivation recording above is
 	// unchanged, so no evidence is lost.
 	if w.stats != nil {
-		chosen := make(map[int]bool, len(ids))
-		for _, id := range ids {
-			chosen[id] = true
-		}
-		type heatKey struct {
-			expert  int
-			current string
-		}
+		type heatKey struct { expert int; current string }
 		scored := make(map[heatKey]string, len(ids))
-		for i := range w.idx.Entries {
-			e := &w.idx.Entries[i]
-			if e.Layer == layer && e.Class == tensorClassExpertRoute && chosen[e.Expert] {
-				key := heatKey{e.Expert, e.Heat}
-				heat, ok := scored[key]
+		for _, id := range ids {
+			for _, pos := range w.routePositions[layer][id] {
+				e := &w.idx.Entries[pos]
+				key := heatKey{id,e.Heat}
+				heat,ok := scored[key]
 				if !ok {
-					heat = w.stats.heatFor(layer, e.Expert, e.Heat, defaultIndexHeatThresholds)
-					scored[key] = heat
+					heat=w.stats.heatFor(layer,id,e.Heat,defaultIndexHeatThresholds)
+					scored[key]=heat
 				}
-				e.Heat = heat
+				e.Heat=heat
 			}
 		}
 	}
@@ -1713,14 +1735,16 @@ func (s *shardSet) predictNextExperts(layer int, choices []ExpertChoice, limit i
 	// index, a self-reinforcing feedback loop that also
 	// persisted across runs. Stale Prob values in old index
 	// files are ignored here and never refreshed.
-	indexEvidence := false
-	candidates := w.idx.topExpertCandidates(target, 0)
-	for _, c := range candidates {
-		if c.UseCount > 0 {
-			indexEvidence = true
-			break
+	if w.routePositions == nil { w.buildRoutePositionsLocked() }
+	useCounts := make(map[int]int64,len(w.routePositions[target]))
+	var maxUse int64
+	for expert, positions := range w.routePositions[target] {
+		for _, pos := range positions {
+			useCounts[expert] = max(useCounts[expert], w.idx.Entries[pos].UseCount)
 		}
+		maxUse = max(maxUse,useCounts[expert])
 	}
+	indexEvidence := maxUse > 0
 	if !mlEvidence && !statsEvidence && !indexEvidence && !deepEvidence {
 		if len(global) == 0 {
 			return nil
@@ -1775,16 +1799,8 @@ func (s *shardSet) predictNextExperts(layer int, choices []ExpertChoice, limit i
 		}
 	}
 	if indexEvidence {
-		var maxUse int64
-		for _, c := range candidates {
-			if c.UseCount > maxUse {
-				maxUse = c.UseCount
-			}
-		}
-		if maxUse > 0 {
-			for _, c := range candidates {
-				prob[c.Expert] += indexUseW * float64(c.UseCount) / float64(maxUse)
-			}
+		for expert, count := range useCounts {
+			prob[expert] += indexUseW * float64(count) / float64(maxUse)
 		}
 	}
 	for rank, id := range global {
@@ -1808,13 +1824,10 @@ func (s *shardSet) predictNextExperts(layer int, choices []ExpertChoice, limit i
 	// Deliberately NOT written back into the index learned layer
 	// (no Prob feedback; see indexEvidence above).
 	pend := make([]indexPendingPred, 0, len(out))
-	predictedIDs := make([]int, 0, len(out))
-	for _, p := range out {
+		for _, p := range out {
 		pend = append(pend, indexPendingPred{expert: p.Expert, prob: p.Prob, bytes: w.expertBytes(target, p.Expert)})
-		predictedIDs = append(predictedIDs, p.Expert)
 	}
 	w.pending[target] = pend
-	w.lastPredicted[target] = predictedIDs
 	w.dirty++
 	return out
 }
@@ -1915,6 +1928,13 @@ func (s *shardSet) applyIndexRetention(layer int, preds []predictedExpert) {
 	}
 	w.mu.Lock()
 	prev := append([]int(nil), w.lastPredicted[layer]...)
+	// Save the new prediction only AFTER collecting the previous one.
+	// Previously this was overwritten in predictNextExperts, so nothing
+	// ever left the retention sweep when its probability collapsed.
+	if w.lastPredicted == nil { w.lastPredicted = map[int][]int{} }
+	next := make([]int,0,len(preds))
+	for _, p := range preds { next=append(next,p.Expert) }
+	w.lastPredicted[layer]=next
 	prompt := w.deepPrompt[layer]
 	delete(w.deepPrompt, layer) // merged once per layer per generation
 	w.mu.Unlock()
@@ -1925,7 +1945,7 @@ func (s *shardSet) applyIndexRetention(layer int, preds []predictedExpert) {
 	}
 	for _, expert := range prev {
 		if _, ok := prob[expert]; !ok {
-			prob[expert] = 0.01 // no longer predicted: improbable reuse
+			prob[expert] = 0.08 // demote, retain SSD unless pressure needs space
 		}
 	}
 	var promoted, demoted, evicted, evictedBytes int64

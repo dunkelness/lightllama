@@ -154,6 +154,7 @@ func (d cacheDelta) hitRate() (float64, bool) {
 
 // turnStats is one response's measured statistics.
 type turnStats struct {
+	PerfReport string
 	Engine        string // real engine that produced the reply
 	Model         string
 	ContextTokens int
@@ -636,6 +637,7 @@ func formatTurnStats(t *turnStats) string {
 	if t.Err != "" {
 		fmt.Fprintf(&b, "  error: %s\n", t.Err)
 	}
+	b.WriteString(t.PerfReport)
 	return b.String()
 }
 

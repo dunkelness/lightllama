@@ -775,6 +775,37 @@ func (c *expertFetchCache) hasStored(key string, want int64) bool {
 	return e != nil && e.ready && (want <= 0 || e.size == want)
 }
 
+// readResidentOnly is a speculative RAM-stage read, not a demand.
+ // Never call a fetch closure or issue CDN I/O; a missing/invalid copy
+ // simply lets the true router's demand path handle it later.
+func (c *expertFetchCache) readResidentOnly(key string, want int64) ([]byte,bool) {
+	c.mu.Lock()
+	c.ensureScannedLocked()
+	if me := c.memIndex[key]; me != nil && (want<=0 || int64(len(me.data))==want) {
+		data:=me.data
+		c.mu.Unlock()
+		return data,true
+	}
+	e:=c.lookupLocked(key)
+	if e==nil || !e.ready || (want>0 && e.size!=want) {
+		c.mu.Unlock()
+		return nil,false
+	}
+	before:=prefetchContrib(e)
+	e.pins++
+	c.adjustPrefetchContribLocked(e,before)
+	path,size:=e.path,e.size
+	c.mu.Unlock()
+	data,err:=os.ReadFile(path)
+	c.mu.Lock()
+	before=prefetchContrib(e)
+	e.pins--
+	c.adjustPrefetchContribLocked(e,before)
+	c.mu.Unlock()
+	if err!=nil || int64(len(data))!=size { return nil,false }
+	return data,true
+}
+
 // Prefetch warms key without demand semantics: no promotion, RAM
 // admission flagged evict-first, no eviction of demanded data, and
 // no CDN traffic at all when
@@ -1591,6 +1622,13 @@ func (c *expertFetchCache) PrefetchNextLayer(m Model, info *GGUFInfo, layer int,
 // does — a prefetched slice is therefore a demand hit, never a duplicate
 // under a merged-view key. Returns slices scheduled.
 func (s *shardSet) prefetchNextLayer(layer int, choices []ExpertChoice) int {
+	return s.prefetchNextLayerPlan(layer,choices,nil)
+}
+
+// One plan owns both speculative CDN requests and local RAM staging.
+// The optional consumer may read only RAM/SSD/local bytes for these IDs.
+func (s *shardSet) prefetchNextLayerPlan(layer int, choices []ExpertChoice, stage func(int,[]int)) int {
+	started:=time.Now(); defer func(){expertPlanCalls.Add(1);expertPlanNS.Add(int64(time.Since(started)))}()
 	c := defaultExpertFetchCache()
 	c.RecordChoices(layer, choices)
 	// Persistent index learners record every routing even when
@@ -1605,7 +1643,19 @@ func (s *shardSet) prefetchNextLayer(layer int, choices []ExpertChoice) int {
 	if !prefetchEnabled() {
 		return 0
 	}
-	limit := len(choices) + prefetchExtraExperts()
+	extra := prefetchExtraExperts()
+	// Learn whether lower-ranked guesses pay off. A weak marginal
+	// rank gets no extra speculative CDN work; never change true topK.
+	if speedEnvEnabled("LIGHTLLAMA_ADAPTIVE_PREDICTION") {
+		ps := c.predictor.statsSnapshot()
+		for extra>0 {
+			rank:=len(choices)+extra-1
+			if rank>=len(ps.RankTotal) || ps.RankTotal[rank]<32 || float64(ps.RankHits[rank])/float64(ps.RankTotal[rank])>=0.25 { break }
+			extra--
+		}
+		if nativeResources.level.Load()>0 { extra=0 }
+	}
+	limit := len(choices) + extra
 	global := c.predictExpertsRanked(layer+1, choices, limit)
 	predicted := global
 	if s.index != nil {
@@ -1621,6 +1671,9 @@ func (s *shardSet) prefetchNextLayer(layer int, choices []ExpertChoice) int {
 		}
 	}
 	c.predictor.notePrediction(layer+1, predicted)
+	if stage!=nil && len(predicted)>0 {
+		stage(layer+1,predicted)
+	}
 	// Ranked experts outer, matrices inner (see PrefetchLayer):
 	// budget truncation drops whole speculative experts first, and
 	// slices already in a local shard file are skipped.
@@ -1643,38 +1696,44 @@ func (s *shardSet) prefetchNextLayer(layer int, choices []ExpertChoice) int {
 	budget := prefetchCallBudgetBytes()
 	var spent int64
 	scheduled := 0
+	type missingSlice struct { ref sliceRef; key string; start,size int64 }
 	for _, expert := range predicted {
-		for _, part := range []string{"gate", "up", "down"} {
-			ref, ok := parts[part]
-			if !ok {
-				continue
+		var missing []missingSlice
+		var cost int64
+		for _, part := range []string{"gate","up","down"} {
+			ref,ok:=parts[part]
+			if !ok { continue }
+			start,slice,err:=expertSliceGeometry(s.Shards[ref.shard],ref.t,expert)
+			if ism,it,istart,islice,iok:=s.indexExpertSliceRange(fmt.Sprintf("blk.%d.ffn_%s_exps.weight",layer+1,part),expert);iok {
+				ref.sm,ref.t,start,slice,err=ism,it,istart,islice,nil
 			}
-			// Index coordinates first; header geometry fallback.
-			start, slice, err := expertSliceGeometry(s.Shards[ref.shard], ref.t, expert)
-			if ism, it, istart, islice, iok := s.indexExpertSliceRange(
-				fmt.Sprintf("blk.%d.ffn_%s_exps.weight", layer+1, part), expert); iok {
-				ref.sm, ref.t, start, slice, err = ism, it, istart, islice, nil
-			}
-			if err != nil {
-				continue
-			}
-			if localRangeAvailable(ref.sm, start, slice) {
+			if err!=nil { continue }
+			if localRangeAvailable(ref.sm,start,slice) {
 				c.mu.Lock()
 				c.metrics.PrefetchLocalSkipped++
-				c.metrics.PrefetchLocalBytes += slice
+				c.metrics.PrefetchLocalBytes+=slice
 				c.mu.Unlock()
 				continue
 			}
-			if budget >= 0 && spent > 0 && spent+slice > budget {
-				c.mu.Lock()
-				c.metrics.PrefetchSkipped++
-				c.metrics.PrefetchSkippedBytes += slice
-				c.mu.Unlock()
-				continue
-			}
-			spent += slice
-			key := expertCacheKey(ref.sm, ref.t, expert, start, slice)
-			c.prefetchAsyncSourced(key, slice, c.hybridRangeFetch(ref.sm, start, slice, true))
+			key:=expertCacheKey(ref.sm,ref.t,expert,start,slice)
+			if c.hasStored(key,slice) { continue } // zero CDN cost
+			c.mu.Lock(); pending:=c.prefetchQueued[key] || c.inflight[key]!=nil; c.mu.Unlock()
+			if pending { continue }
+			missing=append(missing,missingSlice{ref,key,start,slice})
+			cost+=slice
+		}
+		// Commit the whole missing expert to this call's budget or
+		// skip it: no arbitrary half-expert due to the byte ceiling.
+		if budget>=0 && cost>budget-spent {
+			c.mu.Lock()
+			c.metrics.PrefetchSkipped+=int64(len(missing))
+			c.metrics.PrefetchSkippedBytes+=cost
+			c.mu.Unlock()
+			continue
+		}
+		spent+=cost
+		for _, part:=range missing {
+			c.prefetchAsyncSourced(part.key,part.size,c.hybridRangeFetch(part.ref.sm,part.start,part.size,true))
 			scheduled++
 		}
 	}

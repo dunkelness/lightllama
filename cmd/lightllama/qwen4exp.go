@@ -1582,7 +1582,7 @@ func (m *qwen4Model) afterMoE(layer int, choices []ExpertChoice) {
 	recordExpertTrace(layer, choices)
 	if m.expCache != nil {
 		m.expCache.record(layer, choices)
-		if prefetchEnabled() && layer+1 < m.Cfg.Layers {
+		if m.expCache.residentLoader == nil && prefetchEnabled() && layer+1 < m.Cfg.Layers {
 			m.expCache.prefetchPredicted(layer + 1)
 		}
 	}
@@ -2651,6 +2651,7 @@ func loadQwen4ModelShards(set *shardSet) (*qwen4Model, error) {
 	var expCache *ds41ExpertCache
 	if budget := speedEnvMB("LIGHTLLAMA_QWEN4_EXPERT_CACHE_MB", defaultRAMCaches().ExpertMB); budget > 0 {
 		expCache = newDS41ExpertCache(experts, budget)
+		expCache.residentLoader = set.residentExpertSource()
 		expCache.adaptive = automaticResourceBudget("LIGHTLLAMA_QWEN4_EXPERT_CACHE_MB")
 		startResourceCoordinator()
 		experts = expCache.source()
@@ -2661,7 +2662,7 @@ func loadQwen4ModelShards(set *shardSet) (*qwen4Model, error) {
 		experts:  experts,
 		embedRow: func(token int) ([]float32, error) { return embedRows(token, 1) },
 		prefetchExperts: func(layer int, choices []ExpertChoice) {
-			set.prefetchNextLayer(layer, choices)
+			if expCache != nil { set.prefetchNextLayerPlan(layer, choices, expCache.stagePredicted) } else { set.prefetchNextLayer(layer, choices) }
 		},
 		recordExperts: func(layer int, choices []ExpertChoice) {
 			set.recordChoices(layer, choices)
