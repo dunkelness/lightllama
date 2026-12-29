@@ -345,3 +345,26 @@ func TestToolJSONLiteralProtocolMarkersAndDuplicateKeys(t *testing.T) {
 		}
 	}
 }
+
+func TestQwenCoderWrappedFunction(t *testing.T) {
+	good := "<tool_call>\n<function=search>\n<parameter=query>styles.css <think>literal</think> [TOOL_CALLS]</parameter>\n</function>\n</tool_call>"
+	res, err := Parse(good + "<tool_call><function=ping></function></tool_call>", testTools, Options{Repair: true, Parallel: true})
+	if err != nil || len(res.Calls) != 2 || res.Calls[0].Name != "search" || res.Calls[1].Name != "ping" {
+		t.Fatalf("Qwen wrapped: %+v %v", res, err)
+	}
+	var args map[string]string
+	if err := json.Unmarshal(res.Calls[0].Arguments, &args); err != nil || args["query"] != "styles.css <think>literal</think> [TOOL_CALLS]" {
+		t.Fatalf("literal source changed: %+v %v", args, err)
+	}
+	for _, bad := range []string{
+		good + "<tool_call>{\"name\":\"ping\",\"arguments\":{}}</tool_call>",
+		good + "<function=ping>{}</function>",
+		good + "<tool_call><function=search><parameter=query>unfinished",
+		"<tool_call><function=search><parameter=query>a</parameter><parameter=query>b</parameter></function></tool_call>",
+	} {
+		res, err := Parse(bad, testTools, Options{Repair: true, Parallel: true})
+		if err == nil || len(res.Calls) != 0 {
+			t.Fatalf("accepted malformed batch: %+v %v", res, err)
+		}
+	}
+}

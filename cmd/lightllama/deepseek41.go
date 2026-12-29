@@ -1787,7 +1787,7 @@ func expertWeightsBytes(w expertFFNWeights) int64 {
 
 func newDS41ExpertCache(inner expertSource, budget int64) *ds41ExpertCache {
 	return &ds41ExpertCache{inner: inner, budget: budget,
-		sem: make(chan struct{}, 6), entries: map[[2]int]*ds41ExpertEntry{},
+		sem: make(chan struct{}, min(8, fetchParallelWorkers())), entries: map[[2]int]*ds41ExpertEntry{},
 		last: map[int][]int{}}
 }
 
@@ -1901,17 +1901,24 @@ func (c *ds41ExpertCache) prefetchPredicted(layer int) {
 	ids := append([]int(nil), c.last[layer]...)
 	c.mu.Unlock()
 	for _, id := range ids {
+		// A predicted expert may not reserve a cache entry if all
+		// speculation workers are busy. Demand has its own path.
+		select {
+		case c.sem <- struct{}{}:
+		default:
+			return
+		}
 		e, created := c.get(layer, id)
 		if !created {
+			<-c.sem
 			continue
 		}
 		c.mu.Lock()
 		c.prefetch++
 		c.mu.Unlock()
 		go func(id int, e *ds41ExpertEntry) {
-			c.sem <- struct{}{}
+			defer func() { <-c.sem }()
 			c.fill(layer, id, e)
-			<-c.sem
 		}(id, e)
 	}
 }

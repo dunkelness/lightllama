@@ -1040,6 +1040,9 @@ func (s *chatSession) agentTurn() error {
 				fmt.Fprintf(s.errOut, "[agent] truncated tool reply; next max_new=%d\n", s.agentNewLimit)
 			}
 			fmt.Fprintf(s.errOut, "[agent] invalid tool call: %v; asking model to repair\n", perr)
+			// No call executed: discard the invalid assistant attempt
+			// instead of growing the next prompt with malformed XML.
+			s.history = s.history[:len(s.history)-1]
 			if rerr := repair("invalid tool call: " + perr.Error()); rerr != nil {
 				return rerr
 			}

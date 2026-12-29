@@ -1233,6 +1233,14 @@ func ffnWeightMatricesBatch(xs [][]float32, gate, up, down weightMatrix, hidden,
 }
 
 func ffnWeightMatricesBatchW(xs [][]float32, gate, up, down weightMatrix, hidden, inter, maxWorkers int) ([][]float32, error) {
+	// Qwen4 decode uses the batch form even for a single position.
+	// Route that case through the fused resident Metal FFN, rather
+	// than dispatching three independent matvecs and a CPU SiLU.
+	if len(xs) == 1 {
+		out, err := ffnWeightMatricesW(xs[0], gate, up, down, hidden, inter, maxWorkers)
+		if err != nil { return nil, err }
+		return [][]float32{out}, nil
+	}
 	g, err := gate.matmatW(xs, inter, hidden, maxWorkers)
 	if err != nil {
 		return nil, fmt.Errorf("ffn gate: %w", err)

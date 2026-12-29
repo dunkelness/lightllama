@@ -346,3 +346,33 @@ func BenchmarkQuantMatmatVsMatvec(b *testing.B) {
 		})
 	}
 }
+
+func TestQwen4PromptCheckpointReusesDivergentHistory(t *testing.T) {
+	t.Setenv("LIGHTLLAMA_PROMPT_CACHE", "1")
+	t.Setenv("LIGHTLLAMA_PROMPT_CHECKPOINT", "1")
+	t.Setenv("LIGHTLLAMA_PROMPT_CHECKPOINT_MB", "128")
+	t.Setenv("LIGHTLLAMA_PREFILL_BATCH", "1")
+	t.Setenv("LIGHTLLAMA_SPECULATIVE", "off")
+	m := qwen4SyntheticModel(t, qwen4SyntheticInfo())
+	prompt := []int{1, 2, 3, 4, 5, 6, 7}
+	cfg := SamplerConfig{Temperature: 0, RepeatPenalty: 1}
+	if _, _, err := m.Generate(prompt, 4, cfg, []int{-1}, rand.New(rand.NewSource(42))); err != nil {
+		t.Fatal(err)
+	}
+	if m.cachedPromptSnap == nil || !hasPrefixIDs(prompt, m.cachedPromptIDs) {
+		t.Fatal("missing prompt rollback checkpoint")
+	}
+	next := append(append([]int(nil), prompt...), 3, 4, 2)
+	// Force divergence after the stable prompt, regardless of the
+	// synthetic model's sampled continuation.
+	if hasPrefixIDs(next, m.cachedIDs) {
+		next[len(prompt)] = (next[len(prompt)] + 1) % m.Cfg.Vocab
+	}
+	got, stats, err := m.Generate(next, 3, cfg, []int{-1}, rand.New(rand.NewSource(42)))
+	if err != nil { t.Fatal(err) }
+	fresh := qwen4SyntheticModel(t, qwen4SyntheticInfo())
+	want, full, err := fresh.Generate(next, 3, cfg, []int{-1}, rand.New(rand.NewSource(42)))
+	if err != nil { t.Fatal(err) }
+	if fmt.Sprint(got) != fmt.Sprint(want) { t.Fatalf("rewind=%v full=%v", got, want) }
+	t.Logf("checkpoint expert slices=%d full=%d", stats.Slices, full.Slices)
+}

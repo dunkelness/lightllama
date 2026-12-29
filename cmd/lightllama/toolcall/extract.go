@@ -6,6 +6,8 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 var (
@@ -28,6 +30,11 @@ var (
 // silently picking one could execute a call the model quoted as an
 // example of another format.
 func (p *parser) extract(content string) ([]rawCall, string, string, bool, error) {
+	// Qwen-Coder wraps its XML function in a Hermes-looking envelope.
+	// Recognise this exact nesting, not arbitrary mixed protocols.
+	if i := strings.Index(content, "<tool_call>"); i >= 0 && strings.HasPrefix(strings.TrimSpace(content[i+len("<tool_call>"):]), "<function=") {
+		return p.extractWrappedCoder(content)
+	}
 	// Tool arguments frequently contain source code with literal XML
 	// markers. Detect protocol only outside complete JSON payloads.
 	probe := MaskJSONToolPayloads(content)
@@ -108,6 +115,80 @@ func (p *parser) extract(content string) ([]rawCall, string, string, bool, error
 	return p.extractBare(content)
 }
 
+// scanWrappedCoder consumes exactly one Qwen-Coder envelope. Parameter
+// values are opaque until their closing delimiter; no inner tag is
+// treated as a second call. Missing delimiters or duplicate keys fail.
+func scanWrappedCoder(s string, maskValue ...func(int, int)) (rawCall, int, error) {
+	bad := func(kind ErrorKind, msg string) (rawCall, int, error) {
+		return rawCall{}, 0, &Error{Kind: kind, Format: "qwen-coder", Message: msg}
+	}
+	rest := strings.TrimLeft(s[len("<tool_call>"):], " \t\r\n")
+	m := functionOpenRe.FindStringSubmatchIndex(rest)
+	if m == nil {
+		return bad(ErrMixedFormats, "expected a wrapped Qwen-Coder function")
+	}
+	name := rest[m[2]:m[3]]
+	rest = rest[m[1]:]
+	args := map[string]any{}
+	for {
+		rest = strings.TrimLeft(rest, " \t\r\n")
+		if strings.HasPrefix(rest, "</function>") {
+			rest = strings.TrimLeft(rest[len("</function>"):], " \t\r\n")
+			if !strings.HasPrefix(rest, "</tool_call>") {
+				return bad(ErrUnterminated, "wrapped function is missing </tool_call>")
+			}
+			rest = rest[len("</tool_call>"):]
+			raw, _ := json.Marshal(args)
+			return rawCall{name: name, args: raw}, len(s)-len(rest), nil
+		}
+		m := parameterOpenRe.FindStringSubmatchIndex(rest)
+		if m == nil {
+			return bad(ErrUnterminated, "expected a complete parameter or </function>")
+		}
+		key := rest[m[2]:m[3]]
+		if _, exists := args[key]; exists {
+			return bad(ErrInvalidArgs, "duplicate parameter "+key)
+		}
+		body := rest[m[1]:]
+		end := strings.Index(body, "</parameter>")
+		if end < 0 {
+			return bad(ErrUnterminated, "parameter "+key+" is truncated")
+		}
+		if len(maskValue) > 0 {
+			start := len(s)-len(body)
+			maskValue[0](start, start+end)
+		}
+		args[key] = typedValue(body[:end])
+		rest = body[end+len("</parameter>"):]
+	}
+}
+
+func (p *parser) extractWrappedCoder(content string) ([]rawCall, string, string, bool, error) {
+	var raws []rawCall
+	var prose strings.Builder
+	rest := content
+	for {
+		i := strings.Index(rest, "<tool_call>")
+		if i < 0 {
+			prose.WriteString(rest)
+			break
+		}
+		prose.WriteString(rest[:i])
+		rc, end, err := scanWrappedCoder(rest[i:])
+		if err != nil {
+			return nil, "", "qwen-coder", true, err
+		}
+		raws = append(raws, rc)
+		rest = rest[i+end:]
+	}
+	tail := strings.TrimSpace(prose.String())
+	// No other tool dialect may appear outside the complete envelopes.
+	if _, _, _, attempted, err := p.extract(tail); attempted || err != nil || strings.Contains(tail, "</tool_call>") {
+		return nil, "", "qwen-coder", true, &Error{Kind: ErrMixedFormats, Format: "qwen-coder", Message: "other tool markup outside wrapped functions"}
+	}
+	return raws, tail, "qwen-coder", true, nil
+}
+
 // MaskJSONToolPayloads returns a same-byte-length structural view.
 // It masks complete JSON values after Hermes openers, plus a whole
 // bare JSON reply, so tags quoted inside arguments cannot be mistaken
@@ -137,6 +218,14 @@ func MaskJSONToolPayloads(content string) string {
 		begin := at + i + len(open)
 		body := strings.TrimLeft(content[begin:], " \t\r\n")
 		start := len(content) - len(body)
+		if strings.HasPrefix(body, "<function=") {
+			var ranges [][2]int
+			if _, end, err := scanWrappedCoder(content[at+i:], func(lo, hi int) { ranges = append(ranges, [2]int{lo, hi}) }); err == nil {
+				for _, r := range ranges { mask(at+i+r[0], at+i+r[1]) }
+				at = at+i+end
+				continue
+			}
+		}
 		if strings.HasPrefix(body, "{") {
 			if _, end, err := scanJSONValue(body); err == nil {
 				mask(start, start+end)
@@ -250,14 +339,16 @@ func (p *parser) extractHermes(content string) ([]rawCall, string, string, bool,
 				rest = before + after[len("</tool_call>"):]
 				continue
 			}
-			if p.opts.Repair && strings.TrimSpace(after) == "" {
+			first, _ := utf8.DecodeRuneInString(after)
+			plainTail := unicode.IsLetter(first) && !strings.ContainsAny(after, "<>{}[]()\"`")
+			if p.opts.Repair && (after == "" || plainTail) {
 				rc, err := p.callFromJSON(string(raw), "hermes")
 				if err != nil {
 					return nil, "", "hermes", true, err
 				}
 				raws = append(raws, rc)
 				p.repair("closed missing </tool_call> (truncated reply, JSON complete)")
-				rest = before
+				rest = before + body[end:]
 				break
 			}
 			return nil, "", "hermes", true, &Error{Kind: ErrUnterminated, Format: "hermes", Message: "complete JSON followed by invalid or missing tool-call closing marker"}

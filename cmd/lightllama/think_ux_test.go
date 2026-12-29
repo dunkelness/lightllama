@@ -32,7 +32,7 @@ func TestAgentThinkVisibleStreamingHTML(t *testing.T) {
 	if string(data) != "<h1>Hola</h1>\n" {
 		t.Fatalf("html=%q", data)
 	}
-	for _, want := range []string{"[think]", "Reviso la carpeta", "etiqueta de cierre", "[agent] step 1/", "tool read_file", "tool edit_file", "budget=192"} {
+	for _, want := range []string{"[think]", "Reviso la carpeta", "etiqueta de cierre", "[agent] step 1/", "tool read_file", "tool edit_file", "budget=96"} {
 		if !strings.Contains(errOut.String(), want) {
 			t.Fatalf("stderr missing %q:\n%s", want, errOut.String())
 		}

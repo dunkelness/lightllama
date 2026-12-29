@@ -31,6 +31,7 @@ package main
 
 import (
 	"fmt"
+	"os"
 	"math"
 	"regexp"
 	"slices"
@@ -457,6 +458,14 @@ func (s *shardSet) fetchExpertSlice(name string, expert int) ([]byte, bool, erro
 // contract for moeForward, but each of gate/up/down is fetched from its
 // owning shard.
 func (s *shardSet) expertSource() expertSource {
+	// Shared across all routed and predicted experts of this model.
+	// Parts are independent ranges; cap total concurrency rather than
+	// multiplying the network pool by three for every MoE worker.
+	partsWorkers := fetchParallelWorkers()
+	if partsWorkers > 1 && os.Getenv("LIGHTLLAMA_FETCH_PARALLEL") == "" {
+		partsWorkers = 12
+	}
+	partSlots := make(chan struct{}, partsWorkers)
 	return func(layer, expert int) (expertFFNWeights, fetchStats, error) {
 		var stats fetchStats
 		names := []string{
@@ -489,19 +498,34 @@ func (s *shardSet) expertSource() expertSource {
 				layer, tensors[0].Dims, tensors[1].Dims, tensors[2].Dims, hidden, inter)
 		}
 		parts := make([][]byte, 3)
+		var hits [3]bool
+		var errs [3]error
+		var wg sync.WaitGroup
 		for i, name := range names {
-			data, hit, err := s.fetchExpertSlice(name, expert)
-			stats.Bytes += int64(len(data))
+			wg.Add(1)
+			go func(i int, name string) {
+				defer wg.Done()
+				partSlots <- struct{}{}
+				defer func() { <-partSlots }()
+				parts[i], hits[i], errs[i] = s.fetchExpertSlice(name, expert)
+			}(i, name)
+		}
+		wg.Wait()
+		var firstErr error
+		for i, name := range names {
+			stats.Bytes += int64(len(parts[i]))
 			stats.Slices++
-			if hit {
+			if hits[i] {
 				stats.CacheHits++
-			} else if err == nil {
+			} else if errs[i] == nil {
 				stats.CacheMisses++
 			}
-			if err != nil {
-				return expertFFNWeights{}, stats, fmt.Errorf("%s: %w", name, err)
+			if errs[i] != nil && firstErr == nil {
+				firstErr = fmt.Errorf("%s: %w", name, errs[i])
 			}
-			parts[i] = data
+		}
+		if firstErr != nil {
+			return expertFFNWeights{}, stats, firstErr
 		}
 		w, err := expertWeightsFromSlices(tensors, parts, hidden, inter)
 		if err != nil {

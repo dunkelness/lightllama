@@ -157,6 +157,10 @@ type qwen4Model struct {
 	cachedState *qwen4State
 	cachedIDs   []int
 	cachedStep  qwen4Step
+	// A rollback point inside the preceding prompt, on the same state.
+	// QSA arrays are append-only; only mutable SSM/PLE data is copied.
+	cachedPromptIDs []int
+	cachedPromptSnap *qwen4StateSnapshot
 }
 
 // --- config parsing ---------------------------------------------------------
@@ -1485,18 +1489,27 @@ func (c *qwen4RawCache) get(name string) (TensorInfo, []byte, error) {
 // surface when get waits on the entry, exactly as an on-demand fetch
 // error would.
 func (c *qwen4RawCache) prefetch(layer int, names []string) {
+	if c.adaptive && nativeResources.level.Load() >= 2 { return }
 	c.mu.Lock()
 	c.keepLayer = layer
 	c.mu.Unlock()
 	for _, name := range names {
+		// Reserve a worker BEFORE publishing an in-flight cache
+		// entry; demand must never join a job waiting in the
+		// speculative queue behind unrelated tensors.
+		select {
+		case c.sem <- struct{}{}:
+		default:
+			return
+		}
 		e, created := c.entryFor(name, layer)
 		if !created {
+			<-c.sem
 			continue
 		}
 		go func(name string, e *qwen4RawEntry) {
-			c.sem <- struct{}{}
+			defer func() { <-c.sem }()
 			c.fill(name, e)
-			<-c.sem
 		}(name, e)
 	}
 }
@@ -1695,13 +1708,24 @@ func (m *qwen4Model) moeBatch(layer int, xs [][]float32, w qwen4MoEWeights) ([][
 	// position's choices, the same input afterMoE used after the
 	// whole MoE block) so predicted fetches overlap this layer's
 	// routed fetch+compute and the next attention/SSM block.
+	var routeWG sync.WaitGroup
 	onRoute := func(choicesAll [][]ExpertChoice) {
 		if len(choicesAll) > 0 {
-			m.afterMoE(layer, choicesAll[len(choicesAll)-1])
+			choices := append([]ExpertChoice(nil), choicesAll[len(choicesAll)-1]...)
+			// Index prediction/retention can be costly (local range
+			// probes, ranking, cache locks). Overlap it with demand
+			// fetch and compute, but join before the next layer so
+			// the route learner always observes layers in order.
+			routeWG.Add(1)
+			go func() {
+				defer routeWG.Done()
+				m.afterMoE(layer, choices)
+			}()
 		}
 	}
 	outs, choicesAll, stats, err := moeForwardLogitsBatchOnRoute(xs, logitsAll, cfg.ExpertTopK, layer, cfg.Router, m.src.experts, onRoute)
 	shared := <-sharedCh
+	routeWG.Wait()
 	if err != nil {
 		return nil, choicesAll, stats, err
 	}
@@ -1810,6 +1834,7 @@ func (m *qwen4Model) Forward(token int, st *qwen4State) (qwen4Step, error) {
 	}
 	step.Residual = residual
 	m.prefetchLayer(0) // next token's trunk streams under the LM head
+	if m.expCache != nil && prefetchEnabled() { m.expCache.prefetchPredicted(0) }
 	headHC, err := m.loadHC("output_hc", false)
 	if err != nil {
 		return step, err
@@ -1874,7 +1899,7 @@ func (m *qwen4Model) prefillBatch(prompt []int, st *qwen4State, progress bool, g
 // each position), which speculative verification needs. The trunk
 // still runs layer-major once per chunk; only the head runs per
 // collected position.
-func (m *qwen4Model) prefillBatchCollect(prompt []int, st *qwen4State, progress bool, genStart time.Time, collect bool) (qwen4Step, []qwen4Step, error) {
+func (m *qwen4Model) prefillBatchCollect(prompt []int, st *qwen4State, progress bool, genStart time.Time, collect bool, checkpoint ...func()) (qwen4Step, []qwen4Step, error) {
 	var step qwen4Step
 	var collected []qwen4Step
 	cfg := m.Cfg
@@ -2058,6 +2083,11 @@ func (m *qwen4Model) prefillBatchCollect(prompt []int, st *qwen4State, progress 
 			st.Prev = append([]int(nil), window...)
 		}
 		st.Pos += len(chunk)
+		// Last complete chunk before the final template suffix; no
+		// extra model forward or output projection is required.
+		if !lastChunk && chunkEnd+chunkSize >= len(prompt) && len(checkpoint) > 0 {
+			checkpoint[0]()
+		}
 
 		m.prefetchLayer(0) // next chunk/token trunk under head+embedding
 		if lastChunk {
@@ -2311,9 +2341,43 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 		prefill = prompt[reused:]
 		step = m.cachedStep
 		recordPromptCache(reused)
+	} else if cacheOn && m.cachedState != nil && m.cachedPromptSnap != nil &&
+		len(m.cachedPromptIDs) > 0 && len(prompt) > len(m.cachedPromptIDs) &&
+		hasPrefixIDs(prompt, m.cachedPromptIDs) {
+		// History re-encoding (thinking tags, invalid tool output or
+		// whitespace) can diverge after a shared prompt. Rewind the
+		// exact state instead of prefilling thousands of old tokens.
+		st = m.cachedState
+		m.restoreState(st, m.cachedPromptSnap)
+		reused = len(m.cachedPromptIDs)
+		prefill = prompt[reused:]
+		recordPromptCache(reused)
 	} else {
 		st = m.NewState()
 	}
+	var checkpointIDs []int
+	var checkpointSnap *qwen4StateSnapshot
+	checkpoint := func() {
+		if !cacheOn || st.Pos <= 0 || st.Pos > len(prompt) || st.Pos > promptCacheMaxTokens() {
+			return
+		}
+		// Bound additional copies of mutable state. KV is not duplicated.
+		var floats int64
+		for _, ss := range st.SSM {
+			if ss != nil { floats += int64(len(ss.Conv)+len(ss.Delta)) }
+		}
+		if st.PLE != nil {
+			for _, row := range st.PLE.History { floats += int64(len(row)) }
+		}
+		if limit := speedEnvMB("LIGHTLLAMA_PROMPT_CHECKPOINT_MB", 128); limit <= 0 || floats*4 > limit ||
+			!speedEnvEnabled("LIGHTLLAMA_PROMPT_CHECKPOINT") {
+			return
+		}
+		checkpointIDs = append([]int(nil), prompt[:st.Pos]...)
+		checkpointSnap = m.snapshotState(st, nil)
+	}
+	// Drop the old rollback copy once it has been consumed.
+	if cacheOn { m.cachedPromptIDs, m.cachedPromptSnap = nil, nil }
 	// fedIDs/step always describe the state exactly (for the cache
 	// write-back); stateOK=false after any mid-forward error.
 	fedIDs := append([]int(nil), prompt[:reused]...)
@@ -2324,13 +2388,15 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 		}
 		if stateOK && len(fedIDs) > 0 && len(fedIDs) <= promptCacheMaxTokens() {
 			m.cachedState, m.cachedIDs, m.cachedStep = st, append([]int(nil), fedIDs...), step
+			m.cachedPromptIDs, m.cachedPromptSnap = checkpointIDs, checkpointSnap
 		} else {
 			m.cachedState, m.cachedIDs, m.cachedStep = nil, nil, qwen4Step{}
+			m.cachedPromptIDs, m.cachedPromptSnap = nil, nil
 		}
 	}
 	if len(prefill) > 0 {
 		if len(prefill) > 1 && prefillBatchEnabled() {
-			step, err = m.prefillBatch(prefill, st, progress, genStart)
+			step, _, err = m.prefillBatchCollect(prefill, st, progress, genStart, false, checkpoint)
 			stats.add(step.Stats)
 			if err != nil {
 				stateOK = false
@@ -2351,6 +2417,7 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 		}
 		fedIDs = append(fedIDs, prefill...)
 	}
+	if checkpointSnap == nil { checkpoint() }
 	specMode := speculativeMode()
 	specOn := specMode != "" && cfg.sanitized().Temperature <= 0
 	specRounds, specDrafted, specAccepted := 0, 0, 0
