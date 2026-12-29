@@ -39,3 +39,5 @@ func dot32NibHiArch(a dotAcc, qs, qh []byte, nibShift, qhShift, qhMask int32, d0
 func dot32GridArch(a dotAcc, grids [4]uint64, signs uint32, scales, deltas [4]float32, signed int32, x []float32) dotAcc {
 	return a
 }
+
+func fusedQuantSupported(typ uint32) bool { return false }

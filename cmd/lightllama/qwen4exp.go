@@ -1375,6 +1375,7 @@ type qwen4RawEntry struct {
 type qwen4RawCache struct {
 	inner  rawTensorGetter
 	budget int64
+	adaptive bool
 	sem    chan struct{} // bounds concurrent prefetch fetches
 
 	mu        sync.Mutex
@@ -1397,6 +1398,7 @@ func newQwen4RawCache(inner rawTensorGetter, budget int64) *qwen4RawCache {
 func (c *qwen4RawCache) entryFor(name string, layer int) (*qwen4RawEntry, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.evictLocked(nil)
 	c.clock++
 	if e, ok := c.entries[name]; ok {
 		e.lastUse = c.clock
@@ -1429,11 +1431,17 @@ func (c *qwen4RawCache) fill(name string, e *qwen4RawEntry) {
 }
 
 func (c *qwen4RawCache) evictLocked(except *qwen4RawEntry) {
-	for c.bytes > c.budget {
+	budget := c.budget
+	level := int32(0)
+	if c.adaptive {
+		level = nativeResources.level.Load()
+		budget = resourceScaledBudget(budget, level)
+	}
+	for c.bytes > budget {
 		var victimName string
 		var victim *qwen4RawEntry
 		for name, e := range c.entries {
-			if e == except || e.layer == c.keepLayer || e.data == nil {
+			if e == except || (level == 0 && c.keepLayer >= 0 && e.layer == c.keepLayer) || e.data == nil {
 				continue // prefetched next layer / still in flight
 			}
 			select {
@@ -2234,6 +2242,10 @@ func (m *qwen4Model) restoreState(st *qwen4State, snap *qwen4StateSnapshot) {
 			continue
 		}
 		n := snap.qsaLen[i]
+		// Release rejected speculative KV/index allocations before truncating.
+		clear(qs.K[n:])
+		clear(qs.V[n:])
+		clear(qs.IdxRaw[n:])
 		qs.K, qs.V, qs.IdxRaw, qs.Pos = qs.K[:n], qs.V[:n], qs.IdxRaw[:n], qs.Pos[:n]
 	}
 	if st.PLE != nil {
@@ -2285,7 +2297,7 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 	if cacheOn {
 		defer m.stateMu.Unlock()
 	}
-	st := m.NewState()
+	var st *qwen4State
 	reused := 0
 	var step qwen4Step
 	var err error
@@ -2299,6 +2311,8 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 		prefill = prompt[reused:]
 		step = m.cachedStep
 		recordPromptCache(reused)
+	} else {
+		st = m.NewState()
 	}
 	// fedIDs/step always describe the state exactly (for the cache
 	// write-back); stateOK=false after any mid-forward error.
@@ -2454,6 +2468,8 @@ func assembleQwen4(info *GGUFInfo, src qwen4Sources) (*qwen4Model, error) {
 	if src.getRaw != nil {
 		if budget := speedEnvMB("LIGHTLLAMA_QWEN4_CACHE_MB", defaultRAMCaches().TrunkMB); budget > 0 {
 			m.rawCache = newQwen4RawCache(src.getRaw, budget)
+			m.rawCache.adaptive = automaticResourceBudget("LIGHTLLAMA_QWEN4_CACHE_MB")
+			startResourceCoordinator()
 			m.src.getRaw = m.rawCache.get
 		}
 	}
@@ -2515,6 +2531,8 @@ func loadQwen4ModelShards(set *shardSet) (*qwen4Model, error) {
 	var expCache *ds41ExpertCache
 	if budget := speedEnvMB("LIGHTLLAMA_QWEN4_EXPERT_CACHE_MB", defaultRAMCaches().ExpertMB); budget > 0 {
 		expCache = newDS41ExpertCache(experts, budget)
+		expCache.adaptive = automaticResourceBudget("LIGHTLLAMA_QWEN4_EXPERT_CACHE_MB")
+		startResourceCoordinator()
 		experts = expCache.source()
 	}
 	src := qwen4Sources{

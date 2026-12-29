@@ -347,7 +347,7 @@ func init() {
 			src, _ := Source(KindMetal)
 			csrc := C.CString(src)
 			defer C.free(unsafe.Pointer(csrc))
-			cnames := C.CString(strings.Join(KernelNames(), ","))
+			cnames := C.CString(strings.Join(KernelNamesFor(KindMetal), ","))
 			defer C.free(unsafe.Pointer(cnames))
 			errBuf := make([]byte, 1024)
 			h := C.ll_metal_create(csrc, cnames,

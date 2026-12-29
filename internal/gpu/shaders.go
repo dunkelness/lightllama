@@ -67,7 +67,7 @@ func ValidateSources() error {
 			}
 			continue
 		}
-		for _, name := range KernelNames() {
+		for _, name := range KernelNamesFor(kind) {
 			if !strings.Contains(src, name+"(") {
 				return fmt.Errorf("gpu: %s source missing kernel %s", kind, name)
 			}

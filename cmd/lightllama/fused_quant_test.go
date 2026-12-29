@@ -21,6 +21,9 @@ func TestFusedBlockDotBitIdentical(t *testing.T) {
 		t.Skip("no fused quant kernel on this arch/CPU")
 	}
 	for _, typ := range []uint32{2, 3, 6, 7, 8, 9, 12, 13, 14, 15, 16, 17, 18, 19, 21, 22, 29} {
+		if !fusedQuantSupported(typ) {
+			continue
+		}
 		info := ggmlTypes[typ]
 		decode, ok := blockDequantizerInto(typ)
 		if !ok {
@@ -68,6 +71,9 @@ func TestFusedRowDotBitIdentical(t *testing.T) {
 		t.Skip("fused quant kernel not active")
 	}
 	for _, typ := range []uint32{2, 3, 6, 7, 8, 9, 12, 13, 14, 15, 16, 17, 18, 19, 21, 22, 29} {
+		if !fusedQuantSupported(typ) {
+			continue
+		}
 		rows, cols := 6, 2048
 		q, err := newQuantMatrix(typ, quantTestData(typ, rows, cols, 5), rows, cols)
 		if err != nil {
@@ -104,7 +110,10 @@ func BenchmarkFusedRowDotVsScratch(b *testing.B) {
 	if !fusedQuantAvailable() {
 		b.Skip("no fused quant kernel on this arch/CPU")
 	}
-	for _, typ := range []uint32{12, 13, 14, 8, 6, 19, 16, 29, 17} { // Q4_K Q5_K Q6_K Q8_0 Q5_0 IQ1_S IQ2_XXS IQ1_M IQ2_XS
+	for _, typ := range []uint32{12, 13, 14, 8, 6, 19, 21, 16, 29, 17} { // Q4_K Q5_K Q6_K Q8_0 Q5_0 IQ1_S IQ2_XXS IQ1_M IQ2_XS
+		if !fusedQuantSupported(typ) {
+			continue
+		}
 		info := ggmlTypes[typ]
 		rows, cols := 64, 2048
 		q, err := newQuantMatrix(typ, quantTestData(typ, rows, cols, 4), rows, cols)

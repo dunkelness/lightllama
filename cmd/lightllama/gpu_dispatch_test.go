@@ -144,7 +144,7 @@ func TestGPUDispatchBudgetEviction(t *testing.T) {
 	q1, x := testQ4KMatrix(t, 64, 512, 11)
 	q2, _ := testQ4KMatrix(t, 64, 512, 22)
 	// Budget fits exactly one of the two same-size matrices.
-	d, err := newGPUDispatcher(fake, "test", 1, int64(len(q1.data)))
+	d, err := newGPUDispatcher(fake, "test", 1, 2*int64(len(q1.data)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -223,5 +223,34 @@ func TestGPUSelfTestCPUAndExplicitMetal(t *testing.T) {
 	}
 	if err := runGPUSelfTest(&buf, "tpu"); err == nil {
 		t.Fatal("unknown backend accepted")
+	}
+}
+
+func TestGPUUnifiedBudgetShrink(t *testing.T) {
+	fake := &fakeResidentBackend{Reference: gpu.NewReference()}
+	q, _ := testQ4KMatrix(t, 64, 512, 81)
+	cost := 2 * int64(len(q.data))
+	d, _ := newGPUDispatcher(fake, "test", 1, cost)
+	e, ok := d.acquire(q)
+	if !ok || d.bytes != cost {
+		t.Fatal("host plus device charge not applied")
+	}
+	d.resizeBudget(cost/2)
+	if fake.closes != 0 {
+		t.Fatal("in-use GPU matrix evicted")
+	}
+	d.release(e)
+	if fake.closes != 1 || d.bytes != 0 {
+		t.Fatal("released matrix not evicted after pressure shrink")
+	}
+}
+
+func TestGPUDefaultBudgetForHost(t *testing.T) {
+	for _, tc := range []struct{ mem, want int64 }{
+		{0, 256}, {2<<30, 128}, {8<<30, 256}, {16<<30, 512}, {32<<30, 512},
+	} {
+		if got := gpuDefaultBudgetMiBForHost(tc.mem); got != tc.want {
+			t.Fatalf("memory=%d: budget=%d, want %d", tc.mem, got, tc.want)
+		}
 	}
 }

@@ -82,14 +82,36 @@ de abajo es lo que hay que correr en el M1.
   compute) ya lo aporta `chat_stats.go`; los contadores de fase
   lo complementan con compute worker-seconds y aceptación
   speculative, siempre activos (serve/metrics/log).
-- Metal: ya existen binding cgo, kernels MSL y despacho optativo
-  (`gpu_dispatch.go`) para matvec residente F32/Q8_0/Q4_K/Q6_K.
-  Sigue sin estar validado en hardware M1 y no cubre IQ1_S/IQ3_S,
-  por lo que no acelera el camino dominante de Qwen4-35B-A3B.
-  La ruta de cálculo comprobada en código para ese modelo sigue siendo
-  CPU NEON; MLX continúa como adaptador externo. Validar Metal exige
-  compilar con `CGO_ENABLED=1 -tags lightllama_metal` en el M1 y
-  ejecutar el protocolo de `docs/metal-m1.md` antes de cambiar defaults.
+- Metal: binding cgo y despacho residente optativo para
+  F32/Q8_0/Q4_K/Q6_K/IQ1_S/IQ3_S. Las tablas IQ de CPU y Metal
+  comparten el mismo codebook GGML. Aún requiere compilar y validar
+  en M1 con el protocolo de `docs/metal-m1.md`. El modo auto sigue
+  CPU hasta poder comparar tokens y rendimiento end-to-end.
+
+## Segunda fase: seis optimizaciones integradas
+
+- CPU ARM64: NEON ensancha los bytes IQ1_S/IQ3_S directamente,
+  aplica escala/delta/signos y acumula en cuatro lanes f64.
+  Los otros formatos conservan sus rutas previas.
+- Memoria unificada: coste conservador Go + MTLBuffer para cada
+  entrada GPU; evicción LRU al bajar el presupuesto o fallar Metal.
+  No se retienen punteros Go mediante buffers Metal no-copy.
+- Red: concurrencia AIMD ante congestión (429/502/503/timeout),
+  recuperación gradual, prefetch acotado por throughput y demanda.
+- Metal IQ: kernels de 256 hilos por fila, referencia CPU y
+  validación de tablas/formatos en los tests.
+- Coordinador: presión de RAM compartida para GPU, tronco, caché
+  de expertos y prefetch; el tier RAM de fetch conserva su controlador
+  y reserva espacio para las demás cachés. Presupuestos explícitos
+  prevalecen. `LIGHTLLAMA_RESOURCE_ADAPTIVE=0` desactiva la nueva señal.
+- Prefill/decode: SwiGLU reutiliza la salida gate, límite de trabajo
+  computacional por experto, prefix-cache evita crear estado nuevo
+  cuando lo reutiliza y rollback libera referencias KV rechazadas.
+
+Validación nueva pendiente de compilación Go y ejecución Apple Silicon;
+no se afirma mejora de tok/s. Ejecutar `sh scripts/m1-verify.sh`
+desde el repo para el gate integrado CPU/Metal sin descargar modelos.
+
 
 VM (amd64, ruidosa): expertos routed concurrentes 183→114 ms/op
 y 680→329 KB/op en el benchmark focalizado; matmat_1 pasa a

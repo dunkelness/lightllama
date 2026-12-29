@@ -30,6 +30,8 @@ func TestGPUReferenceMatchesEngineDequant(t *testing.T) {
 		{gpu.TypeQ8_0, 32, dequantQ8_0Into},
 		{gpu.TypeQ4_K, 256, dequantQ4_KInto},
 		{gpu.TypeQ6_K, 256, dequantQ6_KInto},
+		{gpu.TypeIQ1_S, 512, dequantIQ1_SInto},
+		{gpu.TypeIQ3_S, 512, dequantIQ3_SInto},
 	}
 	for _, tc := range cases {
 		info := ggmlTypes[tc.typ]
@@ -42,7 +44,7 @@ func TestGPUReferenceMatchesEngineDequant(t *testing.T) {
 		// scale positions per type (sign+small exponent).
 		for blk := 0; blk < len(weights); blk += info.blockBytes {
 			switch tc.typ {
-			case gpu.TypeQ8_0:
+			case gpu.TypeQ8_0, gpu.TypeIQ1_S, gpu.TypeIQ3_S:
 				weights[blk+1] &= 0x3f
 			case gpu.TypeQ4_K:
 				weights[blk+1] &= 0x3f

@@ -8,11 +8,12 @@ package main
 //     LIGHTLLAMA_BACKEND=metal|cuda|vulkan request. auto/cpu/mlx
 //     keep the CPU SIMD engine exactly as before.
 //   - Only single-vector quantized matvec (decode) is dispatched,
-//     only for kernel-covered types (F32/Q8_0/Q4_K/Q6_K), only at or
+//     only for kernel-covered types (F32/Q8_0/Q4_K/Q6_K/IQ1_S/IQ3_S on Metal), only at or
 //     above LIGHTLLAMA_GPU_MIN_ELEMS (default 262144) so launch
 //     overhead cannot eat small projections, and only through
 //     resident device buffers (weights uploaded once, LRU-evicted
-//     under LIGHTLLAMA_GPU_BUDGET_MB, default 1/32 RAM capped at 512 MiB). Prefill matmat,
+//     under LIGHTLLAMA_GPU_BUDGET_MB, estimated host+device footprint,
+//     default 1/32 RAM capped at 512 MiB). Prefill matmat,
 //     attention, norms etc. stay on CPU for now.
 //   - Every non-dispatched matvec is counted by reason; any GPU
 //     error disables dispatch for the process, logs once to stderr,
@@ -74,7 +75,9 @@ type gpuDispatcher struct {
 	resident gpu.ResidentBackend
 	note     string
 	minElems int64
-	budget   int64
+	budget   int64 // estimated host pin + device weight footprint
+	baseBudget int64
+	adaptiveBudget bool
 
 	mu       sync.Mutex
 	cache    map[gpuCacheKey]*gpuCacheEntry
@@ -104,7 +107,7 @@ func newGPUDispatcher(b gpu.Backend, note string, minElems, budget int64) (*gpuD
 		budget = gpuDefaultBudgetMiB << 20
 	}
 	return &gpuDispatcher{backend: b, resident: rb, note: note,
-		minElems: minElems, budget: budget,
+		minElems: minElems, budget: budget, baseBudget: budget,
 		cache: map[gpuCacheKey]*gpuCacheEntry{}}, nil
 }
 
@@ -127,6 +130,9 @@ func (d *gpuDispatcher) acquire(q *quantMatrix) (*gpuCacheEntry, bool) {
 		length: len(q.data), typ: q.typ, rows: q.rows, cols: q.cols}
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.disabled.Load() {
+		return nil, false
+	}
 	d.seq++
 	if e, ok := d.cache[key]; ok {
 		e.refs++
@@ -134,44 +140,70 @@ func (d *gpuDispatcher) acquire(q *quantMatrix) (*gpuCacheEntry, bool) {
 		d.cacheHits.Add(1)
 		return e, true
 	}
-	if int64(len(q.data)) > d.budget {
+	charge := 2 * int64(len(q.data)) // retained Go slice + Metal buffer
+	if charge > d.budget {
 		d.fallbackBudget.Add(1)
 		return nil, false
 	}
 	// Evict least-recently-used unreferenced entries until it fits.
-	for d.bytes+int64(len(q.data)) > d.budget {
-		var victim *gpuCacheEntry
-		for _, e := range d.cache {
-			if e.refs == 0 && (victim == nil || e.lastUse < victim.lastUse) {
-				victim = e
-			}
-		}
-		if victim == nil {
+	for d.bytes+charge > d.budget {
+		if !d.evictOneLocked() {
 			d.fallbackBudget.Add(1)
 			return nil, false
 		}
-		delete(d.cache, victim.key)
-		d.bytes -= victim.bytes
-		d.evictions.Add(1)
-		_ = victim.mat.Close()
 	}
 	mat, err := d.resident.UploadMatVecQ(q.typ, q.data, q.rows, q.cols)
 	if err != nil {
 		d.fallbackError.Add(1)
 		d.disable(err)
+		d.trimLocked(0)
 		return nil, false
 	}
 	e := &gpuCacheEntry{key: key, data: q.data, mat: mat,
-		bytes: int64(len(q.data)), refs: 1, lastUse: d.seq}
+		bytes: charge, refs: 1, lastUse: d.seq}
 	d.cache[key] = e
 	d.bytes += e.bytes
 	d.uploads.Add(1)
 	return e, true
 }
 
+func (d *gpuDispatcher) evictOneLocked() bool {
+	var victim *gpuCacheEntry
+	for _, e := range d.cache {
+		if e.refs == 0 && (victim == nil || e.lastUse < victim.lastUse) {
+			victim = e
+		}
+	}
+	if victim == nil {
+		return false
+	}
+	delete(d.cache, victim.key)
+	d.bytes -= victim.bytes
+	d.evictions.Add(1)
+	_ = victim.mat.Close()
+	return true
+}
+
+func (d *gpuDispatcher) trimLocked(target int64) {
+	for d.bytes > target && d.evictOneLocked() {
+	}
+}
+
+func (d *gpuDispatcher) resizeBudget(target int64) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.budget = max64(0, target)
+	d.trimLocked(d.budget)
+}
+
 func (d *gpuDispatcher) release(e *gpuCacheEntry) {
 	d.mu.Lock()
 	e.refs--
+	target := d.budget
+	if d.disabled.Load() {
+		target = 0
+	}
+	d.trimLocked(target)
 	d.mu.Unlock()
 }
 
@@ -181,7 +213,7 @@ func (d *gpuDispatcher) tryMatVec(q *quantMatrix, x, out []float32) bool {
 	if d.disabled.Load() {
 		return false
 	}
-	if !gpu.MatVecSupportedType(q.typ) {
+	if !gpu.MatVecSupportedTypeFor(d.backend.Kind(), q.typ) {
 		d.fallbackUnsupported.Add(1)
 		return false
 	}
@@ -198,6 +230,7 @@ func (d *gpuDispatcher) tryMatVec(q *quantMatrix, x, out []float32) bool {
 	if err != nil {
 		d.fallbackError.Add(1)
 		d.disable(err)
+		d.resizeBudget(0)
 		return false
 	}
 	d.dispatched.Add(1)
@@ -206,12 +239,12 @@ func (d *gpuDispatcher) tryMatVec(q *quantMatrix, x, out []float32) bool {
 
 func (d *gpuDispatcher) statsLine() string {
 	d.mu.Lock()
-	entries, bytes := len(d.cache), d.bytes
+	entries, bytes, budget := len(d.cache), d.bytes, d.budget
 	d.mu.Unlock()
-	return fmt.Sprintf("%s dispatched=%d cache_hits=%d uploads=%d evictions=%d resident=%d entries/%dMiB budget=%dMiB min_elems=%d fallback[unsupported=%d small=%d budget=%d error=%d] disabled=%v",
+	return fmt.Sprintf("%s dispatched=%d cache_hits=%d uploads=%d evictions=%d resident=%d entries/%dMiB estimated_host+device budget=%dMiB min_elems=%d fallback[unsupported=%d small=%d budget=%d error=%d] disabled=%v",
 		d.backend.Kind(), d.dispatched.Load(), d.cacheHits.Load(),
 		d.uploads.Load(), d.evictions.Load(), entries, bytes>>20,
-		d.budget>>20, d.minElems, d.fallbackUnsupported.Load(),
+		budget>>20, d.minElems, d.fallbackUnsupported.Load(),
 		d.fallbackSmall.Load(), d.fallbackBudget.Load(),
 		d.fallbackError.Load(), d.disabled.Load())
 }
@@ -221,6 +254,7 @@ func (d *gpuDispatcher) statsLine() string {
 var (
 	gpuDispatchOnce sync.Once
 	gpuDispatch     *gpuDispatcher
+	activeGPUDispatcher atomic.Pointer[gpuDispatcher]
 	gpuDispatchNote string
 )
 
@@ -260,12 +294,8 @@ func gpuDispatcherFor() *gpuDispatcher {
 	gpuDispatchOnce.Do(func() {
 		req := strings.ToLower(strings.TrimSpace(os.Getenv("LIGHTLLAMA_BACKEND")))
 		if req == "" || req == "auto" {
-			choice := autoBackendChoice()
-			if choice.Backend == "cpu" || !choice.Measured {
-				gpuDispatchNote = "auto: CPU SIMD (" + choice.Reason + "; run gpu-selftest <backend> to measure/validate GPU)"
-				return
-			}
-			req = choice.Backend
+			gpuDispatchNote = "auto: CPU SIMD (Metal is explicit until end-to-end token and speed validation)"
+			return
 		}
 		switch req {
 		case "metal", "cuda", "vulkan":
@@ -292,10 +322,17 @@ func gpuDispatcherFor() *gpuDispatcher {
 			gpuEnvInt64("LIGHTLLAMA_GPU_MIN_ELEMS", gpuDefaultMinElems),
 			gpuEnvInt64("LIGHTLLAMA_GPU_BUDGET_MB", gpuDefaultBudgetMiBForHost(func() int64 { mem, _ := hostProfile(); return mem }()))<<20)
 		if err != nil {
+			_ = b.Close()
 			gpuDispatchNote = err.Error()
 			return
 		}
+		d.adaptiveBudget = automaticResourceBudget("LIGHTLLAMA_GPU_BUDGET_MB")
+		if d.adaptiveBudget {
+			d.resizeBudget(resourceScaledBudget(d.baseBudget, nativeResources.level.Load()))
+		}
 		gpuDispatch = d
+		activeGPUDispatcher.Store(d)
+		startResourceCoordinator()
 		gpuDispatchNote = note + "; opt-in resident matvec dispatch enabled (unsupported/small/prefill on CPU SIMD, counted)"
 	})
 	return gpuDispatch
@@ -315,14 +352,10 @@ func gpuTryMatVec(q *quantMatrix, x, out []float32) bool {
 // `doctor` on CPU/auto never probes a GPU driver.
 func gpuDispatchStatus() string {
 	req := strings.ToLower(strings.TrimSpace(os.Getenv("LIGHTLLAMA_BACKEND")))
-	if req == "" || req == "auto" {
-		if choice := autoBackendChoice(); choice.Backend != "cpu" && choice.Measured {
-			req = choice.Backend
-		}
-	}
+
 	if req != "metal" && req != "cuda" && req != "vulkan" {
 		if req == "" || req == "auto" {
-			return "off (auto: CPU SIMD until gpu-selftest validates a faster GPU)"
+			return "off (auto: CPU SIMD until end-to-end validation)"
 		}
 		return "off (" + req + ": CPU SIMD)"
 	}
@@ -401,7 +434,7 @@ func runGPUSelfTest(w io.Writer, requested string) error {
 		// enough to catch a wrong kernel, not just a crash.
 		for blk := 0; blk < len(wts); blk += info.blockBytes {
 			switch typ {
-			case gpu.TypeQ8_0:
+			case gpu.TypeQ8_0, gpu.TypeIQ1_S, gpu.TypeIQ3_S:
 				wts[blk], wts[blk+1] = 0x00, 0x2c
 			case gpu.TypeQ4_K:
 				wts[blk], wts[blk+1] = 0x00, 0x2c
@@ -415,7 +448,7 @@ func runGPUSelfTest(w io.Writer, requested string) error {
 	check := func(name string, got, want []float32) error {
 		var maxErr, maxWant float64
 		for i := range want {
-			if e := math.Abs(float64(got[i] - want[i])); e > maxErr {
+			if e := math.Abs(float64(got[i] - want[i])); math.IsNaN(e) || math.IsInf(e, 0) || e > maxErr {
 				maxErr = e
 			}
 			if v := math.Abs(float64(want[i])); v > maxWant {
@@ -443,8 +476,13 @@ func runGPUSelfTest(w io.Writer, requested string) error {
 		{gpu.TypeQ4_K, 17, 512},
 		{gpu.TypeQ6_K, 17, 512},
 		{gpu.TypeQ4_K, 512, 2048},
+		{gpu.TypeIQ1_S, 19, 512},
+		{gpu.TypeIQ3_S, 19, 512},
 	}
 	for _, tc := range cases {
+		if !gpu.MatVecSupportedTypeFor(b.Kind(), tc.typ) {
+			continue
+		}
 		wts := randWeights(tc.typ, tc.rows, tc.cols)
 		if tc.typ == gpu.TypeF32 {
 			wts = gpu.PackF32LE(randX(tc.rows * tc.cols))
@@ -516,8 +554,6 @@ func runGPUSelfTest(w io.Writer, requested string) error {
 		return err
 	}
 
-	var measuredGPUms, measuredCPUms float64
-	var measuredIters int
 	// Timing: resident Q4_K 2048x2048, backend vs CPU reference.
 	// Meaningful only when backend is a real GPU; on CPU both sides
 	// are the reference and the line says so via backend=cpu above.
@@ -543,20 +579,13 @@ func runGPUSelfTest(w io.Writer, requested string) error {
 			_ = ref.MatVecQ(ctx, gpu.TypeQ4_K, wts, 2048, 2048, x, out)
 		}
 		cpuMs := float64(time.Since(start).Microseconds()) / 1000 / iters
-		measuredGPUms, measuredCPUms, measuredIters = gpuMs, cpuMs, iters
-		fmt.Fprintf(w, "  timing resident Q4_K 2048x2048: %s=%.3f ms/iter cpu-reference=%.3f ms/iter (n=%d, sync launch, incl. buffer alloc for x/out)\n",
+		fmt.Fprintf(w, "  timing resident Q4_K 2048x2048: %s=%.3f ms/iter cpu-reference=%.3f ms/iter (n=%d, sync launch; not model tokens/s)\n",
 			b.Kind(), gpuMs, cpuMs, iters)
 	}
 
 	if b.Kind() == gpu.KindCPU {
 		fmt.Fprintln(w, "gpu-selftest: PASS (CPU reference only; NO GPU execution proven)")
 	} else {
-		if measuredGPUms > 0 && measuredCPUms > 0 {
-			_ = recordHardwareMeasurement("cpu", 1000/measuredCPUms, measuredIters)
-			if err := recordHardwareMeasurement(string(b.Kind()), 1000/measuredGPUms, measuredIters); err == nil {
-				fmt.Fprintf(w, "gpu-selftest: measurement recorded; auto will select %s only if faster than CPU\n", b.Kind())
-			}
-		}
 		fmt.Fprintf(w, "gpu-selftest: PASS (%s ops matched CPU reference within tolerance; engine token-identity gate still required, docs/metal-m1.md)\n", b.Kind())
 	}
 	return nil

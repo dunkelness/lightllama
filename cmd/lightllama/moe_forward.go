@@ -170,7 +170,9 @@ func moeForwardLogitsOnRoute(x, logits []float32, topK, layer int, cfg routerCon
 		err   error
 	}
 	results := make([]result, len(choices))
-	perExpert := max(1, computeWorkers()/max(1, len(choices)))
+	computeSlots := max(1, min(computeWorkers(), len(choices)))
+	perExpert := max(1, computeWorkers()/computeSlots)
+	computeGate := make(chan struct{}, computeSlots)
 	var wg sync.WaitGroup
 	for i, c := range choices {
 		wg.Add(1)
@@ -187,7 +189,9 @@ func moeForwardLogitsOnRoute(x, logits []float32, topK, layer int, cfg routerCon
 					layer, c.Expert, len(w.Gate), len(w.Up), len(w.Down), w.quantized(), w.Hidden, w.Inter)
 				return
 			}
+			computeGate <- struct{}{}
 			out, err := w.runW(x, perExpert)
+			<-computeGate
 			if err != nil {
 				results[i].err = fmt.Errorf("layer %d expert %d: %w", layer, c.Expert, err)
 				return
@@ -282,7 +286,9 @@ func moeForwardLogitsBatchOnRoute(xs, logitsAll [][]float32, topK, layer int, cf
 	// from the same cores. Decode (8 distinct, 8 workers) gives
 	// each expert 1 worker = serial NEON matvec per expert, 8
 	// experts across 8 cores, instead of 64 competing goroutines.
-	perExpert := max(1, computeWorkers()/max(1, workers))
+	computeSlots := max(1, min(computeWorkers(), workers))
+	perExpert := max(1, computeWorkers()/computeSlots)
+	computeGate := make(chan struct{}, computeSlots)
 	jobs := make(chan int)
 	var wg sync.WaitGroup
 	for i := 0; i < workers; i++ {
@@ -307,7 +313,9 @@ func moeForwardLogitsBatchOnRoute(xs, logitsAll [][]float32, topK, layer int, cf
 				for j, a := range assign {
 					sub[j] = xs[a.pos]
 				}
+				computeGate <- struct{}{}
 				res, err := w.runBatchW(sub, perExpert)
+				<-computeGate
 				if err != nil {
 					perErr[di] = fmt.Errorf("layer %d expert %d: %w", layer, expert, err)
 					continue

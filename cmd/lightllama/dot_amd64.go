@@ -104,3 +104,5 @@ func dot32I8AVX2(a dotAcc, qs []byte, d, m float32, off int32, x []float32) dotA
 func dot32PackedNibAVX2(a dotAcc, qs []byte, qh uint32, d, m float32, off int32, x []float32) dotAcc
 func dot32NibHiAVX2(a dotAcc, qs, qh []byte, nibShift, qhShift, qhMask int32, d0, d1, m0, m1 float32, off int32, x []float32) dotAcc
 func dot32GridAVX2(a dotAcc, grids [4]uint64, signs uint32, scales, deltas [4]float32, signed int32, x []float32) dotAcc
+
+func fusedQuantSupported(typ uint32) bool { return fusedQuantAvailable() && fusedQuantType(typ) }

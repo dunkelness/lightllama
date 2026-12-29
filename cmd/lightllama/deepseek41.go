@@ -920,6 +920,7 @@ type shardDS41Source struct {
 	cache     map[string]*ds41CacheEntry
 	cacheByte int64
 	budget    int64 // <=0: no RAM cache, fetch every time (old behaviour)
+	adaptive  bool
 	keepLayer int
 	clock     uint64
 	stats     ds41FetchStats
@@ -979,11 +980,17 @@ func (s *shardDS41Source) finish(name string, e *ds41CacheEntry, w weightMatrix,
 }
 
 func (s *shardDS41Source) evictLocked(except *ds41CacheEntry) {
-	for s.cacheByte > s.budget {
+	budget := s.budget
+	level := int32(0)
+	if s.adaptive {
+		level = nativeResources.level.Load()
+		budget = resourceScaledBudget(budget, level)
+	}
+	for s.cacheByte > budget {
 		var victimName string
 		var victim *ds41CacheEntry
 		for name, e := range s.cache {
-			if e == except || e.layer == s.keepLayer || e.bytes == 0 {
+			if e == except || (level == 0 && s.keepLayer >= 0 && e.layer == s.keepLayer) || e.bytes == 0 {
 				continue // prefetched next layer / still in flight
 			}
 			select {
@@ -1011,6 +1018,7 @@ func (s *shardDS41Source) matrix(name string, rows, cols int) (weightMatrix, err
 	if s.cache == nil {
 		s.cache = map[string]*ds41CacheEntry{}
 	}
+	s.evictLocked(nil)
 	e, ok := s.cache[name]
 	if !ok {
 		e = &ds41CacheEntry{ready: make(chan struct{}), layer: -1}
@@ -1305,11 +1313,14 @@ func loadDS41ModelShards(set *shardSet) (*ds41Model, error) {
 		return nil, err
 	}
 	src := &shardDS41Source{set: set, keepLayer: -1,
-		budget: ds41CacheBudgetMB("LIGHTLLAMA_DS41_CACHE_MB", 384)}
+		budget: ds41CacheBudgetMB("LIGHTLLAMA_DS41_CACHE_MB", 384),
+		adaptive: automaticResourceBudget("LIGHTLLAMA_DS41_CACHE_MB")}
+	startResourceCoordinator()
 	experts := set.expertSource()
 	var expCache *ds41ExpertCache
 	if budget := ds41CacheBudgetMB("LIGHTLLAMA_DS41_EXPERT_CACHE_MB", 192); budget > 0 {
 		expCache = newDS41ExpertCache(experts, budget)
+		expCache.adaptive = automaticResourceBudget("LIGHTLLAMA_DS41_EXPERT_CACHE_MB")
 		experts = expCache.source()
 	}
 	m, err := newDS41Model(cfg, src, experts)
@@ -1754,6 +1765,7 @@ type ds41ExpertEntry struct {
 type ds41ExpertCache struct {
 	inner  expertSource
 	budget int64
+	adaptive bool
 	sem    chan struct{}
 
 	mu       sync.Mutex
@@ -1784,6 +1796,7 @@ func newDS41ExpertCache(inner expertSource, budget int64) *ds41ExpertCache {
 func (c *ds41ExpertCache) get(layer, expert int) (*ds41ExpertEntry, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.evictLocked(nil)
 	key := [2]int{layer, expert}
 	e, ok := c.entries[key]
 	if ok {
@@ -1811,31 +1824,39 @@ func (c *ds41ExpertCache) fill(layer, expert int, e *ds41ExpertEntry) {
 		e.bytes = expertWeightsBytes(w)
 		c.bytes += e.bytes
 		c.fetched++
-		for c.bytes > c.budget {
-			var victimKey [2]int
-			var victim *ds41ExpertEntry
-			for k, cand := range c.entries {
-				if cand == e || cand.bytes == 0 {
-					continue
-				}
-				select {
-				case <-cand.ready:
-				default:
-					continue
-				}
-				if victim == nil || cand.lastUse < victim.lastUse {
-					victimKey, victim = k, cand
-				}
-			}
-			if victim == nil {
-				break
-			}
-			delete(c.entries, victimKey)
-			c.bytes -= victim.bytes
-		}
+		c.evictLocked(e)
 	}
 	c.mu.Unlock()
 	close(e.ready)
+}
+
+func (c *ds41ExpertCache) evictLocked(except *ds41ExpertEntry) {
+	budget := c.budget
+	if c.adaptive {
+		budget = resourceScaledBudget(budget, nativeResources.level.Load())
+	}
+	for c.bytes > budget {
+		var victimKey [2]int
+		var victim *ds41ExpertEntry
+		for k, cand := range c.entries {
+			if cand == except || cand.bytes == 0 {
+				continue
+			}
+			select {
+			case <-cand.ready:
+			default:
+				continue
+			}
+			if victim == nil || cand.lastUse < victim.lastUse {
+				victimKey, victim = k, cand
+			}
+		}
+		if victim == nil {
+			break
+		}
+		delete(c.entries, victimKey)
+		c.bytes -= victim.bytes
+	}
 }
 
 func (c *ds41ExpertCache) source() expertSource {
@@ -1873,6 +1894,9 @@ func (c *ds41ExpertCache) record(layer int, choices []ExpertChoice) {
 // prefetchPredicted async-fetches the experts this layer chose on the
 // previous token (no-op before the first token completes the layer).
 func (c *ds41ExpertCache) prefetchPredicted(layer int) {
+	if c.adaptive && nativeResources.level.Load() >= 2 {
+		return
+	}
 	c.mu.Lock()
 	ids := append([]int(nil), c.last[layer]...)
 	c.mu.Unlock()

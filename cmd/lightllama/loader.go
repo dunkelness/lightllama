@@ -166,7 +166,10 @@ func cdnFetchMetricsSnapshot() cdnFetchMetrics {
 type cdnGate struct {
 	mu         sync.Mutex
 	cond       *sync.Cond
-	capacity   int
+	capacity   int // hard semaphore ceiling; immutable
+	limit      int // adaptive concurrency, under mu
+	good       int
+	lastCut    time.Time
 	inDemand   int
 	inPrefetch int
 	waitDemand int
@@ -178,7 +181,7 @@ func newCDNGate(capacity int) *cdnGate {
 	if capacity < 1 {
 		capacity = 1
 	}
-	g := &cdnGate{capacity: capacity}
+	g := &cdnGate{capacity: capacity, limit: capacity}
 	g.cond = sync.NewCond(&g.mu)
 	return g
 }
@@ -189,7 +192,7 @@ func (g *cdnGate) acquire(prefetch bool) time.Duration {
 	defer g.mu.Unlock()
 	if !prefetch {
 		g.waitDemand++
-		for g.inDemand+g.inPrefetch >= g.capacity {
+		for g.inDemand+g.inPrefetch >= g.limit {
 			g.cond.Wait()
 		}
 		g.waitDemand--
@@ -200,18 +203,12 @@ func (g *cdnGate) acquire(prefetch bool) time.Duration {
 	}
 	ticket := g.nextTicket
 	g.nextTicket++
-	reserve := g.capacity / 4
-	if reserve < 1 {
-		reserve = 1
-	}
-	floor := g.capacity / 8
-	if floor < 1 {
-		floor = 1
-	}
 	for {
+		reserve := max(1, g.limit/4)
+		floor := max(1, g.limit/8)
 		total := g.inDemand + g.inPrefetch
-		if ticket == g.headTicket && total < g.capacity && g.waitDemand == 0 &&
-			(g.inDemand == 0 || total < g.capacity-reserve || g.inPrefetch < floor) {
+		if ticket == g.headTicket && total < g.limit && g.waitDemand == 0 &&
+			(g.inDemand == 0 || total < g.limit-reserve || g.inPrefetch < floor) {
 			break
 		}
 		g.cond.Wait()
@@ -239,6 +236,65 @@ func (g *cdnGate) load() (inFlight, waitingDemand int) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return g.inDemand + g.inPrefetch, g.waitDemand
+}
+
+// observeResult is additive-increase/multiplicative-decrease. Only
+// congestion-like failures cut concurrency; invalid ranges/not-found
+// cannot poison the scheduler. Existing requests are never cancelled.
+func (g *cdnGate) observeResult(err error, now time.Time) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if err != nil {
+		msg := strings.ToLower(err.Error())
+		congested := strings.Contains(msg, "status=429") ||
+			strings.Contains(msg, "status=503") || strings.Contains(msg, "status=502") ||
+			strings.Contains(msg, "timeout") || strings.Contains(msg, "deadline exceeded")
+		if congested {
+			g.good = 0
+			// A burst of concurrently failing requests counts as one cut.
+			if g.lastCut.IsZero() || now.Sub(g.lastCut) >= 2*time.Second {
+				g.limit = max(1, g.limit/2)
+				g.lastCut = now
+				g.cond.Broadcast()
+			}
+		}
+		return
+	}
+	g.good++
+	if g.good >= 16 && g.limit < g.capacity && now.Sub(g.lastCut) >= 2*time.Second {
+		g.limit++
+		g.good = 0
+		g.cond.Broadcast()
+	} else if g.good >= 16 {
+		g.good = 16
+	}
+}
+
+func (g *cdnGate) activeLimit() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.limit
+}
+
+// Prefetch belongs behind current demand. Once we have throughput
+// data, budget about two seconds of aggregate wire traffic, bounded
+// to avoid a long queue of speculative requests.
+func adaptivePrefetchBudget(bps int64, limit, waiting int, pressure int32) int64 {
+	if bps <= 0 && waiting == 0 && pressure == 0 {
+		return -1 // preserve cold-start behavior until measured
+	}
+	if waiting > 0 || pressure >= 2 {
+		return 8 << 20
+	}
+	if bps <= 0 {
+		return 16 << 20
+	}
+	budget := bps * int64(max(1, limit)) * 2
+	budget = min64(64<<20, max64(8<<20, budget))
+	if pressure == 1 {
+		budget /= 2
+	}
+	return budget
 }
 
 var globalCDNGate atomic.Pointer[cdnGate]
@@ -780,7 +836,7 @@ func fetchRangeParallelURLPriority(rawURL string, start, length int64, prefetch 
 		gate := globalCDNGate.Load()
 		inFlight, _ := gate.load()
 		chunk = adaptiveRangeChunkSize(length, workers,
-			globalCDNThroughput.snapshot(), inFlight, gate.capacity)
+			globalCDNThroughput.snapshot(), inFlight, gate.activeLimit())
 		stripeChunk = chunk
 	}
 	return fetchRangeParallelIntoChunk(func(s int64, buf []byte) (int, error) {
@@ -817,8 +873,9 @@ func cdnFetchOnce(raw string, start int64, buf []byte, prefetch bool) (int, erro
 	if speedEnvEnabled("LIGHTLLAMA_RANGE_REDIRECT_CACHE") && shouldProbeRedirect(raw) {
 		final = redirects.resolve(raw)
 	}
+	var gate *cdnGate
 	if speedEnvEnabled("LIGHTLLAMA_RANGE_PRIORITY") {
-		gate := globalCDNGate.Load()
+		gate = globalCDNGate.Load()
 		gate.acquire(prefetch)
 		defer gate.release(prefetch)
 	}
@@ -831,6 +888,9 @@ func cdnFetchOnce(raw string, start int64, buf []byte, prefetch bool) (int, erro
 		}
 		if err == nil {
 			globalCDNThroughput.record(int64(n), time.Since(t0))
+		}
+		if gate != nil && speedEnvEnabled("LIGHTLLAMA_RANGE_ADAPTIVE") {
+			gate.observeResult(err, time.Now())
 		}
 		return n, err
 	}

@@ -51,10 +51,12 @@ const (
 // GGML tensor type ids covered by the GPU matvec kernels (same ids as
 // GGUF headers / cmd/lightllama ggmlTypes).
 const (
-	TypeF32  uint32 = 0
-	TypeQ8_0 uint32 = 8
-	TypeQ4_K uint32 = 12
-	TypeQ6_K uint32 = 14
+	TypeF32   uint32 = 0
+	TypeQ8_0  uint32 = 8
+	TypeQ4_K  uint32 = 12
+	TypeQ6_K  uint32 = 14
+	TypeIQ1_S uint32 = 19
+	TypeIQ3_S uint32 = 21
 )
 
 // Op codes; also written into Params.Op for the Vulkan single-entry
@@ -152,6 +154,10 @@ func blockGeometry(typ uint32) (elems, bytes int, ok bool) {
 		return 256, 144, true
 	case TypeQ6_K:
 		return 256, 210, true
+	case TypeIQ1_S:
+		return 256, 50, true
+	case TypeIQ3_S:
+		return 256, 110, true
 	}
 	return 0, 0, false
 }
@@ -163,7 +169,7 @@ func blockGeometry(typ uint32) (elems, bytes int, ok bool) {
 func MatVecShape(typ uint32, weightsLen, rows, cols, xLen, outLen int) (Params, error) {
 	elems, blockBytes, ok := blockGeometry(typ)
 	if !ok {
-		return Params{}, fmt.Errorf("%w: matvec type %d (kernels cover F32, Q8_0, Q4_K, Q6_K)", ErrUnsupported, typ)
+		return Params{}, fmt.Errorf("%w: matvec type %d (kernels cover F32, Q8_0, Q4_K, Q6_K, IQ1_S, IQ3_S)", ErrUnsupported, typ)
 	}
 	if rows <= 0 || cols <= 0 {
 		return Params{}, fmt.Errorf("%w: matvec shape %dx%d", ErrUnsupported, rows, cols)
@@ -268,6 +274,15 @@ type Backend interface {
 func MatVecSupportedType(typ uint32) bool {
 	_, _, ok := blockGeometry(typ)
 	return ok
+}
+
+// MatVecSupportedTypeFor reports the actual kernel set of a backend.
+// The reference and Metal implement IQ1_S/IQ3_S; the other stacks do not.
+func MatVecSupportedTypeFor(kind Kind, typ uint32) bool {
+	if typ == TypeIQ1_S || typ == TypeIQ3_S {
+		return kind == KindMetal || kind == KindCPU
+	}
+	return MatVecSupportedType(typ)
 }
 
 // ResidentMatrix is a weight matrix uploaded once and reused across
@@ -478,14 +493,12 @@ func (b *nativeBackend) ResidentSupported() bool { return b.factory.resident }
 // bindings (CUDA/Vulkan today) return ErrUnsupported so the engine
 // falls back to CPU rather than uploading per launch.
 func (b *nativeBackend) UploadMatVecQ(typ uint32, weights []byte, rows, cols int) (ResidentMatrix, error) {
-	x := make([]float32, cols)
-	out := make([]float32, rows)
-	p, err := MatVecShape(typ, len(weights), rows, cols, len(x), len(out))
+	p, err := MatVecShape(typ, len(weights), rows, cols, cols, rows)
 	if err != nil {
 		return nil, err
 	}
 	kernel, ok := matVecKernel(typ)
-	if !ok {
+	if !ok || !MatVecSupportedTypeFor(b.kind, typ) {
 		return nil, fmt.Errorf("%w: matvec type %d", ErrUnsupported, typ)
 	}
 	if avail, detail := b.Available(); !avail {
@@ -583,7 +596,7 @@ func (b *nativeBackend) MatVecQ(_ context.Context, typ uint32, weights []byte, r
 		return err
 	}
 	kernel, ok := matVecKernel(typ)
-	if !ok {
+	if !ok || !MatVecSupportedTypeFor(b.kind, typ) {
 		return fmt.Errorf("%w: matvec type %d", ErrUnsupported, typ)
 	}
 	return b.launch(kernel, weights, x, out, p, uint32(rows))
@@ -646,6 +659,10 @@ func matVecKernel(typ uint32) (string, bool) {
 		return "ll_matvec_q4_k", true
 	case TypeQ6_K:
 		return "ll_matvec_q6_k", true
+	case TypeIQ1_S:
+		return "ll_matvec_iq1_s", true
+	case TypeIQ3_S:
+		return "ll_matvec_iq3_s", true
 	}
 	return "", false
 }
@@ -655,4 +672,14 @@ func matVecKernel(typ uint32) (string, bool) {
 func KernelNames() []string {
 	return []string{"ll_matvec_f32", "ll_matvec_q8_0", "ll_matvec_q4_k",
 		"ll_matvec_q6_k", "ll_rmsnorm", "ll_softmax", "ll_silu_mul"}
+}
+
+// KernelNamesFor keeps the common list stable for CUDA and adds
+// the two codebook kernels only to Metal's compiled pipeline set.
+func KernelNamesFor(kind Kind) []string {
+	names := KernelNames()
+	if kind == KindMetal {
+		names = append(names, "ll_matvec_iq1_s", "ll_matvec_iq3_s")
+	}
+	return names
 }

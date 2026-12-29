@@ -174,3 +174,75 @@ loop4check:
 	VST1 [V8.B16], (R0)
 done:
 	RET
+
+// func dot32GridNEON(a dotAcc, grids *[4]uint64, scales, deltas *[4]float32,
+//                    signs uint32, signed int32, x []float32) dotAcc
+// Four packed 8-byte codebook rows; one widening/convert per 4 values.
+// Separate FMUL instructions preserve both float32 roundings. FCVTL
+// and per-lane float64 sums are the same as dotAccAddNEON.
+// a=0, grids=32, scales=40, deltas=48, signs=56, signed=60, x=64, ret=88.
+TEXT ·dot32GridNEON(SB), NOSPLIT, $0-120
+	MOVD grids+32(FP), R0
+	MOVD scales+40(FP), R1
+	MOVD deltas+48(FP), R2
+	MOVD x_base+64(FP), R3
+	MOVD $a+0(FP), R4
+	VLD1 (R4), [V0.B16]
+	ADD $16, R4
+	VLD1 (R4), [V1.B16]
+	MOVD $·onesF64(SB), R4
+	VLD1 (R4), [V7.B16]
+	MOVWU signs+56(FP), R5
+	MOVW signed+60(FP), R6
+	MOVD $·iqNEONSignMasks(SB), R7
+	MOVD $4, R9
+gridlane:
+	FMOVD (R0), F2
+	ADD $8, R0
+	CBZ R6, gridunsigned
+	WORD $0x0F08A442 // SSHLL V2.8H, V2.8B, #0
+	B gridwide
+gridunsigned:
+	WORD $0x2F08A442 // USHLL V2.8H, V2.8B, #0
+gridwide:
+	WORD $0x0F10A443 // SSHLL V3.4S, V2.4H, #0
+	WORD $0x4F10A444 // SSHLL2 V4.4S, V2.8H, #0
+	WORD $0x4E21D863 // SCVTF V3.4S, V3.4S
+	WORD $0x4E21D884 // SCVTF V4.4S, V4.4S
+	FMOVS (R2), F5
+	ADD $4, R2
+	VDUP V5.S[0], V5.S4
+	WORD $0x4E25D463 // FADD V3.4S, V3.4S, V5.4S
+	WORD $0x4E25D484 // FADD V4.4S, V4.4S, V5.4S
+	FMOVS (R1), F5
+	ADD $4, R1
+	VDUP V5.S[0], V5.S4
+	WORD $0x6E25DC63 // FMUL V3.4S, V3.4S, V5.4S
+	WORD $0x6E25DC84 // FMUL V4.4S, V4.4S, V5.4S
+	AND $255, R5, R8
+	LSL $5, R8, R8
+	ADD R7, R8, R8
+	LSR $8, R5, R5
+	VLD1.P 16(R8), [V8.B16]
+	VLD1 (R8), [V9.B16]
+	VEOR V8.B16, V3.B16, V3.B16
+	VEOR V9.B16, V4.B16, V4.B16
+	VLD1.P 16(R3), [V2.B16]
+	WORD $0x6E22DC63 // FMUL V3.4S, V3.4S, V2.4S
+	WORD $0x0E617866 // FCVTL V6.2D, V3.2S
+	VFMLA V6.D2, V7.D2, V0.D2
+	WORD $0x4E617866 // FCVTL2 V6.2D, V3.4S
+	VFMLA V6.D2, V7.D2, V1.D2
+	VLD1.P 16(R3), [V2.B16]
+	WORD $0x6E22DC84 // FMUL V4.4S, V4.4S, V2.4S
+	WORD $0x0E617886 // FCVTL V6.2D, V4.2S
+	VFMLA V6.D2, V7.D2, V0.D2
+	WORD $0x4E617886 // FCVTL2 V6.2D, V4.4S
+	VFMLA V6.D2, V7.D2, V1.D2
+	SUB $1, R9
+	CBNZ R9, gridlane
+	MOVD $ret+88(FP), R4
+	VST1 [V0.B16], (R4)
+	ADD $16, R4
+	VST1 [V1.B16], (R4)
+	RET

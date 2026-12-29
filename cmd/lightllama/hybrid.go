@@ -286,9 +286,16 @@ func hybridEnvMB(name string, fallback int64) int64 {
 
 // prefetchCallBudgetBytes caps CDN bytes one PrefetchLayer call may
 // schedule (ranked order: speculation is truncated first).
-// -1 = unlimited (default).
+// Explicit MB wins, <=0 = unlimited. Otherwise use measured network
+// capacity and shared pressure; unknown cold-start stays unlimited.
 func prefetchCallBudgetBytes() int64 {
-	return hybridEnvMB("LIGHTLLAMA_PREFETCH_BUDGET_MB", -1)
+	if strings.TrimSpace(os.Getenv("LIGHTLLAMA_PREFETCH_BUDGET_MB")) != "" ||
+		!speedEnvEnabled("LIGHTLLAMA_RANGE_ADAPTIVE") {
+		return hybridEnvMB("LIGHTLLAMA_PREFETCH_BUDGET_MB", -1)
+	}
+	gate := globalCDNGate.Load()
+	_, waiting := gate.load()
+	return adaptivePrefetchBudget(globalCDNThroughput.snapshot(), gate.activeLimit(), waiting, nativeResources.level.Load())
 }
 
 // prefetchExtraExperts is how many ranked experts beyond topK prefetch
@@ -303,6 +310,13 @@ func prefetchExtraExperts() int {
 				return 16
 			}
 			return n
+		}
+	}
+	if speedEnvEnabled("LIGHTLLAMA_RANGE_ADAPTIVE") {
+		gate := globalCDNGate.Load()
+		_, waiting := gate.load()
+		if waiting > 0 || nativeResources.level.Load() != 0 {
+			return 0
 		}
 	}
 	return 2

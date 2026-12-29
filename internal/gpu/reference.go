@@ -18,6 +18,8 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+
+	"github.com/dunkelness/lightllama/internal/iqgrid"
 )
 
 // Reference is the CPU Backend.
@@ -83,6 +85,31 @@ func dequantBlock(typ uint32, block []byte, out []float32) {
 			}
 			sc, mn := scaleMinK4(sub, scales)
 			out[i] = d*float32(sc)*float32(nib) - dmin*float32(mn)
+		}
+	case TypeIQ1_S:
+		d := f16ToF32(binary.LittleEndian.Uint16(block))
+		for pos := 0; pos < 256; pos++ {
+			g, lane, j := pos/32, (pos/8)%4, pos%8
+			hi := binary.LittleEndian.Uint16(block[34+2*g:])
+			idx := int(block[2+pos/8]) | int((hi>>uint(3*lane))&7)<<8
+			delta := float32(0.125)
+			if hi&0x8000 != 0 {
+				delta = -delta
+			}
+			code := int8(iqgrid.IQ1S[idx] >> uint(8*j))
+			out[pos] = (d * float32(2*int((hi>>12)&7)+1)) * (float32(code)+delta)
+		}
+	case TypeIQ3_S:
+		d := f16ToF32(binary.LittleEndian.Uint16(block))
+		for pos := 0; pos < 256; pos++ {
+			g, i, j := pos/32, pos/8, pos%8
+			local := (block[106+g/2] >> uint(4*(g%2))) & 15
+			idx := int(block[2+pos/4]) | int((block[66+g]>>uint((pos/4)%8))&1)<<8
+			w := (d * float32(1+2*int(local))) * float32(uint8(iqgrid.IQ3S[idx]>>uint(8*(j%4))))
+			if block[74+i]&(1<<uint(j)) != 0 {
+				w = -w
+			}
+			out[pos] = w
 		}
 	case TypeQ6_K:
 		ql, qh, scales := block[0:128], block[128:192], block[192:208]

@@ -11,18 +11,23 @@ parámetro llamado `id` sombreaba el tipo ObjC). No verificado: compilación
 contra el SDK de macOS, compilación MSL en el driver, ejecución de
 kernels, identidad de tokens, velocidad.
 
+Actualización del código: los nuevos kernels IQ de CPU y Metal se
+incluyen en las pruebas; la ejecución real del M1 sigue pendiente.
+El selftest informa operaciones de matriz por segundo, no tokens/s.
+
 ## Qué despacha hoy (y qué no)
 
 Con `LIGHTLLAMA_BACKEND=metal` en un binario construido con
 `CGO_ENABLED=1 -tags lightllama_metal` en el M1:
 
 - Solo matvec de un vector (decode) de matrices cuantizadas residentes
-  de tipos F32/Q8_0/Q4_K/Q6_K, con `rows*cols >= LIGHTLLAMA_GPU_MIN_ELEMS`
+  de tipos F32/Q8_0/Q4_K/Q6_K/IQ1_S/IQ3_S, con `rows*cols >= LIGHTLLAMA_GPU_MIN_ELEMS`
   (defecto 262144).
 - Pesos subidos una vez a `MTLBuffer` compartidos (memoria unificada),
-  caché LRU con presupuesto `LIGHTLLAMA_GPU_BUDGET_MB` (defecto 2048 MiB;
-  la copia en GPU duplica esos bytes junto a la copia Go fijada).
-- Todo lo demás (tipos IQ/Q5_K/…, formas pequeñas, prefill matmat,
+  caché LRU con presupuesto `LIGHTLLAMA_GPU_BUDGET_MB` (defecto 1/32 de
+  la RAM, entre 128 y 512 MiB). Cuenta conservadoramente tanto la copia
+  Go retenida como el MTLBuffer; se reduce bajo presión de RAM.
+- Todo lo demás (otros tipos IQ/Q5_K/…, formas pequeñas, prefill matmat,
   atención, normas, sampler) sigue en CPU SIMD, contado por motivo.
 - Cualquier error GPU desactiva el dispatch en el proceso, lo dice una
   vez por stderr y recalcula en CPU. `auto` nunca despacha: sigue CPU
@@ -49,7 +54,7 @@ LIGHTLLAMA_BACKEND=metal ./lightllama-metal doctor | grep '^gpu='
 #    Esperado: route=metal, compiled=[metal], dispatch=[metal dispatched=0 ...]
 #    Si route=cpu, la nota dice el motivo exacto (no compilado / probe / sin residente).
 
-# 3. Gate por op contra la referencia CPU (matvec F32/Q8_0/Q4_K/Q6_K,
+# 3. Gate por op contra la referencia CPU (matvec F32/Q8_0/Q4_K/Q6_K/IQ1_S/IQ3_S,
 #    residente subir/reusar/cerrar, RMSNorm, Softmax, SiLU-mul, timing)
 ./lightllama-metal gpu-selftest metal
 #    Esperado: cada op ok con max_err <= tol y
@@ -88,10 +93,9 @@ ejecución Metal sin la salida de `gpu-selftest metal` es falso.
 
 ## Límites conocidos tras el gate
 
-- Lanzamiento síncrono por matvec (`waitUntilCompleted`) y buffers
-  x/out nuevos por lanzamiento: correcto, no óptimo. Siguiente paso si
-  el gate pasa: reutilizar buffers x/out y/o encadenar command buffers
-  por capa, midiendo antes/después con el paso 6.
+- Lanzamiento síncrono por matvec (`waitUntilCompleted`); los buffers
+  x/out del camino residente se reutilizan. Encadenar command buffers
+  por capa sigue siendo una optimización futura, sujeta al paso 6.
 - Expertos MoE que llegan como slices nuevos por token no aciertan la
   caché residente (clave = puntero de datos): subirán y expulsarán por
   LRU dentro del presupuesto; los contadores `uploads/evictions` lo

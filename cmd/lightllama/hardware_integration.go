@@ -12,11 +12,9 @@ import (
 	"time"
 )
 
-// Persisted measured backend choice. gpu-selftest records CPU and GPU
-// matvec throughput only after correctness checks pass; auto then
-// selects a GPU only when that validated measurement beats CPU and
-// the resident binding is compiled/detected. Detection alone never
-// enables GPU execution.
+// Persisted measured model throughput. Legacy gpu-selftest matvec
+// operations/sec are not generation tokens/sec and cannot drive auto
+// routing. Keep the existing file format for later end-to-end results.
 func hardwareMeasurementsPath() string {
 	return filepath.Join(home(), "hardware-measurements.json")
 }
@@ -32,7 +30,13 @@ func loadHardwareMeasurements() []hwMeasurement {
 	if json.Unmarshal(data, &wrap) != nil {
 		return nil
 	}
-	return wrap.Measurements
+	valid := wrap.Measurements[:0]
+	for _, m := range wrap.Measurements {
+		if !strings.HasPrefix(m.Source, "gpu-selftest resident Q4_K matvec ops/s") {
+			valid = append(valid, m)
+		}
+	}
+	return valid
 }
 
 func saveHardwareMeasurements(ms []hwMeasurement) error {
@@ -63,8 +67,8 @@ func saveHardwareMeasurements(ms []hwMeasurement) error {
 	return os.Rename(name, hardwareMeasurementsPath())
 }
 
-func recordHardwareMeasurement(backend string, opsPerSec float64, samples int) error {
-	if backend == "" || opsPerSec <= 0 || samples <= 0 {
+func recordHardwareMeasurement(backend string, tokensPerSec float64, samples int) error {
+	if backend == "" || tokensPerSec <= 0 || samples <= 0 {
 		return fmt.Errorf("invalid hardware measurement")
 	}
 	byBackend := map[string]hwMeasurement{}
@@ -72,9 +76,9 @@ func recordHardwareMeasurement(backend string, opsPerSec float64, samples int) e
 		byBackend[m.Backend] = m
 	}
 	byBackend[backend] = hwMeasurement{
-		Backend: backend, Validated: true, TokensPerSec: opsPerSec,
+		Backend: backend, Validated: true, TokensPerSec: tokensPerSec,
 		Samples: samples,
-		Source:  "gpu-selftest resident Q4_K matvec ops/s " + time.Now().UTC().Format(time.RFC3339),
+		Source:  "end-to-end generation tokens/s " + time.Now().UTC().Format(time.RFC3339),
 	}
 	ms := make([]hwMeasurement, 0, len(byBackend))
 	for _, m := range byBackend {
@@ -201,6 +205,7 @@ func storedModels() []Model {
 var adaptiveRAMControllers sync.Map // cache dir -> *adaptiveRAMController
 
 func startAdaptiveRAMCache(c *expertFetchCache) {
+	startResourceCoordinator()
 	if c == nil || strings.HasSuffix(os.Args[0], ".test") || !speedEnvEnabled("LIGHTLLAMA_ADAPTIVE_RAM_CACHE") {
 		return
 	}
@@ -220,7 +225,14 @@ func startAdaptiveRAMCache(c *expertFetchCache) {
 	total, _ := hostProfile()
 	maxBytes := int64(0)
 	if total > 0 {
-		maxBytes = total / 2 // leave room for KV, trunk caches, OS/apps
+		// Shared physical-memory envelope: the expert fetch tier is
+		// only one resident cache. Reserve configured trunk/expert
+		// budgets and the conservative host+device GPU cap first.
+		defaults := defaultRAMCaches()
+		trunk := speedEnvMB("LIGHTLLAMA_QWEN4_CACHE_MB", defaults.TrunkMB)
+		experts := speedEnvMB("LIGHTLLAMA_QWEN4_EXPERT_CACHE_MB", defaults.ExpertMB)
+		gpuBudget := gpuEnvInt64("LIGHTLLAMA_GPU_BUDGET_MB", gpuDefaultBudgetMiBForHost(total)) << 20
+		maxBytes = max64(64<<20, total/2-trunk-experts-gpuBudget)
 	}
 	ctrl := newAdaptiveRAMController(adaptiveRAMConfig{
 		InitialBytes:     initial,

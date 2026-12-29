@@ -509,7 +509,7 @@ func (q *quantMatrix) rowDot(row int, x, scratch []float32) float32 {
 	blocksPerRow := q.cols / info.blockElems
 	rowBytes := blocksPerRow * info.blockBytes
 	data := q.data[row*rowBytes : (row+1)*rowBytes]
-	if simdEnabled && fusedQuantAvailable() && fusedQuantType(q.typ) {
+	if simdEnabled && fusedQuantSupported(q.typ) {
 		var a dotAcc
 		for b := 0; b < blocksPerRow; b++ {
 			a, _ = fusedBlockDot(q.typ,
@@ -567,7 +567,7 @@ func (q *quantMatrix) rowPairDot(r0, r1 int, x []float32, scratch0, scratch1 []f
 	rowBytes := blocksPerRow * info.blockBytes
 	d0 := q.data[r0*rowBytes : (r0+1)*rowBytes]
 	d1 := q.data[r1*rowBytes : (r1+1)*rowBytes]
-	if simdEnabled && fusedQuantAvailable() && fusedQuantType(q.typ) {
+	if simdEnabled && fusedQuantSupported(q.typ) {
 		var a0, a1 dotAcc
 		for b := 0; b < blocksPerRow; b++ {
 			xs := x[b*info.blockElems : (b+1)*info.blockElems]
@@ -901,7 +901,7 @@ func (q *quantMatrix) matmatW(xs [][]float32, maxWorkers int) ([][]float32, erro
 	// Q4_K/Q5_0/Q8_0; IQ types without fused keep the n<4 rule —
 	// their matmat already wins at n=8).
 	matvecBelow := 4
-	if simdEnabled && fusedQuantAvailable() && fusedQuantType(q.typ) {
+	if simdEnabled && fusedQuantSupported(q.typ) && fusedQuantSupported(12) {
 		matvecBelow = 16
 	}
 	if len(xs) < matvecBelow {
@@ -1198,11 +1198,10 @@ func ffnWeightMatricesW(x []float32, gate, up, down weightMatrix, hidden, inter,
 	if err != nil {
 		return nil, fmt.Errorf("ffn up: %w", err)
 	}
-	mid := make([]float32, inter)
-	for i := range mid {
-		mid[i] = silu(g[i]) * u[i]
+	for i := range g {
+		g[i] = silu(g[i]) * u[i]
 	}
-	out, err := down.matvecW(mid, hidden, inter, maxWorkers)
+	out, err := down.matvecW(g, hidden, inter, maxWorkers)
 	if err != nil {
 		return nil, fmt.Errorf("ffn down: %w", err)
 	}
@@ -1226,14 +1225,12 @@ func ffnWeightMatricesBatchW(xs [][]float32, gate, up, down weightMatrix, hidden
 	if err != nil {
 		return nil, fmt.Errorf("ffn up: %w", err)
 	}
-	mid := make([][]float32, len(xs))
-	for p := range xs {
-		mid[p] = make([]float32, inter)
-		for i := range mid[p] {
-			mid[p][i] = silu(g[p][i]) * u[p][i]
+	for p := range g {
+		for i := range g[p] {
+			g[p][i] = silu(g[p][i]) * u[p][i]
 		}
 	}
-	out, err := down.matmatW(mid, hidden, inter, maxWorkers)
+	out, err := down.matmatW(g, hidden, inter, maxWorkers)
 	if err != nil {
 		return nil, fmt.Errorf("ffn down: %w", err)
 	}

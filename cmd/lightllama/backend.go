@@ -171,26 +171,19 @@ func backendRoute(requested string, devices []gpuDevice) (route, note string, er
 		if !gpu.SupportsResident(b) {
 			return "cpu", fmt.Sprintf("%s requested, detected (%s) and probe-available, but the %s binding has no resident-buffer path yet; executing on CPU SIMD (no per-launch re-upload dispatch)", req, d.Detail, req), nil
 		}
-		return req, fmt.Sprintf("%s requested and detected (%s); opt-in resident matvec dispatch armed for F32/Q8_0/Q4_K/Q6_K at/above LIGHTLLAMA_GPU_MIN_ELEMS (unsupported types, small shapes and prefill matmat fall back to CPU SIMD, counted in dispatch stats); hardware execution unproven until `lightllama gpu-selftest %s` and docs/metal-m1.md gate pass", req, d.Detail, req), nil
+		return req, fmt.Sprintf("%s requested and detected (%s); opt-in resident matvec dispatch armed for F32/Q8_0/Q4_K/Q6_K/IQ1_S/IQ3_S (Metal) at/above LIGHTLLAMA_GPU_MIN_ELEMS (unsupported types, small shapes and prefill matmat fall back to CPU SIMD, counted in dispatch stats); hardware execution unproven until `lightllama gpu-selftest %s` and docs/metal-m1.md gate pass", req, d.Detail, req), nil
 	}
 	if len(detected) == 0 {
 		return "cpu", "no GPU stack detected; executing on CPU SIMD", nil
 	}
-	if req == "" || req == "auto" {
-		choice := autoBackendChoice()
-		if choice.Backend != "cpu" && choice.Measured {
-			if _, ok := detected[choice.Backend]; ok {
-				return choice.Backend, "auto measured choice: " + choice.Reason, nil
-			}
-		}
-	}
+
 	kinds := make([]string, 0, len(detected))
 	for _, kind := range []string{"metal", "mlx", "cuda", "vulkan"} {
 		if _, ok := detected[kind]; ok {
 			kinds = append(kinds, kind)
 		}
 	}
-	return "cpu", fmt.Sprintf("GPU detected (%s); auto keeps CPU SIMD until gpu-selftest records a validated faster measurement (then auto selects it; explicit LIGHTLLAMA_BACKEND=metal|cuda|vulkan also opts in)",
+	return "cpu", fmt.Sprintf("GPU detected (%s); auto keeps CPU SIMD until end-to-end hardware validation; explicit LIGHTLLAMA_BACKEND=metal|cuda|vulkan opts in",
 		strings.Join(kinds, "+")), nil
 }
 
