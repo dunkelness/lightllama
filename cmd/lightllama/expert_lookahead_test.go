@@ -63,3 +63,15 @@ func TestMoEPrefillPipelineSameOutput(t *testing.T) {
  if err!=nil {t.Fatal(err)}
  if !reflect.DeepEqual(a,b) || !reflect.DeepEqual(ar,br) || as!=bs {t.Fatalf("different pipeline result: %v vs %v",a,b)}
 }
+
+func TestMoERoutePlanOverlapOrder(t *testing.T) {
+ var f expertLookaheadFrame
+ started,release:=make(chan struct{}),make(chan struct{})
+ var order []int
+ f.startRoutePlan(func(){close(started);<-release;order=append(order,1)})
+ <-started // forward is free to do attention while plan 1 is blocked
+ close(release)
+ f.startRoutePlan(func(){order=append(order,2)})
+ f.waitRoutePlan()
+ if !reflect.DeepEqual(order,[]int{1,2}) || f.planDone!=nil {t.Fatalf("route plan order/drain: %v",order)}
+}

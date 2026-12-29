@@ -58,6 +58,8 @@ const (
 	TypeQ8_0  uint32 = 8
 	TypeQ4_K  uint32 = 12
 	TypeQ6_K  uint32 = 14
+	TypeQ5_K uint32 = 13
+	TypeBF16 uint32 = 30
 	TypeIQ1_S uint32 = 19
 	TypeIQ4_NL uint32 = 20
 	TypeIQ3_S uint32 = 21
@@ -158,7 +160,7 @@ func blockGeometry(typ uint32) (elems, bytes int, ok bool) {
 	switch typ {
 	case TypeF32:
 		return 1, 4, true
-	case TypeF16:
+	case TypeF16, TypeBF16:
 		return 1, 2, true
 	case TypeQ4_0, TypeIQ4_NL:
 		return 32, 18, true
@@ -168,6 +170,8 @@ func blockGeometry(typ uint32) (elems, bytes int, ok bool) {
 		return 256, 144, true
 	case TypeQ6_K:
 		return 256, 210, true
+	case TypeQ5_K:
+		return 256,176,true
 	case TypeIQ1_S:
 		return 256, 50, true
 	case TypeIQ3_S:
@@ -305,7 +309,7 @@ func MatVecSupportedType(typ uint32) bool {
 // MatVecSupportedTypeFor reports the actual kernel set of a backend.
 // The reference and Metal implement IQ1_S/IQ3_S; the other stacks do not.
 func MatVecSupportedTypeFor(kind Kind, typ uint32) bool {
-	if typ == TypeIQ2_XXS || typ == TypeIQ2_XS || typ == TypeIQ3_XXS || typ == TypeIQ2_S || typ == TypeIQ4_XS || typ == TypeIQ1_M || typ == TypeIQ1_S || typ == TypeIQ3_S || typ == TypeIQ4_NL || typ == TypeF16 || typ == TypeQ4_0 {
+	if typ == TypeQ5_K || typ == TypeBF16 || typ == TypeIQ2_XXS || typ == TypeIQ2_XS || typ == TypeIQ3_XXS || typ == TypeIQ2_S || typ == TypeIQ4_XS || typ == TypeIQ1_M || typ == TypeIQ1_S || typ == TypeIQ3_S || typ == TypeIQ4_NL || typ == TypeF16 || typ == TypeQ4_0 {
 		return kind == KindMetal || kind == KindCPU
 	}
 	return MatVecSupportedType(typ)
@@ -854,6 +858,10 @@ func matVecKernel(typ uint32) (string, bool) {
 		return "ll_matvec_f32", true
 	case TypeF16:
 		return "ll_matvec_f16", true
+	case TypeBF16:
+		return "ll_matvec_bf16",true
+	case TypeQ5_K:
+		return "ll_matvec_q5_k",true
 	case TypeQ4_0:
 		return "ll_matvec_q4_0", true
 	case TypeIQ4_NL:
@@ -896,7 +904,7 @@ func KernelNames() []string {
 func KernelNamesFor(kind Kind) []string {
 	names := KernelNames()
 	if kind == KindMetal {
-		names = append(names, "ll_matvec_iq1_s", "ll_matvec_iq3_s", "ll_matvec_iq4_nl", "ll_matvec_f16", "ll_matvec_q4_0", "ll_matvec_iq2_xxs", "ll_matvec_iq2_xs", "ll_matvec_iq3_xxs", "ll_matvec_iq2_s", "ll_matvec_iq4_xs", "ll_matvec_iq1_m")
+		names = append(names, "ll_matvec_iq1_s", "ll_matvec_iq3_s", "ll_matvec_iq4_nl", "ll_matvec_f16", "ll_matvec_q4_0", "ll_matvec_iq2_xxs", "ll_matvec_iq2_xs", "ll_matvec_iq3_xxs", "ll_matvec_iq2_s", "ll_matvec_iq4_xs", "ll_matvec_iq1_m", "ll_matvec_q5_k", "ll_matvec_bf16")
 	}
 	return names
 }

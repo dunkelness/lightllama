@@ -389,10 +389,21 @@ func moeReadyExpertBatches(d *gpuDispatcher, x []float32, layer int, experts []i
 	stats := make([]fetchStats, n)
 	results := make([][]float32, n)
 	errs := make([]error, n)
-	ready := make(chan readyExpert, n)
-	jobs := make(chan int, n)
 	var ns uint64;if len(namespace)>0 {ns=namespace[0]}
 	pinned:=d.reserveResidentExperts(ns,layer,experts,len(x))
+    maxBatch:=max(2,min(8,int(gpuEnvInt64("LIGHTLLAMA_METAL_MOE_BATCH_SIZE",8))))
+    // All routed experts are already verified and resident. Avoid
+    // opening channels, timers and fetch workers for the common hot path.
+    if n>0 && len(pinned)==n && n<=maxBatch {
+        if out,ok:=d.runPinnedExperts(pinned,x);ok {
+            for j,p:=range pinned {results[p.index]=out[j]}
+            return stats,results,errs
+        }
+        // runPinnedExperts releases all references on refusal.
+        pinned=nil
+    }
+	ready := make(chan readyExpert, n)
+	jobs := make(chan int, n)
 	reserved:=make([]bool,n)
 	for _,p:=range pinned {reserved[p.index]=true}
 	for i := range experts { if !reserved[i] {jobs <- i} }
@@ -415,8 +426,6 @@ func moeReadyExpertBatches(d *gpuDispatcher, x []float32, layer int, experts []i
 			}
 		}()
 	}
-	maxBatch := int(gpuEnvInt64("LIGHTLLAMA_METAL_MOE_BATCH_SIZE", 8))
-	maxBatch = max(2, min(8, maxBatch))
 	// Misses fetch while cached experts compute. A refused resident group
 	// re-enters the original demand pipeline and is recomputed fully.
 	for i:=0;i<len(pinned);i+=maxBatch {

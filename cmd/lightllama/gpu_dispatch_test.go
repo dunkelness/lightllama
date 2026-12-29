@@ -516,6 +516,12 @@ func TestGPUResidentExpertsSkipHostLoadAndFallback(t *testing.T) {
   for part,q:=range []*quantMatrix{g,u,down} {q.gpuTransient=true;q.gpuIdentity=gpuWeightIdentity{8,2,i,part}}
   ws[i]=expertFFNWeights{Hidden:512,Inter:256,QGate:&weightMatrix{q:g,rows:256,cols:512},QUp:&weightMatrix{q:u,rows:256,cols:512},QDown:&weightMatrix{q:down,rows:512,cols:256}}
  }
+ one,ok:=d.tryMoE(ws[:1],x)
+ if !ok {t.Fatal("new singleton MoE failed")}
+ pinned:=d.reserveResidentExperts(8,2,[]int{0},512)
+ if len(pinned)!=1 {t.Fatal("singleton did not earn resident verification")}
+ singleOut,ok:=d.runPinnedExperts(pinned,x);if !ok {t.Fatal("singleton resident reuse failed")};closeEnough(t,singleOut[0],one[0])
+ d.residentExpertHits.Store(0) // subsequent assertions measure the group only
  want,ok:=d.tryMoE(ws,x)
  if !ok {t.Fatal("normal group failed")}
  old:=activeGPUDispatcher.Swap(d)
@@ -537,4 +543,25 @@ func TestGPUResidentExpertsSkipHostLoadAndFallback(t *testing.T) {
  _,got,errs=moeReadyExpertBatches(d,x,2,[]int{0,1},src,8)
  if reads.Load()!=2 {t.Fatalf("failed resident command did not fetch both experts: %d",reads.Load())}
  for i,e:=range errs {if e!=nil {t.Fatal(e)};closeEnough(t,got[i],want[i])}
+}
+
+func TestGPUHeadWideResidentBatch(t *testing.T) {
+ t.Setenv("LIGHTLLAMA_METAL_STABLE_WEIGHTS","1")
+ t.Setenv("LIGHTLLAMA_METAL_HEAD_WIDE","1")
+ fake:=&fakeGroupedBackend{fakeResidentBackend:&fakeResidentBackend{Reference:gpu.NewReference()}}
+ d,_:=newGPUDispatcher(fake,"test",1,16<<20)
+ q,x:=testQ4KMatrix(t,512,512,919)
+ ranges:=lmHeadChunkRanges(512,16)
+ var reads atomic.Int64
+ fetch:=func(start,count int)([]byte,error) {
+  reads.Add(1);rb:=len(q.data)/q.rows
+  return append([]byte(nil),q.data[start*rb:(start+count)*rb]...),nil
+ }
+ run:=func() []float32 {
+  out,err:=groupedLMHeadQuantized(d,x,make([]float32,512),ranges,q.typ,q.cols,int64(len(q.data)/32),4,fetch,919)
+  if err!=nil {t.Fatal(err)};return out
+ }
+ a:=run();before:=d.commands.Load()
+ b:=run();closeEnough(t,a,b)
+ if reads.Load()!=32 || d.commands.Load()-before!=1 {t.Fatalf("wide head: reads=%d commands=%d",reads.Load(),d.commands.Load()-before)}
 }

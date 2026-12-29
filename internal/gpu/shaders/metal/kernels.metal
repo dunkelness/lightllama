@@ -1542,6 +1542,39 @@ kernel void ll_matvec_iq4_xs(LL_MATVEC_ARGS) {
     if(tid==0u) out[row]=total;
 }
 
+// Exact BF16 conversion via its IEEE float32 high bits; no hardware
+// bfloat language type is required (including Apple M1).
+kernel void ll_matvec_bf16(LL_MATVEC_ARGS) {
+    uint row=tgid.y*tpg.x+tgid.x;
+    if(row>=p.rows) return;
+    device const uchar *w=a+ulong(row)*p.row_stride_bytes;
+    float acc=0.0f;
+    for(uint c=tid;c<p.cols;c+=256u)
+        acc+=as_type<float>(ll_u16(w+2u*c)<<16u)*b[c];
+    threadgroup float red[256];
+    float total=ll_reduce_sum(red,tid,acc,LL_SIMD_WIDTH);
+    if(tid==0u) out[row]=total;
+}
+kernel void ll_matvec_q5_k(LL_MATVEC_ARGS) {
+    uint row=tgid.y*tpg.x+tgid.x;
+    if(row>=p.rows) return;
+    device const uchar *rowp=a+ulong(row)*p.row_stride_bytes;
+    uint sub=tid/32u,g=tid/64u,j=tid%32u;
+    float acc=0.0f;
+    for(uint blk=0u;blk<p.blocks_per_row;++blk) {
+        device const uchar *q=rowp+ulong(blk)*176u;
+        uint sc,mn;
+        ll_scale_min_k4(sub,q+4,sc,mn);
+        uint nib=(uint(q[48u+32u*g+j])>>(4u*(sub%2u)))&15u;
+        uint hi=(uint(q[16u+j])>>sub)&1u;
+        float w=ll_f16(q)*float(sc)*float(nib|(hi<<4u))-ll_f16(q+2)*float(mn);
+        acc+=w*b[256u*blk+tid];
+    }
+    threadgroup float red[256];
+    float total=ll_reduce_sum(red,tid,acc,LL_SIMD_WIDTH);
+    if(tid==0u) out[row]=total;
+}
+
 kernel void ll_rmsnorm(device const uchar *a [[buffer(0)]],
                        device const float *b [[buffer(1)]],
                        device float *out [[buffer(2)]],

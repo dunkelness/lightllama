@@ -26,12 +26,14 @@ type perfSnapshot struct {
  cpuSeconds float64
  unsupportedTypes [64]int64
  moeMismatch int64
+ routeJoinNS int64
  prefillPositions,prefillChunks,prefillReused,prefillNS,farPlanNS int64
  farPredicted,farHits,farScheduled [maxExpertLookahead+1]int64
 }
 func capturePerfSnapshot() perfSnapshot {
  p:=perfSnapshot{gpu:snapshotGPUDispatch(),requested:expertStageRequests.Load(),ready:expertStageReady.Load(),used:expertStageUsed.Load(),dropped:expertStageDropped.Load(),misses:expertStageMisses.Load(),planNS:expertPlanNS.Load(),plans:expertPlanCalls.Load()}
  p.cpuSeconds,_=processCPUSeconds()
+ p.routeJoinNS=routePlanJoinNS.Load()
  p.gpuSpecSkipped=gpuSpeculationSkipped.Load()
  p.prefillPositions,p.prefillChunks,p.prefillReused,p.prefillNS,p.farPlanNS=prefillPositionCount.Load(),prefillChunkCount.Load(),prefillReusedCount.Load(),prefillTotalNS.Load(),lookaheadPlanNS.Load()
  for d:=2;d<=maxExpertLookahead;d++ {p.farPredicted[d]=lookaheadPredicted[d].Load();p.farHits[d]=lookaheadHits[d].Load();p.farScheduled[d]=lookaheadScheduled[d].Load()}
@@ -61,7 +63,7 @@ func formatPerfReport(t *turnStats, a,b perfSnapshot) string {
  s.WriteByte('\n')
  fmt.Fprintf(&s,"[perf] io_wall_s=%.3f network_sum_s=%.3f ssd_sum_s=%.3f local_sum_s=%.3f gate_sum_s=%.3f cdn_mb=%.2f cache_ram_hits=%d ssd_hits=%d misses=%d\n",t.IOWall.Seconds(),t.NetworkWait.Seconds(),t.SSDWait.Seconds(),t.LocalWait.Seconds(),t.GateWait.Seconds(),float64(t.Cache.CDNBytes)/(1<<20),t.Cache.MemHits,t.Cache.SSDHits,t.Cache.Misses)
  fmt.Fprintf(&s,"[perf] predict_hits=%d predicted=%d routed=%d prefetch_used_mb=%.2f prefetch_wasted_mb=%.2f plan_calls=%d plan_s=%.3f staged=%d ready=%d used=%d dropped=%d not_local=%d\n",t.Cache.PredictHits,t.Cache.PredictTotal,t.Cache.PredictActual,float64(t.Cache.PrefetchUsedBytes)/(1<<20),float64(t.Cache.PrefetchWastedBytes)/(1<<20),b.plans-a.plans,time.Duration(b.planNS-a.planNS).Seconds(),b.requested-a.requested,b.ready-a.ready,b.used-a.used,b.dropped-a.dropped,b.misses-a.misses)
- fmt.Fprintf(&s,"[perf] prefill_tokens=%d prefill_chunks=%d reused_prompt_tokens=%d prefill_s=%.3f lookahead_plan_s=%.3f",b.prefillPositions-a.prefillPositions,b.prefillChunks-a.prefillChunks,b.prefillReused-a.prefillReused,time.Duration(b.prefillNS-a.prefillNS).Seconds(),time.Duration(b.farPlanNS-a.farPlanNS).Seconds())
+ fmt.Fprintf(&s,"[perf] prefill_tokens=%d prefill_chunks=%d reused_prompt_tokens=%d prefill_s=%.3f lookahead_plan_s=%.3f route_plan_join_s=%.3f",b.prefillPositions-a.prefillPositions,b.prefillChunks-a.prefillChunks,b.prefillReused-a.prefillReused,time.Duration(b.prefillNS-a.prefillNS).Seconds(),time.Duration(b.farPlanNS-a.farPlanNS).Seconds(),time.Duration(b.routeJoinNS-a.routeJoinNS).Seconds())
  for d:=2;d<=maxExpertLookahead;d++ {fmt.Fprintf(&s," h%d_hits=%d/%d h%d_plan_chunks=%d",d,b.farHits[d]-a.farHits[d],b.farPredicted[d]-a.farPredicted[d],d,b.farScheduled[d]-a.farScheduled[d])}
  s.WriteByte('\n')
  fmt.Fprintf(&s,"[perf] ram_rss_mib=%.1f peak_rss_mib=%.1f pressure=%d cpu_core_s=%.3f",float64(t.RSSBytes)/(1<<20),float64(t.PeakRSSBytes)/(1<<20),nativeResources.level.Load(),b.cpuSeconds-a.cpuSeconds)

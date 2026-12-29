@@ -149,6 +149,9 @@ type qwen4Model struct {
 	// when LIGHTLLAMA_QWEN4_EXPERT_CACHE_MB=0.
 	expCache *ds41ExpertCache
 	gpuExpertNamespace uint64
+	gpuTrunkNamespace uint64
+	gpuTrunkMu sync.Mutex
+	gpuTrunkIDs map[string]int
 	lookahead *expertLookahead
 	// Prompt-prefix state cache (exact reuse across chat turns):
 	// the state after cachedIDs were fed, plus the step (logits)
@@ -666,6 +669,16 @@ func (m *qwen4Model) getMatrix(name string, rows, cols int) (weightMatrix, error
 			return weightMatrix{}, fmt.Errorf("%s: %w", name, err)
 		}
 		if q, qerr := newQuantMatrix(t.Type, data, rows, cols); qerr == nil {
+            // Immutable shard-backed trunk weights use model-local IDs.
+            // Raw cache eviction no longer changes GPU identity or pins the
+            // old Go slice merely to keep the Metal allocation alive.
+            if m.gpuTrunkNamespace!=0 && speedEnvEnabled("LIGHTLLAMA_METAL_STABLE_WEIGHTS") {
+                m.gpuTrunkMu.Lock()
+                if m.gpuTrunkIDs==nil {m.gpuTrunkIDs=map[string]int{}}
+                id,ok:=m.gpuTrunkIDs[name];if !ok {id=len(m.gpuTrunkIDs)+1;m.gpuTrunkIDs[name]=id}
+                m.gpuTrunkMu.Unlock()
+                q.gpuIdentity=gpuWeightIdentity{m.gpuTrunkNamespace,-2,id,0}
+            }
 			return weightMatrix{q: q, rows: rows, cols: cols}, nil
 		}
 		vals, err := dequantTensor(t, data)
@@ -1729,6 +1742,8 @@ func (m *qwen4Model) moeBatch(layer int, xs [][]float32, w qwen4MoEWeights, fram
 	// whole MoE block) so predicted fetches overlap this layer's
 	// routed fetch+compute and the next attention/SSM block.
 	var routeWG sync.WaitGroup
+    var asyncFrame *expertLookaheadFrame
+    if len(frames)>0 && frames[0]!=nil && speedEnvEnabled("LIGHTLLAMA_ROUTE_PLAN_OVERLAP") {asyncFrame=frames[0]}
 	onRoute := func(choicesAll [][]ExpertChoice) {
 		if len(choicesAll) > 0 {
 			choices := append([]ExpertChoice(nil), choicesAll[len(choicesAll)-1]...)
@@ -1736,9 +1751,7 @@ func (m *qwen4Model) moeBatch(layer int, xs [][]float32, w qwen4MoEWeights, fram
 			// probes, ranking, cache locks). Overlap it with demand
 			// fetch and compute, but join before the next layer so
 			// the route learner always observes layers in order.
-			routeWG.Add(1)
-			go func() {
-				defer routeWG.Done()
+			work:=func() {
 				if m.expCache!=nil {m.expCache.finishSpeculation(layer,choicesAll)}
 				m.afterMoE(layer, choices,len(xs)==1)
 				if m.lookahead!=nil && len(frames)>0 && frames[0]!=nil {
@@ -1748,7 +1761,10 @@ func (m *qwen4Model) moeBatch(layer int, xs [][]float32, w qwen4MoEWeights, fram
 						frames[0].cdnPlannedBytes+=m.src.prefetchFar(plans,max(0,capBytes-frames[0].cdnPlannedBytes),len(xs)==1)
 					}
 				}
-			}()
+			}
+            if asyncFrame!=nil {asyncFrame.startRoutePlan(work)} else {
+                routeWG.Add(1);go func(){defer routeWG.Done();work()}()
+            }
 		}
 	}
 	outs, choicesAll, stats, err := moeForwardLogitsBatchOnRoute(xs, logitsAll, cfg.ExpertTopK, layer, cfg.Router, m.src.experts, onRoute,m.gpuExpertNamespace)
@@ -1802,6 +1818,7 @@ func (m *qwen4Model) Forward(token int, st *qwen4State) (qwen4Step, error) {
 	}
 	step.Choices = make([][]ExpertChoice, cfg.Layers)
 	var frame expertLookaheadFrame
+	defer frame.waitRoutePlan()
 	for layer := 0; layer < cfg.Layers; layer++ {
 		telemetrySetLayer(layer, cfg.Layers)
 		m.prefetchLayer(layer + 1) // stream next trunk under this layer
@@ -1963,6 +1980,8 @@ func (m *qwen4Model) prefillBatchCollect(prompt []int, st *qwen4State, progress 
 	}
 	m.prefetchLayer(0)
 	step.Choices = make([][]ExpertChoice, cfg.Layers)
+	var frame expertLookaheadFrame
+	defer frame.waitRoutePlan()
 	for chunkStart := 0; chunkStart < len(prompt); {
 		actualChunkSize:=m.adaptivePrefillChunk(chunkSize,len(prompt),collect)
 		chunkEnd := chunkStart + actualChunkSize
@@ -1971,7 +1990,8 @@ func (m *qwen4Model) prefillBatchCollect(prompt []int, st *qwen4State, progress 
 		}
 		chunk := prompt[chunkStart:chunkEnd]
 		if !collect {prefillChunkCount.Add(1);prefillPositionCount.Add(int64(len(chunk)))}
-		var frame expertLookaheadFrame
+		frame.waitRoutePlan()
+		frame=expertLookaheadFrame{}
 		lastChunk := chunkEnd == len(prompt)
 		startPos := st.Pos
 		prevBefore := append([]int(nil), st.Prev...)
@@ -2118,6 +2138,7 @@ func (m *qwen4Model) prefillBatchCollect(prompt []int, st *qwen4State, progress 
 			}
 		}
 
+		frame.waitRoutePlan() // all route learning for this chunk before checkpoint/reuse
 		if cfg.PLE != nil {
 			window := append(prevBefore, chunk...)
 			if keep := cfg.PLE.NGram - 1; len(window) > keep {
@@ -2764,6 +2785,7 @@ func loadQwen4ModelShards(set *shardSet) (*qwen4Model, error) {
 	}
 	m.expCache = expCache
 	m.gpuExpertNamespace=set.gpuNamespace.Load()
+	m.gpuTrunkNamespace=nextGPUWeightNamespace.Add(1)
 	return m, nil
 }
 

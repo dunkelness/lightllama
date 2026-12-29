@@ -1378,8 +1378,25 @@ func groupedLMHeadQuantized(d *gpuDispatcher, h, logits []float32, ranges []rowR
 	typ uint32, hidden int, chunkBytes int64, workers int, fetchRaw rawRowFetcher,namespace ...uint64) ([]float32, error) {
 	var ns uint64;if len(namespace)>0 {ns=namespace[0]}
 	groupSize := min(16, max(1, int((64<<20)/chunkBytes)))
-	for base := 0; base < len(ranges); base += groupSize {
+	for base := 0; base < len(ranges); {
+        // Warm resident head ranges require no host staging. Use up to
+        // four times the original chunk group (256 MiB/64 ranges) in
+        // one command; on a partial hit keep the bounded cold path.
+        if ns!=0 && chunkBytes>0 && speedEnvEnabled("LIGHTLLAMA_METAL_HEAD_WIDE") {
+            wideSize:=min(64,max(groupSize,int((256<<20)/chunkBytes)))
+            wide:=ranges[base:min(base+wideSize,len(ranges))]
+            if len(wide)>groupSize {
+                lo,last:=wide[0].start,wide[len(wide)-1]
+                dst:=logits[lo:last.start+last.count]
+                started:=time.Now()
+                if d.tryResidentHead(ns,typ,hidden,wide,h,dst) {
+                    recordCompute(time.Since(started),int64(len(dst))*int64(hidden))
+                    base+=len(wide);continue
+                }
+            }
+        }
 		group := ranges[base:min(base+groupSize, len(ranges))]
+        base+=len(group)
 		lo:=group[0].start;last:=group[len(group)-1];dst:=logits[lo:last.start+last.count]
 		started:=time.Now()
 		if d.tryResidentHead(ns,typ,hidden,group,h,dst) {recordCompute(time.Since(started),int64(len(dst))*int64(hidden));continue}

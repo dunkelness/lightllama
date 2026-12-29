@@ -29,6 +29,8 @@ func TestGPUReferenceMatchesEngineDequant(t *testing.T) {
 	}{
 		{gpu.TypeQ8_0, 32, dequantQ8_0Into},
 		{gpu.TypeQ4_K, 256, dequantQ4_KInto},
+		{gpu.TypeQ5_K, 2048, dequantQ5_KInto},
+		{gpu.TypeBF16, 130, func(b []byte,out []float32){copy(out,dequantBF16(b))}},
 		{gpu.TypeQ6_K, 256, dequantQ6_KInto},
 		{gpu.TypeIQ1_S, 512, dequantIQ1_SInto},
 		{gpu.TypeIQ3_S, 512, dequantIQ3_SInto},
@@ -54,7 +56,9 @@ func TestGPUReferenceMatchesEngineDequant(t *testing.T) {
 				weights[blk+1] &= 0x3f
 			case gpu.TypeIQ1_M:
                 for k:=0;k<4;k++ {weights[blk+49+2*k]=(weights[blk+49+2*k]&15)|byte((uint16(0x2c00)>>(4*k)&15)<<4)}
-            case gpu.TypeQ4_K:
+            case gpu.TypeBF16:
+                weights[blk+1]=(weights[blk+1]&0x80)|0x3e
+            case gpu.TypeQ4_K,gpu.TypeQ5_K:
 				weights[blk+1] &= 0x3f
 				weights[blk+3] &= 0x3f
 			case gpu.TypeQ6_K:

@@ -28,6 +28,21 @@ type expertLookaheadFrame struct {
  pending map[int][]lookaheadForecast
  scheduled map[[2]int]bool
  cdnPlannedBytes int64
+ planDone chan struct{} // owned by forward; worker never mutates this field
+}
+
+// One outstanding ordered plan per frame. The next layer's attention can
+// proceed while the previous plan finishes. Drain before reusing a frame
+// or returning, so no task outlives generation and learning stays ordered.
+var routePlanJoinNS atomic.Int64
+func (f *expertLookaheadFrame) waitRoutePlan() {
+ if f.planDone==nil {return}
+ started:=time.Now();<-f.planDone;routePlanJoinNS.Add(int64(time.Since(started)));f.planDone=nil
+}
+func (f *expertLookaheadFrame) startRoutePlan(work func()) {
+ f.waitRoutePlan()
+ done:=make(chan struct{});f.planDone=done
+ go func(){defer close(done);work()}()
 }
 var prefillChunkCount,prefillPositionCount,prefillReusedCount,prefillTotalNS atomic.Int64
 var lookaheadPredicted, lookaheadHits, lookaheadScheduled [maxExpertLookahead+1]atomic.Int64

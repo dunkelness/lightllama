@@ -67,6 +67,8 @@ func dequantBlock(typ uint32, block []byte, out []float32) {
 		out[0] = math.Float32frombits(binary.LittleEndian.Uint32(block))
 	case TypeF16:
 		out[0] = f16ToF32(binary.LittleEndian.Uint16(block))
+	case TypeBF16:
+		out[0]=math.Float32frombits(uint32(binary.LittleEndian.Uint16(block))<<16)
 	case TypeQ4_0, TypeIQ4_NL:
 		d := f16ToF32(binary.LittleEndian.Uint16(block))
 		codebook := [16]int8{-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113}
@@ -99,6 +101,17 @@ func dequantBlock(typ uint32, block []byte, out []float32) {
 			sc, mn := scaleMinK4(sub, scales)
 			out[i] = d*float32(sc)*float32(nib) - dmin*float32(mn)
 		}
+    case TypeQ5_K:
+        d:=f16ToF32(binary.LittleEndian.Uint16(block))
+        dmin:=f16ToF32(binary.LittleEndian.Uint16(block[2:]))
+        for i:=0;i<256;i++ {
+            g,j:=i/64,i%64
+            sub:=2*g+j/32
+            nib:=(block[48+32*g+j%32]>>uint(4*(j/32)))&15
+            high:=(block[16+j%32]>>uint(sub))&1
+            sc,mn:=scaleMinK4(sub,block[4:16])
+            out[i]=d*float32(sc)*float32(nib|high<<4)-dmin*float32(mn)
+        }
 	case TypeIQ1_S:
 		d := f16ToF32(binary.LittleEndian.Uint16(block))
 		for pos := 0; pos < 256; pos++ {

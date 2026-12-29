@@ -671,7 +671,8 @@ func (d *gpuDispatcher) moeSupported() bool {
 
 func (d *gpuDispatcher) tryMoE(ws []expertFFNWeights, x []float32) ([][]float32, bool) {
 	if !d.moeSupported() {return nil,false}
-	if len(ws)<2 {d.moeSingletons.Add(1);return nil,false}
+	if len(ws)==0 {return nil,false}
+	if len(ws)==1 {d.moeSingletons.Add(1)}
 	d.moeAttempts.Add(1)
 	if len(ws)>8 {d.moeRejectShape.Add(1);return nil,false}
 	qs := make([]*quantMatrix, 0, len(ws)*3)
@@ -695,7 +696,8 @@ func (d *gpuDispatcher) tryMoE(ws []expertFFNWeights, x []float32) ([][]float32,
 	err := d.backend.(gpu.ResidentMoEBackend).MoEFFNQ(context.Background(), mats, x, flat)
 	d.commandWallNS.Add(int64(time.Since(startedGPU)))
 	if !d.releaseGroup(entries, err) {d.moeRejectLaunch.Add(1);return nil,false}
-	if !d.verifyOnce(gpuVerificationKey{op: 4, g: qs[0].typ, u: qs[1].typ, down: qs[2].typ}, func() bool {
+	op:=byte(4);if len(ws)==1 {op=5}
+	if !d.verifyOnce(gpuVerificationKey{op: op, g: qs[0].typ, u: qs[1].typ, down: qs[2].typ}, func() bool {
 		for i := range ws {
 			gate, up, down := qs[3*i], qs[3*i+1], qs[3*i+2]
 			g, u := make([]float32, gate.rows), make([]float32, up.rows)
@@ -711,8 +713,7 @@ func (d *gpuDispatcher) tryMoE(ws []expertFFNWeights, x []float32) ([][]float32,
 	for _,e:=range entries {e.validated.Store(true);e.moeChecked.Store(true)}
 	d.dispatched.Add(int64(len(qs)))
 	d.fusedFFN.Add(int64(len(ws)))
-	d.moeGroups.Add(1)
-	d.moeExperts.Add(int64(len(ws)))
+	if len(ws)>1 {d.moeGroups.Add(1);d.moeExperts.Add(int64(len(ws)))}
 	d.commands.Add(1)
 	return out, true
 }
@@ -958,7 +959,10 @@ func runGPUSelfTest(w io.Writer, requested string) error {
 			case gpu.TypeIQ1_M:
                 // The four high nibbles encode a single f16 scale (0x2c00).
                 for k:=0;k<4;k++ {wts[blk+49+2*k]=(wts[blk+49+2*k]&15)|byte((uint16(0x2c00)>>(4*k)&15)<<4)}
-            case gpu.TypeQ4_K:
+            case gpu.TypeBF16:
+                // finite varied BF16 values with fixed exponent band
+                wts[blk+1]=(wts[blk+1]&0x80)|0x3e
+            case gpu.TypeQ4_K, gpu.TypeQ5_K:
 				wts[blk], wts[blk+1] = 0x00, 0x2c
 				wts[blk+2], wts[blk+3] = 0x00, 0x28
 			case gpu.TypeQ6_K:
@@ -995,6 +999,9 @@ func runGPUSelfTest(w io.Writer, requested string) error {
 	}{
 		{gpu.TypeF32, 37, 130},
 		{gpu.TypeF16, 37, 130},
+		{gpu.TypeBF16, 37, 130},
+		{gpu.TypeBF16, 512, 2048},
+		{gpu.TypeQ5_K, 33, 2048},
 		{gpu.TypeQ4_0, 33, 512},
 		{gpu.TypeIQ4_NL, 33, 2048},
 		{gpu.TypeQ8_0, 33, 64},
