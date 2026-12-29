@@ -831,6 +831,24 @@ func gpuAutoBudgetMiB(goos, goarch string, memBytes int64) int64 {
 	return gpuDefaultBudgetMiBForHost(memBytes)
 }
 
+// Rebalance the existing Apple unified-memory envelope: GPU weights are
+// more useful than duplicate raw chunks once Metal supports the model.
+// The adaptive fetch controller reserves this exact same GPU ceiling,
+// reducing its maximum by the transferred 512 MiB. Fixed operator
+// budgets are never silently rebalanced.
+func gpuPreferredBudgetMiB(goos,goarch string,memBytes int64) int64 {
+ base:=gpuAutoBudgetMiB(goos,goarch,memBytes)
+ if apple16GiBPerformance(goos,goarch,memBytes) &&
+    strings.EqualFold(strings.TrimSpace(os.Getenv("LIGHTLLAMA_BACKEND")),"metal") &&
+    automaticResourceBudget("LIGHTLLAMA_GPU_BUDGET_MB") &&
+    automaticResourceBudget("LIGHTLLAMA_EXPERT_RAM_CACHE_MB") &&
+    speedEnvEnabled("LIGHTLLAMA_ADAPTIVE_RAM_CACHE") &&
+    speedEnvEnabled("LIGHTLLAMA_METAL_GPU_FIRST_BUDGET") {
+  return base+512
+ }
+ return base
+}
+
 func explicitGPURequested() bool {
 	switch strings.ToLower(strings.TrimSpace(os.Getenv("LIGHTLLAMA_BACKEND"))) {
 	case "metal", "cuda", "vulkan":
@@ -881,7 +899,7 @@ func gpuDispatcherFor() *gpuDispatcher {
 		}
 		d, err := newGPUDispatcher(b, note,
 			gpuEnvInt64("LIGHTLLAMA_GPU_MIN_ELEMS", gpuDefaultMinElems),
-			gpuEnvInt64("LIGHTLLAMA_GPU_BUDGET_MB", gpuAutoBudgetMiB(runtime.GOOS, runtime.GOARCH, func() int64 { mem, _ := hostProfile(); return mem }()))<<20)
+			gpuEnvInt64("LIGHTLLAMA_GPU_BUDGET_MB", gpuPreferredBudgetMiB(runtime.GOOS, runtime.GOARCH, func() int64 { mem, _ := hostProfile(); return mem }()))<<20)
 		if err != nil {
 			_ = b.Close()
 			gpuDispatchNote = err.Error()

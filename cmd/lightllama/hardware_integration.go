@@ -234,7 +234,7 @@ func startAdaptiveRAMCache(c *expertFetchCache) {
 		experts := speedEnvMB("LIGHTLLAMA_QWEN4_EXPERT_CACHE_MB", defaults.ExpertMB)
 		var gpuBudget int64
 		if explicitGPURequested() {
-			gpuBudget = gpuEnvInt64("LIGHTLLAMA_GPU_BUDGET_MB", gpuAutoBudgetMiB(runtime.GOOS, runtime.GOARCH, total)) << 20
+			gpuBudget = gpuEnvInt64("LIGHTLLAMA_GPU_BUDGET_MB", gpuPreferredBudgetMiB(runtime.GOOS, runtime.GOARCH, total)) << 20
 		}
 		maxBytes = max64(64<<20, nativeCacheEnvelopeBytes(runtime.GOOS, runtime.GOARCH, total)-trunk-experts-gpuBudget)
 		if initial > maxBytes {

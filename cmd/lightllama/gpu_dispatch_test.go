@@ -602,3 +602,17 @@ func TestGPUAdaptiveFrequentExpertCap(t *testing.T) {
  t.Setenv("LIGHTLLAMA_METAL_ADAPTIVE_HOT","0")
  if got:=d.frequentCapLocked();got!=1<<30 {t.Fatalf("legacy cap=%d",got)}
 }
+
+func TestGPUMetalBudgetRebalance(t *testing.T) {
+ t.Setenv("LIGHTLLAMA_BACKEND","metal")
+ t.Setenv("LIGHTLLAMA_GPU_BUDGET_MB","auto")
+ t.Setenv("LIGHTLLAMA_EXPERT_RAM_CACHE_MB","auto")
+ t.Setenv("LIGHTLLAMA_RESOURCE_ADAPTIVE","1")
+ t.Setenv("LIGHTLLAMA_ADAPTIVE_RAM_CACHE","1")
+ t.Setenv("LIGHTLLAMA_METAL_GPU_FIRST_BUDGET","1")
+ mem:=int64(16<<30)
+ if got:=gpuPreferredBudgetMiB("darwin","arm64",mem);got!=4608 {t.Fatalf("preferred GPU budget=%d",got)}
+ if got:=gpuPreferredBudgetMiB("linux","amd64",mem);got!=gpuAutoBudgetMiB("linux","amd64",mem) {t.Fatalf("non-Apple budget=%d",got)}
+ t.Setenv("LIGHTLLAMA_EXPERT_RAM_CACHE_MB","4608")
+ if got:=gpuPreferredBudgetMiB("darwin","arm64",mem);got!=4096 {t.Fatalf("fixed fetch budget ignored: %d",got)}
+}
