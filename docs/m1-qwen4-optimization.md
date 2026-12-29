@@ -82,12 +82,14 @@ de abajo es lo que hay que correr en el M1.
   compute) ya lo aporta `chat_stats.go`; los contadores de fase
   lo complementan con compute worker-seconds y aceptación
   speculative, siempre activos (serve/metrics/log).
-- Metal: binding cgo + kernels MSL existen en `internal/gpu`
-  **sin dispatch ni validación en hardware**; no se finge
-  ejecución GPU. Ruta viable hoy: NEON (este cambio) o MLX
-  (`lightllama mlx <modelo>`, adaptador externo). Validar Metal
-  exige compilar con `-tags lightllama_metal CGO_ENABLED=1` en
-  el M1 y diff contra la referencia CPU antes de cualquier claim.
+- Metal: ya existen binding cgo, kernels MSL y despacho optativo
+  (`gpu_dispatch.go`) para matvec residente F32/Q8_0/Q4_K/Q6_K.
+  Sigue sin estar validado en hardware M1 y no cubre IQ1_S/IQ3_S,
+  por lo que no acelera el camino dominante de Qwen4-35B-A3B.
+  La ruta de cálculo comprobada en código para ese modelo sigue siendo
+  CPU NEON; MLX continúa como adaptador externo. Validar Metal exige
+  compilar con `CGO_ENABLED=1 -tags lightllama_metal` en el M1 y
+  ejecutar el protocolo de `docs/metal-m1.md` antes de cambiar defaults.
 
 VM (amd64, ruidosa): expertos routed concurrentes 183→114 ms/op
 y 680→329 KB/op en el benchmark focalizado; matmat_1 pasa a

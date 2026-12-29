@@ -107,13 +107,30 @@ for cold weights. Models are never downloaded whole.
   below: pay the ~6.15 GiB deterministic+head set once, in bounded
   resumable slices, instead of inside the first chat.
 
-## Still to land
+## Current gaps and next engineering work
 
-- Native Metal/CUDA/Vulkan kernels. Detection and honest CPU fallback
-  landed (`backend.go`, `LIGHTLLAMA_BACKEND`); CPU dot/axpy are SIMD
-  (AVX 8-wide / SSE2 4-wide / NEON 8-wide, bit-identical grouping,
-  `dot_simd.go`, kill switch `LIGHTLLAMA_SIMD=0`). Still scalar:
-  F16/BF16/F32 resident-row decode in `scalarRowDot`, dequantizers.
+- Native GPU dispatch exists as an opt-in path (`gpu_dispatch.go`). Metal
+  has resident-buffer matvec kernels for F32/Q8_0/Q4_K/Q6_K plus selected
+  elementwise/reference operations. It is not a general GPU inference
+  engine: prefill matmat, attention and most GGML IQ/QK types remain on
+  CPU SIMD. CUDA/Vulkan resident dispatch is not implemented. `auto`
+  must remain conservative until hardware correctness, token identity and
+  end-to-end speed are demonstrated on the target device.
+- For Qwen4-35B-A3B IQ1_S, the immediate compute gap on Apple Silicon is
+  the missing fused ARM64 quantized-dot path (`fusedQuantAvailable`
+  currently returns false). The current exact fallback dequantizes one
+  GGML block into per-worker scratch and then calls NEON dot. Implementing
+  fused IQ1_S/IQ3_S kernels is a high-priority candidate, but only with
+  bit-exact tests against the current path for every block edge case.
+- Metal coverage for IQ1_S/IQ3_S and the other formats actually used by
+  target MoE models is a separate high-priority track. Until those formats
+  are supported, enabling Metal does not accelerate the dominant Qwen4
+  expert/trunk projections. Do not increase the Metal cache budget to
+  compensate: GPU-resident buffers consume unified memory in addition to
+  the pinned Go weight slices.
+- GPU memory budgeting must be coordinated with Go heap limits and the
+  adaptive trunk/expert/fetch RAM caches. The current GPU cache has its own
+  LRU budget; it is not yet part of one global unified-memory budget.
 - Native dense small-model generation fast enough to retire llama.cpp in
   `run`/`serve`; fused QKV (qwen3.5) support.
 - Exactness tests token-by-token against llama.cpp per family.

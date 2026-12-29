@@ -6,9 +6,9 @@ package main
 //
 //	LIGHTLLAMA_SIMD=0           scalar Go dot/axpy (no AVX/SSE2/NEON)
 //	LIGHTLLAMA_BACKEND          auto|cpu|metal|cuda|vulkan request;
-//	                            native GPU kernels do not exist yet,
-//	                            GPU requests fall back to CPU SIMD
-//	                            with an explicit note (backend.go)
+//	                            opt-in native GPU dispatch; Metal currently
+//	                            covers F32/Q8_0/Q4_K/Q6_K resident matvec only.
+//	                            Unsupported types/ops fall back to CPU SIMD.
 //	LIGHTLLAMA_PREFETCH=0       no next-layer expert prefetch
 //	LIGHTLLAMA_ASYNC_STORE=0    SSD chunk writes inline on demand path
 //	LIGHTLLAMA_PREFILL_BATCH=0  token-by-token prefill (old path)
