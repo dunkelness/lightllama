@@ -8,6 +8,12 @@ import (
 	"github.com/dunkelness/lightllama/internal/iqgrid"
 )
 
+func splitIQWords(grid []uint64) []uint32 {
+    out:=make([]uint32,0,len(grid)*2)
+    for _,v:=range grid {out=append(out,uint32(v),uint32(v>>32))}
+    return out
+}
+
 func TestMetalIQCodebookWords(t *testing.T) {
 	src, _ := Source(KindMetal)
 	for name, values := range map[string][]uint32{
@@ -19,6 +25,11 @@ func TestMetalIQCodebookWords(t *testing.T) {
 			return out
 		}(),
 		"ll_iq3s_grid": iqgrid.IQ3S[:],
+        "ll_iq2xxs_grid": splitIQWords(iqgrid.IQ2XXS[:]),
+        "ll_iq2xs_grid": splitIQWords(iqgrid.IQ2XS[:]),
+        "ll_iq2s_grid": splitIQWords(iqgrid.IQ2S[:]),
+        "ll_iq3xxs_grid": iqgrid.IQ3XXS[:],
+        "ll_iq2_signs": func() []uint32 {out:=make([]uint32,len(iqgrid.SignsIQ2XS));for i,v:=range iqgrid.SignsIQ2XS {out[i]=uint32(v)};return out}(),
 	} {
 		var expected strings.Builder
 		fmt.Fprintf(&expected, "constant uint %s[%d] = {\n", name, len(values))

@@ -957,7 +957,7 @@ func runGPUSelfTest(w io.Writer, requested string) error {
 				wts[blk], wts[blk+1] = 0x00, 0x2c
 			case gpu.TypeIQ1_M:
                 // The four high nibbles encode a single f16 scale (0x2c00).
-                for k:=0;k<4;k++ {wts[blk+49+2*k]=(wts[blk+49+2*k]&15)|byte((0x2c00>>(4*k)&15)<<4)}
+                for k:=0;k<4;k++ {wts[blk+49+2*k]=(wts[blk+49+2*k]&15)|byte((uint16(0x2c00)>>(4*k)&15)<<4)}
             case gpu.TypeQ4_K:
 				wts[blk], wts[blk+1] = 0x00, 0x2c
 				wts[blk+2], wts[blk+3] = 0x00, 0x28

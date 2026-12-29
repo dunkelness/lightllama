@@ -53,7 +53,7 @@ func TestGPUReferenceMatchesEngineDequant(t *testing.T) {
 			case gpu.TypeQ8_0, gpu.TypeIQ1_S, gpu.TypeIQ3_S, gpu.TypeIQ2_XXS, gpu.TypeIQ2_XS, gpu.TypeIQ3_XXS, gpu.TypeIQ2_S, gpu.TypeIQ4_XS:
 				weights[blk+1] &= 0x3f
 			case gpu.TypeIQ1_M:
-                for k:=0;k<4;k++ {weights[blk+49+2*k]=(weights[blk+49+2*k]&15)|byte((0x2c00>>(4*k)&15)<<4)}
+                for k:=0;k<4;k++ {weights[blk+49+2*k]=(weights[blk+49+2*k]&15)|byte((uint16(0x2c00)>>(4*k)&15)<<4)}
             case gpu.TypeQ4_K:
 				weights[blk+1] &= 0x3f
 				weights[blk+3] &= 0x3f
