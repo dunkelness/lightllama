@@ -256,3 +256,25 @@ func TestRunBenchmarkTimeoutPartialReport(t *testing.T) {
 		t.Fatalf("warm runs must not be fabricated after cold timeout: %d", rep.WarmRuns)
 	}
 }
+
+func TestBenchmarkGPUDispatchFooter(t *testing.T) {
+	stderr := "debug: noise\ngpu-dispatch: metal dispatched=23 cache_hits=12 uploads=11\n"
+	want := "metal dispatched=23 cache_hits=12 uploads=11"
+	if got := benchmarkGPUDispatch(stderr); got != want {
+		t.Fatalf("gpu footer=%q, want %q", got, want)
+	}
+	if got := benchmarkGPUDispatch("unrelated log"); got != "" {
+		t.Fatalf("unexpected gpu footer=%q", got)
+	}
+	var out bytes.Buffer
+	rep := &benchmarkReport{Runs: []benchmarkRun{{Label: "warm-as-found-1", GPUDispatch: want}}}
+	printBenchmarkText(&out, rep)
+	if !strings.Contains(out.String(), want) {
+		t.Fatalf("text report lost gpu counters: %s", out.String())
+	}
+	out.Reset()
+	printBenchmarkMarkdown(&out, rep)
+	if !strings.Contains(out.String(), want) {
+		t.Fatalf("markdown report lost gpu counters: %s", out.String())
+	}
+}

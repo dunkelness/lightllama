@@ -118,6 +118,73 @@ func familyTokenizer(t *testing.T, tmpl string, extra []string) *Tokenizer {
 	return tok
 }
 
+// Qwen/DeepSeek may encode </think> as a single special token.
+// A normal skip-special decode must keep skipping it; the chat
+// decoder must retain it so the streaming and final parsers agree.
+func TestChatIncrementalDecoderPreservesThinkDelimiters(t *testing.T) {
+	tok := familyTokenizer(t, "<|im_start|> Reasoning effort is set to",
+		[]string{"<think>", "</think>", "<thinking>", "</thinking>", "<unused_control>"})
+	ids, err := tok.Encode("<think>pienso</think>Hola<unused_control>", EncodeOptions{ParseSpecial: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tag := range []string{"<think>", "</think>", "<unused_control>"} {
+		id, ok := tok.tokenToID[tag]
+		if !ok || !tok.isSpecial(id) {
+			t.Fatalf("fixture %q must be special", tag)
+		}
+	}
+	// Exercise both GGUF special classifications.
+	tok.Types[tok.tokenToID["</think>"]] = tokenTypeUserDefined
+	plain, err := tok.Decode(ids, true)
+	if err != nil || plain != "piensoHola" {
+		t.Fatalf("plain decode=%q err=%v", plain, err)
+	}
+	dec := tok.NewChatIncrementalDecoder()
+	parser := newChatThinkParser(false)
+	var raw, thinking, content strings.Builder
+	emit := func(chunk string) {
+		raw.WriteString(chunk)
+		for _, d := range parser.push(chunk) {
+			thinking.WriteString(d.Thinking)
+			content.WriteString(d.Content)
+		}
+	}
+	for _, id := range ids {
+		chunk, err := dec.Push([]int{id})
+		if err != nil {
+			t.Fatal(err)
+		}
+		emit(chunk)
+	}
+	emit(dec.Flush())
+	for _, d := range parser.flush() {
+		thinking.WriteString(d.Thinking)
+		content.WriteString(d.Content)
+	}
+	if raw.String() != "<think>pienso</think>Hola" || thinking.String() != "pienso" || content.String() != "Hola" {
+		t.Fatalf("raw=%q thinking=%q content=%q", raw.String(), thinking.String(), content.String())
+	}
+	th, co, ended := splitThinkReply(raw.String(), false)
+	if th != "pienso" || co != "Hola" || ended {
+		t.Fatalf("split think=%q content=%q ended=%v", th, co, ended)
+	}
+	// The actual Qwen template opens <think> in the prompt.
+	bareIDs, err := tok.Encode("pienso</think>Hola", EncodeOptions{ParseSpecial: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dec = tok.NewChatIncrementalDecoder()
+	bare, err := dec.Push(bareIDs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	th, co, ended = splitThinkReply(bare+dec.Flush(), true)
+	if th != "pienso" || co != "Hola" || ended {
+		t.Fatalf("bare split think=%q content=%q ended=%v", th, co, ended)
+	}
+}
+
 func TestChatFamilies(t *testing.T) {
 	msgs := []ChatMessage{{Role: "user", Content: "Hello world"}}
 	opts := ChatOptions{AddGenerationPrompt: true, CurrentDate: "2026-12-25"}

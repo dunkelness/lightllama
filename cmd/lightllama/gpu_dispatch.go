@@ -366,12 +366,17 @@ func gpuDispatchStatus() string {
 }
 
 // gpuStatsOnExit prints dispatch counters to stderr when
-// LIGHTLLAMA_GPU_STATS=1 and dispatch was armed (M1 protocol uses it
-// to prove dispatched>0 and read the fallback reasons).
+// LIGHTLLAMA_GPU_STATS=1 (M1 protocol uses it to prove dispatched>0
+// and read fallback reasons; an inactive dispatcher is explicit).
 func gpuStatsOnExit() {
-	if os.Getenv("LIGHTLLAMA_GPU_STATS") == "1" && gpuDispatch != nil {
-		fmt.Fprintf(os.Stderr, "gpu-dispatch: %s\n", gpuDispatch.statsLine())
+	if os.Getenv("LIGHTLLAMA_GPU_STATS") != "1" {
+		return
 	}
+	if d := activeGPUDispatcher.Load(); d != nil {
+		fmt.Fprintf(os.Stderr, "gpu-dispatch: %s\n", d.statsLine())
+		return
+	}
+	fmt.Fprintf(os.Stderr, "gpu-dispatch: not active (requested=%q; no dispatch counters)\n", os.Getenv("LIGHTLLAMA_BACKEND"))
 }
 
 // --- gpu-selftest ---------------------------------------------------

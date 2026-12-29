@@ -247,32 +247,91 @@ func TestAgentImmediateEOSForcesAction(t *testing.T) {
 	}
 }
 
-// Plain chat: max_new inside think retries once with think off and a
-// fresh max_new; content after think is kept without any retry.
+// Native plain chat retries once even when EOS occurs well before
+// max_new, including a closed reasoning block followed by no content.
 func TestPlainChatEndedInThinkRetriesThinkOff(t *testing.T) {
+	for _, tc := range []struct {
+		name, maxNew, first string
+	}{
+		{"max-new", "4", "pensando y se corta"},
+		{"early-eos", "512", "pensando"},
+		{"closed-without-answer", "512", "pensando</think>"},
+		{"immediate-eos", "512", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cliTestEnv(t)
+			t.Setenv("LIGHTLLAMA_THINK", "auto")
+			t.Setenv("LIGHTLLAMA_MAX_NEW", tc.maxNew)
+			replies := []string{tc.first, "Respuesta directa."}
+			var efforts []string
+			var histories [][]ChatMessage
+			depsFor := func(m Model) (chatDeps, error) {
+				return chatDeps{mode: "native",
+					setEffort: func(e string) { efforts = append(efforts, e) },
+					native: func(messages []ChatMessage, maxNew int, plan ContextPlan, onText func(string) bool) (string, error) {
+						histories = append(histories, append([]ChatMessage(nil), messages...))
+						if len(replies) == 0 {
+							t.Fatal("more than one retry")
+						}
+						r := replies[0]
+						replies = replies[1:]
+						onText(r)
+						return r, nil
+					}}, nil
+			}
+			var out, errOut bytes.Buffer
+			if err := runChat([]string{"qwen4:35b-a3b", "hola"}, strings.NewReader(""), &out, &errOut, false, depsFor); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(out.String(), "Respuesta directa.") || !strings.Contains(errOut.String(), "retrying once with think off") {
+				t.Fatalf("out=%q err=%q", out.String(), errOut.String())
+			}
+			if len(efforts) != 2 || efforts[0] != "low" || efforts[1] != "off" {
+				t.Fatalf("efforts=%v, want [low off]", efforts)
+			}
+			if len(histories) != 2 || len(histories[0]) != 1 || len(histories[1]) != 1 || histories[1][0].Content != "hola" {
+				t.Fatalf("retry duplicated or polluted history: %+v", histories)
+			}
+		})
+	}
+}
+
+func TestPlainChatFailedRetryDoesNotPolluteHistory(t *testing.T) {
 	cliTestEnv(t)
-	t.Setenv("LIGHTLLAMA_MAX_NEW", "4") // reasoning fills the cap: max_new truncation
-	replies := []string{"pensando y se corta", "Respuesta directa."}
+	t.Setenv("LIGHTLLAMA_THINK", "auto")
 	var efforts []string
+	var histories [][]ChatMessage
+	replies := []string{"pensando", "<think>todavía pensando", "Hecho."}
 	depsFor := func(m Model) (chatDeps, error) {
 		return chatDeps{mode: "native",
 			setEffort: func(e string) { efforts = append(efforts, e) },
 			native: func(messages []ChatMessage, maxNew int, plan ContextPlan, onText func(string) bool) (string, error) {
+				histories = append(histories, append([]ChatMessage(nil), messages...))
+				if len(replies) == 0 {
+					t.Fatal("more than one retry")
+				}
 				r := replies[0]
 				replies = replies[1:]
+				if len(replies) == 0 {
+					r = "</think>" + r
+				}
 				onText(r)
 				return r, nil
 			}}, nil
 	}
 	var out, errOut bytes.Buffer
-	if err := runChat([]string{"qwen4:35b-a3b", "hola"}, strings.NewReader(""), &out, &errOut, false, depsFor); err != nil {
+	in := strings.NewReader("hola\notra pregunta\n/bye\n")
+	if err := runChat([]string{"qwen4:35b-a3b"}, in, &out, &errOut, true, depsFor); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), "Respuesta directa.") || !strings.Contains(errOut.String(), "hit max_new=4 inside <think>") {
-		t.Fatalf("out=%q err=%q", out.String(), errOut.String())
+	if len(efforts) != 3 || efforts[0] != "low" || efforts[1] != "off" || efforts[2] != "low" {
+		t.Fatalf("efforts=%v, want [low off low]", efforts)
 	}
-	if len(efforts) != 2 || efforts[1] != "off" {
-		t.Fatalf("efforts=%v, want second off", efforts)
+	if len(histories) != 3 || len(histories[2]) != 1 || histories[2][0].Content != "otra pregunta" {
+		t.Fatalf("failed turn polluted history: %+v", histories)
+	}
+	if !strings.Contains(errOut.String(), "incomplete turn discarded") || !strings.Contains(out.String(), "Hecho.") {
+		t.Fatalf("out=%q err=%q", out.String(), errOut.String())
 	}
 }
 

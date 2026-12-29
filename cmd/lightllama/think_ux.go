@@ -14,8 +14,9 @@ package main
 // Fix: thinking streams live, dimmed, on stderr (stdout stays the
 // clean final answer / tool protocol), controlled by
 // /think on|off|auto (env LIGHTLLAMA_THINK). auto = visible in
-// interactive/agent sessions, hidden in pipes. Agent+auto also
-// drops reasoning effort to low and caps thinking tokens
+// interactive/agent sessions, hidden in pipes. Auto uses low effort
+// for native thinking templates (and agent steps). Agent+auto also
+// caps thinking tokens
 // (LIGHTLLAMA_AGENT_THINK_TOKENS, default adaptive 192; 0 =
 // unlimited): hitting the cap stops the step and agentTurn asks
 // the model to act now with thinking off, instead of silently
@@ -55,14 +56,14 @@ func (s *chatSession) showThinking() bool {
 }
 
 // thinkEffort is the family-neutral effort for the next turn:
-// off kills thinking in the template; agent+auto thinks low
-// (tool steps need action, not essays); otherwise template
-// default ("").
+// off kills thinking in the template; auto prefers low effort on
+// native thinking templates and agent steps. Explicit on restores
+// the template default ("") for deeper reasoning.
 func (s *chatSession) thinkEffort() string {
 	if s.thinkMode == "off" || s.thinkForceOff {
 		return "off"
 	}
-	if s.agentWS != nil && s.thinkMode == "auto" {
+	if s.thinkMode == "auto" && (s.agentWS != nil || (s.deps.setEffort != nil && s.usesThinkingPrompt())) {
 		return "low"
 	}
 	return ""
@@ -98,6 +99,10 @@ func (s *chatSession) startsInThinkGuess() bool {
 	if s.thinkEffort() == "off" {
 		return false
 	}
+	return s.usesThinkingPrompt()
+}
+
+func (s *chatSession) usesThinkingPrompt() bool {
 	id := strings.ToLower(s.opts.model.Name + " " + s.opts.model.Architecture)
 	return strings.Contains(id, "qwen4") || strings.Contains(id, "qwen3.5") ||
 		strings.Contains(id, "deepseek-v4") || strings.Contains(id, "deepseek41")
@@ -163,6 +168,14 @@ func (p *thinkPrinter) close() {
 
 var thinkOpenTags = []string{"<think>", "<thinking>"}
 var thinkCloseTags = []string{"</think>", "</thinking>"}
+
+func isThinkDelimiter(token string) bool {
+	switch token {
+	case "<think>", "</think>", "<thinking>", "</thinking>":
+		return true
+	}
+	return false
+}
 
 // nextThinkTag finds the earliest think open/close tag in s.
 func nextThinkTag(s string) (idx int, tag string, open bool) {

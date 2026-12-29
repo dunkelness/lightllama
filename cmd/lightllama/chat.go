@@ -612,28 +612,30 @@ func (s *chatSession) turn() error {
 	if strings.TrimSpace(text) == "" && reasoning == "" && err == nil && !forceAgent {
 		s.errPrintf("run: model produced no output (immediate EOS?)\n")
 	}
-	s.recordTurnStats(engine, plan, promptEst, text, err, turnStart, firstChunkAt, streamed > 0, cacheBefore, tracker, ioTracker, rss)
+	s.recordTurnStats(engine, plan, promptEst, reasoning+text, err, turnStart, firstChunkAt, firstChunkAt > 0, cacheBefore, tracker, ioTracker, rss)
 	if err != nil && strings.TrimSpace(text) == "" {
 		s.history = s.history[:len(s.history)-1] // roll back user turn
 		return err
 	}
-	// Plain-chat retry only on evidence of max_new truncation
-	// (reasoning alone fills the generation budget): a short
-	// bare reply without </think> may be a direct answer from a
-	// template that never opened think, and re-asking would
-	// double the turn. EOS-in-think short of the cap is noted,
-	// not silent; agent mode above forces regardless, because a
-	// step without a tool call/final answer is never usable.
-	hitMaxNew := maxNew > 0 && estimateTokens(reasoning)*4 >= maxNew*3 // estimate, hence 3/4 of cap
-	if s.agentWS == nil && noAnswer && endedInThink && hitMaxNew && !s.thinkForceOff {
-		s.errPrintf("run: generation hit max_new=%d inside <think> with no answer; retrying once with think off\n", maxNew)
+	// Native plain chat: retry once on EOS, a closed reasoning-only
+	// reply or a forced budget stop. The previous estimate of max_new
+	// missed early EOS. Never retry a usable answer or a backend that
+	// cannot change its reasoning template; do not promote reasoning
+	// to final content and do not duplicate the user turn.
+	if s.agentWS == nil && noAnswer && (endedInThink || reasoning != "" || s.thinkBudgetHit) &&
+		s.deps.setEffort != nil && strings.HasPrefix(engine, "LightLlama native") && s.thinkEffort() != "off" {
+		s.errPrintf("run: generation ended with no final answer (EOS, think budget or max_new=%d); retrying once with think off\n", maxNew)
 		s.thinkForceOff = true
 		retryErr := s.turn()
 		s.thinkForceOff = false
 		return retryErr
 	}
-	if s.agentWS == nil && noAnswer && (endedInThink || reasoning != "") {
-		s.errPrintf("run: model ended inside <think> with no answer (EOS or max_new=%d); reasoning kept in history, ask again or /think off\n", maxNew)
+	if s.agentWS == nil && noAnswer {
+		if endedInThink || reasoning != "" {
+			s.errPrintf("run: model produced reasoning but no final answer; incomplete turn discarded, try /think off\n")
+		}
+		s.history = s.history[:len(s.history)-1]
+		return nil
 	}
 	if strings.TrimSpace(text) != "" || reasoning != "" || forceAgent {
 		s.history = append(s.history, ChatMessage{Role: "assistant", Content: strings.TrimSpace(text), Reasoning: reasoning})
@@ -740,7 +742,7 @@ const chatHelp = `Available Commands:
   /show system         Show the system message
   /debug [on|off]      Toggle debug: technical logs + stats after each reply
   /think [on|off|auto] Show model thinking live, dimmed (auto: interactive/agent;
-                       agent auto = effort low + think budget). /think budget <n|0>
+                       native auto = effort low, agent auto also caps thinking). /think budget <n|0>
   /stats               Last-response and session statistics (TTFT, tok/s,
                        tokens, RAM, CDN/cache, experts, engine, context/KV)
   /files:<dir> [task]  Grant agent tools over <dir> (+subdirs): list/read/
@@ -965,6 +967,9 @@ func (s *chatSession) command(line string) (bool, error) {
 			}
 		}
 		fmt.Fprint(s.out, formatSessionStats(&s.stats))
+		if s.stats.Turns > 0 && s.nativeOK && s.deps.mode == "native" {
+			fmt.Fprintf(s.out, "gpu-dispatch: %s\n", gpuDispatchStatus())
+		}
 	case "/clear":
 		var kept []ChatMessage
 		for _, msg := range s.history {

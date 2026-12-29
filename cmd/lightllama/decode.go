@@ -284,7 +284,7 @@ func (s *nativeSession) generateText(messages []ChatMessage, maxNew int, plan Co
 	} else {
 		techLogf("native-decode: %s prompt_tokens=%d max_new=%d context=%d kv=%s\n", s.describe, len(ids), maxNew, plan.ContextTokens, plan.KVType)
 	}
-	dec := s.tok.NewIncrementalDecoder(true)
+	dec := s.tok.NewChatIncrementalDecoder()
 	var full strings.Builder
 	var decErr error
 	stopped := false

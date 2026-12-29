@@ -341,6 +341,9 @@ func (s *nativeSession) generateServe(ctx context.Context, req serveGenRequest, 
 	}
 	filter := newStopFilter(req.Stop)
 	dec := s.tok.NewIncrementalDecoder(true)
+	if !raw {
+		dec = s.tok.NewChatIncrementalDecoder()
+	}
 	var full strings.Builder
 	var emitErr error
 	send := func(chunk string) bool {

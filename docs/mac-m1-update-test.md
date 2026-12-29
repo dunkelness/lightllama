@@ -45,7 +45,7 @@ This last command uses MLX-format weights, not the existing GGUF cache.
 For the native Qwen4 model:
 
 ```bash
-LIGHTLLAMA_BACKEND=metal lightllama benchmark qwen4:35b-a3b --mode warm --repeat 1 --max-new 32
+lightllama benchmark qwen4:35b-a3b --mode warm --repeat 1 --max-new 32 --env LIGHTLLAMA_BACKEND=metal --env LIGHTLLAMA_GPU_STATS=1
 ```
 
 Zip route (no Go):
@@ -154,3 +154,42 @@ modelos. `lightllama serve` caerá a 11435+ e imprimirá la URL DSH
 exacta (Ollama `http://127.0.0.1:11435`, OpenAI
 `http://127.0.0.1:11435/v1`); configura DSH con esa URL o cierra
 Ollama tú mismo y usa 11434. Detalle: `docs/dsh.md`.
+
+## Qwen4: respuesta dentro de think y velocidad real
+
+El decodificador de chat conserva los delimitadores de razonamiento
+aunque aparezcan como tokens especiales GGUF. Si no hay respuesta
+final (EOS, presupuesto o longitud máxima), el chat nativo puede
+reintentar una vez con thinking desactivado sin añadir otra pregunta
+al historial. Auto usa esfuerzo bajo para las plantillas de thinking
+nativas; `/think on` restaura el esfuerzo de la plantilla y
+`/think off` pide una respuesta directa.
+
+```bash
+LIGHTLLAMA_BACKEND=metal LIGHTLLAMA_GPU_STATS=1 lightllama run qwen4:35b-a3b
+# Dentro del chat:
+# /think off
+# dime los días de la semana, solo los nombres
+# /stats
+# /bye
+```
+
+La cabecera "native engine" no demuestra que Metal esté en uso.
+`/stats` / `gpu-dispatch` informan de los lanzamientos reales,
+hits, uploads, evictions y fallbacks. Para comparar CPU y Metal
+el benchmark **debe** recibir los ajustes vía `--env`, porque
+el proceso hijo elimina las variables LIGHTLLAMA_* heredadas:
+
+```bash
+lightllama benchmark qwen4:35b-a3b --mode warm --repeat 1 --max-new 16 --env LIGHTLLAMA_BACKEND=cpu --env LIGHTLLAMA_GPU_STATS=1
+lightllama benchmark qwen4:35b-a3b --mode warm --repeat 1 --max-new 16 --env LIGHTLLAMA_BACKEND=metal --env LIGHTLLAMA_GPU_STATS=1
+```
+
+Usar tres repeticiones si los resultados preliminares son útiles.
+Comparar `decode_tok_s`, CDN MB/token, peak RSS y los contadores GPU;
+si el caché todavía descarga datos, repetir en caliente. Validar
+también que los tokens generados coinciden antes de cambiar el
+backend por defecto. Si Metal muestra muchos uploads/evictions y
+pocos hits, probar por separado `--env LIGHTLLAMA_GPU_BUDGET_MB=1024`
+con la presión de memoria bajo control. No confundir reducir el
+número de tokens de razonamiento con aumentar tokens por segundo.

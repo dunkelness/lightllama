@@ -740,6 +740,13 @@ func (t *Tokenizer) Decode(ids []int, skipSpecial bool) (string, error) {
 }
 
 func (t *Tokenizer) decodeBytes(ids []int, skipSpecial bool) ([]byte, error) {
+	return t.decodeBytesMode(ids, skipSpecial, false)
+}
+
+// Chat parsers need the reasoning delimiters even when GGUF marks
+// them CONTROL or USER_DEFINED. Keep only these protocol markers;
+// ordinary decoding and raw completion still skip special tokens.
+func (t *Tokenizer) decodeBytesMode(ids []int, skipSpecial, keepThinkTags bool) ([]byte, error) {
 	var buf []byte
 	for _, id := range ids {
 		if id < 0 || id >= len(t.Tokens) {
@@ -747,7 +754,7 @@ func (t *Tokenizer) decodeBytes(ids []int, skipSpecial bool) ([]byte, error) {
 		}
 		tok := t.Tokens[id]
 		if t.isSpecial(id) {
-			if !skipSpecial {
+			if !skipSpecial || (keepThinkTags && isThinkDelimiter(tok)) {
 				buf = append(buf, tok...)
 			}
 			continue
@@ -801,18 +808,25 @@ func (t *Tokenizer) Piece(id int) string {
 // half a UTF-8 character: byte-level BPE can split a multi-byte rune
 // across tokens, so incomplete trailing bytes are held back.
 type IncrementalDecoder struct {
-	tok         *Tokenizer
-	skipSpecial bool
-	pending     []byte
-	started     bool
+	tok           *Tokenizer
+	skipSpecial   bool
+	keepThinkTags bool
+	pending       []byte
+	started       bool
 }
 
 func (t *Tokenizer) NewIncrementalDecoder(skipSpecial bool) *IncrementalDecoder {
 	return &IncrementalDecoder{tok: t, skipSpecial: skipSpecial}
 }
 
+// NewChatIncrementalDecoder retains reasoning delimiters for the
+// downstream chat/serve parser, not for unfiltered display.
+func (t *Tokenizer) NewChatIncrementalDecoder() *IncrementalDecoder {
+	return &IncrementalDecoder{tok: t, skipSpecial: true, keepThinkTags: true}
+}
+
 func (d *IncrementalDecoder) Push(ids []int) (string, error) {
-	raw, err := d.tok.decodeBytes(ids, d.skipSpecial)
+	raw, err := d.tok.decodeBytesMode(ids, d.skipSpecial, d.keepThinkTags)
 	if err != nil {
 		return "", err
 	}

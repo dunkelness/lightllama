@@ -229,6 +229,7 @@ type benchmarkChildResult struct {
 	WallSeconds       float64
 	ChildPeakRSSBytes int64 // wait4 rusage; 0 when unavailable (Windows)
 	TimedOut          bool
+	GPUDispatch       string // child stderr counter line, opt-in
 }
 
 // benchmarkRunner executes one repetition against cacheHome. Injected
@@ -291,6 +292,18 @@ func benchmarkIsolateHome(o benchmarkOptions) bool {
 	return o.Mode != "warm" || o.Home != ""
 }
 
+// benchmarkGPUDispatch extracts only the child counter footer, not
+// arbitrary stderr (which may contain unrelated diagnostics).
+func benchmarkGPUDispatch(stderr string) string {
+	var result string
+	for _, line := range strings.Split(stderr, "\n") {
+		if v, ok := strings.CutPrefix(strings.TrimSpace(line), "gpu-dispatch: "); ok {
+			result = v
+		}
+	}
+	return result
+}
+
 func runBenchmarkChild(o benchmarkOptions, cacheHome string) (benchmarkChildResult, error) {
 	exe, err := os.Executable()
 	if err != nil {
@@ -315,6 +328,12 @@ func runBenchmarkChild(o benchmarkOptions, cacheHome string) (benchmarkChildResu
 	start := time.Now()
 	runErr := cmd.Run()
 	res := benchmarkChildResult{WallSeconds: time.Since(start).Seconds()}
+	if o.Env["LIGHTLLAMA_GPU_STATS"] == "1" {
+		res.GPUDispatch = benchmarkGPUDispatch(stderr.String())
+		if res.GPUDispatch == "" {
+			res.GPUDispatch = "no child dispatch counters emitted"
+		}
+	}
 	if cmd.ProcessState != nil {
 		res.ChildPeakRSSBytes = childPeakRSSBytes(cmd.ProcessState)
 	}
@@ -358,6 +377,7 @@ type benchmarkRun struct {
 	Phases                []metricsPhase `json:"phases,omitempty"` // load phases + run phases
 	Error                 string         `json:"error,omitempty"`
 	TimedOut              bool           `json:"timed_out,omitempty"`
+	GPUDispatch           string         `json:"gpu_dispatch,omitempty"`
 	Run                   metricsRun     `json:"run"`
 	Report                metricsReport  `json:"report"`
 }
@@ -519,6 +539,7 @@ func runBenchmark(o benchmarkOptions, runner benchmarkRunner, out io.Writer) err
 			CacheDeltaBytes: after - before,
 			LoadSeconds:     child.Report.LoadSeconds,
 			TimedOut:        child.TimedOut,
+			GPUDispatch:     child.GPUDispatch,
 			Report:          child.Report,
 		}
 		if len(child.Report.Runs) == 1 {
@@ -644,6 +665,9 @@ func printBenchmarkText(out io.Writer, rep *benchmarkReport) {
 			r.Run.Generated, r.Run.DecodeTokPerS, r.Run.OverallTokPerS, r.ChildPeakRSSBytes, r.PeakRSSBestBytes, r.Run.PeakRSSBytes, r.Report.LoadPeakRSSBytes,
 			r.Run.CacheHits, r.Run.CacheMisses, r.LocalHitsInclLoad, r.CacheHitRateInclLoad, r.Run.CDNBytes, r.CDNBytesInclLoad, r.CDNFetchesInclLoad,
 			r.CDNMBPerTokenInclLoad, r.Run.ServedMBPerToken, r.Run.SSDDirDelta, r.CacheDeltaBytes, r.TimedOut, r.Error, r.Run.Text)
+		if r.GPUDispatch != "" {
+			fmt.Fprintf(out, "gpu-dispatch %s: %s\n", r.Label, r.GPUDispatch)
+		}
 		for _, ph := range r.Phases {
 			printMetricsPhase(out, r.Label, ph)
 		}
@@ -689,6 +713,11 @@ func printBenchmarkMarkdown(out io.Writer, rep *benchmarkReport) {
 		for _, ph := range r.Phases {
 			fmt.Fprintf(out, "| %s | %s | %.3f | %.2f | %d | %.1f%% | %d |\n",
 				r.Label, ph.Name, ph.Seconds, float64(ph.CDNBytes)/1e6, ph.CDNFetches, ph.CacheHitRate*100, ph.LocalHits)
+		}
+	}
+	for _, r := range rep.Runs {
+		if r.GPUDispatch != "" {
+			fmt.Fprintf(out, "\nGPU dispatch (%s): %s\n", r.Label, r.GPUDispatch)
 		}
 	}
 	for _, w := range rep.Warnings {

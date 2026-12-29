@@ -80,8 +80,8 @@ diff /tmp/cpu.txt /tmp/metal.txt
 
 # 6. Velocidad/RAM comparables (warm, mismo prompt; registrar en
 #    docs/benchmark.md con máquina/macOS antes de cualquier claim)
-/usr/bin/time -l env LIGHTLLAMA_BACKEND=cpu   ./lightllama-metal benchmark qwen2.5:0.5b --mode warm --repeat 3 --max-new 32 --markdown
-/usr/bin/time -l env LIGHTLLAMA_BACKEND=metal ./lightllama-metal benchmark qwen2.5:0.5b --mode warm --repeat 3 --max-new 32 --markdown
+/usr/bin/time -l ./lightllama-metal benchmark qwen2.5:0.5b --mode warm --repeat 3 --max-new 32 --env LIGHTLLAMA_BACKEND=cpu --env LIGHTLLAMA_GPU_STATS=1 --markdown
+/usr/bin/time -l ./lightllama-metal benchmark qwen2.5:0.5b --mode warm --repeat 3 --max-new 32 --env LIGHTLLAMA_BACKEND=metal --env LIGHTLLAMA_GPU_STATS=1 --markdown
 ```
 
 ## Criterio para cambiar el defecto
