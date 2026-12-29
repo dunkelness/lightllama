@@ -147,6 +147,7 @@ type qwen4Model struct {
 	// prediction (same machinery as deepseek41); nil in tests and
 	// when LIGHTLLAMA_QWEN4_EXPERT_CACHE_MB=0.
 	expCache *ds41ExpertCache
+	gpuExpertNamespace uint64
 	lookahead *expertLookahead
 	// Prompt-prefix state cache (exact reuse across chat turns):
 	// the state after cachedIDs were fed, plus the step (logits)
@@ -1749,7 +1750,7 @@ func (m *qwen4Model) moeBatch(layer int, xs [][]float32, w qwen4MoEWeights, fram
 			}()
 		}
 	}
-	outs, choicesAll, stats, err := moeForwardLogitsBatchOnRoute(xs, logitsAll, cfg.ExpertTopK, layer, cfg.Router, m.src.experts, onRoute)
+	outs, choicesAll, stats, err := moeForwardLogitsBatchOnRoute(xs, logitsAll, cfg.ExpertTopK, layer, cfg.Router, m.src.experts, onRoute,m.gpuExpertNamespace)
 	shared := <-sharedCh
 	routeWG.Wait()
 	if err != nil {
@@ -2758,6 +2759,7 @@ func loadQwen4ModelShards(set *shardSet) (*qwen4Model, error) {
 		return nil, err
 	}
 	m.expCache = expCache
+	m.gpuExpertNamespace=set.gpuNamespace.Load()
 	return m, nil
 }
 

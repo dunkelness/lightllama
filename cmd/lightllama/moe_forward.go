@@ -241,7 +241,7 @@ func moeForwardLogitsBatch(xs, logitsAll [][]float32, topK, layer int, cfg route
 // qwen4exp uses it to fire next-layer expert prediction from the
 // last position's routing under this layer's fetch+compute instead
 // of after it.
-func moeForwardLogitsBatchOnRoute(xs, logitsAll [][]float32, topK, layer int, cfg routerConfig, src expertSource, onRoute func([][]ExpertChoice)) ([][]float32, [][]ExpertChoice, fetchStats, error) {
+func moeForwardLogitsBatchOnRoute(xs, logitsAll [][]float32, topK, layer int, cfg routerConfig, src expertSource, onRoute func([][]ExpertChoice), namespace ...uint64) ([][]float32, [][]ExpertChoice, fetchStats, error) {
 	var stats fetchStats
 	if len(xs) == 0 || len(xs) != len(logitsAll) {
 		return nil, nil, stats, fmt.Errorf("moeForwardBatch: %d positions but %d router logit rows", len(xs), len(logitsAll))
@@ -283,7 +283,7 @@ func moeForwardLogitsBatchOnRoute(xs, logitsAll [][]float32, topK, layer int, cf
 	// experts in small batches while remaining fetches continue in parallel.
 	if len(xs) == 1 && len(distinct) >= 2 && len(distinct) <= 16 {
 		if d := gpuDispatcherFor(); d != nil && d.moeSupported() {
-			ws, results, errors := moeReadyExpertBatches(d, xs[0], layer, distinct, src)
+			ws, results, errors := moeReadyExpertBatches(d, xs[0], layer, distinct, src,namespace...)
 			var firstErr error
 			for di, expert := range distinct {
 				stats.add(ws[di])
@@ -383,7 +383,7 @@ func moeForwardLogitsBatchOnRoute(xs, logitsAll [][]float32, topK, layer int, cf
 // Only a bounded number of experts are fetched. A short coalescing
 // window avoids waiting for a slow CDN request before dispatching ready
 // work. Output and errors are stored by route index, not arrival order.
-func moeReadyExpertBatches(d *gpuDispatcher, x []float32, layer int, experts []int, src expertSource) ([]fetchStats, [][]float32, []error) {
+func moeReadyExpertBatches(d *gpuDispatcher, x []float32, layer int, experts []int, src expertSource,namespace ...uint64) ([]fetchStats, [][]float32, []error) {
 	type readyExpert struct { index int; weights expertFFNWeights }
 	n := len(experts)
 	stats := make([]fetchStats, n)
@@ -391,8 +391,11 @@ func moeReadyExpertBatches(d *gpuDispatcher, x []float32, layer int, experts []i
 	errs := make([]error, n)
 	ready := make(chan readyExpert, n)
 	jobs := make(chan int, n)
-	for i := range experts { jobs <- i }
-	close(jobs)
+	var ns uint64;if len(namespace)>0 {ns=namespace[0]}
+	pinned:=d.reserveResidentExperts(ns,layer,experts,len(x))
+	reserved:=make([]bool,n)
+	for _,p:=range pinned {reserved[p.index]=true}
+	for i := range experts { if !reserved[i] {jobs <- i} }
 	var fetchWG sync.WaitGroup
 	for i := 0; i < min(n, fetchParallelWorkers()); i++ {
 		fetchWG.Add(1)
@@ -412,9 +415,16 @@ func moeReadyExpertBatches(d *gpuDispatcher, x []float32, layer int, experts []i
 			}
 		}()
 	}
-	go func() { fetchWG.Wait(); close(ready) }()
 	maxBatch := int(gpuEnvInt64("LIGHTLLAMA_METAL_MOE_BATCH_SIZE", 4))
 	maxBatch = max(2, min(8, maxBatch))
+	// Misses fetch while cached experts compute. A refused resident group
+	// re-enters the original demand pipeline and is recomputed fully.
+	for i:=0;i<len(pinned);i+=maxBatch {
+		batch:=pinned[i:min(i+maxBatch,len(pinned))]
+		if out,ok:=d.runPinnedExperts(batch,x);ok {for j,p:=range batch {results[p.index]=out[j]}} else {for _,p:=range batch {jobs<-p.index}}
+	}
+	close(jobs)
+	go func() { fetchWG.Wait(); close(ready) }()
 	var flush func([]readyExpert)
 	flush = func(batch []readyExpert) {
 		weights := make([]expertFFNWeights, len(batch))

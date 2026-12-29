@@ -79,6 +79,7 @@ type gpuCacheEntry struct {
 	protected bool
 	frequent bool
 	validated atomic.Bool // a full successful, verified GPU operation used this handle
+	fusedChecked,moeChecked atomic.Bool
 	lru       *list.Element // only present while refs == 0
 }
 
@@ -93,6 +94,7 @@ type gpuDispatcher struct {
 
 	mu       sync.Mutex
 	cache    map[gpuCacheKey]*gpuCacheEntry
+	byIdentity map[gpuWeightIdentity]*gpuCacheEntry
 	bytes    int64
 	hotBytes int64
 	frequentBytes int64
@@ -112,6 +114,7 @@ type gpuDispatcher struct {
 	cacheHits           atomic.Int64
 	uploads             atomic.Int64
 	residentHeadHits atomic.Int64
+	residentExpertHits atomic.Int64
 	evictions           atomic.Int64
 	fallbackUnsupported atomic.Int64
 	fallbackSmall       atomic.Int64
@@ -133,7 +136,7 @@ func newGPUDispatcher(b gpu.Backend, note string, minElems, budget int64) (*gpuD
 	}
 	return &gpuDispatcher{backend: b, resident: rb, note: note,
 		minElems: minElems, budget: budget, baseBudget: budget,
-		cache: map[gpuCacheKey]*gpuCacheEntry{}}, nil
+		cache: map[gpuCacheKey]*gpuCacheEntry{},byIdentity:map[gpuWeightIdentity]*gpuCacheEntry{}}, nil
 }
 
 func (d *gpuDispatcher) disable(err error) {
@@ -245,6 +248,7 @@ func (d *gpuDispatcher) acquire(q *quantMatrix) (*gpuCacheEntry, bool) {
 		bytes: charge, refs: 1, protected: !q.gpuTransient}
 	if !stable {e.data=q.data} // only pointer-keyed entries need a host pin
 	d.cache[key] = e
+	if stable {d.byIdentity[key.identity]=e}
 	d.bytes += e.bytes
 	if e.protected {
 		d.hotBytes += e.bytes
@@ -304,6 +308,7 @@ func (d *gpuDispatcher) evictHotLocked() bool {
 func (d *gpuDispatcher) evictEntryLocked(victim *gpuCacheEntry) {
 	d.unlinkLocked(victim)
 	delete(d.cache, victim.key)
+	if victim.key.identity.namespace!=0 && d.byIdentity[victim.key.identity]==victim {delete(d.byIdentity,victim.key.identity)}
 	d.bytes -= victim.bytes
 	if victim.protected {
 		d.hotBytes -= victim.bytes
@@ -508,6 +513,7 @@ func (d *gpuDispatcher) tryFFN(gate, up, down *quantMatrix, x, out []float32) bo
 	}) {
 		return false
 	}
+	for _,e:=range entries {e.validated.Store(true);e.fusedChecked.Store(true)}
 	d.dispatched.Add(3)
 	d.fusedFFN.Add(1)
 	d.commands.Add(1)
@@ -584,6 +590,62 @@ func (d *gpuDispatcher) tryResidentHead(namespace uint64,typ uint32,hidden int,r
 	return true
 }
 
+type pinnedGPUExpert struct {index int;entries [3]*gpuCacheEntry}
+
+// Only real router choices may acquire GPU-only expert handles. Pin all
+// three verified matrices under the cache lock before starting demand
+// workers; no eviction can invalidate them while the command is pending.
+func (d *gpuDispatcher) reserveResidentExperts(namespace uint64, layer int, experts []int,hidden int) []pinnedGPUExpert {
+	if namespace==0 || !d.moeSupported() || !speedEnvEnabled("LIGHTLLAMA_METAL_STABLE_WEIGHTS") {return nil}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.disabled.Load() {return nil}
+	var picked []pinnedGPUExpert
+	for i,id:=range experts {
+		p:=pinnedGPUExpert{index:i}
+		for part:=0;part<3;part++ {p.entries[part]=d.byIdentity[gpuWeightIdentity{namespace,layer,id,part}]}
+		g,u,down:=p.entries[0],p.entries[1],p.entries[2]
+		if g==nil || u==nil || down==nil || !g.moeChecked.Load() || !u.moeChecked.Load() || !down.moeChecked.Load() {continue}
+		if g.key.cols!=hidden || u.key.cols!=hidden || u.key.rows!=g.key.rows || down.key.cols!=g.key.rows || down.key.rows!=hidden {continue}
+		for _,e:=range p.entries {
+			if e.refs==0 {d.unlinkLocked(e)}
+			if !e.protected && !e.frequent && speedEnvEnabled("LIGHTLLAMA_METAL_HOT_EXPERTS") {
+				d.demoteFrequentLocked(d.budget/4-e.bytes)
+				if e.bytes<=d.budget/4-d.frequentBytes {e.frequent=true;d.frequentBytes+=e.bytes}
+			}
+			e.refs++;d.cacheHits.Add(1)
+		}
+		picked=append(picked,p)
+	}
+	return picked
+}
+func (d *gpuDispatcher) runPinnedExperts(batch []pinnedGPUExpert,x []float32)([][]float32,bool) {
+	if len(batch)==0 {return nil,false}
+	entries:=make([]*gpuCacheEntry,0,3*len(batch))
+	mats:=make([]gpu.ResidentMatrix,0,3*len(batch))
+	for _,p:=range batch {for _,e:=range p.entries {entries=append(entries,e);mats=append(mats,e.mat)}}
+	if d.disabled.Load(){for _,e:=range entries {d.release(e)};return nil,false}
+	out:=make([]float32,len(x)*len(batch))
+	start:=time.Now()
+	var err error
+	if len(batch)==1 {
+		if !entries[0].fusedChecked.Load() || !entries[1].fusedChecked.Load() || !entries[2].fusedChecked.Load() {for _,e:=range entries {d.release(e)};return nil,false}
+		if b,ok:=d.grouped();ok {err=b.FusedFFNQ(context.Background(),mats[0],mats[1],mats[2],x,out)} else {err=gpu.ErrUnsupported}
+	} else {
+		err=d.backend.(gpu.ResidentMoEBackend).MoEFFNQ(context.Background(),mats,x,out)
+	}
+	d.commandWallNS.Add(int64(time.Since(start)))
+	if !d.releaseGroup(entries,err) {return nil,false}
+	// The same immutable weights have already passed numerical verification
+	// on the normal fused/grouped path. Group order is never used for sums.
+	d.dispatched.Add(int64(len(entries)));d.fusedFFN.Add(int64(len(batch)));d.commands.Add(1)
+	if len(batch)>1 {d.moeGroups.Add(1);d.moeExperts.Add(int64(len(batch)))}
+	d.residentExpertHits.Add(int64(len(batch)))
+	res:=make([][]float32,len(batch))
+	for i:=range res {res[i]=out[i*len(x):(i+1)*len(x)]}
+	return res,true
+}
+
 func (d *gpuDispatcher) moeSupported() bool {
 	b, ok := d.backend.(gpu.ResidentMoEBackend)
 	return ok && b.MoESupported() && !d.disabled.Load() &&
@@ -625,6 +687,7 @@ func (d *gpuDispatcher) tryMoE(ws []expertFFNWeights, x []float32) ([][]float32,
 	}) { return nil, false }
 	out := make([][]float32, len(ws))
 	for i := range out { out[i] = flat[i*len(x):(i+1)*len(x)] }
+	for _,e:=range entries {e.validated.Store(true);e.moeChecked.Store(true)}
 	d.dispatched.Add(int64(len(qs)))
 	d.fusedFFN.Add(int64(len(ws)))
 	d.moeGroups.Add(1)

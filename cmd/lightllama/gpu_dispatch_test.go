@@ -500,3 +500,31 @@ func TestGPUResidentHeadSkipsHostFetch(t *testing.T) {
  run(101)
  if reads.Load()!=4 {t.Fatal("different model head reused old data")}
 }
+
+func TestGPUResidentExpertsSkipHostLoadAndFallback(t *testing.T) {
+ t.Setenv("LIGHTLLAMA_METAL_FUSION","1")
+ t.Setenv("LIGHTLLAMA_METAL_MOE_BATCH","1")
+ t.Setenv("LIGHTLLAMA_METAL_STABLE_WEIGHTS","1")
+ fake:=&fakeGroupedBackend{fakeResidentBackend:&fakeResidentBackend{Reference:gpu.NewReference()},inter:256}
+ d,_:=newGPUDispatcher(fake,"test",1,16<<20)
+ ws:=make([]expertFFNWeights,2)
+ var x []float32
+ for i:=range ws {
+  g,input:=testQ4KMatrix(t,256,512,uint32(11+i));x=input
+  u,_:=testQ4KMatrix(t,256,512,uint32(21+i))
+  down,_:=testQ4KMatrix(t,512,256,uint32(31+i))
+  for part,q:=range []*quantMatrix{g,u,down} {q.gpuTransient=true;q.gpuIdentity=gpuWeightIdentity{8,2,i,part}}
+  ws[i]=expertFFNWeights{Hidden:512,Inter:256,QGate:&weightMatrix{q:g,rows:256,cols:512},QUp:&weightMatrix{q:u,rows:256,cols:512},QDown:&weightMatrix{q:down,rows:512,cols:256}}
+ }
+ want,ok:=d.tryMoE(ws,x)
+ if !ok {t.Fatal("normal group failed")}
+ var reads atomic.Int64
+ src:=func(layer,id int)(expertFFNWeights,fetchStats,error){reads.Add(1);return ws[id],fetchStats{},nil}
+ _,got,errs:=moeReadyExpertBatches(d,x,2,[]int{0,1},src,8)
+ if reads.Load()!=0 || d.residentExpertHits.Load()!=2 {t.Fatalf("reads=%d cached=%d",reads.Load(),d.residentExpertHits.Load())}
+ for i,e:=range errs {if e!=nil {t.Fatal(e)};closeEnough(t,got[i],want[i])}
+ fake.failGroup=true
+ _,got,errs=moeReadyExpertBatches(d,x,2,[]int{0,1},src,8)
+ if reads.Load()!=2 {t.Fatalf("failed resident command did not fetch both experts: %d",reads.Load())}
+ for i,e:=range errs {if e!=nil {t.Fatal(e)};closeEnough(t,got[i],want[i])}
+}
