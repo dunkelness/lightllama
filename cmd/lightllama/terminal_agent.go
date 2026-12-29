@@ -956,7 +956,12 @@ func (s *chatSession) agentTurn() error {
 	s.refreshAgentSystem()
 	state := s.beginAgentTask()
 	s.agentNewLimit = 0
-	defer func() { s.agentNewLimit = 0 }()
+	// Changing Qwen reasoning effort changes the FIRST system token
+	// sequence and invalidates the entire KV/SSM prefix. Once an
+	// automatic-mode repair switches it off, keep it stable until
+	// the task ends instead of alternating low/off on every step.
+	stableRepairOff := false
+	defer func() { s.agentNewLimit = 0; s.thinkForceOff = false }()
 	maxSteps := agentMaxSteps() // 0 = unlimited
 
 	// repair sends a non-progress reply back for another try, or
@@ -970,6 +975,7 @@ func (s *chatSession) agentTurn() error {
 		fmt.Fprintf(s.errOut, "[agent] repair %d/%d: %s\n", state.RepairStreak, agentMaxRepairStreak, reason)
 		// A correction is an action, not another long reasoning step.
 		s.thinkForceOff = true
+		stableRepairOff = s.thinkMode == "auto"
 		if strings.Contains(reason, "verify") || strings.Contains(reason, "failed (exit=") {
 			state.VerificationAsked = true
 		}
@@ -1023,7 +1029,7 @@ func (s *chatSession) agentTurn() error {
 			}
 			continue
 		}
-		s.thinkForceOff = false
+		s.thinkForceOff = stableRepairOff
 		reply := s.history[len(s.history)-1].Content
 		res, perr := toolcall.Parse(reply, agentTools(), toolcall.Options{
 			Family:   toolcall.DetectFamily("", s.opts.model.Architecture, s.opts.model.Name),
@@ -1181,7 +1187,7 @@ func (s *chatSession) agentTurn() error {
 		if progress && !batchFailed {
 			state.RepairStreak = 0
 			s.agentNewLimit = 0
-			s.thinkForceOff = false
+			s.thinkForceOff = stableRepairOff
 		} else if !progress {
 			// Whole batch was duplicates/failures: stall accounting.
 			state.RepairStreak++
