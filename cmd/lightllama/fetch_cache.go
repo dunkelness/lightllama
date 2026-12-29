@@ -33,10 +33,12 @@ package main
 // caller — shard.go, shard_arch.go, architecture.go, qwen4exp.go,
 // deepseek41.go, glimmer.go via the arch path — gets singleflight dedup,
 // the SSD LRU budget, the optional RAM tier and metrics without touching
-// those files. archModel additionally calls PrefetchNextLayer (or the
-// shard-aware shardSet.prefetchNextLayer) after routing each layer, so
-// the next layer's predicted experts warm while this layer computes;
-// qwen4exp/deepseek41 Generate loops have no such hook yet.
+// those files. archModel, qwen4exp and deepseek41 all have routing hooks:
+// archModel uses PrefetchNextLayer, qwen4exp records routes in afterMoE
+// and warms its expert/index predictors, and deepseek41's onRoute hook
+// calls shardSet.prefetchNextLayer. Their architecture-specific RAM
+// caches also prefetch deterministic tensors. Keep these paths explicit:
+// they are not all the same cache or prediction route.
 
 import (
 	"container/list"
