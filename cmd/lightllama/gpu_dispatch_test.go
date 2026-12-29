@@ -433,3 +433,22 @@ func TestGPUFrequentExpertTier(t *testing.T) {
 	d.resizeBudget(0)
 	if d.frequentBytes != 0 || d.bytes != 0 { t.Fatal("pressure failed to release hot expert") }
 }
+
+func TestGPULargeCacheReservesExpertShare(t *testing.T) {
+	t.Setenv("LIGHTLLAMA_METAL_EXPERT_RESERVE","1")
+	fake := &fakeResidentBackend{Reference:gpu.NewReference()}
+	d,_ := newGPUDispatcher(fake,"test",1,4<<30)
+	if cap := d.trunkCapLocked(); cap != 3<<30 { t.Fatalf("trunk cap=%d",cap) }
+	q,x := testQ4KMatrix(t,64,512,1)
+	if !d.tryMatVec(q,x,make([]float32,64)) {t.Fatal("trunk dispatch")}
+	// Represent an already full trunk with a synthetic charge on its
+	// sole entry; no real giant allocation is needed.
+	d.mu.Lock()
+	for _,e:=range d.cache { e.bytes=3<<30 }
+	d.bytes,d.hotBytes=3<<30,3<<30
+	d.mu.Unlock()
+	q2,_:=testQ4KMatrix(t,64,512,2)
+	if !d.tryMatVec(q2,x,make([]float32,64)) || d.hotBytes>d.trunkCapLocked() {t.Fatal("trunk exceeded its share")}
+	t.Setenv("LIGHTLLAMA_METAL_EXPERT_RESERVE","0")
+	if d.trunkCapLocked()!=d.budget {t.Fatal("reserve disable ignored")}
+}

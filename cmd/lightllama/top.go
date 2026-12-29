@@ -262,6 +262,8 @@ type telemetryGPU struct {
 	Backend string `json:"backend,omitempty"`
 	State string `json:"state,omitempty"`
 	Commands int64 `json:"commands,omitempty"`
+	CommandsPerS *float64 `json:"commands_per_s,omitempty"`
+	Fallbacks int64 `json:"fallback_attempts,omitempty"`
 	Projections int64 `json:"projections,omitempty"`
 	MoEGroups int64 `json:"moe_groups,omitempty"`
 	MoEExperts int64 `json:"moe_experts,omitempty"`
@@ -635,6 +637,7 @@ type telemetryPublisher struct {
 	prevSysIdle  uint64
 	prevCores    []procCPU
 	prevGPUNS    uint64
+	prevGPUCommands int64
 	havePrev     bool
 }
 
@@ -891,6 +894,10 @@ func (p *telemetryPublisher) snapshot(now time.Time) telemetrySnapshot {
 	// Rates versus the previous publish.
 	if p.havePrev {
 		if dt := now.Sub(p.prevAt).Seconds(); dt > 0 {
+			if snap.GPU.Commands >= p.prevGPUCommands && snap.GPU.Backend != "n/d" {
+				rate := float64(snap.GPU.Commands-p.prevGPUCommands)/dt
+				snap.GPU.CommandsPerS = &rate
+			}
 			if p.prevGPUNS > 0 && snap.GPU.CommandNS >= p.prevGPUNS {
 				// Timestamp accounting is completed-command based. A
 				// command crossing an interval can overrun one bucket.
@@ -919,6 +926,7 @@ func (p *telemetryPublisher) snapshot(now time.Time) telemetrySnapshot {
 	p.prevSysTotal, p.prevSysIdle = sys.total, sys.idle
 	p.prevCores = sys.cores
 	p.prevGPUNS = snap.GPU.CommandNS
+	p.prevGPUCommands = snap.GPU.Commands
 	p.havePrev = true
 
 	// Disk: free/total on the home volume, reserve, cache stored,
@@ -1300,6 +1308,7 @@ func sanitizeSnapshot(s *telemetrySnapshot) {
 	clampPct(s.Activity.TTFTS)
 	clampPct(s.Activity.ETAS)
 	clampPct(s.GPU.CommandDuty)
+	clampPct(s.GPU.CommandsPerS)
 	if s.GPU.CommandDuty != nil && *s.GPU.CommandDuty > 100 { *s.GPU.CommandDuty = 100 }
 	if s.CDN.RateBps < 0 || math.IsNaN(s.CDN.RateBps) {
 		s.CDN.RateBps = 0
@@ -1655,6 +1664,9 @@ func renderTopFrameOpts(snaps []telemetrySnapshot, now time.Time, o topRenderOpt
 			add("GPU  resident charge %s/%s | hot experts %s", formatBytes(s.GPU.ResidentBytes), formatBytes(s.GPU.BudgetBytes), formatBytes(s.GPU.FrequentBytes))
 		}
 		add("GPU  uploads=%d cache hits=%d evictions=%d", s.GPU.Uploads, s.GPU.CacheHits, s.GPU.Evictions)
+		if s.GPU.CommandsPerS != nil {
+			add("GPU  %.1f commands/s | CPU fallback attempts=%d", *s.GPU.CommandsPerS, s.GPU.Fallbacks)
+		}
 	} else {
 		add("GPU  n/d (publisher does not report GPU metrics)")
 	}
@@ -2324,6 +2336,7 @@ func snapshotGPUDispatch() telemetryGPU {
 		g.Backend = string(d.backend.Kind())
 		g.State = "ready; no successful projection"
 		g.Commands, g.Projections = d.commands.Load(), d.dispatched.Load()
+		g.Fallbacks = d.fallbackUnsupported.Load() + d.fallbackSmall.Load() + d.fallbackBudget.Load() + d.fallbackAdmission.Load() + d.fallbackError.Load()
 		g.MoEGroups, g.MoEExperts = d.moeGroups.Load(), d.moeExperts.Load()
 		g.Uploads, g.CacheHits, g.Evictions = d.uploads.Load(), d.cacheHits.Load(), d.evictions.Load()
 		if g.Projections > 0 { g.State = "executing with CPU fallback" }

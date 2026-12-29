@@ -137,6 +137,17 @@ func (d *gpuDispatcher) disable(err error) {
 
 // acquire returns a resident matrix for q with a held reference;
 // release must be called after the launch. ok=false means run on CPU.
+// On a large unified-memory cache leave room for routed experts
+// instead of letting protected trunk entries consume the entire budget.
+// Small/other-GPU configurations keep the original admission policy.
+func (d *gpuDispatcher) trunkCapLocked() int64 {
+	if d.backend.Kind() == gpu.KindMetal && d.budget >= 1<<30 &&
+		speedEnvEnabled("LIGHTLLAMA_METAL_EXPERT_RESERVE") {
+		return d.budget-d.budget/4
+	}
+	return d.budget
+}
+
 func (d *gpuDispatcher) acquire(q *quantMatrix) (*gpuCacheEntry, bool) {
 	if len(q.data) == 0 {
 		return nil, false
@@ -176,6 +187,20 @@ func (d *gpuDispatcher) acquire(q *quantMatrix) (*gpuCacheEntry, bool) {
 	if charge > d.budget {
 		d.fallbackBudget.Add(1)
 		return nil, false
+	}
+	hotCap := d.trunkCapLocked()
+	if hotCap < d.budget {
+		if q.gpuTransient {
+			// A pressure resize or a still-pinned projection can leave
+			// the trunk temporarily above its share. Evict only excess.
+			for charge > d.budget-d.hotBytes && d.hotBytes > hotCap {
+				if !d.evictHotLocked() { break }
+			}
+		} else if charge <= hotCap {
+			for d.hotBytes+charge > hotCap {
+				if !d.evictHotLocked() { break }
+			}
+		}
 	}
 	if q.gpuTransient && charge > d.budget-d.hotBytes {
 		d.fallbackAdmission.Add(1)
@@ -249,7 +274,18 @@ func (d *gpuDispatcher) evictOneLocked(allowProtected bool) bool {
 	if elem == nil {
 		return false
 	}
-	victim := elem.Value.(*gpuCacheEntry)
+	d.evictEntryLocked(elem.Value.(*gpuCacheEntry))
+	return true
+}
+
+func (d *gpuDispatcher) evictHotLocked() bool {
+	elem := d.hotLRU.Back()
+	if elem == nil { return false }
+	d.evictEntryLocked(elem.Value.(*gpuCacheEntry))
+	return true
+}
+
+func (d *gpuDispatcher) evictEntryLocked(victim *gpuCacheEntry) {
 	d.unlinkLocked(victim)
 	delete(d.cache, victim.key)
 	d.bytes -= victim.bytes
@@ -259,7 +295,6 @@ func (d *gpuDispatcher) evictOneLocked(allowProtected bool) bool {
 	if victim.frequent { d.frequentBytes -= victim.bytes }
 	d.evictions.Add(1)
 	_ = victim.mat.Close()
-	return true
 }
 
 func (d *gpuDispatcher) trimLocked(target int64) {

@@ -407,11 +407,18 @@ func moeReadyExpertBatches(d *gpuDispatcher, x []float32, layer int, experts []i
 	go func() { fetchWG.Wait(); close(ready) }()
 	maxBatch := int(gpuEnvInt64("LIGHTLLAMA_METAL_MOE_BATCH_SIZE", 4))
 	maxBatch = max(2, min(8, maxBatch))
-	flush := func(batch []readyExpert) {
+	var flush func([]readyExpert)
+	flush = func(batch []readyExpert) {
 		weights := make([]expertFFNWeights, len(batch))
 		for i, e := range batch { weights[i] = e.weights }
 		if out, ok := d.tryMoE(weights, x); ok {
 			for i, e := range batch { results[e.index] = out[i] }
+			return
+		}
+		if len(batch) >= 4 && d.moeSupported() {
+			mid := len(batch)/2
+			flush(batch[:mid])
+			flush(batch[mid:])
 			return
 		}
 		var wg sync.WaitGroup
