@@ -4,7 +4,7 @@ import (
  "testing"
  "time"
 )
-func TestPerfReportDeltas(t *testing.T) {
+func TestChatSpeedPerfReportDeltas(t *testing.T) {
  a:=perfSnapshot{gpu:telemetryGPU{Commands:10,CommandNS:1000000000},ready:4,plans:2}
  b:=perfSnapshot{gpu:telemetryGPU{Backend:"metal",Commands:15,CommandNS:3000000000},ready:6,plans:3}
  out:=formatPerfReport(&turnStats{DecodeKnown:true,DecodeTokPerS:2.5,GeneratedTokens:16,Total:8*time.Second},a,b)
@@ -12,7 +12,7 @@ func TestPerfReportDeltas(t *testing.T) {
   if !strings.Contains(out,want) { t.Fatalf("report missing %q: %s",want,out) }
  }
 }
-func TestExpertStagingNeverUsesDemandLoader(t *testing.T) {
+func TestMoEExpertStagingNeverUsesDemandLoader(t *testing.T) {
  c:=newDS41ExpertCache(func(int,int)(expertFFNWeights,fetchStats,error){
   t.Error("speculation called demand loader")
   return expertFFNWeights{},fetchStats{},nil

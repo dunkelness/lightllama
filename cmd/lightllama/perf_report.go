@@ -22,9 +22,18 @@ var (
 type perfSnapshot struct {
  gpu telemetryGPU
  requested, ready, used, dropped, misses, planNS, plans int64
+ commandWallNS, uploadWallNS int64
+ cpuSeconds float64
 }
 func capturePerfSnapshot() perfSnapshot {
- return perfSnapshot{snapshotGPUDispatch(),expertStageRequests.Load(),expertStageReady.Load(),expertStageUsed.Load(),expertStageDropped.Load(),expertStageMisses.Load(),expertPlanNS.Load(),expertPlanCalls.Load()}
+ p:=perfSnapshot{gpu:snapshotGPUDispatch(),requested:expertStageRequests.Load(),ready:expertStageReady.Load(),used:expertStageUsed.Load(),dropped:expertStageDropped.Load(),misses:expertStageMisses.Load(),planNS:expertPlanNS.Load(),plans:expertPlanCalls.Load()}
+ p.cpuSeconds,_=processCPUSeconds()
+ if d:=activeGPUDispatcher.Load();d!=nil {
+  p.commandWallNS=d.commandWallNS.Load()
+  p.uploadWallNS=d.uploadWallNS.Load()
+  p.gpu.Fallbacks=d.fallbackUnsupported.Load()+d.fallbackSmall.Load()+d.fallbackBudget.Load()+d.fallbackAdmission.Load()+d.fallbackError.Load()
+ }
+ return p
 }
 func formatPerfReport(t *turnStats, a,b perfSnapshot) string {
  var s strings.Builder
@@ -34,10 +43,10 @@ func formatPerfReport(t *turnStats, a,b perfSnapshot) string {
  fmt.Fprintf(&s,"[perf] tokens=%d decode_tok_s=%s ttft_s=%s total_s=%.3f backend=%s\n",t.GeneratedTokens,decode,ttft,t.Total.Seconds(),b.gpu.Backend)
  gpuTime := "n/d"
  if b.gpu.CommandNS>a.gpu.CommandNS { gpuTime=fmt.Sprintf("%.3f",float64(b.gpu.CommandNS-a.gpu.CommandNS)/1e9) }
- fmt.Fprintf(&s,"[perf] gpu_device_s=%s commands=%d projections=%d moe_groups=%d moe_experts=%d uploads=%d gpu_hits=%d gpu_evictions=%d\n",gpuTime,b.gpu.Commands-a.gpu.Commands,b.gpu.Projections-a.gpu.Projections,b.gpu.MoEGroups-a.gpu.MoEGroups,b.gpu.MoEExperts-a.gpu.MoEExperts,b.gpu.Uploads-a.gpu.Uploads,b.gpu.CacheHits-a.gpu.CacheHits,b.gpu.Evictions-a.gpu.Evictions)
+ fmt.Fprintf(&s,"[perf] gpu_device_s=%s commands=%d projections=%d moe_groups=%d moe_experts=%d uploads=%d gpu_hits=%d gpu_evictions=%d gpu_call_sum_s=%.3f gpu_upload_sum_s=%.3f fallback_attempts=%d\n",gpuTime,b.gpu.Commands-a.gpu.Commands,b.gpu.Projections-a.gpu.Projections,b.gpu.MoEGroups-a.gpu.MoEGroups,b.gpu.MoEExperts-a.gpu.MoEExperts,b.gpu.Uploads-a.gpu.Uploads,b.gpu.CacheHits-a.gpu.CacheHits,b.gpu.Evictions-a.gpu.Evictions,time.Duration(b.commandWallNS-a.commandWallNS).Seconds(),time.Duration(b.uploadWallNS-a.uploadWallNS).Seconds(),b.gpu.Fallbacks-a.gpu.Fallbacks)
  fmt.Fprintf(&s,"[perf] io_wall_s=%.3f network_sum_s=%.3f ssd_sum_s=%.3f local_sum_s=%.3f gate_sum_s=%.3f cdn_mb=%.2f cache_ram_hits=%d ssd_hits=%d misses=%d\n",t.IOWall.Seconds(),t.NetworkWait.Seconds(),t.SSDWait.Seconds(),t.LocalWait.Seconds(),t.GateWait.Seconds(),float64(t.Cache.CDNBytes)/(1<<20),t.Cache.MemHits,t.Cache.SSDHits,t.Cache.Misses)
  fmt.Fprintf(&s,"[perf] predict_hits=%d predicted=%d routed=%d prefetch_used_mb=%.2f prefetch_wasted_mb=%.2f plan_calls=%d plan_s=%.3f staged=%d ready=%d used=%d dropped=%d not_local=%d\n",t.Cache.PredictHits,t.Cache.PredictTotal,t.Cache.PredictActual,float64(t.Cache.PrefetchUsedBytes)/(1<<20),float64(t.Cache.PrefetchWastedBytes)/(1<<20),b.plans-a.plans,time.Duration(b.planNS-a.planNS).Seconds(),b.requested-a.requested,b.ready-a.ready,b.used-a.used,b.dropped-a.dropped,b.misses-a.misses)
- fmt.Fprintf(&s,"[perf] ram_rss_mib=%.1f peak_rss_mib=%.1f pressure=%d",float64(t.RSSBytes)/(1<<20),float64(t.PeakRSSBytes)/(1<<20),nativeResources.level.Load())
+ fmt.Fprintf(&s,"[perf] ram_rss_mib=%.1f peak_rss_mib=%.1f pressure=%d cpu_core_s=%.3f",float64(t.RSSBytes)/(1<<20),float64(t.PeakRSSBytes)/(1<<20),nativeResources.level.Load(),b.cpuSeconds-a.cpuSeconds)
  if b.gpu.ResidentKnown { fmt.Fprintf(&s," gpu_resident_charge_mib=%.1f gpu_budget_mib=%.1f",float64(b.gpu.ResidentBytes)/(1<<20),float64(b.gpu.BudgetBytes)/(1<<20)) }
  s.WriteByte('\n')
  return s.String()

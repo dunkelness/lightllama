@@ -902,7 +902,6 @@ type ds41CacheEntry struct {
 	bytes   int64
 	layer   int
 	lastUse uint64
-	staged bool
 }
 
 // shardDS41Source routes every load to the owning shard. Matrices go
@@ -1761,6 +1760,7 @@ type ds41ExpertEntry struct {
 	err     error
 	bytes   int64
 	lastUse uint64
+	staged bool
 }
 
 type ds41ExpertCache struct {

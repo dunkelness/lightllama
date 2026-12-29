@@ -740,7 +740,8 @@ func (s *chatSession) recordTurnStats(engine string, plan ContextPlan, promptEst
 			}
 		}
 	}
-	t.Cache = diffCache(cacheBefore, expertFetchCacheMetrics())
+	cacheAfter := expertFetchCacheMetrics()
+	t.Cache = diffCache(cacheBefore, cacheAfter)
 	t.CacheKnown = native || t.Cache.moved()
 	// Time split: measured for native turns; a llama.cpp fallback
 	// after a failed native attempt keeps the native IO part (the
@@ -768,7 +769,9 @@ func (s *chatSession) recordTurnStats(engine string, plan ContextPlan, promptEst
 	if t.DecodeKnown && t.DecodeTokPerS > 0 {
 		s.lastTokPerS = t.DecodeTokPerS
 	}
-	if native && os.Getenv("LIGHTLLAMA_PERF_REPORT") != "0" { t.PerfReport=formatPerfReport(t,perfBefore,capturePerfSnapshot()) }
+	if native && os.Getenv("LIGHTLLAMA_PERF_REPORT") != "0" { t.PerfReport=formatPerfReport(t,perfBefore,capturePerfSnapshot())
+		_,_,footprint:=readDarwinTelemetry()
+		if footprint>0 { t.PerfReport+=fmt.Sprintf("[perf] unified_footprint_mib=%.1f fetch_ram_mib=%.1f fetch_budget_mib=%.1f\\n",float64(footprint)/(1<<20),float64(cacheAfter.MemStoredBytes)/(1<<20),float64(cacheAfter.MemBudgetBytes)/(1<<20)) } }
 	s.stats.add(t)
 	if s.debug {
 		fmt.Fprint(s.errOut, formatTurnStats(t))

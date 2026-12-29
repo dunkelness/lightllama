@@ -100,6 +100,8 @@ type gpuDispatcher struct {
 	moeExperts          atomic.Int64
 	batchedMatVec       atomic.Int64
 	commands            atomic.Int64
+	commandWallNS atomic.Int64
+	uploadWallNS atomic.Int64
 	cacheHits           atomic.Int64
 	uploads             atomic.Int64
 	evictions           atomic.Int64
@@ -219,7 +221,9 @@ func (d *gpuDispatcher) acquire(q *quantMatrix) (*gpuCacheEntry, bool) {
 			return nil, false
 		}
 	}
+	startedGPU := time.Now()
 	mat, err := d.resident.UploadMatVecQ(q.typ, q.data, q.rows, q.cols)
+	d.uploadWallNS.Add(int64(time.Since(startedGPU)))
 	if err != nil {
 		d.fallbackError.Add(1)
 		d.disable(err)
@@ -349,7 +353,9 @@ func (d *gpuDispatcher) tryMatVec(q *quantMatrix, x, out []float32) bool {
 	if !ok {
 		return false
 	}
+	startedGPU := time.Now()
 	err := e.mat.MatVecQ(context.Background(), x, out)
+	d.commandWallNS.Add(int64(time.Since(startedGPU)))
 	d.release(e)
 	if err != nil {
 		d.fallbackError.Add(1)
@@ -472,7 +478,9 @@ func (d *gpuDispatcher) tryFFN(gate, up, down *quantMatrix, x, out []float32) bo
 	if !ok {
 		return false
 	}
+	startedGPU := time.Now()
 	err := b.FusedFFNQ(context.Background(), entries[0].mat, entries[1].mat, entries[2].mat, x, out)
+	d.commandWallNS.Add(int64(time.Since(startedGPU)))
 	if !d.releaseGroup(entries, err) {
 		return false
 	}
@@ -506,7 +514,9 @@ func (d *gpuDispatcher) tryBatch(qs []*quantMatrix, x, out []float32) bool {
 	for i, e := range entries {
 		mats[i] = e.mat
 	}
+	startedGPU := time.Now()
 	err := b.MatVecBatchQ(context.Background(), mats, x, out)
+	d.commandWallNS.Add(int64(time.Since(startedGPU)))
 	if !d.releaseGroup(entries, err) {
 		return false
 	}
@@ -552,7 +562,9 @@ func (d *gpuDispatcher) tryMoE(ws []expertFFNWeights, x []float32) ([][]float32,
 	mats := make([]gpu.ResidentMatrix, len(entries))
 	for i, e := range entries { mats[i] = e.mat }
 	flat := make([]float32, len(x)*len(ws))
+	startedGPU := time.Now()
 	err := d.backend.(gpu.ResidentMoEBackend).MoEFFNQ(context.Background(), mats, x, flat)
+	d.commandWallNS.Add(int64(time.Since(startedGPU)))
 	if !d.releaseGroup(entries, err) { return nil, false }
 	if !d.verifyOnce(gpuVerificationKey{op: 4, g: qs[0].typ, u: qs[1].typ, down: qs[2].typ}, func() bool {
 		for i := range ws {
