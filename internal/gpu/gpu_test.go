@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"math"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -275,5 +276,19 @@ func TestMetalShaderHoistsBlockScales(t *testing.T) {
 	}
 	if strings.Contains(src, "exp2(float") {
 		t.Fatal("metal source regressed to exp2-based f16 decode")
+	}
+}
+
+// MSL scalar type names are reserved even when a host C++ compiler
+// would allow shadowing a typedef. Keep the actual half-precision
+// type conversions while rejecting accidental use as a variable name.
+func TestGPUShaderMetalReservedIdentifiers(t *testing.T) {
+	src, ok := Source(KindMetal)
+	if !ok {
+		t.Fatal("embedded Metal source missing")
+	}
+	collision := regexp.MustCompile(`\b(?:uint|int|float|ushort|uchar|bool|ulong|short|long|half)\s+(?:half|float|int|uint|ushort|uchar|bool|ulong|short|long|device|thread|threadgroup|constant|kernel|vertex|fragment|sampler)\s*(?:=|;|,|\[|\))`)
+	if m := collision.FindString(src); m != "" {
+		t.Fatalf("Metal shader uses a reserved type/address-space name as a variable: %q", m)
 	}
 }

@@ -55,15 +55,15 @@ static float ll_value_q6_k(device const uchar *blk, uint i,
                            threadgroup const float *ds) {
     device const uchar *ql = blk;
     device const uchar *qh = blk + 128;
-    uint half = i / 128u, rem = i % 128u, quad = rem / 32u, l = rem % 32u;
-    uint ql_idx = half * 64u + (quad % 2u) * 32u + l;
-    uint qh_byte = uint(qh[half * 32u + l]);
+    uint block_half = i / 128u, rem = i % 128u, quad = rem / 32u, l = rem % 32u;
+    uint ql_idx = block_half * 64u + (quad % 2u) * 32u + l;
+    uint qh_byte = uint(qh[block_half * 32u + l]);
     uint q;
     if (quad == 0u)      q = (uint(ql[ql_idx]) & 0x0fu) | ((qh_byte & 0x03u) << 4);
     else if (quad == 1u) q = (uint(ql[ql_idx]) & 0x0fu) | (((qh_byte >> 2) & 0x03u) << 4);
     else if (quad == 2u) q = (uint(ql[ql_idx]) >> 4)    | (((qh_byte >> 4) & 0x03u) << 4);
     else                 q = (uint(ql[ql_idx]) >> 4)    | (((qh_byte >> 6) & 0x03u) << 4);
-    return ds[half * 8u + l / 16u + quad * 2u] * float(int(q) - 32);
+    return ds[block_half * 8u + l / 16u + quad * 2u] * float(int(q) - 32);
 }
 
 static float ll_reduce_sum(threadgroup float *red, uint tid, float v) {
@@ -864,8 +864,8 @@ kernel void ll_matvec_iq3_s(LL_MATVEC_ARGS) {
     float acc = 0.0f;
     for (uint blk = 0u; blk < p.blocks_per_row; ++blk) {
         device const uchar *q = rowp + ulong(blk) * 110u;
-        uint local = (uint(q[106u+g/2u]) >> (4u*(g%2u))) & 15u;
-        float scale = ll_f16(q) * float(1u+2u*local);
+        uint scale_nibble = (uint(q[106u+g/2u]) >> (4u*(g%2u))) & 15u;
+        float scale = ll_f16(q) * float(1u+2u*scale_nibble);
         uint index = uint(q[2u+2u*i+halfrow]) |
             (((uint(q[66u+g]) >> (2u*lane+halfrow)) & 1u) << 8u);
         uint code = (ll_iq3s_grid[index] >> (8u*(j%4u))) & 255u;

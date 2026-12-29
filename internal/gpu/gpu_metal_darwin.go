@@ -62,7 +62,8 @@ func init() {
 			defer C.free(unsafe.Pointer(csrc))
 			cnames := C.CString(strings.Join(KernelNamesFor(KindMetal), ","))
 			defer C.free(unsafe.Pointer(cnames))
-			errBuf := make([]byte, 1024)
+			// The runtime compiler may return multiple shader diagnostics.
+			errBuf := make([]byte, 16384)
 			h := C.ll_metal_create(csrc, cnames,
 				(*C.char)(unsafe.Pointer(&errBuf[0])), C.int(len(errBuf)))
 			if h == nil {
