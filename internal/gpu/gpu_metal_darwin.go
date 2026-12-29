@@ -39,6 +39,7 @@ import "C"
 
 import (
 	"fmt"
+	"os"
 	"strings"
 	"unsafe"
 )
@@ -58,14 +59,32 @@ func init() {
 		},
 		create: func() (runner, error) {
 			src, _ := Source(KindMetal)
-			csrc := C.CString(src)
-			defer C.free(unsafe.Pointer(csrc))
 			cnames := C.CString(strings.Join(KernelNamesFor(KindMetal), ","))
 			defer C.free(unsafe.Pointer(cnames))
 			// The runtime compiler may return multiple shader diagnostics.
 			errBuf := make([]byte, 16384)
-			h := C.ll_metal_create(csrc, cnames,
-				(*C.char)(unsafe.Pointer(&errBuf[0])), C.int(len(errBuf)))
+			const legacy = "#define LL_METAL_DISABLE_SIMD_REDUCE 1\n"
+			create := func(source string) unsafe.Pointer {
+				clear(errBuf)
+				csrc := C.CString(source)
+				defer C.free(unsafe.Pointer(csrc))
+				return C.ll_metal_create(csrc, cnames,
+					(*C.char)(unsafe.Pointer(&errBuf[0])), C.int(len(errBuf)))
+			}
+			useSIMD := os.Getenv("LIGHTLLAMA_METAL_SIMD_REDUCE") != "0"
+			if !useSIMD {
+				src = legacy + src
+			}
+			h := create(src)
+			if h == nil && useSIMD && (strings.Contains(cstrMetal(errBuf), "MSL compile failed") || strings.Contains(cstrMetal(errBuf), "pipeline ")) {
+				fastErr := cstrMetal(errBuf)
+				h = create(legacy + src)
+				if h != nil {
+					fmt.Fprintln(os.Stderr, "metal: SIMD reduction initialization failed; using compatible reduction")
+				} else {
+					return nil, fmt.Errorf("%w: metal: SIMD: %s; compatible: %s", ErrNotAvailable, fastErr, cstrMetal(errBuf))
+				}
+			}
 			if h == nil {
 				return nil, fmt.Errorf("%w: metal: %s", ErrNotAvailable, cstrMetal(errBuf))
 			}

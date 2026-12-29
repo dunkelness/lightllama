@@ -262,28 +262,30 @@ func (l *liveStatus) enabled() bool { return l != nil && l.line.enabled() }
 // genStatusInput is one frame of generation progress. Zero/-1
 // values mean "not measured" and are omitted from the line.
 type genStatusInput struct {
-	Prefix       string // e.g. "[agent] step 2/20"; "" for plain run
-	Model        string
-	Phase        string // loading|prefill|decode|generating|idle|...
-	IOPhase      string // "CDN" | "cache" | "" (weight IO right now)
-	Frac         float64
-	Layer        int // 0-based, -1 unknown
-	Layers       int
-	PromptPos    int
-	PromptTokens int
-	Generated    int
-	MaxNew       int
-	Experts      []int  // last routed expert ids (this layer)
-	Chunk        string // current/last chunk, formatChunkActivity (activity.go)
-	CacheHits    int64  // this turn
-	CacheMisses  int64  // this turn
-	CDNBytes     int64  // this turn
-	CDNRateBps   float64
-	Elapsed      time.Duration
-	ETA          time.Duration
-	ETAKnown     bool
-	TokPerS      float64
-	TokKnown     bool
+	Prefix        string // e.g. "[agent] step 2/20"; "" for plain run
+	Model         string
+	Phase         string // loading|prefill|decode|generating|idle|...
+	IOPhase       string // "CDN" | "cache" | "" (weight IO right now)
+	Frac          float64
+	Layer         int // 0-based, -1 unknown
+	Layers        int
+	PromptPos     int
+	PromptTokens  int
+	Generated     int
+	MaxNew        int
+	Experts       []int  // last routed expert ids (this layer)
+	Chunk         string // current/last chunk, formatChunkActivity (activity.go)
+	CacheHits     int64  // this turn
+	CacheMisses   int64  // this turn
+	CDNBytes      int64  // this turn
+	CDNRateBps    float64
+	Elapsed       time.Duration
+	ETA           time.Duration
+	ETAKnown      bool
+	TokPerS       float64
+	TokKnown      bool
+	RecentTokPerS float64
+	RecentKnown   bool
 }
 
 // formatGenStatus renders one frame, e.g.:
@@ -301,6 +303,12 @@ func formatGenStatus(in genStatusInput, tick int) string {
 	}
 	b.WriteString(spinner(tick))
 	b.WriteByte(' ')
+	if in.RecentKnown && in.RecentTokPerS > 0 {
+		fmt.Fprintf(&b, "%.2f tok/s now ", in.RecentTokPerS)
+	}
+	if in.TokKnown && in.TokPerS > 0 {
+		fmt.Fprintf(&b, "%.2f tok/s avg ", in.TokPerS)
+	}
 	if in.Model != "" {
 		b.WriteString(in.Model)
 		b.WriteByte(' ')
@@ -362,9 +370,6 @@ func formatGenStatus(in genStatusInput, tick int) string {
 		}
 	}
 	fmt.Fprintf(&b, " elapsed %s", formatElapsed(in.Elapsed))
-	if in.TokKnown && in.TokPerS > 0 {
-		fmt.Fprintf(&b, " %.2f tok/s", in.TokPerS)
-	}
 	if in.ETAKnown {
 		fmt.Fprintf(&b, " ETA %s", formatElapsed(in.ETA))
 	}
@@ -410,7 +415,8 @@ func telemetryStateCopy() telemetryState {
 		active: telState.active, genStart: telState.genStart,
 		progressDone: telState.progressDone, progressTotal: telState.progressTotal,
 		progressUnit: telState.progressUnit, etaOverride: telState.etaOverride,
-		firstToken: telState.firstToken, lastTokPerS: telState.lastTokPerS,
+		firstToken: telState.firstToken, lastToken: telState.lastToken,
+		tokenTimes: telState.tokenTimes, lastTokPerS: telState.lastTokPerS,
 		index: telState.index,
 	}
 }
@@ -422,7 +428,11 @@ func telemetryResetActivity() {
 	defer telState.mu.Unlock()
 	telState.layer = -1
 	telState.promptPos, telState.promptChunk, telState.generated = 0, 0, 0
+	telState.genStart = time.Time{}
 	telState.firstToken = time.Time{}
+	telState.lastToken = time.Time{}
+	telState.tokenTimes = [8]time.Time{}
+	telState.lastTokPerS = 0
 	telemetrySetPhaseLocked(telState, "loading")
 	clearSharedTurnActivity() // stale chunk/experts from last turn
 }
@@ -450,6 +460,9 @@ func (t *genStatusTracker) frame(tick int) string {
 	}
 	if rate, ok := st.tokPerSLocked(now); ok {
 		in.TokPerS, in.TokKnown = rate, true
+	}
+	if rate, ok := st.recentTokPerSLocked(now); ok {
+		in.RecentTokPerS, in.RecentKnown = rate, true
 	}
 	if eta, ok := st.etaLocked(now); ok {
 		in.ETA, in.ETAKnown = time.Duration(eta*float64(time.Second)), true

@@ -66,11 +66,37 @@ static float ll_value_q6_k(device const uchar *blk, uint i,
     return ds[block_half * 8u + l / 16u + quad * 2u] * float(int(q) - 32);
 }
 
-static float ll_reduce_sum(threadgroup float *red, uint tid, float v) {
+// Apple Silicon SIMD reduction: one partial per SIMD group, then
+// one group reduces the partials. Keep the original portable path
+// available for older SDKs/devices and numerical A/B testing.
+#if !defined(LL_METAL_DISABLE_SIMD_REDUCE) && __METAL_VERSION__ >= 210
+#define LL_SIMD_ARG , uint simdWidth [[threads_per_simdgroup]]
+#define LL_SIMD_WIDTH simdWidth
+#else
+#define LL_SIMD_ARG
+#define LL_SIMD_WIDTH 0u
+#endif
+
+static float ll_reduce_sum(threadgroup float *red, uint tid, float v, uint simdWidth) {
     // Barrier before the write: softmax reuses `red` after reading
     // red[0] (the max); without it a fast thread could overwrite
     // red[0] while a slow thread has not read the max yet.
     threadgroup_barrier(mem_flags::mem_threadgroup);
+#if !defined(LL_METAL_DISABLE_SIMD_REDUCE) && __METAL_VERSION__ >= 210
+    if (simdWidth > 0u && 256u % simdWidth == 0u) {
+        float partial = simd_sum(v);
+        if (tid % simdWidth == 0u) red[tid / simdWidth] = partial;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < simdWidth) {
+            float total = 0.0f;
+            for (uint i = tid; i < 256u / simdWidth; i += simdWidth) total += red[i];
+            total = simd_sum(total);
+            if (tid == 0u) red[0] = total;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        return red[0];
+    }
+#endif
     red[tid] = v;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint s = 128u; s > 0u; s >>= 1) {
@@ -85,7 +111,7 @@ static float ll_reduce_sum(threadgroup float *red, uint tid, float v) {
     device float *out [[buffer(2)]], constant LLParams &p [[buffer(3)]],     \
     uint tid [[thread_index_in_threadgroup]],                                 \
     uint2 tgid [[threadgroup_position_in_grid]],                              \
-    uint2 tpg [[threadgroups_per_grid]]
+    uint2 tpg [[threadgroups_per_grid]] LL_SIMD_ARG
 
 kernel void ll_matvec_f32(LL_MATVEC_ARGS) {
     uint row = tgid.y * tpg.x + tgid.x;
@@ -107,7 +133,7 @@ kernel void ll_matvec_f32(LL_MATVEC_ARGS) {
         for (uint c = tid; c < p.cols; c += 256u) acc += w[c] * b[c];
     }
     threadgroup float red[256];
-    float total = ll_reduce_sum(red, tid, acc);
+    float total = ll_reduce_sum(red, tid, acc, LL_SIMD_WIDTH);
     if (tid == 0u) out[row] = total;
 }
 
@@ -120,7 +146,7 @@ kernel void ll_matvec_f16(LL_MATVEC_ARGS) {
     float acc = 0.0f;
     for (uint c = tid; c < p.cols; c += 256u) acc += float(w[c]) * b[c];
     threadgroup float red[256];
-    float total = ll_reduce_sum(red, tid, acc);
+    float total = ll_reduce_sum(red, tid, acc, LL_SIMD_WIDTH);
     if (tid == 0u) out[row] = total;
 }
 
@@ -138,7 +164,7 @@ kernel void ll_matvec_iq4_nl(LL_MATVEC_ARGS) {
         acc += (ll_f16(q) * float(ll_iq4nl_codebook[code])) * b[32u*blk+lane];
     }
     threadgroup float red[256];
-    float total = ll_reduce_sum(red, tid, acc);
+    float total = ll_reduce_sum(red, tid, acc, LL_SIMD_WIDTH);
     if (tid == 0u) out[row] = total;
 }
 
@@ -154,7 +180,7 @@ kernel void ll_matvec_q4_0(LL_MATVEC_ARGS) {
         acc += (ll_f16(q) * float(int(code)-8)) * b[32u*blk+lane];
     }
     threadgroup float red[256];
-    float total = ll_reduce_sum(red, tid, acc);
+    float total = ll_reduce_sum(red, tid, acc, LL_SIMD_WIDTH);
     if (tid == 0u) out[row] = total;
 }
 
@@ -186,7 +212,7 @@ kernel void ll_matvec_q8_0(LL_MATVEC_ARGS) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     threadgroup float red[256];
-    float total = ll_reduce_sum(red, tid, acc);
+    float total = ll_reduce_sum(red, tid, acc, LL_SIMD_WIDTH);
     if (tid == 0u) out[row] = total;
 }
 
@@ -216,7 +242,7 @@ kernel void ll_matvec_q4_k(LL_MATVEC_ARGS) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     threadgroup float red[256];
-    float total = ll_reduce_sum(red, tid, acc);
+    float total = ll_reduce_sum(red, tid, acc, LL_SIMD_WIDTH);
     if (tid == 0u) out[row] = total;
 }
 
@@ -240,7 +266,7 @@ kernel void ll_matvec_q6_k(LL_MATVEC_ARGS) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     threadgroup float red[256];
-    float total = ll_reduce_sum(red, tid, acc);
+    float total = ll_reduce_sum(red, tid, acc, LL_SIMD_WIDTH);
     if (tid == 0u) out[row] = total;
 }
 
@@ -851,7 +877,7 @@ kernel void ll_matvec_iq1_s(LL_MATVEC_ARGS) {
         acc += (scale * (float(value) + delta)) * b[blk*256u+tid];
     }
     threadgroup float red[256];
-    float total = ll_reduce_sum(red, tid, acc);
+    float total = ll_reduce_sum(red, tid, acc, LL_SIMD_WIDTH);
     if (tid == 0u) out[row] = total;
 }
 
@@ -874,7 +900,7 @@ kernel void ll_matvec_iq3_s(LL_MATVEC_ARGS) {
         acc += w * b[blk*256u+tid];
     }
     threadgroup float red[256];
-    float total = ll_reduce_sum(red, tid, acc);
+    float total = ll_reduce_sum(red, tid, acc, LL_SIMD_WIDTH);
     if (tid == 0u) out[row] = total;
 }
 
@@ -882,13 +908,13 @@ kernel void ll_rmsnorm(device const uchar *a [[buffer(0)]],
                        device const float *b [[buffer(1)]],
                        device float *out [[buffer(2)]],
                        constant LLParams &p [[buffer(3)]],
-                       uint tid [[thread_index_in_threadgroup]]) {
+                       uint tid [[thread_index_in_threadgroup]] LL_SIMD_ARG) {
     device const float *w = reinterpret_cast<device const float *>(a);
     uint n = p.rows;
     float ss = 0.0f;
     for (uint i = tid; i < n; i += 256u) ss += b[i] * b[i];
     threadgroup float red[256];
-    float total = ll_reduce_sum(red, tid, ss);
+    float total = ll_reduce_sum(red, tid, ss, LL_SIMD_WIDTH);
     float inv = rsqrt(total / float(n) + p.eps);
     for (uint i = tid; i < n; i += 256u) out[i] = b[i] * inv * w[i];
 }
@@ -897,7 +923,7 @@ kernel void ll_softmax(device const uchar *a [[buffer(0)]],
                        device const float *b [[buffer(1)]],
                        device float *out [[buffer(2)]],
                        constant LLParams &p [[buffer(3)]],
-                       uint tid [[thread_index_in_threadgroup]]) {
+                       uint tid [[thread_index_in_threadgroup]] LL_SIMD_ARG) {
     uint n = p.rows;
     float mx = -INFINITY;
     for (uint i = tid; i < n; i += 256u) mx = max(mx, b[i] * p.scale);
@@ -915,7 +941,7 @@ kernel void ll_softmax(device const uchar *a [[buffer(0)]],
         out[i] = e;
         sum += e;
     }
-    float total = ll_reduce_sum(red, tid, sum);
+    float total = ll_reduce_sum(red, tid, sum, LL_SIMD_WIDTH);
     float inv = 1.0f / total;
     for (uint i = tid; i < n; i += 256u) out[i] *= inv;
 }

@@ -596,3 +596,30 @@ func TestSanitizeCoresClamped(t *testing.T) {
 		t.Fatalf("cores not clamped: %v", got)
 	}
 }
+
+func TestTelemetryRecentAndMeanRate(t *testing.T) {
+	start := time.Unix(100, 0)
+	st := &telemetryState{phase: "decode", active: 1, genStart: start.Add(-2*time.Second), firstToken: start, generated: 12}
+	for i := 0; i < st.generated; i++ {
+		st.lastToken = start.Add(time.Duration(i)*500*time.Millisecond)
+		st.tokenTimes[i%len(st.tokenTimes)] = st.lastToken
+	}
+	now := st.lastToken
+	if rate, ok := st.tokPerSLocked(now.Add(5*time.Second)); !ok || rate != 2 {
+		t.Fatalf("mean must remain 2: %v %v", rate, ok)
+	}
+	if rate, ok := st.recentTokPerSLocked(now); !ok || rate != 2 {
+		t.Fatalf("recent must be 2: %v %v", rate, ok)
+	}
+	if rate, ok := st.recentTokPerSLocked(now.Add(3500*time.Millisecond)); !ok || rate != 1 {
+		t.Fatalf("recent must reflect waiting: %v %v", rate, ok)
+	}
+	st.active = 0
+	st.phase = "idle"
+	if rate, ok := st.recentTokPerSLocked(now.Add(time.Hour)); !ok || rate != 2 {
+		t.Fatalf("idle rate must stay frozen: %v %v", rate, ok)
+	}
+	if ttft, ok := st.ttftLocked(); !ok || ttft != 2 {
+		t.Fatalf("TTFT must be 2: %v %v", ttft, ok)
+	}
+}

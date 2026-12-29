@@ -193,3 +193,26 @@ func TestPullVisualSummary(t *testing.T) {
 		t.Errorf("pull to a pipe must not contain CR status spam:\n%q", out.String())
 	}
 }
+
+func TestGenStatusSpeedVisibleAtNarrowWidth(t *testing.T) {
+	line := formatGenStatus(genStatusInput{
+		Prefix: "[agent] step 2/20", Model: "qwen4:35b-a3b", Phase: "decode",
+		RecentTokPerS: 2.5, RecentKnown: true, TokPerS: 2.1, TokKnown: true,
+		Experts: []int{1,2,3,4,5,6,7,8},
+	}, 0)
+	visible := truncateStatusRunes(line, 79)
+	for _, want := range []string{"2.50 tok/s now", "2.10 tok/s avg"} {
+		if !strings.Contains(visible, want) {
+			t.Fatalf("rate %q hidden in %q", want, visible)
+		}
+	}
+}
+
+func TestChatSpeedSummary(t *testing.T) {
+	got := formatChatSpeed(&turnStats{DecodeTokPerS: 2.5, GeneratedTokens: 32, TTFT: 3*time.Second, TTFTKnown: true})
+	for _, want := range []string{"2.50 tok/s avg", "0.40 s/tok", "32 tokens", "TTFT 3s"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in %q", want, got)
+		}
+	}
+}

@@ -17,7 +17,7 @@ jobs:
         env:
           CGO_ENABLED: '0'
           LIGHTLLAMA_BACKEND: cpu
-        run: go test ./cmd/lightllama ./internal/gpu ./internal/iqgrid -run 'Test(Fused|GPU|MetalIQ|IQBackend|ResourceCoordinator|CDNGate|Qwen4|Matmat|MoE|ChatDecoder|ChatTemplate|ToolPayload|ServeToolRepairs|Agent|Think|SplitThink|ChatThink|Shard|CDNExpertSource)' -count=1
+        run: go test ./cmd/lightllama ./internal/gpu ./internal/iqgrid -run 'Test(Fused|GPU|MetalIQ|IQBackend|ResourceCoordinator|CDNGate|Qwen4|Matmat|MoE|ChatDecoder|ChatTemplate|ToolPayload|ServeToolRepairs|Agent|Think|SplitThink|ChatThink|Shard|CDNExpertSource|Top|Telemetry|GenStatus|FormatGenStatus|Progress|ChatSpeed)' -count=1
       - name: Portable Apple Silicon cross-compile
         env:
           CGO_ENABLED: '0'

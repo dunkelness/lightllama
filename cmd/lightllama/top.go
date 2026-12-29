@@ -131,7 +131,9 @@ type telemetryActivity struct {
 	ActiveRequests    int      `json:"active_requests"`
 	PhaseElapsedS     float64  `json:"phase_elapsed_s"`
 	GenerationElapsed float64  `json:"generation_elapsed_s,omitempty"`
-	TokPerS           *float64 `json:"tok_per_s"`               // decode rate, null = n/d
+	TokPerS           *float64 `json:"tok_per_s"`               // mean decode rate, null = n/d
+	RecentTokPerS     *float64 `json:"recent_tok_per_s,omitempty"` // recent completed tokens, with waiting time
+	TTFTS             *float64 `json:"ttft_s,omitempty"`          // generation start to first token
 	ETAS              *float64 `json:"eta_s"`                   // estimated seconds left, null = n/d
 	ProgressDone      int64    `json:"progress_done,omitempty"` // prewarm/pull work units
 	ProgressTotal     int64    `json:"progress_total,omitempty"`
@@ -302,6 +304,8 @@ type telemetryState struct {
 	etaOverride   float64 // >0: caller-measured ETA (prewarm)
 	genStart      time.Time
 	firstToken    time.Time
+	lastToken     time.Time
+	tokenTimes    [8]time.Time
 	lastTokPerS   float64
 	index         telemetryIndex
 }
@@ -419,6 +423,9 @@ func telemetryBeginGeneration(m Model, engine string, promptTokens, maxNew, cont
 	telState.layer = -1
 	telState.genStart = time.Now()
 	telState.firstToken = time.Time{}
+	telState.lastToken = time.Time{}
+	telState.tokenTimes = [8]time.Time{}
+	telState.lastTokPerS = 0
 	telemetrySetPhaseLocked(telState, "prefill")
 	telState.mu.Unlock()
 	var once sync.Once
@@ -443,9 +450,12 @@ func telemetryBeginGeneration(m Model, engine string, promptTokens, maxNew, cont
 // telemetryToken counts one generated token (never its id/text).
 func telemetryToken() {
 	telState.mu.Lock()
+	now := time.Now()
 	telState.generated++
+	telState.lastToken = now
+	telState.tokenTimes[(telState.generated-1)%len(telState.tokenTimes)] = now
 	if telState.firstToken.IsZero() {
-		telState.firstToken = time.Now()
+		telState.firstToken = now
 	}
 	telemetrySetPhaseLocked(telState, "decode")
 	telState.mu.Unlock()
@@ -476,8 +486,39 @@ func telemetryClearModel() {
 }
 
 func (s *telemetryState) tokPerSLocked(now time.Time) (float64, bool) {
-	if s.generated >= 2 && !s.firstToken.IsZero() && now.After(s.firstToken) {
-		return float64(s.generated-1) / now.Sub(s.firstToken).Seconds(), true
+	// Freeze the mean at the most recently completed token, not wall
+	// time spent waiting for the next turn or the next token.
+	end := s.lastToken
+	if end.IsZero() {
+		end = now
+	}
+	if s.generated >= 2 && !s.firstToken.IsZero() && end.After(s.firstToken) {
+		return float64(s.generated-1) / end.Sub(s.firstToken).Seconds(), true
+	}
+	return 0, false
+}
+
+// A short rolling window includes an in-flight token's waiting time, so
+// stalled CDN/SSD reads are visible immediately instead of hiding in the mean.
+func (s *telemetryState) recentTokPerSLocked(now time.Time) (float64, bool) {
+	n := min(s.generated, len(s.tokenTimes))
+	if n < 2 {
+		return 0, false
+	}
+	start := s.tokenTimes[(s.generated-n)%len(s.tokenTimes)]
+	end := s.lastToken
+	if s.active > 0 && now.After(end) {
+		end = now
+	}
+	if !start.IsZero() && end.After(start) {
+		return float64(n-1) / end.Sub(start).Seconds(), true
+	}
+	return s.tokPerSLocked(now)
+}
+
+func (s *telemetryState) ttftLocked() (float64, bool) {
+	if !s.genStart.IsZero() && !s.firstToken.IsZero() && !s.firstToken.Before(s.genStart) {
+		return s.firstToken.Sub(s.genStart).Seconds(), true
 	}
 	return 0, false
 }
@@ -494,7 +535,7 @@ func (s *telemetryState) etaLocked(now time.Time) (float64, bool) {
 	}
 	switch s.phase {
 	case "decode":
-		rate, ok := s.tokPerSLocked(now)
+		rate, ok := s.recentTokPerSLocked(now)
 		if !ok || s.maxNew <= 0 || s.generated >= s.maxNew {
 			return 0, false
 		}
@@ -669,7 +710,8 @@ func (p *telemetryPublisher) snapshot(now time.Time) telemetrySnapshot {
 		active: telState.active, genStart: telState.genStart,
 		progressDone: telState.progressDone, progressTotal: telState.progressTotal,
 		progressUnit: telState.progressUnit, etaOverride: telState.etaOverride,
-		firstToken: telState.firstToken, lastTokPerS: telState.lastTokPerS,
+		firstToken: telState.firstToken, lastToken: telState.lastToken,
+		tokenTimes: telState.tokenTimes, lastTokPerS: telState.lastTokPerS,
 		index: telState.index,
 	}
 	telState.mu.Unlock()
@@ -699,6 +741,12 @@ func (p *telemetryPublisher) snapshot(now time.Time) telemetrySnapshot {
 	} else if st.active == 0 && st.lastTokPerS > 0 {
 		rate := st.lastTokPerS // last finished generation, phase=idle says so
 		act.TokPerS = &rate
+	}
+	if rate, ok := st.recentTokPerSLocked(now); ok {
+		act.RecentTokPerS = &rate
+	}
+	if ttft, ok := st.ttftLocked(); ok {
+		act.TTFTS = &ttft
 	}
 	if eta, ok := st.etaLocked(now); ok {
 		act.ETAS = &eta
@@ -1206,6 +1254,8 @@ func sanitizeSnapshot(s *telemetrySnapshot) {
 	clampPct(s.Process.CPUPercent)
 	clampPct(s.System.CPUPercent)
 	clampPct(s.Activity.TokPerS)
+	clampPct(s.Activity.RecentTokPerS)
+	clampPct(s.Activity.TTFTS)
 	clampPct(s.Activity.ETAS)
 	if s.CDN.RateBps < 0 || math.IsNaN(s.CDN.RateBps) {
 		s.CDN.RateBps = 0
@@ -1512,8 +1562,8 @@ func renderTopFrameOpts(snaps []telemetrySnapshot, now time.Time, o topRenderOpt
 		} else if c := s.Activity.Chunk; c != nil && c.State == "running" {
 			actLabel = " act=chunk/" + c.Source
 		}
-		add("%s pid=%d cmd=%s model=%s phase=%s layer=%s token=%d/%d active=%d cpu=%s rss=%s cdn=%s%s%s",
-			marker, s.PID, s.Command, orDash(s.Model.Name), s.Activity.Phase,
+		add("%s pid=%d %s cmd=%s model=%s phase=%s layer=%s token=%d/%d active=%d cpu=%s rss=%s cdn=%s%s%s",
+			marker, s.PID, topTokenRate(s.Activity.RecentTokPerS, s.Activity.TokPerS), s.Command, orDash(s.Model.Name), s.Activity.Phase,
 			layerLabel(s.Activity), s.Activity.GeneratedTokens, s.Activity.MaxNew,
 			s.Activity.ActiveRequests,
 			fmtPct(s.Process.CPUPercent), fmtBytesOrND(s.Process.RSSBytes),
@@ -1525,10 +1575,8 @@ func renderTopFrameOpts(snaps []telemetrySnapshot, now time.Time, o topRenderOpt
 	add("model %s kind=%s arch=%s engine=%s size~%s layers=%d",
 		orDash(s.Model.Name), orDash(s.Model.Kind), orDash(s.Model.Architecture),
 		orDash(s.Model.Engine), fmtBytesOrND(s.Model.SizeBytesEst), s.Model.Layers)
-	tokRate := "n/d"
-	if a.TokPerS != nil {
-		tokRate = fmt.Sprintf("%.2f tok/s", *a.TokPerS)
-	}
+	tokRate := topTokenRate(a.TokPerS, nil)
+	add("speed %s avg | %s recent | TTFT %s", tokRate, topTokenRate(a.RecentTokPerS, nil), fmtETA(a.TTFTS))
 	add("phase %s for %s  layer %s  prompt %d/%d  generated %d/%d  context %d  active %d",
 		a.Phase, fmtETA(ptrFloat(a.PhaseElapsedS)), layerLabel(a),
 		a.PromptPos, a.PromptTokens, a.GeneratedTokens, a.MaxNew,
@@ -1564,8 +1612,8 @@ func renderTopFrameOpts(snaps []telemetrySnapshot, now time.Time, o topRenderOpt
 			formatBytes(a.ProgressDone), formatBytes(a.ProgressTotal),
 			orDash(a.ProgressUnit), frac*100)
 	}
-	etaLine := fmt.Sprintf("  speed %s  eta %s  generation_elapsed %s",
-		tokRate, fmtETA(a.ETAS), fmtETA(ptrFloat(a.GenerationElapsed)))
+	etaLine := fmt.Sprintf("  eta %s  generation_elapsed %s",
+		fmtETA(a.ETAS), fmtETA(ptrFloat(a.GenerationElapsed)))
 	if a.ETAS != nil && *a.ETAS > 0 {
 		etaLine += " eta_at " + now.Add(time.Duration(*a.ETAS*float64(time.Second))).Format("15:04:05")
 	}
@@ -2186,4 +2234,15 @@ func runTop(opts topOptions, out io.Writer, in io.Reader, isTTY bool, dir string
 			}
 		}
 	}
+}
+
+// Prefer a recent rate, with the mean as a compatibility fallback.
+func topTokenRate(rate, fallback *float64) string {
+	if rate == nil {
+		rate = fallback
+	}
+	if rate == nil {
+		return "n/d"
+	}
+	return fmt.Sprintf("%.2f tok/s", *rate)
 }

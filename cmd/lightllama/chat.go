@@ -442,8 +442,9 @@ func (s *chatSession) turn() error {
 	// keeps its per-token logs, and an explicit LIGHTLLAMA_PROGRESS
 	// keeps the legacy per-token lines — never both on stderr.
 	telemetryResetActivity()
+	var gen *genStatusTracker
 	if !s.debug && os.Getenv("LIGHTLLAMA_PROGRESS") == "" {
-		gen := &genStatusTracker{
+		gen = &genStatusTracker{
 			prefix: s.statusPrefix, model: s.opts.model.Name,
 			start: turnStart, cacheBefore: cacheBefore,
 		}
@@ -473,21 +474,45 @@ func (s *chatSession) turn() error {
 	printer := &thinkPrinter{s: s, budget: budget}
 	thinkChars := 0
 	contentChars := 0
+	resumeStatus := func() {
+		if gen == nil || !statusLineEnabled(s.errOut) {
+			return
+		}
+		select {
+		case <-s.live.done:
+			s.live = startLiveStatus(s.errOut, 200*time.Millisecond, gen.frame)
+		default:
+		}
+	}
 	emitDelta := func(d thinkDelta) {
 		if d.Thinking != "" {
 			thinkChars += len(d.Thinking)
+			if s.showThinking() && s.live != nil {
+				s.live.Stop()
+			}
 			printer.write(d.Thinking)
+			if strings.HasSuffix(d.Thinking, "\n") {
+				resumeStatus()
+			}
 		}
 		if d.Content != "" {
 			contentChars += len(d.Content)
+			if printer.started && !printer.closed && s.live != nil {
+				s.live.Stop()
+			}
 			printer.close()
 			if s.agentWS == nil {
-				if streamed == 0 && s.live != nil {
+				if s.live != nil {
 					s.live.Stop()
 				}
 				fmt.Fprint(s.out, d.Content)
 				streamed += len(d.Content)
 				lastStreamed = d.Content[len(d.Content)-1]
+			}
+			// The agent buffers tool calls; plain chat can safely refresh
+			// only at a new line. Never erase streamed user-visible text.
+			if s.agentWS != nil || lastStreamed == '\n' {
+				resumeStatus()
 			}
 		}
 	}
@@ -567,10 +592,10 @@ func (s *chatSession) turn() error {
 	for _, d := range parser.flush() {
 		emitDelta(d)
 	}
-	printer.close()
 	if s.live != nil {
 		s.live.Stop() // erase before reply/stats print
 	}
+	printer.close()
 	// Split reasoning from content for history/tool parsing,
 	// including truncated shapes (bare thinking, second unclosed
 	// block after a usable answer, partial close tag at EOS).
@@ -705,6 +730,14 @@ func (s *chatSession) recordTurnStats(engine string, plan ContextPlan, promptEst
 		t.DecodeTokPerS = float64(t.GeneratedTokens-1) / (total - t.TTFT).Seconds()
 		t.DecodeKnown = true
 		t.DecodeEstimated = t.GeneratedEstimated
+		if !t.GeneratedEstimated {
+			st := telemetryStateCopy()
+			if st.generated == t.GeneratedTokens {
+				if rate, ok := st.tokPerSLocked(time.Now()); ok {
+					t.DecodeTokPerS = rate
+				}
+			}
+		}
 	}
 	t.Cache = diffCache(cacheBefore, expertFetchCacheMetrics())
 	t.CacheKnown = native || t.Cache.moved()
@@ -737,6 +770,8 @@ func (s *chatSession) recordTurnStats(engine string, plan ContextPlan, promptEst
 	s.stats.add(t)
 	if s.debug {
 		fmt.Fprint(s.errOut, formatTurnStats(t))
+	} else if t.DecodeKnown && t.DecodeTokPerS > 0 && !t.DecodeEstimated && statusLineEnabled(s.errOut) {
+		fmt.Fprintln(s.errOut, formatChatSpeed(t))
 	}
 }
 
@@ -1071,4 +1106,12 @@ func runRunCommand(args []string) error {
 		interactive = true
 	}
 	return runChat(args, os.Stdin, os.Stdout, os.Stderr, interactive, productionChatDeps)
+}
+
+func formatChatSpeed(t *turnStats) string {
+	line := fmt.Sprintf("[speed] %.2f tok/s avg | %.2f s/tok | %d tokens", t.DecodeTokPerS, 1/t.DecodeTokPerS, t.GeneratedTokens)
+	if t.TTFTKnown {
+		line += fmt.Sprintf(" | TTFT %s", t.TTFT.Round(time.Millisecond))
+	}
+	return line
 }
