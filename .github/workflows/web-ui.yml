@@ -1,0 +1,23 @@
+name: Web harness smoke
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: node --check cmd/lightllama/webui/app.js
+      - run: |
+          npm install --prefix "$RUNNER_TEMP/ll-web" --no-audit --no-fund playwright@1.62.1
+          export NODE_PATH="$RUNNER_TEMP/ll-web/node_modules"
+          if command -v google-chrome >/dev/null 2>&1; then
+            export CHROME_BIN="$(command -v google-chrome)"
+          else
+            "$RUNNER_TEMP/ll-web/node_modules/.bin/playwright" install chromium
+          fi
+          node scripts/web-smoke.cjs
