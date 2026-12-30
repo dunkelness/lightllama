@@ -837,7 +837,7 @@ func TestExpertPrefetchDeadlineReadySSD(t *testing.T) {
 
 func TestExpertPrefetchDeadlineRAMOnly(t *testing.T) {
 	t.Setenv("LIGHTLLAMA_CDN_RAM_ONLY_PREFETCH", "1")
-	c := testFetchCache(t, 0, 300)
+	c := newExpertFetchCache(fetchCacheConfig{Dir:t.TempDir(),BudgetBytes:0,budgetExplicit:true,MemBudgetBytes:300,TouchInterval:-1})
 	var calls atomic.Int64
 	key := "blk.0.ffn_gate_exps.weight:expert0"
 	before := cdnRAMOnlyAdmittedBytes.Load()
