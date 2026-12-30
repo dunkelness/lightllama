@@ -113,7 +113,7 @@ func TestMoERoutePlanDeadline(t *testing.T) {
  if frame.nextRoutePassed(1) {t.Fatal("deadline kill switch ignored")}
 }
 
-func TestPrefetchDeadlineBudget(t *testing.T) {
+func TestExpertLookaheadPrefetchDeadlineBudget(t *testing.T) {
  const capBytes=int64(24<<20)
  if got:=deadlinePrefetchBytes(capBytes,100_000_000,0,0);got!=capBytes {t.Fatal("cold EWMA",got)}
  if got:=deadlinePrefetchBytes(capBytes,0,10<<20,0);got!=0 {t.Fatal("already late",got)}
@@ -123,7 +123,7 @@ func TestPrefetchDeadlineBudget(t *testing.T) {
  if got:=deadlinePrefetchBytes(capBytes,1_000_000_000,1<<30,0);got!=capBytes {t.Fatal("hard cap",got)}
 }
 
-func TestAdaptiveStageProbeRecoversAndHasKillSwitch(t *testing.T) {
+func TestExpertLookaheadAdaptiveStageProbeRecoversAndHasKillSwitch(t *testing.T) {
  t.Setenv("LIGHTLLAMA_STAGE_PROBE","1")
  c:=newDS41ExpertCache(nil,1024)
  if !c.stageProbeAllowedLocked() {t.Fatal("cold probe rejected")}

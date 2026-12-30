@@ -951,7 +951,7 @@ func TestExpertPrefetchDeadlinePublishBeforeDisk(t *testing.T) {
 // GPU hints must never evict a RAM-only slice or let optional prefetch
 // displace demanded RAM; if Metal evicts immediately, SSD still serves
 // the exact bytes without another network transfer.
-func TestGPUShadowEvictionCoordinatesDurableFallback(t *testing.T) {
+func TestFetchCacheGPUShadowEvictionCoordinatesDurableFallback(t *testing.T) {
  t.Setenv("LIGHTLLAMA_ASYNC_STORE","0")
  c:=testFetchCache(t,1024,200)
  var calls atomic.Int64
@@ -968,7 +968,7 @@ func TestGPUShadowEvictionCoordinatesDurableFallback(t *testing.T) {
  if !mustGet(t,c,"gpu",100,&calls) || calls.Load()!=3 {t.Fatal("GPU eviction fallback should be an exact SSD cache hit")}
 }
 
-func TestGPUShadowClearsOnDemandOrLostSSD(t *testing.T) {
+func TestFetchCacheGPUShadowClearsOnDemandOrLostSSD(t *testing.T) {
  t.Setenv("LIGHTLLAMA_ASYNC_STORE","0")
  c:=testFetchCache(t,1024,200)
  var calls atomic.Int64
@@ -992,7 +992,7 @@ func TestGPUShadowClearsOnDemandOrLostSSD(t *testing.T) {
  if !mustGet(t,c,"b",100,&calls) || calls.Load()!=3 {t.Fatal("RAM-only backup should be retained")}
 }
 
-func TestSpeculativeRAMLRUTracksRetentionAndDemand(t *testing.T) {
+func TestFetchCacheSpeculativeRAMLRUTracksRetentionAndDemand(t *testing.T) {
  c:=testFetchCache(t,1024,100)
  c.mu.Lock()
  defer c.mu.Unlock()
