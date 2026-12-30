@@ -1,0 +1,13 @@
+# Local Web Workspace
+
+Run `lightllama --web`, `lightllama chat qwen4:35b-a3b --web`, or `lightllama web [model] --no-open`. Default loopback port 11436; choose another via `--port N`, or 0 for an ephemeral port. The browser opens automatically on supported desktops. Ctrl-C stops the server. No external frontend packages or cloud UI are required.
+
+- Chat streams from the existing native Ollama-compatible generation endpoint. Model, temperature, top-p, context, maximum output and thinking are selectable. Conversations and project shortcuts live in browser local storage (per port/origin); generated text is rendered as plain text, including code.
+- Add catalogue models or Hugging Face GGUF specs by mapping their headers. This does not download the full model. CLI `pull` still supports other authorized sources. The web catalogue is not a public URL fetching proxy.
+- Projects are explicit absolute local folders. Enable the file agent per conversation; read-only by default (its own task metadata may be written). Enable writes and confirm to allow edits inside the root. Shell stays denied in noninteractive web agent sessions. Each agent job runs the existing CLI in a cancellable child process with its own progress stream and persisted task state. Before running it, loaded web chat models are unloaded and parent RAM/GPU caches trimmed; SSD contents remain. This is intentionally one local task at a time, not concurrent full-model engines.
+- Monitor polls exactly the same published process snapshot as `lightllama top`. GPU duty is an approximate command duty, not a hardware occupancy measurement. Unknown OS counters stay unavailable; the complete snapshot is available as JSON text.
+- The REPL remains available as `lightllama chat MODEL` with /models, /pull, /project, /projects, /top and existing /files, /permission, /think, /stats. Use /model MODEL to switch and clear the session (disable agent first), /params to show current settings, and /set temp|top_p|max_new|context VALUE to change next-generation settings.
+
+Security: binds only 127.0.0.1, rejects nonmatching Host/Origin, requires a random per-launch request token for APIs, no CORS, restrictive CSP. Do not expose through a reverse proxy or bind to a shared network without a separate security review. No external libraries or assets. Browser storage is not encrypted.
+
+Verification: unit tests check route auth, invalid agent inputs, one-task admission and argument parsing. Agent tests exercise project scope and NDJSON streaming. This is not a substitute for testing the full interactive workflow on M1 with real models.

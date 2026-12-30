@@ -37,6 +37,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -318,6 +319,7 @@ func trimHistory(messages []ChatMessage, budgetTokens int) ([]ChatMessage, int) 
 type chatSession struct {
 	opts     runOptions
 	deps     chatDeps
+	depsFor func(Model) (chatDeps,error)
 	out      io.Writer
 	errOut   io.Writer
 	history  []ChatMessage
@@ -795,6 +797,11 @@ const chatHelp = `Available Commands:
                        search/write/edit/shell. files:<dir> also works; /files off revokes.
   /permission <mode>   Agent permissions: ask|auto|full
   /agent               Show agent status
+  /project [<dir> [task]]  Alias for /files; /project off revokes.
+  /projects            Show the active project (if any)
+  /model <name>       Switch model and clear conversation (agent off first)\n  /params             Show current generation parameters\n  /set temp|top_p|max_new|context <n>   Adjust next generation\n  /models [--remote]   Show registered models (or all catalog aliases)
+  /pull <model>        Register model metadata/chunk map; keep current model
+  /top [--json]        One-shot telemetry for this process (no TUI)
   /clear               Clear session context (keeps the system message)
   /bye                 Exit
   /?, /help            Help for a command
@@ -826,7 +833,7 @@ func runChat(args []string, in io.Reader, out, errOut io.Writer, interactive boo
 	if deps.mode != "llama" && deps.mode != "mlx" && deps.native == nil {
 		return fmt.Errorf("run: native engine unavailable for %s", opts.model.Name)
 	}
-	s := &chatSession{opts: opts, deps: deps, out: out, errOut: errOut, nativeOK: true, in: in, interactive: interactive, agentPerm: permAsk, thinkMode: thinkModeFromEnv()}
+	s := &chatSession{opts: opts, deps: deps, depsFor: depsFor, out: out, errOut: errOut, nativeOK: true, in: in, interactive: interactive, agentPerm: permAsk, thinkMode: thinkModeFromEnv()}
 	if opts.permission != "" {
 		s.agentPerm = opts.permission
 	}
@@ -854,6 +861,7 @@ func runChat(args []string, in io.Reader, out, errOut io.Writer, interactive boo
 				return fmt.Errorf("usage: %s", runUsage)
 			}
 		}
+		prompt = normalizeProjectDirective(prompt)
 		if path, task, ok := parseFilesDirective(prompt); ok {
 			if path == "" || path == "off" {
 				return fmt.Errorf("usage: /files:<dir> <task> (or --files <dir>)")
@@ -898,7 +906,7 @@ func runChat(args []string, in io.Reader, out, errOut io.Writer, interactive boo
 			fmt.Fprintln(out)
 			return nil
 		}
-		line := strings.TrimSpace(scanner.Text())
+		line := normalizeProjectDirective(strings.TrimSpace(scanner.Text()))
 		if line == "" {
 			continue
 		}
@@ -969,9 +977,47 @@ func runChat(args []string, in io.Reader, out, errOut io.Writer, interactive boo
 	}
 }
 
+// Keep project grants on the existing /files parser and permission path.
+// Alias only whole command names; normal prompts and filenames remain intact.
+func normalizeProjectDirective(line string) string {
+	if line == "/projects" || line == "/project" { return "/files" }
+	for _, suffix := range []string{":", " ", "\t", `\:`} {
+		if strings.HasPrefix(line, "/project"+suffix) {
+			return "/files"+line[len("/project"):]
+		}
+	}
+	return line
+}
+
+func (s *chatSession) commandModels(args []string) error {
+	if len(args)>1 || (len(args)==1 && args[0]!="--remote") {
+		return fmt.Errorf("usage: /models [--remote]")
+	}
+	entries,err:=storedModelEntriesErr()
+	if err!=nil{return err}
+	fmt.Fprintf(s.out,"%-28s %10s %-14s %s\n","NAME","SIZE","KIND","STATUS")
+	installed:=map[string]bool{}
+	for _,e:=range entries{
+		installed[e.Name]=true
+		fmt.Fprintf(s.out,"%-28s %7.3f GB %-14s %s\n",e.Name,float64(e.Size)/1e9,e.Model.Kind,"registered")
+	}
+	if len(args)==1{
+		names:=make([]string,0,len(aliases))
+		for n:=range aliases{if !installed[n]{names=append(names,n)}}
+		sort.Strings(names)
+		for _,n:=range names{m:=aliases[n];fmt.Fprintf(s.out,"%-28s %7.3f GB %-14s %s\n",n,m.SizeGB,m.Kind,"remote")}
+	} else if len(entries)==0 {
+		fmt.Fprintln(s.out,"No models registered yet. Use /models --remote or /pull <model>.")
+	}
+	fmt.Fprintf(s.out,"Current model: %s\n",s.opts.model.Name)
+	return nil
+}
+
 // command handles one /-command; done=true exits the REPL.
 func (s *chatSession) command(line string) (bool, error) {
+	line=normalizeProjectDirective(strings.TrimSpace(line))
 	fields := strings.Fields(line)
+	if len(fields)==0{return false,nil}
 	switch fields[0] {
 	case "/bye", "/exit", "exit", "quit":
 		return true, nil
@@ -1033,7 +1079,18 @@ func (s *chatSession) command(line string) (bool, error) {
 		}
 		s.history = kept
 		fmt.Fprintln(s.out, "Cleared session context.")
+	case "/params":
+		cfg:=samplerFromEnv();fmt.Fprintf(s.out,"temp=%g top_p=%g max_new=%d context=%d think=%s\n",cfg.Temperature,cfg.TopP,maxNewFromEnv(512),s.plan().ContextTokens,s.thinkMode)
+	case "/model":
+		if len(fields)==1 {fmt.Fprintln(s.out,s.opts.model.Name);break}
+		if len(fields)!=2{return false,fmt.Errorf("usage: /model <name>")}
+		if s.agentWS!=nil{return false,fmt.Errorf("disable agent with /files off before switching model")}
+		if s.depsFor==nil{return false,fmt.Errorf("model switching unavailable")}
+		m,e:=resolve(fields[1]);if e!=nil{return false,e};deps,e:=s.depsFor(m);if e!=nil{return false,e}
+		if (deps.mode=="llama" && deps.fallback==nil)||(deps.mode=="mlx" && deps.mlx==nil)||(deps.mode!="llama" && deps.mode!="mlx" && deps.native==nil){return false,fmt.Errorf("model engine unavailable for %s",m.Name)}
+		s.opts.model=m;s.deps=deps;s.nativeOK=true;s.history=nil;s.stats=sessionStats{};telemetrySetModel(m,s.plannedEngine());fmt.Fprintf(s.out,"Model switched to %s; conversation cleared.\n",m.Name)
 	case "/set":
+		if len(fields)==3 && fields[1]!="system" {if err:=setChatParameter(fields[1],fields[2]);err!=nil{return false,err};fmt.Fprintf(s.out,"%s=%s (next generation)\n",fields[1],fields[2]);break}
 		if len(fields) >= 3 && fields[1] == "system" {
 			// Strip "/set", "system" by fields so extra spaces/tabs
 			// do not leak the command itself into the system prompt.
@@ -1044,7 +1101,7 @@ func (s *chatSession) command(line string) (bool, error) {
 				nonSystem(s.history)...)
 			fmt.Fprintln(s.out, "Set system message.")
 		} else {
-			return false, fmt.Errorf("unknown /set command (want: /set system <text>)")
+			return false, fmt.Errorf("unknown /set command (want: /set system <text> or /set temp|top_p|max_new|context <n>)")
 		}
 	case "/show":
 		if len(fields) == 2 && fields[1] == "info" {
@@ -1065,6 +1122,21 @@ func (s *chatSession) command(line string) (bool, error) {
 		} else {
 			return false, fmt.Errorf("unknown /show command (want: /show info | /show system)")
 		}
+	case "/models", "/list":
+		return false,s.commandModels(fields[1:])
+	case "/pull":
+		// Use the existing header-only model registration path. Do not
+		// switch or tear down the loaded inference session unexpectedly.
+		return false,runPullCommand(fields[1:],s.out,inspectShardModel)
+	case "/top":
+		if len(fields)>2 || (len(fields)==2 && fields[1]!="--json"){
+			return false,fmt.Errorf("usage: /top [--json]")
+		}
+		// REPL owns stdin (including buffered lines), so a full TUI
+		// here could consume messages. Render a one-shot PID snapshot.
+		args:=[]string{"--once","--pid",strconv.Itoa(os.Getpid())}
+		if len(fields)==2 {args=append(args,"--json")}
+		return false,runTopCommand(args,s.out,s.in)
 	case "/files", "/permission", "/agent":
 		return false, s.agentCommand(line, fields)
 	default:
@@ -1129,4 +1201,20 @@ func formatChatSpeed(t *turnStats) string {
 		line += fmt.Sprintf(" | TTFT %s", t.TTFT.Round(time.Millisecond))
 	}
 	return line
+}
+
+func setChatParameter(name,value string)error{
+ var key string
+ switch name {
+ case "temp","top_p":
+  v,e:=strconv.ParseFloat(value,64);max:=2.0
+  if name=="top_p"{max=1;key="LIGHTLLAMA_TOP_P"}else{key="LIGHTLLAMA_TEMP"}
+  if e!=nil||!(v>=0&&v<=max){return fmt.Errorf("invalid %s (0..%g)",name,max)}
+ case "max_new","context":
+  v,e:=strconv.Atoi(value);lo,hi:=1,16384
+  if name=="context"{lo,hi=512,131072;key="LIGHTLLAMA_CONTEXT"}else{key="LIGHTLLAMA_MAX_NEW"}
+  if e!=nil||v<lo||v>hi{return fmt.Errorf("invalid %s (%d..%d)",name,lo,hi)}
+ default:return fmt.Errorf("unknown parameter %q",name)
+ }
+ return os.Setenv(key,value)
 }

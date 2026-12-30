@@ -452,3 +452,40 @@ func TestRunChatStatsShowsDeepNormalClean(t *testing.T) {
 		t.Fatalf("normal run leaked technical stats to stderr: %q", errOut.String())
 	}
 }
+
+
+func TestChatProjectDirectiveAliases(t *testing.T) {
+ for in,want:=range map[string]string{
+  "/projects":"/files",
+  "/project":"/files",
+  "/project off":"/files off",
+  "/project:/tmp/w task":"/files:/tmp/w task",
+  `/project "/tmp/with spaces" task`:`/files "/tmp/with spaces" task`,
+  "/projectile is text":"/projectile is text",
+  "tell me about /project":"tell me about /project",
+ }{
+  if got:=normalizeProjectDirective(in);got!=want{t.Fatalf("%q -> %q want %q",in,got,want)}
+ }
+}
+
+func TestRunChatConvenienceCommandsAreNotPrompts(t *testing.T) {
+ cliTestEnv(t)
+ native:=&fakeChatEngine{chunks:[]string{"ok"}}
+ var out,errOut bytes.Buffer
+ root:=t.TempDir()
+ in:=strings.NewReader("/models --remote\n/pull\n/top --json\n/project "+root+"\n/projects\n/project off\nhello\n/bye\n")
+ if err:=runChat([]string{"qwen2.5:0.5b"},in,&out,&errOut,true,chatDepsFor(native,nil,"native"));err!=nil{t.Fatal(err)}
+ if native.calls!=1{t.Fatalf("commands invoked model %d times",native.calls)}
+ for _,want:=range []string{"qwen2.5:0.5b","Current model:","generated_at","Agent on: files=","Agent files=","Agent off:"}{
+  if !strings.Contains(out.String(),want){t.Fatalf("output missing %q in %q",want,out.String())}
+ }
+ if !strings.Contains(errOut.String(),"usage:"){t.Fatalf("invalid pull must show usage, got %q",errOut.String())}
+ if len(native.histories[0])!=1||native.histories[0][0].Content!="hello"{t.Fatalf("command leaked to model: %+v",native.histories[0])}
+}
+
+func TestRunChatParameterValidation(t *testing.T) {
+ t.Setenv("LIGHTLLAMA_TEMP","0.1")
+ if e:=setChatParameter("temp","0.4");e!=nil{t.Fatal(e)}
+ if samplerFromEnv().Temperature!=0.4{t.Fatal("temperature not updated")}
+ for _,p:=range [][2]string{{"temp","NaN"},{"top_p","2"},{"context","1"},{"max_new","0"},{"shell","yes"}}{if e:=setChatParameter(p[0],p[1]);e==nil{t.Fatalf("invalid parameter accepted: %v",p)}}
+}
