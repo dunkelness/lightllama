@@ -15,7 +15,7 @@ The supplied trace shows a short 29-token prompt taking 8.33 s prefill and 1.89 
 
 ## Planner
 
-Adaptive warm scoring now defaults to enabled (set LIGHTLLAMA_ADAPTIVE_PREDICTION=0 to compare). When actual cache hits stay high and scoring is expensive, fewer full predictor evaluations are made; actual routed expert choices still train the learner, and a cold miss burst exits the fast mode. This changes neither tensor values nor model routing. Compare against the opt-out under equal prompts and cache state.
+Adaptive warm scoring was already enabled by default (set LIGHTLLAMA_ADAPTIVE_PREDICTION=0 to compare). This patch extends the existing sampling from 16/32 layers to 32/64 when measured cost reaches 4/6 ms and recent demand hit rate remains at least 99%/99.7%; fewer full predictor evaluations are made; actual routed expert choices still train the learner, and a cold miss burst exits the fast mode. This changes neither tensor values nor model routing. Compare against the opt-out under equal prompts and cache state.
 
 ## Validation
 

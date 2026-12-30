@@ -1704,10 +1704,14 @@ func (p *warmIndexPlanState) fastCost(hits,misses int64,layer,token int,predictN
    p.refresh=8
    // >=99% demand hits and >=1ms mean predictor work: sample less
    // often. >=99.7% and >=2ms: sample every 32 layers.
-   if strings.TrimSpace(os.Getenv("LIGHTLLAMA_ADAPTIVE_PREDICTION")) != "0" && p.active {
+   if speedEnvEnabled("LIGHTLLAMA_ADAPTIVE_PREDICTION") && p.active {
     mean:=(predictNS-p.predictNS)/int64(p.calls)
     if dm*100<=dh+dm && mean>=1_000_000 {p.refresh=16}
     if dm*333<=dh+dm && mean>=2_000_000 {p.refresh=32}
+    // Long warm sessions can spend more CPU forecasting than waiting for I/O.
+    // Further reduce scoring only when demand stays hot and the measured cost is high.
+    if dm*100<=dh+dm && mean>=4_000_000 {p.refresh=32}
+    if dm*333<=dh+dm && mean>=6_000_000 {p.refresh=64}
    }
   }
   p.hits,p.misses,p.predictNS,p.calls=hits,misses,predictNS,0

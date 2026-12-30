@@ -702,3 +702,12 @@ func TestIndexWiringAdaptivePlannerCost(t *testing.T){
  if p.fastCost(1536,12,1,1,195_000_000) {t.Fatal("cold burst should restore expensive scoring")}
  if p.active {t.Fatal("cold burst did not disable fast mode")}
 }
+
+func TestIndexWiringExpensiveWarmPlannerRecovery(t *testing.T) {
+ t.Setenv("LIGHTLLAMA_ADAPTIVE_PREDICTION","1")
+ var p warmIndexPlanState
+ p.fastCost(0,0,1,1,0)
+ for i:=1;i<=64;i++ {p.fastCost(int64(i*24),0,1,1,int64(i)*7_000_000)}
+ if !p.active || p.refresh!=64 {t.Fatalf("expensive warm planner did not sample: %+v",p)}
+ if p.fastCost(1536,12,1,1,449_000_000) || p.active {t.Fatal("cold demand did not restore full scoring")}
+}
