@@ -1117,6 +1117,9 @@ func (w weightMatrix) matmat(xs [][]float32, rows, cols int) ([][]float32, error
 func (w weightMatrix) matmatW(xs [][]float32, rows, cols, maxWorkers int) ([][]float32, error) {
 	if w.trunk!=nil {
 		if len(xs)==1 {out,err:=w.matvecW(xs[0],rows,cols,maxWorkers);if err!=nil{return nil,err};return [][]float32{out},nil}
+		if w.rows!=rows || w.cols!=cols {return nil,fmt.Errorf("resident trunk projection shape mismatch")}
+		if out,ok:=w.trunk.d.runTrunkMulti(w,xs);ok{return out,nil}
+		gpuTrunkFallbacks.Add(1)
 		host,err:=w.trunk.load();if err!=nil{return nil,err}
 		return host.matmatW(xs,rows,cols,maxWorkers)
 	}
@@ -1273,6 +1276,10 @@ func ffnWeightMatricesBatchW(xs [][]float32, gate, up, down weightMatrix, hidden
 		out, err := ffnWeightMatricesW(xs[0], gate, up, down, hidden, inter, maxWorkers)
 		if err != nil { return nil, err }
 		return [][]float32{out}, nil
+	}
+	if gate.trunk!=nil && up.trunk!=nil && down.trunk!=nil && gate.rows==inter && gate.cols==hidden &&
+		up.rows==inter && up.cols==hidden && down.rows==hidden && down.cols==inter {
+		if out,ok:=gate.trunk.d.runTrunkMultiFFN(gate,up,down,xs);ok{return out,nil}
 	}
 	if gate.q!=nil && up.q!=nil && down.q!=nil && gate.q.rows==inter && gate.q.cols==hidden &&
 		up.q.rows==inter && up.q.cols==hidden && down.q.rows==hidden && down.q.cols==inter {

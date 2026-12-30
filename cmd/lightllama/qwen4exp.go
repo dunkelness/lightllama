@@ -824,6 +824,9 @@ func (m *qwen4Model) hcCombine(residual, blockOut, inject []float32) error {
 type qsaState struct {
 	K, V   [][]float32
 	IdxRaw [][]float32
+	// Completed blocks are immutable over appends; their normalized/rotated
+	// keys can be reused exactly. Rollback truncates this derived cache.
+	IdxPooled [][]float32
 	Pos    []int
 }
 
@@ -863,17 +866,26 @@ func (m *qwen4Model) qsaSelect(layer int, st *qsaState, qIdx, kNorm []float32) [
 		return all()
 	}
 	scores := make([]float32, complete)
+	cachePooled := speedEnvEnabled("LIGHTLLAMA_QSA_POOLED_CACHE")
 	scale := float32(1 / math.Sqrt(float64(cfg.IndexerDim)))
 	for b := 0; b < complete; b++ {
-		pooled := make([]float32, cfg.IndexerDim)
-		for j := 0; j < ratio; j++ {
-			raw := st.IdxRaw[b*ratio+j]
-			for i := range pooled {
-				pooled[i] += raw[i] / float32(ratio)
+		var pooled []float32
+		if cachePooled && b < len(st.IdxPooled) {
+			pooled = st.IdxPooled[b]
+		} else {
+			pooled = make([]float32, cfg.IndexerDim)
+			for j := 0; j < ratio; j++ {
+				raw := st.IdxRaw[b*ratio+j]
+				for i := range pooled {
+					pooled[i] += raw[i] / float32(ratio)
+				}
+			}
+			pooled = rmsNorm(pooled, kNorm, cfg.Eps)
+			m.ropePartial(pooled, st.Pos[b*ratio]) // block-start position
+			if cachePooled {
+				st.IdxPooled = append(st.IdxPooled, pooled)
 			}
 		}
-		pooled = rmsNorm(pooled, kNorm, cfg.Eps)
-		m.ropePartial(pooled, st.Pos[b*ratio]) // block-start position
 		var score float32
 		for h := 0; h < cfg.IndexerHeads; h++ {
 			qh := qIdx[h*cfg.IndexerDim : (h+1)*cfg.IndexerDim]
@@ -2523,8 +2535,17 @@ func (m *qwen4Model) restoreState(st *qwen4State, snap *qwen4StateSnapshot) {
 		// Release rejected speculative KV/index allocations before truncating.
 		clear(qs.K[n:])
 		clear(qs.V[n:])
-		clear(qs.IdxRaw[n:])
-		qs.K, qs.V, qs.IdxRaw, qs.Pos = qs.K[:n], qs.V[:n], qs.IdxRaw[:n], qs.Pos[:n]
+		// Dense (uncompressed) QSA has no raw index rows.
+		idxN := min(n, len(qs.IdxRaw))
+		clear(qs.IdxRaw[idxN:])
+		qs.K, qs.V, qs.IdxRaw, qs.Pos = qs.K[:n], qs.V[:n], qs.IdxRaw[:idxN], qs.Pos[:n]
+		if ratio := m.Cfg.Compress[i]; ratio > 0 {
+			blocks := min(len(qs.IdxPooled), idxN/ratio)
+			clear(qs.IdxPooled[blocks:])
+			qs.IdxPooled = qs.IdxPooled[:blocks]
+		} else {
+			qs.IdxPooled = nil
+		}
 	}
 	if st.PLE != nil {
 		for i, row := range st.PLE.History {
