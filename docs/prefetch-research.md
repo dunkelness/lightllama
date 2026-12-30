@@ -163,7 +163,7 @@ and byte identity; SSD budget zero with RAM-only prefetch and proven-data
 protection; speculative failure followed by exact retry; strict idle gate
 reserve; stale route deadline and explicit kill switch. Cold/warm M1 A/B still
 required. RAM-only speculative bytes may be lost at shutdown; offline
-prewarm must use a sufficient SSD budget and verify persisted coverage.
+prewarm must use a sufficient SSD budget and now verifies SSD presence explicitly, not RAM alone.
 
 Next: deadline promotion of in-flight reads at the CDN gate, latency-aware
 range merging of exact neighboring slices (there is already an offline

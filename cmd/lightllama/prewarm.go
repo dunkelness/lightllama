@@ -755,7 +755,7 @@ func verifyPresentLocal(cache *expertFetchCache, items []prewarmItem, promote bo
 	localOnly = make([]bool, len(items))
 	check := func(i int) {
 		it := items[i]
-		if cache.Has(it.Key, it.Bytes, promote) {
+		if cache.HasPersisted(it.Key, it.Bytes, promote) {
 			present[i] = true
 			return
 		}
@@ -1085,7 +1085,7 @@ func runPrewarm(plan *prewarmPlan, cache *expertFetchCache, opts prewarmOptions,
 			record(item, "failed", err)
 		case hit:
 			record(item, "cached", nil)
-		case cache.Has(item.Key, item.Bytes, false) || cache.storePendingKey(item.Key):
+		case cache.HasPersisted(item.Key, item.Bytes, false) || cache.storePendingKey(item.Key):
 			// Async store still writing: fetched, and the final
 			// verification below (after FlushStores) is the truth.
 			record(item, "fetched", nil)

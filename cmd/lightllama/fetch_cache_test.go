@@ -848,6 +848,9 @@ func TestExpertPrefetchDeadlineRAMOnly(t *testing.T) {
 	if m := c.Metrics(); m.StoredBytes != 0 || m.MemStoredBytes != 100 {
 		t.Fatalf("unexpected SSD/RAM accounting %+v", m)
 	}
+	if !c.Has(key,100,false) || c.HasPersisted(key,100,false) {
+		t.Fatal("RAM residence must not masquerade as offline persistence")
+	}
 	if !mustGet(t, c, key, 100, &calls) || calls.Load() != 1 {
 		t.Fatal("demand failed to reuse RAM-only prefetch")
 	}

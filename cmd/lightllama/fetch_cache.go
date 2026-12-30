@@ -746,9 +746,19 @@ func (c *expertFetchCache) GetSourced(key string, want int64, fetch func() ([]by
 // credit): prewarmed trunk is demanded data, not a prediction. Without
 // promote it is a pure read-only probe (dry-run / offline verify).
 func (c *expertFetchCache) Has(key string, want int64, promote bool) bool {
+	return c.has(key,want,promote,true)
+}
+
+// HasPersisted verifies a durable SSD chunk, not merely RAM residency.
+// Offline prewarm must not report a RAM-only slice as usable after restart.
+func (c *expertFetchCache) HasPersisted(key string, want int64, promote bool) bool {
+	return c.has(key,want,promote,false)
+}
+
+func (c *expertFetchCache) has(key string, want int64, promote, allowRAM bool) bool {
 	c.mu.Lock()
 	c.ensureScannedLocked()
-	if e, ok := c.memIndex[key]; ok && (want <= 0 || int64(len(e.data)) == want) {
+	if e, ok := c.memIndex[key]; allowRAM && ok && (want <= 0 || int64(len(e.data)) == want) {
 		if promote {
 			c.memClearPrefetchedLocked(e)
 			c.memLRU.MoveToBack(e.elem)
