@@ -1,5 +1,7 @@
 # LightLlama architecture: native core + distribution complement
 
+> **Development update (2026-12-30):** Actual routing remains authoritative. Current priorities are range coalescing for PLE, coordinated RAM/GPU residency and bounded speculative prefetch. Native GPU acceleration is complementary to distribution, not a replacement for it. See [current status and roadmap](current-status.md) and [source map](source-map.md).
+
 ## Objective (confirmed, not negotiable in this design)
 
 LightLlama is its own engine. The core is the native engine — MoE and

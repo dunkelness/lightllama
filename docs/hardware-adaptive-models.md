@@ -1,5 +1,7 @@
 # Hardware detection, adaptive RAM cache, installed models
 
+> **Development update (2026-12-30):** On the latest short M1 run the footprint was 12,918 MiB with a 4.5 GiB Metal resident charge and 4 GiB fetch RAM budget (these are not independent RAM pools). Preserve memory-pressure headroom rather than assigning the full 16 GiB. Auto-tuning is a roadmap item, not yet validated across devices. See [current status and roadmap](current-status.md) and [source map](source-map.md).
+
 ## Backend choice
 
 LightLlama detects CPU SIMD/cores/RAM, Apple Metal, NVIDIA CUDA,

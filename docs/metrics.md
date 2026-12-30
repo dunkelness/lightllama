@@ -1,5 +1,7 @@
 # Validation & metrics harness
 
+> **Development update (2026-12-30):** Report decode tok/s and TTFT separately from total time and tool completion. Use a fixed prompt, deterministic output check, repeated warm runs, memory pressure, predictor join and network requests. Single chat examples are not publishable medians. See [current status and roadmap](current-status.md) and [source map](source-map.md).
+
 `lightllama metrics` (alias `validate`) answers two questions generically,
 for any architecture the native engine can run:
 

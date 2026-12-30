@@ -1,5 +1,7 @@
 # LightLlama ML expert predictor: online learning per layer/token/topic/conversation
 
+> **Development update (2026-12-30):** The current warm short run recorded 23.225 s plan sum and 0.977 s join, but the long coding turn reported 305.737 s plan sum and 110.156 s join. Optimize cost-aware asynchronous planning with exact demand fallback; precision/recall alone do not measure throughput. Preserve authoritative expert selection. See [current status and roadmap](current-status.md) and [source map](source-map.md).
+
 **Status: wired as an opt-in replacement learner.**
 `LIGHTLLAMA_ML_PREDICTOR=1` makes this predictor the ML learner of
 the single prediction route in `index_wiring.go` (see "Integration

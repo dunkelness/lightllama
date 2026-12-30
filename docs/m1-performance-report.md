@@ -1,5 +1,7 @@
 # M1 performance report
 
+> **Development update (2026-12-30):** The long coding log illustrates why sums and wall times differ: 291.292 s predictor work, 110.156 s route-plan join, 81.909 s IO wall and 7,277 tiny PLE demand requests. Track route join and demand counts alongside tok/s, not only cache hit rate. The short run was 2.48 tok/s with zero matrix fallback. See [current status and roadmap](current-status.md) and [source map](source-map.md).
+
 The native chat prints a short [perf] report after each terminal response.
 Use LIGHTLLAMA_PERF_REPORT=1 to force it on stderr (including redirected
 output), or LIGHTLLAMA_PERF_REPORT=0 to suppress it. /stats keeps the last

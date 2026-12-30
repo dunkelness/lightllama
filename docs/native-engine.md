@@ -1,5 +1,7 @@
 # LightLlama native engine
 
+> **Development update (2026-12-30):** Recent common Metal improvements are selected by tensor format and shape; architecture-specific paths remain separate. The latest Qwen4 short user run reached 2.48 tok/s with no matrix fallback, but dense, other MoE and other backends require their own validation. See [current status and roadmap](current-status.md) and [source map](source-map.md).
+
 Goal: LightLlama itself is the engine, with HormigaAI philosophy: RAM for
 context/KV/operations, SSD cache for hot weight chunks, CDN (HTTP Range)
 for cold weights. Models are never downloaded whole.

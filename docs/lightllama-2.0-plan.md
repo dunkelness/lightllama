@@ -1,5 +1,7 @@
 # LightLlama 2.0 — auditoría técnica y plan de ejecución
 
+> **Development update (2026-12-30):** The next prioritized gates are predictor critical-path cost, tiny PLE/embedding ranges, GPU synchronization/fusion, coordinated cache residency, batch/speculative verification, and cross-model validation. The 5 tok/s target is not yet demonstrated; the latest short measured run is 2.48 tok/s. See [current status and roadmap](current-status.md) and [source map](source-map.md).
+
 Fecha de auditoría: 2026-12-29. Rama de trabajo: `main`.
 
 ## Objetivo del producto

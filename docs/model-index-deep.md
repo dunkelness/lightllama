@@ -1,5 +1,7 @@
 # LightLlama deep model index: dense, learned, default-on adaptive — up to 200 MiB RAM ceiling
 
+> **Development update (2026-12-30):** Keep persisted byte-range identity tied to the exact model and revision. For new predictor scheduling, validate hot/cold behavior, bounded RAM and reuse rather than expanding the index without measured benefit. See [current status and roadmap](current-status.md) and [source map](source-map.md).
+
 **Idea: Santos.** The shallow index (`docs/model-index.md`,
 `modelindex.go`) maps every tensor/expert/row range on SSD and derives
 the rest by arithmetic. The deep index spends a bounded slice of RAM

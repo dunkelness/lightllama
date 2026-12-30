@@ -1,5 +1,7 @@
 # Apple Silicon 16 GiB: Metal and memory fast path
 
+> **Development update (2026-12-30):** The short M1 user log now reports 2.48 decode tok/s, 55,581 commands and 0 matrix fallback attempts. Experimental group rows 2/4/8 and extended types remain opt-in. Repeat with `gpu-selftest metal` and the same benchmark prompt to select settings; command duty is not GPU occupancy. See [current status and roadmap](current-status.md) and [source map](source-map.md).
+
 This is an experimental native Metal acceleration path, not MLX and not a
 claim of measured end-to-end speedup. It preserves CPU fallback and existing
 model/streaming formats. Select Metal explicitly until measured CPU/Metal

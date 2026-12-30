@@ -1,5 +1,7 @@
 # Colibri analysis for LightLlama/HormigaAI
 
+> **Development update (2026-12-30):** Treat the preceding comparison as a design reference, not a current head-to-head benchmark. New native Metal paths need matched hardware, model, quantization and cache measurements before comparing throughput. See [current status and roadmap](current-status.md) and [source map](source-map.md).
+
 Source: https://github.com/JustVugg/colibri (Apache-2.0).
 
 What Colibri proves:

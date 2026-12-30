@@ -1,5 +1,7 @@
 # LightLlama con DSH
 
+> **Development update (2026-12-30):** For file-agent work, the native CLI can also be used independently of DSH: `lightllama agent qwen4:35b-a3b --files ~/proyecto --permission ask`, or `files:<dir> [task]` in the REPL. Keep permissions at ask unless deliberately changed. See [current status and roadmap](current-status.md) and [source map](source-map.md).
+
 DSH solo ve los modelos del daemon al que apunta. Si Ollama u otro
 proceso ocupa `127.0.0.1:11434`, `lightllama serve` no puede usar ese
 puerto y DSH seguirá viendo la lista de Ollama, no `lightllama list`.

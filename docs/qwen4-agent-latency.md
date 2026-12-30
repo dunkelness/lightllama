@@ -1,5 +1,7 @@
 # Qwen4 agent latency and streaming optimization
 
+> **Development update (2026-12-30):** The attached new coding log did not enter agent mode because `files:` lacked the slash. The alias is now recognized; test that `Agent on` appears before generation. Long prompts still show expensive predictor join and tiny PLE requests; optimize these separately from tool parsing. See [current status and roadmap](current-status.md) and [source map](source-map.md).
+
 The observed Mac mini M1 log had approximately 0.37–0.58 generated tokens/s
 during agent steps and TTFT of 67 seconds to over 20 minutes. Raw decode
 speed and TTFT need separate measurements. A 2-second token is 0.5 tok/s.

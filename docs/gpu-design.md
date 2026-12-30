@@ -1,5 +1,7 @@
 # GPU backend design (Metal / MLX / CUDA / Vulkan)
 
+> **Development update (2026-12-30):** Native Metal now includes resident buffer/pipeline caches, grouped MoE and head projections, SSM pair grouping and opt-in SIMD extensions. CPU regression and host mock syntax passed for aa8e4c4; Apple SDK compilation and M1 token identity are independent gates. Do not extrapolate Metal coverage to CUDA or Vulkan. See [current status and roadmap](current-status.md) and [source map](source-map.md).
+
 Status: detection + honest CPU-SIMD fallback for native GGUF, a real
 MLX adaptor on Apple Silicon, native kernel sources + host bindings
 in `internal/gpu` (below), and now opt-in engine dispatch of resident

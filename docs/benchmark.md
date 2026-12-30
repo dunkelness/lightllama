@@ -1,5 +1,7 @@
 # Benchmark notes
 
+> **Development update (2026-12-30):** New user measurements: 2.48 tok/s (130 generated tokens, TTFT 8.881 s, total 62.835 s) on M1 16 GiB with Qwen4 35B-A3B; two longer unsuccessful coding turns reached 1.30 and 1.57 tok/s. These are single runs with different cache/context conditions, not medians. Keep the historical figures above; publish a comparable warm median and range before a speed claim. See [current status and roadmap](current-status.md) and [source map](source-map.md).
+
 Updated 2026-12-26 (next release 1.9.0, not yet published; the
 2026-12-25 numbers below were measured with version 1.8.0).
 Machine: Linux x86_64 VM, 4 vCPU visible (~1.5 CPU quota, shared/noisy),

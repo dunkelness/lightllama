@@ -1,5 +1,7 @@
 # Metal en el Mac mini M1: protocolo exacto de validación
 
+> **Development update (2026-12-30):** Current user logs validate earlier quantization/grouped kernels and show zero matrix fallback attempts. The old limitations above about unsupported IQ1_S/IQ2_XXS and pointer-only expert caching describe the initial design, not current Metal paths. Actual coverage depends on the active backend and tensor format; run the selftest and token identity gate on the exact build. See [current status and roadmap](current-status.md) and [source map](source-map.md).
+
 Estado honesto a 2026-12-26 (VM Linux, sin Mac): el dispatch Metal está
 **implementado y armado solo como opt-in**, pero **ninguna ejecución GPU
 está probada**. Lo verificado en la VM: tests de la referencia CPU y de

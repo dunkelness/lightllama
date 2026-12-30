@@ -1,5 +1,7 @@
 # LightLlama terminal agent (no DSH)
 
+> **Development update (2026-12-30):** The REPL now accepts `files:<dir> [task]` as well as `/files:<dir> [task]`, including a pasted Markdown-escaped colon. `files:off` is equivalent to `/files off`; `files` alone remains ordinary text. The grant remains restricted to an existing directory and permission checks still apply. Regression cases cover inline tasks, scope-only commands, quoted paths, confirmation, revocation, invalid paths and one-shot input. Use `go test ./cmd/lightllama -run 'Test(TerminalAgent|RunChat|ParseAgentCommandArgs)' -count=1`. For the coding-latency case, see current status. See [current status and roadmap](current-status.md) and [source map](source-map.md).
+
 LightLlama can act as a coding/file agent directly in the terminal.
 Grant it one directory; the model gets tools over that tree and the
 loop runs locally: model -> tool call -> execution -> result -> model,

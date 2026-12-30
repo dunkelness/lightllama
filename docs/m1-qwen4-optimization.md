@@ -1,5 +1,7 @@
 # Qwen4 en M1 16 GB: diagnóstico, cambios y protocolo de medición
 
+> **Development update (2026-12-30):** Latest short user run: 2.48 decode tok/s, 8.881 s TTFT, 29.186 s GPU device time and 0 matrix fallback attempts. Long prompts are still slower. Focus next on predictor join, small PLE range batching and fully resident intermediate activations before claiming 5 tok/s. See [current status and roadmap](current-status.md) and [source map](source-map.md).
+
 Contexto: Mac mini M1, 16 GB RAM unificada, fibra 300 Mb/s
 (≈37,5 MB/s teóricos). Qwen4-35B-A3B nativo funcionaba lento sin
 error (RAM 8,35/16 GB, swap 557 MB); qwen2.5 vía llama.cpp daba

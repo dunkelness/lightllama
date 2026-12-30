@@ -13,6 +13,11 @@ jobs:
           cache: false
       - name: Tool protocol regressions
         run: go test ./cmd/lightllama/toolcall -count=1
+      - name: Terminal agent and REPL regressions
+        env:
+          CGO_ENABLED: '0'
+          LIGHTLLAMA_BACKEND: cpu
+        run: go test ./cmd/lightllama -run 'Test(TerminalAgent|RunChat|ParseAgentCommandArgs)' -count=1
       - name: Native CPU regression gate
         env:
           CGO_ENABLED: '0'

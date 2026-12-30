@@ -1,5 +1,23 @@
 # 🪶 LightLlama
 
+## Development status · 2026-12-30
+
+- **[Current status and roadmap](docs/current-status.md)** — measured M1 results,
+  architecture support, remaining bottlenecks, reproducible tests and targets.
+- **[Source map](docs/source-map.md)** — repository-wide file-by-file reference
+  for source, tests, scripts, indexes and documentation.
+- **[Native correctness CI](.github/workflows/native-ci.yml)** — protocol, agent,
+  CPU regressions, Metal host syntax and Apple Silicon build gates.
+
+Latest user-provided Mac mini M1 16 GB result: Qwen4 35B-A3B, 130 generated tokens,
+2.48 decode tokens/s, TTFT 8.881 s, Metal, zero matrix fallback attempts. This is
+a single warm chat measurement, not a published median; long agent/coding
+prompts are still slower. The next target is stable 5 tok/s, not a claim.
+
+Inside the REPL, both `/files:<dir> [task]` and `files:<dir> [task]` grant
+the terminal agent a workspace; quote paths with spaces. Default permission
+is ask, and `/files off` revokes. See [agent guide](docs/agent.md).
+
 ## Quickstart (anyone)
 
 ```bash

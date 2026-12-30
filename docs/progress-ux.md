@@ -1,5 +1,7 @@
 # Live progress UX (`run` / agent / `pull` / `update`)
 
+> **Development update (2026-12-30):** Latest terminal output includes post-turn `[perf]` and resource status. Label GPU command duty as a proxy, preserve TTFT and recent/average tok/s, and distinguish agent tool state from ordinary chat. See [current status and roadmap](current-status.md) and [source map](source-map.md).
+
 One terminal line, redrawn in place (`\r` + clear-to-EOL) a few
 times a second — never repeated "waiting" lines, never silence
 until the first token. Implemented in

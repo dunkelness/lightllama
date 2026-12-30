@@ -1,5 +1,7 @@
 # LightLlama experiments: falsifiable hypotheses and A/B protocol
 
+> **Development update (2026-12-30):** Add matched A/B tests for SIMD row groups 2/4/8 and extended formats, short chat versus long coding prompts, local range coalescing and predictor cost. Keep raw tokens, reference output and memory-pressure checks; speculative candidates are not counted as generated tokens. See [current status and roadmap](current-status.md) and [source map](source-map.md).
+
 **Idea: Santos** — RAM for context/operations, weights on SSD/CDN, fetch
 only the useful ranges. This document is the scientific-method layer
 over that idea: every optimisation is a hypothesis that can lose, with

@@ -1,5 +1,7 @@
 # Comparative: Ollama vs llama.cpp vs Colibri vs LightLlama
 
+> **Development update (2026-12-30):** The comparison above is historically scoped to its stated VM and cache conditions. The separate M1 result of 2.48 decode tok/s is not directly comparable; repeat each backend with the same model digest, prompt and hardware. See [current status and roadmap](current-status.md) and [source map](source-map.md).
+
 Updated 2026-12-26. VM: Linux x86_64, 4 vCPU visible
 (~1.5 CPU quota, shared/noisy), 7.8 GiB RAM, CPU only, slow CDN
 (~2.3 MB/s aggregate). Numbers below are measured on this VM unless marked

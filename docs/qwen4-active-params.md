@@ -1,5 +1,7 @@
 # Qwen4-35B-A3B: parámetros/bytes activos por token y por prompt
 
+> **Development update (2026-12-30):** Active parameter count bounds work per token but is not a speed estimate by itself: total footprint, quantized bytes, PLE lookups, command synchronization, expert locality and routing cost matter. Latest measured short run is 2.48 tok/s. See [current status and roadmap](current-status.md) and [source map](source-map.md).
+
 Calculado el 2026-12-26 desde el código y los datos ya medidos del repo
 (`qwen4exp.go`, `ssm.go`, `analyze_plan.go`, `docs/model-index.md`,
 `docs/benchmark.md`, `docs/native-engine.md`), sin tocar el motor.

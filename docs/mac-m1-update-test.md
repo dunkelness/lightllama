@@ -1,5 +1,7 @@
 # Mac mini M1: update, test the three big models, evaluate
 
+> **Development update (2026-12-30):** Source update: `lightllama update --channel main --build metal`. First run the Metal selftest, then use a fixed prompt and capture `[perf]`; compare a repeat-4 warm benchmark, and test the terminal agent with both `/files:` and `files:`. Do not assume the previous binary's selftest proves a newer kernel. See [current status and roadmap](current-status.md) and [source map](source-map.md).
+
 No GitHub Release exists yet. Two routes work today:
 - Old binary without the `update` command: one-command bootstrap
   below (downloads latest main source tarball, builds with Go,

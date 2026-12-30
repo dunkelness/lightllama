@@ -1,5 +1,7 @@
 # LightLlama model index: a persistent SSD map of every useful byte range
 
+> **Development update (2026-12-30):** Active model catalogs and indexes are not proof of correct end-to-end inference. Verify exact ranges, revisions, checksums and cache behavior; the new PLE optimization target is to coalesce tiny requests without changing requested tensor bytes. See [current status and roadmap](current-status.md) and [source map](source-map.md).
+
 **Idea: Santos.** RAM is for context and operations; weights live on SSD or
 on the CDN. Before fetching a single weight byte, walk the model's GGUF
 headers once, build a persistent index on SSD of exactly where every useful

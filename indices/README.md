@@ -1,5 +1,7 @@
 # Pre-generated model indexes
 
+> **Development update (2026-12-30):** Indexes describe exact ranges, not model quality or throughput. Preserve the manifest and checksums when updating; use the matching model revision. For current architecture and benchmark status, see the linked engineering roadmap. See [current status and roadmap](../docs/current-status.md) and [source map](../docs/source-map.md).
+
 The persistent model index (every tensor/expert byte range, class and
 heat — see `docs/model-index.md`) for well-known models, built once
 from GGUF headers only and committed here so a fresh install can fetch

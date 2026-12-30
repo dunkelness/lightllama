@@ -1,5 +1,7 @@
 # Release process
 
+> **Development update (2026-12-30):** Source builds from `main` are not stable tagged releases. The CI mock Metal syntax and portable cross-compile are not hardware validation. Require reproducible M1 selftest and token identity before advertising default experimental paths or performance claims. See [current status and roadmap](current-status.md) and [source map](source-map.md).
+
 - Version lives in one place: the Makefile `VERSION` names the next
   release's assets and only `make release` stamps it into the binary
   (`-X main.version`); working-tree builds report an honest
