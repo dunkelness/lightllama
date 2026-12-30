@@ -258,6 +258,9 @@ type expertFetchCache struct {
 	// PrefetchAsync against cfg.PrefetchInflightBytes.
 	prefetchInflight int64
 	metrics          fetchCacheMetrics // counters only; sizes filled on snapshot
+	// Expert-only demand observations for the planner. PLE/embedding misses
+	// must not mark the expert working set cold.
+	expertDemandHits, expertDemandMisses int64
 	predictor        *expertPredictor  // ranked router-history prediction (hybrid.go)
 
 	sem        chan struct{}
@@ -922,6 +925,7 @@ func (c *expertFetchCache) FlushPrefetch() fetchCacheMetrics {
 // when the bytes came from a local model file (hybrid.go): no CDN
 // accounting, no chunk-cache store (no duplicate disk).
 func (c *expertFetchCache) get(key string, want int64, fetch func() ([]byte, bool, error), prefetch bool) ([]byte, bool, error) {
+	expertDemand := !prefetch && strings.Contains(key, ":expert")
 	if fetch == nil {
 		return nil, false, fmt.Errorf("fetch cache %s: nil fetch function", key)
 	}
@@ -946,6 +950,7 @@ func (c *expertFetchCache) get(key string, want int64, fetch func() ([]byte, boo
 					c.markUsedLocked(se)
 				}
 				c.metrics.Hits++
+				if expertDemand { c.expertDemandHits++; expertPlannerHits.Add(1) }
 				c.metrics.MemHits++
 				c.metrics.HitBytes += int64(len(data))
 				c.metrics.ServedBytes += int64(len(data))
@@ -1043,6 +1048,7 @@ func (c *expertFetchCache) get(key string, want int64, fetch func() ([]byte, boo
 			c.markUsedLocked(e)
 			c.memAdmitLocked(key, data)
 			c.metrics.Hits++
+			if expertDemand { c.expertDemandHits++; expertPlannerHits.Add(1) }
 			c.metrics.SSDHits++
 			c.metrics.HitBytes += int64(len(data))
 			c.metrics.ServedBytes += int64(len(data))
@@ -1119,6 +1125,7 @@ func (c *expertFetchCache) get(key string, want int64, fetch func() ([]byte, boo
 					c.metrics.LocalHits++
 					c.metrics.LocalBytes += size
 					c.metrics.Hits++
+					if expertDemand { c.expertDemandHits++; expertPlannerHits.Add(1) }
 					c.metrics.HitBytes += size
 					c.metrics.ServedBytes += size
 				}
@@ -1129,6 +1136,7 @@ func (c *expertFetchCache) get(key string, want int64, fetch func() ([]byte, boo
 					c.metrics.PrefetchBytes += size
 				} else {
 					c.metrics.Misses++
+					if expertDemand { c.expertDemandMisses++; expertPlannerMisses.Add(1) }
 					recordCDNMissClass(key,size)
 					c.metrics.ServedBytes += size
 				}
@@ -1650,7 +1658,7 @@ func (s *shardSet) prefetchNextLayerPlan(layer int, choices []ExpertChoice, stag
 	fast:=false
 	if len(decode)>0 && decode[0] && s.index!=nil && speedEnvEnabled("LIGHTLLAMA_METAL_WARM_PLAN") {
 		if d:=activeGPUDispatcher.Load();d!=nil && d.moeSupported() {
-			c.mu.Lock();hits,misses:=c.metrics.Hits,c.metrics.Misses;c.mu.Unlock()
+			c.mu.Lock();hits,misses:=c.expertDemandHits,c.expertDemandMisses;c.mu.Unlock()
 			fast=s.index.fastWarmPlan(layer,hits,misses)
 		}
 	}
@@ -1774,6 +1782,13 @@ func (s *shardSet) schedulePredictedExperts(target int,predicted []int,budget in
 
 func (s *shardSet) prefetchLookahead(plans []lookaheadForecast, stage func(int,[]int),remaining int64,decode bool) int64 {
 	if len(plans)==0 || nativeResources.level.Load()!=0 || !prefetchEnabled() {return 0}
+	// Keep shadow learning/quality measurements, but skip far staging on
+	// warm fast-plan layers; next-layer demand remains authoritative.
+	if decode && s.index != nil && speedEnvEnabled("LIGHTLLAMA_METAL_WARM_PLAN") &&
+		s.index.skipWarmFarPlan(plans[0].target-plans[0].distance) {
+		expertFarWarmSkipped.Add(1)
+		return 0
+	}
 	budget:=min(int64(24<<20),remaining)
 	if b:=prefetchCallBudgetBytes();b>=0 {budget=min(budget,b/4)}
 	initial:=budget

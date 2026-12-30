@@ -2288,7 +2288,7 @@ func (m *qwen4Model) prefillBatchCollect(prompt []int, st *qwen4State, progress 
 // sampling against the top-k/top-p/penalty-transformed distribution
 // is not implemented, and faking it would change the distribution.
 // auto additionally disables itself for the rest of the generation
-// if acceptance stays under 30% after 8 rounds.
+// if acceptance stays under 50% after 8 rounds; adaptive draft lengths.
 
 func promptCacheEnabled() bool { return speedEnvEnabled("LIGHTLLAMA_PROMPT_CACHE") }
 
@@ -2343,6 +2343,29 @@ func ngramDraft(history []int, k int) []int {
 		}
 	}
 	return nil
+}
+
+// ngramDraftKnown uses the already sampled first token to reject bad
+// drafts before copying recurrent state or running a speculative batch.
+// Search a bounded suffix of history, longest context first. Continuations
+// must end before the current suffix (no copying unknown overlapping data).
+func ngramDraftKnown(history []int,k,next int) []int {
+    if k<2 || len(history)<5 {return nil}
+    const maxSearch=4096
+    from:=max(0,len(history)-maxSearch)
+    for order:=min(8,(len(history)-2)/2);order>=2;order-- {
+        suffixStart:=len(history)-order
+        for i:=suffixStart-order-2;i>=from;i-- {
+            start:=i+order
+            if history[start]!=next {continue}
+            match:=true
+            for j:=0;j<order;j++ {if history[i+j]!=history[suffixStart+j] {match=false;break}}
+            if !match {continue}
+            end:=min(start+k,suffixStart)
+            if end-start>=2 {return append([]int(nil),history[start:end]...)}
+        }
+    }
+    return nil
 }
 
 // qwen4StateSnapshot is a restorable copy of the mutable state:
@@ -2595,6 +2618,8 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 	specMode := speculativeMode()
 	specOn := specMode != "" && cfg.sanitized().Temperature <= 0
 	specRounds, specDrafted, specAccepted := 0, 0, 0
+	draftLimit:=4
+	if specMode=="auto" {draftLimit=2}
 	var snap *qwen4StateSnapshot
 	generated := []int{}
 	emit := func(next int) error {
@@ -2618,8 +2643,8 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 		// Exact speculative round: draft must start with the token
 		// greedy sampling already chose, then every following draft
 		// token must equal greedy sampling at its verified position.
-		if specOn && len(generated)+1 < maxNew {
-			if draft := ngramDraft(history, min(4, maxNew-len(generated))); len(draft) >= 2 && draft[0] == next {
+		if specOn && nativeResources.level.Load()==0 && len(generated)+1 < maxNew {
+			if draft := ngramDraftKnown(history, min(draftLimit, maxNew-len(generated)),next); len(draft) >= 2 {
 				// Truncate at an EOS draft token: generation would
 				// stop there, never emit or feed it.
 				for i, d := range draft {
@@ -2646,6 +2671,7 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 					specDrafted += len(draft)
 					if accepted {
 						specAccepted += len(draft)
+						if specMode=="auto" {draftLimit=min(4,draftLimit+1)}
 						recordSpeculative(len(draft), len(draft))
 						step = collected[len(collected)-1]
 						fedIDs = append(fedIDs, draft...)
@@ -2659,9 +2685,10 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 					}
 					recordSpeculative(len(draft), 0)
 					m.restoreState(st, snap)
-					if specMode == "auto" && specRounds >= 8 && specAccepted*10 < specDrafted*3 {
-						specOn = false
-					}
+					if specMode == "auto" {
+                        draftLimit=max(2,draftLimit-1)
+                        if specRounds>=8 && specAccepted*2<specDrafted {specOn=false}
+                    }
 					// fall through: emit next normally below
 				}
 			}

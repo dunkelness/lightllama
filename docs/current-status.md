@@ -121,3 +121,34 @@ Goal on the 16 GiB M1: stable >=5 decode tok/s for Qwen4 with warm caches;
 2.48 corresponds to ~403 ms/token, 5 to 200 ms/token. This requires ~50%
 less critical-path time. Ten tok/s is a stretch goal (~100 ms/token),
 not a demonstrated result. For other models report measured speed separately.
+
+## Optimization round: expert-only adaptive pricing and PLE paging
+
+- The warm planner now observes expert demand hits/misses only; PLE and
+  embedding requests no longer incorrectly switch it into cold pricing.
+  A 64-call window enters warm mode at <=2% expert misses (at least 256
+  observations), returns to expensive planning on a >5% burst of at least
+  eight misses, and rotates full pricing every eighth layer/token combination.
+  Far staging is skipped on warm fast-plan layers; shadow learning remains.
+  `LIGHTLLAMA_METAL_WARM_PLAN=0` disables the fast path.
+- `LIGHTLLAMA_PLE_PAGE_ROWS=16` (default, 0 or 1 disables) fetches a bounded,
+  aligned row page only for missing exact rows of the PLE table. Existing
+  exact-row entries are reused; a page is capped at 16 KiB, never crosses
+  the tensor end, and is sliced before dequantization. Pressure disables
+  paging; a failed page retries only the requested row. Pages can increase
+  bytes for random accesses; compare both request count and IO wall time.
+- `LIGHTLLAMA_SPECULATIVE=auto` remains opt-in and greedy-only. It searches
+  bounded history for a longer repeated suffix whose first continuation
+  matches the already sampled token, starts with two draft positions and
+  adjusts up to four. Every candidate still goes through model verification;
+  rejection restores the recurrent/KV state. Auto stops speculation after
+  sustained poor acceptance. Test exact token identity before using.
+- New report fields: expert_plan_hits, expert_plan_misses, far_warm_skips,
+  ple_page_lookups, ple_page_fallbacks. Page lookups count logical attempts
+  (not HTTP requests), and actual CDN counts remain in cdn_demand_by_type.
+
+These are unmeasured hypotheses on the user's M1, not a 5 tok/s achievement.
+Compare long coding and short chat on both defaults and controls, with
+identical prompt, seed and cache conditions. CPU regressions cover warm-plan
+classification/hysteresis, exact page ranges and fallback, and known-first
+draft selection; hardware checks are still required.

@@ -1690,17 +1690,25 @@ func (p *warmIndexPlanState) fast(hits,misses int64,layer,token int) bool {
  }
  p.calls++
  dh,dm:=hits-p.hits,misses-p.misses
- // Re-enter full pricing quickly, even before a window ends.
- if dm>=8 && dm*100>dh+dm {p.active=false}
+ // These are expert-only observations. Hysteresis avoids repeatedly
+ // falling back to expensive pricing on an occasional missing expert.
+ // A burst of >5% expert misses still switches to full pricing immediately.
+ if dm>=8 && dm*20>dh+dm {p.active=false}
  if p.calls>=64 {
-  if dh+dm>=256 {p.active=dm*200<=dh+dm}
+  if dh+dm>=256 {p.active=dm*50<=dh+dm}
   p.hits,p.misses,p.calls=hits,misses,0
  }
- return p.active && (layer+token)%4!=0
+ // Periodic full pricing rotates across all layers and token positions.
+ return p.active && (layer+token)%8!=0
 }
 func (w *indexWiring) fastWarmPlan(layer int,hits,misses int64) bool {
  w.mu.Lock();defer w.mu.Unlock()
  return w.warmPlan.fast(hits,misses,layer,w.tokenPos)
+}
+
+func (w *indexWiring) skipWarmFarPlan(layer int) bool {
+ w.mu.Lock();defer w.mu.Unlock()
+ return w.warmPlan.active && (layer+w.tokenPos)%8!=0
 }
 
 // predictNextExperts is the single prediction route: it ranks

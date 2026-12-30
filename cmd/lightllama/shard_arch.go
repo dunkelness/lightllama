@@ -50,6 +50,36 @@ func (s *shardSet) tensorRawRowFetcher(name string, hidden int) (rawRowFetcher, 
 	}, typ, true
 }
 
+// fetchPLEPagedRow fetches an exact row from a small aligned page. Existing
+// single-row chunks remain useful; a page is only requested when that exact
+// row is not already cached. Concurrent requests for the same page use the
+// existing range-cache singleflight. Quantization is decoded AFTER slicing,
+// so the returned bytes are identical to the single-row path.
+// The page never crosses the tensor boundary and failure falls back to the
+// exact original request (e.g. unavailable range or network issue).
+func fetchPLEPagedRow(start, pageRows int, totalRows uint64, rowBytes int64,
+    cached func(int,int) bool, load func(int,int)([]byte,error)) ([]byte,error) {
+    if pageRows<=1 || start<0 || uint64(start)>=totalRows || rowBytes<=0 ||
+        cached(start,1) {
+        return load(start,1)
+    }
+    // Clamp overfetch to 16 KiB, even on an unexpectedly wide table.
+    pageRows=min(pageRows,int((16<<10)/rowBytes))
+    if pageRows<=1 { return load(start,1) }
+    base:=start-start%pageRows
+    count:=pageRows
+    if left:=totalRows-uint64(base); left<uint64(count) { count=int(left) }
+    if count<=1 {return load(start,1)}
+    plePageLookups.Add(1)
+    data,err:=load(base,count)
+    if err!=nil || int64(len(data))!=int64(count)*rowBytes {
+        plePageFallbacks.Add(1)
+        return load(start,1)
+    }
+    offset:=int64(start-base)*rowBytes
+    return data[offset:offset+rowBytes],nil
+}
+
 // shardTensorRowFetcher is tensorRowFetcher routed to the owning shard:
 // row Ranges use that shard's file and DataStart, and the SSD cache key
 // carries the shard file name so rows never collide across shards.
@@ -80,11 +110,30 @@ func (s *shardSet) tensorRowFetcher(name string, hidden int) (func(start, count 
 	if ism, istart, irowBytes, ityp, iok := s.indexRowGeometry(name, hidden); iok {
 		sm, base, rowBytes, typ = ism, istart, irowBytes, ityp
 	}
-	return func(start, count int) ([]float32, error) {
+	fetchRows := func(start, count int) ([]byte,error) {
 		length := int64(count) * rowBytes
 		byteStart := base + int64(start)*rowBytes
 		key := rowChunkCacheKey(sm, name, start, count, byteStart, length)
 		data, _, err := fetchModelChunk(sm, key, byteStart, length)
+		return data,err
+	}
+	pageRows:=0
+	var totalRows uint64
+	if name=="per_layer_token_embd.weight" && len(st.Tensor.Dims)==2 && speedEnvEnabled("LIGHTLLAMA_PLE_PAGE_ROWS") {
+		totalRows=st.Tensor.Dims[1]
+		pageRows=int(min(int64(64),max(int64(0),gpuEnvInt64("LIGHTLLAMA_PLE_PAGE_ROWS",16))))
+	}
+	return func(start, count int) ([]float32, error) {
+		var data []byte
+		var err error
+		if count==1 && pageRows>1 && nativeResources.level.Load()==0 {
+			data,err=fetchPLEPagedRow(start,pageRows,totalRows,rowBytes,
+				func(row,n int)bool {
+					length:=int64(n)*rowBytes;byteStart:=base+int64(row)*rowBytes
+					key:=rowChunkCacheKey(sm,name,row,n,byteStart,length)
+					return defaultExpertFetchCache().hasStored(key,length)
+				},fetchRows)
+		} else {data,err=fetchRows(start,count)}
 		if err != nil {
 			return nil, err
 		}

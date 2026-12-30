@@ -241,3 +241,58 @@ func TestQwen4SpeculativeExact(t *testing.T) {
 		t.Fatalf("speculative=%v greedy=%v", got, want)
 	}
 }
+
+func TestQwen4ExpertPlannerIgnoresPLEMisses(t *testing.T) {
+    c:=newExpertFetchCache(fetchCacheConfig{Dir:t.TempDir(),BudgetBytes:1<<20,MemBudgetBytes:1<<20})
+    get:=func(key string) {
+        t.Helper()
+        if _,_,err:=c.Get(key,4,func()([]byte,error){return []byte{1,2,3,4},nil});err!=nil {t.Fatal(err)}
+    }
+    get("blk.0.ffn_gate_exps.weight:expert2")
+    get("blk.0.ffn_gate_exps.weight:expert2")
+    for i:=0;i<32;i++ {get(fmt.Sprintf("per_layer_token_embd.weight:rows:%d",i))}
+    c.mu.Lock();h,m:=c.expertDemandHits,c.expertDemandMisses;c.mu.Unlock()
+    if h!=1 || m!=1 {t.Fatalf("expert hits=%d misses=%d; PLE must not affect them",h,m)}
+    var p warmIndexPlanState
+    if p.fast(0,0,1,0) {t.Fatal("cold planner cannot start warm")}
+    for i:=1;i<=64;i++ {p.fast(int64(i*20),0,1,0)}
+    if !p.active || !p.fast(1300,0,1,0) {t.Fatal("warm expert cache did not activate cheap plan")}
+    if p.fast(1300,0,0,0) {t.Fatal("periodic full pricing must still run")}
+    if p.fast(1300,30,1,0) || p.active {t.Fatal("expert miss burst must restore full pricing")}
+}
+
+func TestQwen4PLEPageExactAndFallback(t *testing.T) {
+    var calls [][2]int
+    all:=make([]byte,35*3)
+    for i:=range all {all[i]=byte(i)}
+    load:=func(start,count int)([]byte,error) {
+        calls=append(calls,[2]int{start,count})
+        if start<0 || start+count>35 {return nil,fmt.Errorf("out of range")}
+        return all[start*3:(start+count)*3],nil
+    }
+    cold:=func(int,int)bool{return false}
+    for _,row:=range []int{0,7,15,16,34} {
+        got,err:=fetchPLEPagedRow(row,16,35,3,cold,load)
+        if err!=nil || fmt.Sprint(got)!=fmt.Sprint(all[row*3:(row+1)*3]) {t.Fatalf("row=%d got=%v err=%v",row,got,err)}
+    }
+    want:=[][2]int{{0,16},{0,16},{0,16},{16,16},{32,3}}
+    if fmt.Sprint(calls)!=fmt.Sprint(want) {t.Fatalf("calls=%v want=%v",calls,want)}
+    calls=nil
+    got,err:=fetchPLEPagedRow(7,16,35,3,func(start,count int)bool{return start==7&&count==1},load)
+    if err!=nil || fmt.Sprint(got)!=fmt.Sprint(all[21:24]) || fmt.Sprint(calls)!="[[7 1]]" {t.Fatalf("legacy hit: %v %v %v",got,err,calls)}
+    calls=nil
+    got,err=fetchPLEPagedRow(7,16,35,3,cold,func(start,count int)([]byte,error){
+        if count>1 {return nil,fmt.Errorf("simulated page failure")}
+        return load(start,count)
+    })
+    if err!=nil || fmt.Sprint(got)!=fmt.Sprint(all[21:24]) || fmt.Sprint(calls)!="[[7 1]]" {t.Fatalf("fallback: %v %v %v",got,err,calls)}
+}
+
+func TestQwen4NgramDraftKnown(t *testing.T) {
+    // The most recent occurrence has wrong continuation (9); older match
+    // starts with the authoritative token (4), avoiding a wasted draft.
+    hist:=[]int{1,2,3,4,5,6,1,2,3,9,8,1,2,3}
+    if got:=ngramDraftKnown(hist,4,4);len(got)<2 || got[0]!=4 || got[1]!=5 {t.Fatalf("draft=%v",got)}
+    if got:=ngramDraftKnown(hist,4,99);got!=nil {t.Fatalf("wrong first token draft=%v",got)}
+    if got:=ngramDraftKnown(hist,1,4);got!=nil {t.Fatalf("one-token draft=%v",got)}
+}

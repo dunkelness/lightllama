@@ -103,3 +103,7 @@ concurrent projection/FFN path. Compare warm decode speed and
 `gpu_call_sum_s`, `gpu_device_s`, `moe_experts` and `moe_groups`.
 Larger groups can be less beneficial if IO is slow or memory pressure
 is high. Numerical first-use checks and fallback remain enabled by default.
+
+## Expert-only plan and PLE page counters
+
+The new line reports `expert_plan_hits` / `expert_plan_misses` (actual expert demand observations used by the warm planner), `far_warm_skips` (suppressed far speculative staging), and `ple_page_lookups` / `ple_page_fallbacks` (logical attempts and exact-row retries, not network requests). Compare `cdn_demand_by_type`, `route_plan_join_s`, `ple_join_s` and decode tok/s. Disable paging with `LIGHTLLAMA_PLE_PAGE_ROWS=0` to A/B; disable adaptive warm planning with `LIGHTLLAMA_METAL_WARM_PLAN=0`. Use the same binary and prompt, and report both warm and novel coding workloads.

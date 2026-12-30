@@ -20,6 +20,8 @@ var (
  expertPlanCalls atomic.Int64
  expertPlanFast,expertPlanRecordNS,expertPlanPredictNS,expertPlanScheduleNS atomic.Int64
  mergedHeadGroups,mergedHeadRows atomic.Int64
+ expertPlannerHits,expertPlannerMisses,expertFarWarmSkipped atomic.Int64
+ plePageLookups,plePageFallbacks atomic.Int64
 )
 // Classify actual CDN misses, not predicted cache probes. Hashed
 // embeddings can be only a few hundred bytes but pay full HTTP latency.
@@ -46,6 +48,7 @@ type perfSnapshot struct {
  unsupportedTypes [64]int64
  moeMismatch int64
  routeJoinNS int64
+ expertPlannerHits,expertPlannerMisses,expertFarWarmSkipped,plePageLookups,plePageFallbacks int64
  localMissHits,localMissProbes int64
  pleFetchNS,pleJoinNS,pleRows int64
  cdnClassCount,cdnClassBytes [6]int64
@@ -62,6 +65,8 @@ func capturePerfSnapshot() perfSnapshot {
  p.ssmPairGroups=gpuSSMPairGroups.Load()
  p.cpuSeconds,_=processCPUSeconds()
  p.routeJoinNS=routePlanJoinNS.Load()
+ p.expertPlannerHits,p.expertPlannerMisses,p.expertFarWarmSkipped=expertPlannerHits.Load(),expertPlannerMisses.Load(),expertFarWarmSkipped.Load()
+ p.plePageLookups,p.plePageFallbacks=plePageLookups.Load(),plePageFallbacks.Load()
  p.localMissHits,p.localMissProbes=localGGUFMissHits.Load(),localGGUFMissProbes.Load()
  p.pleFetchNS,p.pleJoinNS,p.pleRows=pleFetchNS.Load(),pleJoinNS.Load(),pleRowsFetched.Load()
  for i:=range p.cdnClassCount {p.cdnClassCount[i]=cdnMissClassCount[i].Load();p.cdnClassBytes[i]=cdnMissClassBytes[i].Load()}
@@ -103,6 +108,7 @@ func formatPerfReport(t *turnStats, a,b perfSnapshot) string {
  fmt.Fprintf(&s,"[perf] gpu_prefill_ffn_groups=%d gpu_prefill_ffn_positions=%d gpu_ssm_pair_groups=%d\n",b.multiFFNGroups-a.multiFFNGroups,b.multiFFNPositions-a.multiFFNPositions,b.ssmPairGroups-a.ssmPairGroups)
  fmt.Fprintf(&s,"[perf] trunk_gpu_hits=%d trunk_host_weight_mib_avoided=%.2f trunk_host_fallbacks=%d trunk_prefetch_skips=%d\n",b.trunkHits-a.trunkHits,float64(b.trunkBytes-a.trunkBytes)/(1<<20),b.trunkFallbacks-a.trunkFallbacks,b.trunkPrefetchSkipped-a.trunkPrefetchSkipped)
  fmt.Fprintf(&s,"[perf] plan_fast=%d plan_record_s=%.3f plan_predict_s=%.3f plan_schedule_s=%.3f head_merged_groups=%d head_merged_rows=%d\n",b.fastPlans-a.fastPlans,time.Duration(b.planRecordNS-a.planRecordNS).Seconds(),time.Duration(b.planPredictNS-a.planPredictNS).Seconds(),time.Duration(b.planScheduleNS-a.planScheduleNS).Seconds(),b.headMergedGroups-a.headMergedGroups,b.headMergedRows-a.headMergedRows)
+ fmt.Fprintf(&s,"[perf] expert_plan_hits=%d expert_plan_misses=%d far_warm_skips=%d ple_page_lookups=%d ple_page_fallbacks=%d\n",b.expertPlannerHits-a.expertPlannerHits,b.expertPlannerMisses-a.expertPlannerMisses,b.expertFarWarmSkipped-a.expertFarWarmSkipped,b.plePageLookups-a.plePageLookups,b.plePageFallbacks-a.plePageFallbacks)
  fmt.Fprintf(&s,"[perf] prefill_tokens=%d prefill_chunks=%d reused_prompt_tokens=%d prefill_s=%.3f lookahead_plan_s=%.3f route_plan_join_s=%.3f gpu_prefill_groups=%d gpu_prefill_positions=%d",b.prefillPositions-a.prefillPositions,b.prefillChunks-a.prefillChunks,b.prefillReused-a.prefillReused,time.Duration(b.prefillNS-a.prefillNS).Seconds(),time.Duration(b.farPlanNS-a.farPlanNS).Seconds(),time.Duration(b.routeJoinNS-a.routeJoinNS).Seconds(),b.multiGroups-a.multiGroups,b.multiPositions-a.multiPositions)
  for d:=2;d<=maxExpertLookahead;d++ {fmt.Fprintf(&s," h%d_hits=%d/%d h%d_plan_chunks=%d",d,b.farHits[d]-a.farHits[d],b.farPredicted[d]-a.farPredicted[d],d,b.farScheduled[d]-a.farScheduled[d])}
  s.WriteByte('\n')
