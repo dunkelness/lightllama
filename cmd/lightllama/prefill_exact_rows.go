@@ -74,6 +74,7 @@ type prefillChunkTuner struct {
  size,base,prior int
  priorNS float64
  trying,blocked bool
+ blockedSamples int
 }
 func (t *prefillChunkTuner) choose(base int,enabled bool,pressure int)int{
  if !enabled || pressure!=0 { *t=prefillChunkTuner{};return base }
@@ -81,7 +82,12 @@ func (t *prefillChunkTuner) choose(base int,enabled bool,pressure int)int{
  return t.size
 }
 func (t *prefillChunkTuner) observe(n int,elapsed time.Duration,remaining int){
- if t.size==0 || n!=t.size || elapsed<=0 || t.blocked{return}
+ if t.size==0 || n!=t.size || elapsed<=0{return}
+ if t.blocked {
+  t.blockedSamples++
+  if t.blockedSamples<16{return}
+  t.blocked=false;t.blockedSamples=0
+ }
  ns:=float64(elapsed.Nanoseconds())/float64(n)
  if t.trying && ns>t.priorNS*1.15 {
   t.size=t.prior;t.trying=false;t.blocked=true;prefillTuneDowns.Add(1);return

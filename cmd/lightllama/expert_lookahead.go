@@ -1,7 +1,6 @@
 package main
 
 import (
- "sort"
  "sync"
  "sync/atomic"
  "time"
@@ -34,7 +33,7 @@ type expertLookaheadFrame struct {
  routes [maxExpertLookahead+1][][]int
  routeLayer [maxExpertLookahead+1]int
  pending map[int][]lookaheadForecast
- scheduled map[[2]int]bool
+ scheduled map[[2]int]int
  cdnPlannedBytes int64
  latestRouted atomic.Int32 // layer+1, published before enqueuing route work
  routeTime [128]atomic.Int64
@@ -74,7 +73,7 @@ func (f *expertLookaheadFrame) startRoutePlan(work func()) {
 }
 var prefillChunkCount,prefillPositionCount,prefillReusedCount,prefillTotalNS atomic.Int64
 var lookaheadPredicted, lookaheadHits, lookaheadScheduled [maxExpertLookahead+1]atomic.Int64
-var lookaheadPlanNS atomic.Int64
+var lookaheadPlanNS, lookaheadCloserRetries atomic.Int64
 
 func newExpertLookahead(layers, experts, distance int) *expertLookahead {
  if layers<=0 || layers>128 || experts<2 || experts>512 || distance<2 {return nil}
@@ -113,8 +112,8 @@ func (p *expertLookahead) train(source, distance int, a,b [][]int) {
  }
 }
 func (p *expertLookahead) forecast(layer,distance int, routes [][]int) []int {
- scores:=make([]float64,p.experts)
- best:=make([]float64,p.experts)
+ var scoreBuf,bestBuf [512]float64
+ scores,best:=scoreBuf[:p.experts],bestBuf[:p.experts]
  for _,ids:=range routes {
   clear(scores)
   var weight float64
@@ -133,25 +132,31 @@ func (p *expertLookahead) forecast(layer,distance int, routes [][]int) []int {
  threshold:=0.24+0.04*float64(distance-2)
  // Score the highest probabilities even when a horizon is suppressed,
  // so shadow measurements can re-enable it after a workload change.
- ids:=make([]int,0,8)
- for id,s:=range best {if s>=threshold {ids=append(ids,id)}}
- sort.Slice(ids,func(i,j int)bool{if best[ids[i]]!=best[ids[j]] {return best[ids[i]]>best[ids[j]]};return ids[i]<ids[j]})
- if len(ids)>4 {ids=ids[:4]}
+ ids:=make([]int,0,4)
+ for id,score:=range best {
+  if score<threshold {continue}
+  j:=0
+  // IDs arrive in ascending order, so equal scores retain the old tie order.
+  for j<len(ids) && best[ids[j]]>=score {j++}
+  if j==4 {continue}
+  if len(ids)<4 {ids=append(ids,0)}
+  copy(ids[j+1:],ids[j:len(ids)-1]);ids[j]=id
+ }
  return ids
 }
 func (p *expertLookahead) observe(frame *expertLookaheadFrame, layer int, choices [][]ExpertChoice, allow bool) []lookaheadForecast {
  if frame==nil || layer<0 || layer>=p.layers || len(choices)==0 {return nil}
  started:=time.Now()
  current:=lookaheadSample(choices,p.experts)
- actual:=make(map[int]bool)
- for _,cs:=range choices {for _,c:=range cs {actual[c.Expert]=true}}
  p.mu.Lock()
  defer p.mu.Unlock()
  p.dirty++
  p.updateLead(frame,layer,len(choices)>1)
  quality:=&p.quality
  if len(choices)>1 {quality=&p.qualityBatch}
- if frame.pending==nil {frame.pending=make(map[int][]lookaheadForecast);frame.scheduled=make(map[[2]int]bool)}
+ if frame.pending==nil {frame.pending=make(map[int][]lookaheadForecast);frame.scheduled=make(map[[2]int]int)}
+ var actual [512]bool
+ if len(frame.pending[layer])>0 {for _,cs:=range choices {for _,c:=range cs {if c.Expert>=0 && c.Expert<p.experts {actual[c.Expert]=true}}}}
  for _,f:=range frame.pending[layer] {
   q:=&quality[f.distance]
   if q.total>=256 {q.total/=2;q.hits/=2}
@@ -184,8 +189,12 @@ func (p *expertLookahead) observe(frame *expertLookaheadFrame, layer int, choice
   selected:=make([]int,0,len(ids))
   for _,id:=range ids {
    k:=[2]int{target,id}
-   if frame.scheduled[k] || remaining<=0 {continue}
-   frame.scheduled[k]=true;selected=append(selected,id);remaining--
+   previous:=frame.scheduled[k]
+   if remaining<=0 || (previous>0 && d>=previous) {continue}
+   // A previous far plan may have been rejected by admission/deadline.
+   // Retrying only at a closer horizon is bounded; cache/singleflight dedup.
+   if previous>0 {lookaheadCloserRetries.Add(1)}
+   frame.scheduled[k]=d;selected=append(selected,id);remaining--
   }
   if len(selected)>0 {
    deadline:=int64(0)

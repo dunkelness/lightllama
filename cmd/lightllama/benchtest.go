@@ -58,7 +58,7 @@ func parseBenchtest(args []string, out io.Writer) (benchtestOptions,error) {
  if len(args)>0 && !strings.HasPrefix(args[0],"-"){o.model=args[0];args=args[1:]}
  f:=flag.NewFlagSet("benchtest",flag.ContinueOnError);f.SetOutput(out)
  f.StringVar(&o.backend,"backend",o.backend,"auto, metal or cpu")
- f.StringVar(&o.profiles,"profiles","","comma-separated: auto,ml-alt,prefetch-off,ram-only-off,deadline-off,adaptive-off,prefill-64,prefill-128,prefill-tune,rows-off,lookahead-static,cache-coord-off,time-budget-off,stage-probe-off")
+ f.StringVar(&o.profiles,"profiles","","comma-separated: auto,ml-alt,prefetch-off,ram-only-off,deadline-off,adaptive-off,prefill-64,prefill-128,prefill-tune,rows-off,lookahead-static,cache-coord-off,time-budget-off,stage-probe-off,spec-auto,spec-ngram")
  f.IntVar(&o.repeat,"repeat",1,"repetitions per profile (3+ recommended)")
  f.IntVar(&o.maxNew,"max-new",64,"max generated tokens per run")
  f.IntVar(&o.timeout,"timeout",600,"timeout seconds per child")
@@ -79,6 +79,8 @@ func parseBenchtest(args []string, out io.Writer) (benchtestOptions,error) {
 func benchtestProfiles(o benchtestOptions)([]benchtestProfile,error){
  knobs:=map[string]map[string]string{
   "auto":{},
+  "spec-auto":{"LIGHTLLAMA_SPECULATIVE":"auto"},
+  "spec-ngram":{"LIGHTLLAMA_SPECULATIVE":"ngram"},
   "ml-alt":{"LIGHTLLAMA_ML_PREDICTOR":"1"},
   "prefetch-off":{"LIGHTLLAMA_PREFETCH":"0"},
   "ram-only-off":{"LIGHTLLAMA_CDN_RAM_ONLY_PREFETCH":"0"},

@@ -154,6 +154,8 @@ type qwen4Model struct {
 	gpuTrunkMu sync.Mutex
 	gpuTrunkIDs map[string]int
 	lookahead *expertLookahead
+	prefillTuneMu sync.Mutex
+	prefillTune prefillChunkTuner
 	// Prompt-prefix state cache (exact reuse across chat turns):
 	// the state after cachedIDs were fed, plus the step (logits)
 	// that state produced. A new prompt with cachedIDs as a strict
@@ -2108,6 +2110,10 @@ func (m *qwen4Model) prefillBatchCollect(prompt []int, st *qwen4State, progress 
 	defer frame.waitRoutePlan()
 	var pleBatchFuture chan pleBatchResult
 	var tuner prefillChunkTuner
+	var tuned bool
+	if !collect && os.Getenv("LIGHTLLAMA_PREFILL_AUTOTUNE")=="1" {
+		m.prefillTuneMu.Lock();tuner=m.prefillTune;m.prefillTuneMu.Unlock()
+	}
 	embeddingCache:=newPrefillExactRows[int]()
 	pleCache:=newPrefillExactRows[uint64]()
 	// Drain any worker before returning, including errors in trunk loading.
@@ -2355,8 +2361,15 @@ func (m *qwen4Model) prefillBatchCollect(prompt []int, st *qwen4State, progress 
 				step.Residual, step.Mixed, step.Logits = residuals[pi], mixed, logits
 			}
 		}
-		if canTune && nativeResources.level.Load()==0 {tuner.observe(len(chunk),time.Since(chunkStarted),len(prompt)-chunkEnd)}
+		if canTune && nativeResources.level.Load()==0 {
+			tuner.observe(len(chunk),time.Since(chunkStarted),len(prompt)-chunkEnd);tuned=true
+		}
 		chunkStart=chunkEnd
+	}
+	if tuned && nativeResources.level.Load()==0 {
+		// Store only the last confirmed size, not an unmeasured trial.
+		if tuner.trying {tuner.size=tuner.prior;tuner.trying=false}
+		m.prefillTuneMu.Lock();m.prefillTune=tuner;m.prefillTuneMu.Unlock()
 	}
 	return step, collected, nil
 }
@@ -2731,9 +2744,8 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 	if checkpointSnap == nil { checkpoint() }
 	specMode := speculativeMode()
 	specOn := specMode != "" && cfg.sanitized().Temperature <= 0
-	specRounds, specDrafted, specAccepted := 0, 0, 0
+	var specCost speculativeCostPolicy
 	draftLimit:=4
-	if specMode=="auto" {draftLimit=2}
 	var snap *qwen4StateSnapshot
 	generated := []int{}
 	emit := func(next int) error {
@@ -2757,7 +2769,8 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 		// Exact speculative round: draft must start with the token
 		// greedy sampling already chose, then every following draft
 		// token must equal greedy sampling at its verified position.
-		if specOn && nativeResources.level.Load()==0 && len(generated)+1 < maxNew {
+		if specOn && nativeResources.level.Load()==0 && len(generated)+1 < maxNew && (specMode!="auto" || specCost.allow()) {
+			if specMode=="auto" {draftLimit=specCost.draftLimit()}
 			if draft := ngramDraftKnown(history, min(draftLimit, maxNew-len(generated)),next); len(draft) >= 2 {
 				// Truncate at an EOS draft token: generation would
 				// stop there, never emit or feed it.
@@ -2768,6 +2781,7 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 					}
 				}
 				if len(draft) >= 2 {
+					trialStart:=time.Now()
 					snap = m.snapshotState(st, snap)
 					vStep, collected, vErr := m.prefillBatchCollect(draft, st, false, genStart, true)
 					stats.add(vStep.Stats)
@@ -2781,11 +2795,8 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 							}
 						}
 					}
-					specRounds++
-					specDrafted += len(draft)
 					if accepted {
-						specAccepted += len(draft)
-						if specMode=="auto" {draftLimit=min(4,draftLimit+1)}
+						if specMode=="auto" {specCost.observeTrial(len(draft),true,time.Since(trialStart))}
 						recordSpeculative(len(draft), len(draft))
 						step = collected[len(collected)-1]
 						fedIDs = append(fedIDs, draft...)
@@ -2799,10 +2810,7 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 					}
 					recordSpeculative(len(draft), 0)
 					m.restoreState(st, snap)
-					if specMode == "auto" {
-                        draftLimit=max(2,draftLimit-1)
-                        if specRounds>=8 && specAccepted*2<specDrafted {specOn=false}
-                    }
+					if specMode=="auto" {specCost.observeTrial(len(draft),false,time.Since(trialStart))}
 					// fall through: emit next normally below
 				}
 			}
@@ -2814,7 +2822,9 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 		if len(generated) >= maxNew {
 			break
 		}
+		normalStart:=time.Now()
 		step, err = m.Forward(next, st)
+		if specMode=="auto" && err==nil {specCost.observeNormal(time.Since(normalStart))}
 		stats.add(step.Stats)
 		if err != nil {
 			stateOK = false

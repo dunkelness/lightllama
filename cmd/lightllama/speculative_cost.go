@@ -1,0 +1,40 @@
+package main
+import (
+ "sync/atomic"
+ "time"
+)
+
+// Auto speculation is a cost policy, not a sampler. An unsuccessful round
+// costs its full verification/rollback time and contributes zero saved forwards.
+// Periodic probes reconsider decisions when context/cache temperature changes.
+type speculativeCostPolicy struct {
+ normalNS, trialNS, savedForwards float64
+ samples,trials,cooldown,limit int
+}
+var specTrialNS,specCooldownSkips atomic.Int64
+func (p *speculativeCostPolicy) observeNormal(d time.Duration) {
+ if d<=0{return}
+ if p.samples==0{p.normalNS=float64(d)}else{p.normalNS=.8*p.normalNS+.2*float64(d)}
+ p.samples++
+}
+func (p *speculativeCostPolicy) allow() bool {
+ if p.cooldown>0 {p.cooldown--;specCooldownSkips.Add(1);return false}
+ return true
+}
+func (p *speculativeCostPolicy) draftLimit() int {
+ if p.limit==0 {return 2};return p.limit
+}
+func (p *speculativeCostPolicy) observeTrial(n int,accepted bool,d time.Duration){
+ if d<=0 || n<2{return}
+ specTrialNS.Add(int64(d))
+ saved:=0.0
+ if accepted {saved=float64(n)}
+ if p.trials==0 {p.trialNS=float64(d);p.savedForwards=saved}else{p.trialNS=.7*p.trialNS+.3*float64(d);p.savedForwards=.7*p.savedForwards+.3*saved}
+ p.trials++
+ p.limit=p.draftLimit()
+ if !accepted {p.limit=max(2,p.limit-1)}else if p.samples>=2 && float64(d)<float64(n)*p.normalNS*.85 {p.limit=min(4,p.limit+1)}
+ if p.trials>=2 && p.samples>=2 && p.trialNS>=p.savedForwards*p.normalNS*.9 {
+  p.cooldown=16
+  p.limit=2
+ }
+}

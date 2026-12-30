@@ -13,6 +13,7 @@ import (
 )
 const lookaheadStoreLimit=24<<20
 const lookaheadStoreMagic="LLH1"
+const lookaheadQualityBytes=2*(maxExpertLookahead+1)*4
 func lookaheadMaxRows(experts int)int{return max(1,(lookaheadStoreLimit-64)/(2*experts+32))}
 func (p *expertLookahead) attachStore(path string){
  if p==nil || !speedEnvEnabled("LIGHTLLAMA_LOOKAHEAD_PERSIST"){return}
@@ -28,9 +29,18 @@ func (p *expertLookahead) loadCounts(data []byte)bool{
  if u16(4)!=p.layers || u16(6)!=p.experts || u16(8)!=p.distance{return false}
  count:=int(binary.LittleEndian.Uint32(data[12:16]))
  stride:=8+2*p.experts
- if count>lookaheadMaxRows(p.experts) || count<0 || len(data)!=16+count*stride{return false}
+ version:=u16(10)
+ offset:=16
+ var quality, batch [maxExpertLookahead+1]lookaheadScore
+ if version==1 {
+  offset+=lookaheadQualityBytes
+  if len(data)<offset{return false}
+  pos:=16
+  for _,qs:=range []*[maxExpertLookahead+1]lookaheadScore{&quality,&batch} {for i:=range qs {h,n:=u16(pos),u16(pos+2);pos+=4;if h>n || n>512{return false};qs[i]=lookaheadScore{hits:int64(h),total:int64(n)}}}
+ } else if version!=0{return false}
+ if count>lookaheadMaxRows(p.experts) || count<0 || len(data)!=offset+count*stride{return false}
  rows:=make(map[[3]int]*lookaheadRow,count)
- for off:=16;off<len(data);off+=stride{
+ for off:=offset;off<len(data);off+=stride{
   l,d,e,n:=u16(off),u16(off+2),u16(off+4),u16(off+6)
   if l>=p.layers || d<2 || d>p.distance || l+d>=p.layers || e>=p.experts || n<=0 || n>2048{return false}
   key:=[3]int{l,d,e}
@@ -39,7 +49,7 @@ func (p *expertLookahead) loadCounts(data []byte)bool{
   for i:=range r.hits {v:=u16(off+8+2*i);if v>n{return false};r.hits[i]=uint16(v)}
   rows[key]=r
  }
- p.mu.Lock();p.rows=rows;p.mu.Unlock()
+ p.mu.Lock();p.rows=rows;p.quality=quality;p.qualityBatch=batch;p.mu.Unlock()
  return true
 }
 func (p *expertLookahead) flushCounts(){
@@ -49,12 +59,13 @@ func (p *expertLookahead) flushCounts(){
  // Save when enough new routes accumulated, at most once per 2 min.
  if p.dirty<64 || (!p.lastSaved.IsZero() && time.Since(p.lastSaved)<2*time.Minute){p.mu.Unlock();return}
  var b bytes.Buffer
- b.Grow(16+len(p.rows)*(8+2*p.experts))
+ b.Grow(16+lookaheadQualityBytes+len(p.rows)*(8+2*p.experts))
  b.WriteString(lookaheadStoreMagic)
  put:=func(v int){var a [2]byte;binary.LittleEndian.PutUint16(a[:],uint16(v));b.Write(a[:])}
- put(p.layers);put(p.experts);put(p.distance);put(0)
+ put(p.layers);put(p.experts);put(p.distance);put(1)
  var count [4]byte
  binary.LittleEndian.PutUint32(count[:],uint32(len(p.rows)));b.Write(count[:])
+ for _,qs:=range []*[maxExpertLookahead+1]lookaheadScore{&p.quality,&p.qualityBatch} {for _,q:=range qs {put(int(q.hits));put(int(q.total))}}
  for k,r:=range p.rows {put(k[0]);put(k[1]);put(k[2]);put(int(r.n));for _,h:=range r.hits{put(int(h))}}
  dirty:=p.dirty;p.lastSaved=time.Now()
  p.mu.Unlock()
