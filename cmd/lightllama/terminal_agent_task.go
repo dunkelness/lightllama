@@ -35,6 +35,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // agentMaxRepairStreak bounds consecutive non-progress replies
@@ -321,6 +322,7 @@ func (s *chatSession) beginAgentTask() *agentTaskState {
 			cur.PauseReason = ""
 			cur.RepairStreak = 0
 			cur.resumed = true
+			s.compactAgentHistory(cur, true)
 			s.appendResumeInstruction(cur)
 			fmt.Fprintf(s.errOut, "[agent] resuming task (step %d, %d tool calls so far): %s\n",
 				cur.Step, cur.ToolCalls, truncateAgentLine(cur.Task, 120))
@@ -345,6 +347,7 @@ func (s *chatSession) beginAgentTask() *agentTaskState {
 			saved.resumed = true
 			s.history = saved.restoreHistory()
 			s.refreshAgentSystem()
+			s.compactAgentHistory(saved, true)
 			s.appendResumeInstruction(saved)
 			s.setAgentTask(saved)
 			fmt.Fprintf(s.errOut, "[agent] resumed persisted task from %s (step %d, %d tool calls so far): %s\n",
@@ -369,10 +372,106 @@ func (s *chatSession) beginAgentTask() *agentTaskState {
 	return st
 }
 
+// Keep ordinary short steps append-only so native prefix reuse works.
+// The checkpoint is only used for a large resume (no persisted KV cache)
+// or after substantial transcript growth. It preserves the exact task,
+// recorded progress, active system prompts and recent tool evidence, not
+// old speculative reasoning or generated write payloads. Missing old file
+// content remains available on disk via a bounded read_file page.
+const (
+	agentResumeContextChars = 8000
+	agentActiveContextChars = 16000
+	agentEvidenceChars = 6500
+)
+
+func agentUTF8Prefix(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
+
+func (s *chatSession) compactAgentHistory(st *agentTaskState, resume bool) {
+	if strings.TrimSpace(os.Getenv("LIGHTLLAMA_AGENT_CHECKPOINT")) == "0" {
+		return
+	}
+	limit := agentActiveContextChars
+	if resume {
+		limit = agentResumeContextChars
+	}
+	before := 0
+	for _, m := range s.history {
+		if m.Role != "system" {
+			before += len(m.Content) + len(m.Reasoning)
+		}
+	}
+	if before <= limit {
+		return
+	}
+	var systems []ChatMessage
+	for _, m := range s.history {
+		if m.Role == "system" {
+			systems = append(systems, m)
+		}
+	}
+	// Collect newest exact tool results, newest first. An oversized
+	// legacy result is explicitly marked as an excerpt, never a full file.
+	var evidence []string
+	remaining := agentEvidenceChars
+	for i := len(s.history)-1; i >= 0 && remaining > 256 && len(evidence) < 3; i-- {
+		m := s.history[i]
+		if m.Role != "user" || !strings.HasPrefix(m.Content, "Tool result (") {
+			continue
+		}
+		content, _, _ := strings.Cut(m.Content, "\n\nContinue the task:")
+		if len(content) > remaining {
+			content = agentUTF8Prefix(content, remaining-128) +
+				"\n[Older result excerpt; use read_file with offset/limit for exact omitted bytes.]"
+		}
+		evidence = append(evidence, content)
+		remaining -= len(content)
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "[LightLlama agent checkpoint] Current task has %d completed tool calls, %d mutations, %d denied actions, verified=%v. Last tool=%s.\n",
+		st.ToolCalls, st.Mutations, st.DeniedMutations, st.Verified, orNoneTool(st.LastTool))
+	if len(st.WrittenPaths) > 0 {
+		fmt.Fprintf(&b, "Changed files (already written; verify rather than repeat): %s\n", strings.Join(st.WrittenPaths, ", "))
+	}
+	if st.LastShellExit != nil {
+		fmt.Fprintf(&b, "Last shell exit=%d.\n", *st.LastShellExit)
+	}
+	if st.LastReadPath != "" {
+		fmt.Fprintf(&b, "Last read path=%q. The file may have changed; read a small exact section again if needed.\n", st.LastReadPath)
+	}
+	fmt.Fprintln(&b, "Old tool payloads and rejected replies omitted to avoid reprocessing them. Never assume omitted content; inspect needed pages on disk. Continue with the next complete tool call; after mutations verify, then finish.")
+	for i := len(evidence)-1; i >= 0; i-- {
+		fmt.Fprintf(&b, "\n%s\n", evidence[i])
+	}
+	// Do not lose an outstanding repair instruction at the boundary.
+	for i := len(s.history)-1; i >= 0; i-- {
+		m := s.history[i]
+		if m.Role == "user" {
+			if strings.HasPrefix(m.Content, "[LightLlama agent repair") {
+				fmt.Fprintf(&b, "\n%s\n", agentUTF8Prefix(m.Content, 1400))
+			}
+			break
+		}
+	}
+	s.history = append(systems, ChatMessage{Role: "user", Content: st.Task + "\n\n" + b.String()})
+	// A previously suppressed call may refer to a page no longer in
+	// context. Permit re-reading it; permissions still guard mutations.
+	st.lastCallSig = ""
+	st.lastResultText = ""
+	fmt.Fprintf(s.errOut, "[agent] compacted task context (%d -> %d chars, excluding system); retained current task and recent tool evidence\n", before, len(st.Task)+b.Len()+2)
+}
+
 func (s *chatSession) appendResumeInstruction(st *agentTaskState) {
 	s.history = append(s.history, ChatMessage{Role: "user", Content: fmt.Sprintf(
 		"[LightLlama agent] Resume the unfinished task below. Work already done is in the history above "+
-			"(%d tool calls, %d mutations, verified=%v); do not repeat completed tool calls or re-read files you already have. "+
+			"(%d tool calls, %d mutations, verified=%v); do not repeat completed mutations. Re-read only exact sections you need if their old results were omitted. "+
 			"Emit the next tool call, or finish with the finish tool / a FINAL: answer with verification evidence.\nTask: %s",
 		st.ToolCalls, st.Mutations, st.Verified, st.Task)})
 }
@@ -562,11 +661,11 @@ func (st *agentTaskState) verificationReason(needsVerification, lastShellFailed 
 // non-progress reply. It restates the task and the exact next
 // moves, because small models lose the thread after a big read.
 func (st *agentTaskState) repairInstruction(reason string) string {
-	if strings.Contains(reason,"truncated") || strings.Contains(reason,"unterminated") {reason += "; DO NOT retry the same large output. Write a small valid skeleton or edit ONE section using a unique anchor, then continue with more complete edits. Keep each tool payload under about 800 tokens"}
+	if strings.Contains(reason,"truncated") || strings.Contains(reason,"unterminated") {reason += "; DO NOT retry the same large output. Write a small valid skeleton or edit ONE section using a unique anchor, then continue with more complete edits. Keep each tool payload under about 800 tokens. Never use a giant shell command to write source; prefer write_file and small edit_file calls"}
 	return fmt.Sprintf("[LightLlama agent repair %d/%d] %s.\nOriginal task: %s\n"+
 		"Progress so far: %d tool calls, %d mutations, verified=%v, last tool=%s. "+
 		"Do not repeat a tool call whose result you already have. "+
-		"Next, emit exactly one tool call (for example <tool_call>{\"name\":\"edit_file\",\"arguments\":{\"path\":\"...\",\"old\":\"...\",\"new\":\"...\"}}</tool_call>), "+
+		"Next, emit exactly one complete tool call in the native format from the system instructions; do not combine formats. "+
 		"or, only if the task is truly complete or blocked, call the finish tool / reply starting with \"FINAL:\" plus a summary and the verification evidence (what you ran/read and its result).",
 		st.RepairStreak, agentMaxRepairStreak, reason, st.Task,
 		st.ToolCalls, st.Mutations, st.Verified, orNoneTool(st.LastTool))

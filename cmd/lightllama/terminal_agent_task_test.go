@@ -343,3 +343,82 @@ func TestAgentTaskCompactContextAndBudget(t *testing.T) {
  if _,ok,_:=st.assessFinal("Es una calculadora.");ok{t.Fatal("claimed completion without mutation")}
  if !strings.Contains(st.repairInstruction("unterminated tool call"),"ONE section"){t.Fatal("missing chunk repair instruction")}
 }
+
+func TestAgentTaskResumeCheckpointDiscardsOldPayload(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("LIGHTLLAMA_AGENT_CHECKPOINT", "")
+	task := "mejora qwen4.html"
+	if err := os.WriteFile(filepath.Join(root, "qwen4.html"), []byte("<html>Antes</html>"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ws, err := newAgentWorkspace(root)
+	if err != nil { t.Fatal(err) }
+	history := []ChatMessage{
+		{Role: "system", Content: agentSystemMarker},
+		{Role: "user", Content: task},
+		{Role: "assistant", Content: strings.Repeat("ABANDONED_CODE_PAYLOAD ", 1000)},
+		{Role: "user", Content: "Tool result (read_file):\n[read_file qwen4.html offset=0]\n<html>Antes</html>"},
+	}
+	st := newAgentTask(ws, "qwen2.5:0.5b", task, permFull, history)
+	st.Status, st.Step, st.ToolCalls = agentTaskPaused, 6, 1
+	st.LastReadPath, st.LastTool = "qwen4.html", "read_file"
+	if err := ws.saveTask(st); err != nil { t.Fatal(err) }
+	replies := []string{
+		`<tool_call>{"name":"edit_file","arguments":{"path":"qwen4.html","old":"Antes","new":"Después"}}</tool_call>`,
+		`<tool_call>{"name":"read_file","arguments":{"path":"qwen4.html"}}</tool_call>`,
+		"FINAL: cambiado y verificado.",
+	}
+	var out, errOut bytes.Buffer
+	var seen [][]ChatMessage
+	if err := runChat([]string{"--files", root, "--permission", "full", "qwen2.5:0.5b", "continúa"},
+		strings.NewReader(""), &out, &errOut, false, capturingAgentDeps(&replies, &seen)); err != nil {
+		t.Fatalf("resume: %v\n%s", err, errOut.String())
+	}
+	if seenContains(seen,"ABANDONED_CODE_PAYLOAD") || !seenContains(seen, task) ||
+	   !seenContains(seen,"<html>Antes</html>") || !strings.Contains(errOut.String(),"compacted task context") {
+		t.Fatalf("checkpoint did not preserve the right context: %s", errOut.String())
+	}
+	got, _ := os.ReadFile(filepath.Join(root, "qwen4.html"))
+	if string(got)!="<html>Después</html>" {t.Fatalf("file=%q",got)}
+	if st := loadAgentTask(t,root); st.Status != agentTaskCompleted || st.Mutations!=1 || !st.Verified {
+		t.Fatalf("task state=%+v",st)
+	}
+}
+
+func TestAgentTaskTruncatedCallNotExecutedOrReplayed(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("LIGHTLLAMA_MAX_NEW", "")
+	bad := `<tool_call>{"name":"write_file","arguments":{"path":"x.html","content":"` + strings.Repeat("UNFINISHED_PAYLOAD", 300)
+	replies := []string{
+		bad,
+		`<tool_call>{"name":"write_file","arguments":{"path":"x.html","content":"<html>ok</html>"}}</tool_call>`,
+		"FINAL: creado x.html.",
+	}
+	var out, errOut bytes.Buffer
+	var seen [][]ChatMessage
+	if err := runChat([]string{"--files",root,"--permission","full","qwen2.5:0.5b","crea x.html"},
+		strings.NewReader(""),&out,&errOut,false,capturingAgentDeps(&replies,&seen));err!=nil{
+		t.Fatalf("err=%v\n%s",err,errOut.String())
+	}
+	if seenContains(seen,"UNFINISHED_PAYLOAD") || !seenContains(seen,"ONE section") {
+		t.Fatal("repair did not discard invalid code or ask for small edit")
+	}
+	got,_:=os.ReadFile(filepath.Join(root,"x.html"))
+	if string(got)!="<html>ok</html>" {t.Fatalf("file=%q",got)}
+	if st:=loadAgentTask(t,root);st.Mutations!=1 || st.Status!=agentTaskCompleted {t.Fatalf("task=%+v",st)}
+}
+
+func TestAgentReadPaginationUTF8(t *testing.T) {
+	root:=t.TempDir()
+	ws,err:=newAgentWorkspace(root);if err!=nil{t.Fatal(err)}
+	body:=strings.Repeat("a",agentDefaultReadBytes-1)+"é"+strings.Repeat("b",4000)
+	if err:=os.WriteFile(filepath.Join(root,"x.txt"),[]byte(body),0600);err!=nil{t.Fatal(err)}
+	first,err:=ws.toolRead(agentToolArgs{Path:"x.txt"})
+	if err!=nil || !strings.Contains(first,"offset=4095]") || strings.Contains(first,"é") {
+		t.Fatalf("first page len=%d end=%q err=%v",len(first),first[max(0,len(first)-100):],err)
+	}
+	second,err:=ws.toolRead(agentToolArgs{Path:"x.txt",Offset:4095})
+	if err!=nil || !strings.Contains(second,"é"+strings.Repeat("b",4000)) || strings.Contains(second,"more data") {
+		t.Fatalf("second page len=%d err=%v",len(second),err)
+	}
+}

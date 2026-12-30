@@ -66,7 +66,8 @@ const agentUsage = "lightllama agent <model> [--files <dir>] [--permission ask|a
 const agentSystemMarker = "[LightLlama terminal agent]"
 
 const (
-	agentMaxReadBytes   = 256 << 10
+	agentMaxReadBytes   = 22 << 10 // bound explicit pages below the result cap
+	agentDefaultReadBytes = 4096
 	agentMaxWriteBytes  = 4 << 20
 	agentMaxResultChars = 24000
 	agentMaxShellOutput = 64 << 10
@@ -292,7 +293,7 @@ func agentTools() []toolcall.Tool {
 		{Name: "list_files", Description: "List files under a directory inside the granted root (recursive, relative paths).",
 			Parameters: schema(`"path":`+str("directory relative to root, default .")+`,"max":`+num("max entries, default 200"), "")},
 		{Name: "read_file", Description: "Read a text file inside the granted root.",
-			Parameters: schema(`"path":`+str("file relative to root")+`,"offset":`+num("byte offset, default 0")+`,"limit":`+num("max bytes, default 65536"), `"path"`)},
+			Parameters: schema(`"path":`+str("file relative to root")+`,"offset":`+num("byte offset, default 0")+`,"limit":`+num("max bytes, default 4096; follow next offset for larger files"), `"path"`)},
 		{Name: "search_files", Description: "Literal substring search across text files inside the granted root; returns path:line matches.",
 			Parameters: schema(`"query":`+str("literal text to find")+`,"path":`+str("subdirectory relative to root, default .")+`,"max":`+num("max matches, default 50"), `"query"`)},
 		{Name: "write_file", Description: "Create or overwrite a file inside the granted root (backup + diff are recorded).",
@@ -323,7 +324,7 @@ func agentSystemPrompt(ws *agentWorkspace, perm agentPermission, model Model) st
   b.WriteString("\n\nYou can call tools. Arguments (optional marked ?):\n"+
    "list_files(path?, max?); read_file(path, offset?, limit?); search_files(query, path?, max?); "+
    "write_file(path, content); edit_file(path, old, new); shell(command, timeout_seconds?); finish(summary, verification). "+
-   "Paths relative to root; offset/limit bytes, max and timeout_seconds integers, other arguments strings. "+
+   "Paths relative to root; read_file defaults to 4096 bytes; follow its next offset when there is more. offset/limit bytes, max and timeout_seconds integers, other arguments strings. "+
    "edit_file old must occur exactly once; write_file overwrites with backup; shell permission applies. ")
   instruction:=toolcall.Instruction(family,nil,"auto",true)
   if _,tail,ok:=strings.Cut(instruction,"When you need a tool");ok {b.WriteString("When you need a tool"+tail)}
@@ -533,10 +534,13 @@ func (w *agentWorkspace) toolRead(args agentToolArgs) (string, error) {
 	}
 	limit := args.Limit
 	if limit <= 0 {
-		limit = 65536
+		limit = agentDefaultReadBytes
 	}
 	if limit > agentMaxReadBytes {
 		limit = agentMaxReadBytes
+	}
+	if args.Offset < 0 {
+		return "", fmt.Errorf("read_file: negative offset")
 	}
 	if args.Offset > 0 {
 		if _, err := f.Seek(args.Offset, io.SeekStart); err != nil {
@@ -550,15 +554,27 @@ func (w *agentWorkspace) toolRead(args agentToolArgs) (string, error) {
 	truncated := int64(len(data)) > limit
 	if truncated {
 		data = data[:limit]
+		// UTF-8 may span the page boundary. Back up at most one rune
+		// (and only if its prefix is valid) so the next offset is exact.
+		for n := 0; n < utf8.UTFMax-1 && len(data) > 0 && !utf8.Valid(data); n++ {
+			if utf8.RuneStart(data[len(data)-1]) {
+				data = data[:len(data)-1]
+				break
+			}
+			data = data[:len(data)-1]
+		}
 	}
 	if !utf8.Valid(data) {
 		return "", fmt.Errorf("%s is not valid UTF-8 text (%d bytes read)", args.Path, len(data))
 	}
-	out := string(data)
-	if truncated {
-		out += fmt.Sprintf("\n... [truncated at %d bytes; read again with offset=%d]", limit, args.Offset+limit)
+	if truncated && len(data) == 0 {
+		return "", fmt.Errorf("read_file: limit too small for one UTF-8 character")
 	}
-	return truncateAgentResult(out), nil
+	out := fmt.Sprintf("[read_file %q offset=%d bytes=%d]\n%s", w.rel(path), args.Offset, len(data), string(data))
+	if truncated {
+		out += fmt.Sprintf("\n... [more data; read again with offset=%d]", args.Offset+int64(len(data)))
+	}
+	return out, nil
 }
 
 func (w *agentWorkspace) toolSearch(args agentToolArgs, activityID uint64) (string, error) {
@@ -973,7 +989,13 @@ func (s *chatSession) agentTurn() error {
 	// sequence and invalidates the entire KV/SSM prefix. Once an
 	// automatic-mode repair switches it off, keep it stable until
 	// the task ends instead of alternating low/off on every step.
-	stableRepairOff := false
+	stableRepairOff := s.thinkMode == "auto" && s.usesThinkingPrompt() && state.resumed &&
+		!s.thinkBudgetSet && strings.TrimSpace(os.Getenv("LIGHTLLAMA_AGENT_THINK_TOKENS")) == "" &&
+		!strings.EqualFold(strings.TrimSpace(os.Getenv("LIGHTLLAMA_AGENT_RESUME_ACTION_FIRST")), "0")
+	if stableRepairOff {
+		s.thinkForceOff = true
+		fmt.Fprintln(s.errOut, "[agent] resumed automatic task in action-first mode; /think on overrides")
+	}
 	defer func() { s.agentNewLimit = 0; s.thinkForceOff = false }()
 	maxSteps := agentMaxSteps() // 0 = unlimited
 
@@ -1002,6 +1024,7 @@ func (s *chatSession) agentTurn() error {
 	}
 
 	for stepInTurn := 1; maxSteps == 0 || stepInTurn <= maxSteps; stepInTurn++ {
+		s.compactAgentHistory(state, false)
 		state.Step++
 		state.Status = agentTaskRunning
 		s.persistAgentTask(state)
@@ -1084,12 +1107,16 @@ func (s *chatSession) agentTurn() error {
 			// answer. assessFinal decides from task progress.
 			summary, accept, reason := state.assessFinal(reply)
 			if !accept {
+				// This answer was rejected and no action was taken. Do
+				// not force another expensive prefill of echoed source.
+				s.history = s.history[:len(s.history)-1]
 				if rerr := repair(reason); rerr != nil {
 					return rerr
 				}
 				continue
 			}
 			if verr := state.verifyWrittenFiles(s.agentWS); verr != nil {
+				s.history = s.history[:len(s.history)-1] // rejected final, not progress
 				if rerr := repair("final verification failed: " + verr.Error()); rerr != nil {
 					return rerr
 				}
