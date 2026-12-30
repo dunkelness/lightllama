@@ -478,6 +478,12 @@ type metricsPipeline struct {
  EarlyCandidates int64 `json:"early_route_stage_candidates"`
  IntermediateHits int64 `json:"intermediate_probe_hits"`
  IntermediateProbes int64 `json:"intermediate_probe_count"`
+ EarlySpecTrials int64 `json:"early_spec_trials"`
+ EarlySpecDrafted int64 `json:"early_spec_drafted"`
+ EarlySpecAccepted int64 `json:"early_spec_accepted"`
+ EarlySpecReusedLayers int64 `json:"early_spec_reused_layer_positions"`
+ EarlySpecLearned int64 `json:"early_spec_learned"`
+ EarlySpecHead int64 `json:"early_spec_head"`
  IntermediateS float64 `json:"intermediate_probe_s"`
  SpecTrialS float64 `json:"spec_auto_trial_s"`
  SpecCooldownSkips int64 `json:"spec_cooldown_skips"`
@@ -937,6 +943,7 @@ func runMetricsBenchOnce(s *nativeSession, ids []int, maxNew int, plan ContextPl
   SpecHeadGroups:b.headMultiGroups-a.headMultiGroups,SpecHeadPositions:b.headMultiPositions-a.headMultiPositions,SpecHeadRejects:b.headMultiRejects-a.headMultiRejects,
   ResidentPrefillExperts:b.residentPrefillExperts-a.residentPrefillExperts,ResidentPrefillBytes:b.residentPrefillBytes-a.residentPrefillBytes,HeatPromotions:b.heatPromotions-a.heatPromotions,
   StageDemandJoined:b.stageDemandJoined-a.stageDemandJoined,StageDemandJoinS:float64(b.stageDemandJoinNS-a.stageDemandJoinNS)/1e9,StageDemandJoinTimeout:b.stageDemandJoinTimeout-a.stageDemandJoinTimeout,
+  EarlySpecTrials:b.earlyTrials-a.earlyTrials,EarlySpecDrafted:b.earlyDrafted-a.earlyDrafted,EarlySpecAccepted:b.earlyAccepted-a.earlyAccepted,EarlySpecReusedLayers:b.earlyLayers-a.earlyLayers,EarlySpecLearned:b.earlyLearned-a.earlyLearned,EarlySpecHead:b.earlyHead-a.earlyHead,
   EarlyCandidates:b.earlyCandidates-a.earlyCandidates,IntermediateHits:b.intermediateHits-a.intermediateHits,IntermediateProbes:b.intermediateProbes-a.intermediateProbes,IntermediateS:float64(b.intermediateNS-a.intermediateNS)/1e9,
   SpecTrialS:float64(b.specTrialNS-a.specTrialNS)/1e9,SpecCooldownSkips:b.specCooldownSkips-a.specCooldownSkips,LookaheadCloserRetries:b.closerRetries-a.closerRetries,
   SpecRounds:specAfter.SpecRounds-specBefore.SpecRounds,SpecDrafted:specAfter.SpecDrafted-specBefore.SpecDrafted,SpecAccepted:specAfter.SpecAccepted-specBefore.SpecAccepted,

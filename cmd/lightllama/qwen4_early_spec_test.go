@@ -1,0 +1,62 @@
+package main
+
+import (
+ "math/rand"
+ "reflect"
+ "testing"
+)
+func TestEarlyLearnerConservativeVotes(t *testing.T){
+ var l earlyDraftLearner
+ s:=earlySignature(7,[]float32{-1,2,3,-4,5,6,7,-8,9})
+ if _,ok:=l.predict(s);ok{t.Fatal("untrained sketch proposed token")}
+ for i:=0;i<3;i++{l.observe(s,9)}
+ if n,ok:=l.predict(s);!ok||n!=9{t.Fatalf("learned %d %v",n,ok)}
+ for i:=0;i<3;i++{l.observe(s,10)}
+ if _,ok:=l.predict(s);ok{t.Fatal("conflicting sketch should abstain")}
+}
+func TestQwen4EarlySpecSharedLayersExact(t *testing.T){
+ t.Setenv("LIGHTLLAMA_BACKEND","cpu")
+ t.Setenv("LIGHTLLAMA_SPEC_EARLY_LAYER","1")
+ t.Setenv("LIGHTLLAMA_SPEC_EARLY_HEAD","0")
+ t.Setenv("LIGHTLLAMA_SPEC_CHECKPOINT_MB","64")
+ for _,match:=range []bool{true,false}{
+  m:=qwen4SyntheticModel(t,qwen4SyntheticInfo())
+  st,ref:=m.NewState(),m.NewState()
+  prompt:=[]int{1,2,3}
+  for _,tok:=range prompt{
+   if _,err:=m.Forward(tok,st);err!=nil{t.Fatal(err)}
+   if _,err:=m.Forward(tok,ref);err!=nil{t.Fatal(err)}
+  }
+  cfg:=SamplerConfig{Temperature:0,RepeatPenalty:1}
+  rng:=rand.New(rand.NewSource(1))
+  first:=4
+  a,err:=m.Forward(first,ref);if err!=nil{t.Fatal(err)}
+  target:=sampleLogits(a.Logits,cfg,append(append([]int(nil),prompt...),first),rng)
+  candidate:=target;if !match{candidate=(target+1)%m.Cfg.Vocab}
+  for i:=0;i<3;i++{m.earlyLearner.observe(a.Early,candidate)}
+  base:=m.snapshotState(st,nil)
+  got,step,_,drafted:=m.tryEarlySpec(st,base,first,prompt,cfg,map[int]bool{},rng,1)
+  if drafted!=2{t.Fatalf("expected a learned two-token proposal, drafted=%d sequence=%v",drafted,got)}
+  if match{
+   if !reflect.DeepEqual(got,[]int{first,target}){t.Fatalf("exact accepted draft %v",got)}
+   a,err=m.Forward(target,ref);if err!=nil{t.Fatal(err)}
+  }else if !reflect.DeepEqual(got,[]int{first}){t.Fatalf("rejected token escaped: %v",got)}
+  if !reflect.DeepEqual(step.Logits,a.Logits)||st.Pos!=ref.Pos{t.Fatal("shared verification differs from full forward")}
+  b,err:=m.Forward(8,st);if err!=nil{t.Fatal(err)}
+  c,err:=m.Forward(8,ref);if err!=nil{t.Fatal(err)}
+  if !reflect.DeepEqual(b.Logits,c.Logits){t.Fatal("reused state changed following token")}
+ }
+}
+
+func TestPLEPrefillJoinChangedChunkExact(t *testing.T){
+ m:=qwen4SyntheticModel(t,qwen4SyntheticInfo())
+ prev:=[]int{1,2}
+ tokens:=[]int{3,4,5,6}
+ want,err:=m.pleBatchEmbeddingsCached(tokens,prev,nil);if err!=nil{t.Fatal(err)}
+ for _,n:=range []int{2,4,5}{
+  seq:=append(append([]int(nil),tokens...),7)
+  partial,err:=m.pleBatchEmbeddingsCached(seq[:n],prev,nil);if err!=nil{t.Fatal(err)}
+  got,err:=m.joinPLEPrefill(tokens,prev,n,pleBatchResult{embs:partial},nil)
+  if err!=nil||!reflect.DeepEqual(got,want){t.Fatalf("planned=%d changed exact PLE rows: %v",n,err)}
+ }
+}

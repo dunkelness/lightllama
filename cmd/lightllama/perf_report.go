@@ -63,6 +63,7 @@ type perfSnapshot struct {
  specTrialNS,specCooldownSkips,closerRetries int64
  headMultiGroups,headMultiPositions,headMultiRejects,residentPrefillExperts,residentPrefillBytes,heatPromotions,stageDemandJoined,stageDemandJoinNS,stageDemandJoinTimeout int64
  intermediateProbes,intermediateHits,intermediateNS,earlyCandidates int64
+ earlyTrials,earlyDrafted,earlyAccepted,earlyLayers,earlyLearned,earlyHead int64
  modelEmbeddingHits,modelPLEHits int64
  gpuShadowHints,gpuShadowEvicted,deadlineClamps,stageSkipped int64
  farPredicted,farHits,farScheduled [maxExpertLookahead+1]int64
@@ -87,6 +88,7 @@ func capturePerfSnapshot() perfSnapshot {
  p.gpuSpecSkipped=gpuSpeculationSkipped.Load()
  p.gpuShadowHints,p.gpuShadowEvicted,p.deadlineClamps,p.stageSkipped=gpuShadowHints.Load(),gpuShadowEvictedBytes.Load(),prefetchDeadlineClamps.Load(),stageProbeSkipped.Load()
  p.earlyCandidates=earlyRouteStageCandidates.Load()
+ p.earlyTrials,p.earlyDrafted,p.earlyAccepted,p.earlyLayers,p.earlyLearned,p.earlyHead=earlySpecTrials.Load(),earlySpecDrafted.Load(),earlySpecAccepted.Load(),earlySpecReusedLayers.Load(),earlySpecLearned.Load(),earlySpecHead.Load()
  p.modelEmbeddingHits,p.modelPLEHits=modelEmbeddingHits.Load(),modelPLEHits.Load()
  p.intermediateProbes,p.intermediateHits,p.intermediateNS=intermediateProbeCount.Load(),intermediateProbeHits.Load(),intermediateProbeNS.Load()
  p.headMultiGroups,p.headMultiPositions,p.headMultiRejects=gpuHeadMultiGroups.Load(),gpuHeadMultiPositions.Load(),gpuHeadMultiRejects.Load()
@@ -137,6 +139,7 @@ func formatPerfReport(t *turnStats, a,b perfSnapshot) string {
  fmt.Fprintf(&s,"[perf] expert_plan_hits=%d expert_plan_misses=%d far_warm_skips=%d ple_page_lookups=%d ple_page_fallbacks=%d\n",b.expertPlannerHits-a.expertPlannerHits,b.expertPlannerMisses-a.expertPlannerMisses,b.expertFarWarmSkipped-a.expertFarWarmSkipped,b.plePageLookups-a.plePageLookups,b.plePageFallbacks-a.plePageFallbacks)
  fmt.Fprintf(&s,"[perf] model_embedding_row_hits=%d model_ple_row_hits=%d\n",b.modelEmbeddingHits-a.modelEmbeddingHits,b.modelPLEHits-a.modelPLEHits)
  fmt.Fprintf(&s,"[perf] early_route_stage_candidates=%d\n",b.earlyCandidates-a.earlyCandidates)
+ fmt.Fprintf(&s,"[perf] early_spec_trials=%d drafted=%d accepted=%d reused_layer_positions=%d learned=%d head=%d\n",b.earlyTrials-a.earlyTrials,b.earlyDrafted-a.earlyDrafted,b.earlyAccepted-a.earlyAccepted,b.earlyLayers-a.earlyLayers,b.earlyLearned-a.earlyLearned,b.earlyHead-a.earlyHead)
  fmt.Fprintf(&s,"[perf] intermediate_probe_hits=%d/%d intermediate_probe_s=%.3f\n",b.intermediateHits-a.intermediateHits,b.intermediateProbes-a.intermediateProbes,time.Duration(b.intermediateNS-a.intermediateNS).Seconds())
  fmt.Fprintf(&s,"[perf] spec_head_multi_groups=%d positions=%d rejected=%d resident_prefill_experts=%d host_weight_mib_avoided=%.2f heat_promotions=%d stage_demand_joined=%d stage_join_s=%.3f stage_join_timeout=%d\n",b.headMultiGroups-a.headMultiGroups,b.headMultiPositions-a.headMultiPositions,b.headMultiRejects-a.headMultiRejects,b.residentPrefillExperts-a.residentPrefillExperts,float64(b.residentPrefillBytes-a.residentPrefillBytes)/(1<<20),b.heatPromotions-a.heatPromotions,b.stageDemandJoined-a.stageDemandJoined,time.Duration(b.stageDemandJoinNS-a.stageDemandJoinNS).Seconds(),b.stageDemandJoinTimeout-a.stageDemandJoinTimeout)
  fmt.Fprintf(&s,"[perf] spec_auto_trial_s=%.3f spec_cooldown_skips=%d lookahead_closer_retries=%d\n",time.Duration(b.specTrialNS-a.specTrialNS).Seconds(),b.specCooldownSkips-a.specCooldownSkips,b.closerRetries-a.closerRetries)

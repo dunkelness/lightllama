@@ -422,3 +422,17 @@ func TestAgentReadPaginationUTF8(t *testing.T) {
 		t.Fatalf("second page len=%d err=%v",len(second),err)
 	}
 }
+
+func TestAgentNamedSourceAhead(t *testing.T){
+ root:=t.TempDir()
+ t.Setenv("LIGHTLLAMA_AGENT_NAMED_READ_BYTES","2048")
+ ws,err:=newAgentWorkspace(root);if err!=nil{t.Fatal(err)}
+ if err=os.WriteFile(filepath.Join(root,"small.html"),[]byte("<h1>Hola</h1>"),0600);err!=nil{t.Fatal(err)}
+ if err=os.WriteFile(filepath.Join(root,"large.html"),[]byte(strings.Repeat("x",3000)),0600);err!=nil{t.Fatal(err)}
+ if name,out:=ws.namedSourceAhead("mejora small.html");name!="small.html"||!strings.Contains(out,"<h1>Hola</h1>"){t.Fatalf("missing source %q %q",name,out)}
+ for _,prompt:=range []string{"mejora large.html","mejora small.html large.html","lista small.html","mejora ../outside.html"}{
+  if _,out:=ws.namedSourceAhead(prompt);out!=""{t.Fatalf("unexpected eager read: %s",prompt)}
+ }
+ t.Setenv("LIGHTLLAMA_AGENT_NAMED_READ_BYTES","0")
+ if _,out:=ws.namedSourceAhead("mejora small.html");out!=""{t.Fatal("opt-out ignored")}
+}

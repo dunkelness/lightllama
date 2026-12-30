@@ -159,6 +159,9 @@ type qwen4Model struct {
 	prefillTune prefillChunkTuner
  specTuneMu sync.Mutex
  specTune speculativeCostPolicy
+ earlySpecTuneMu sync.Mutex
+ earlySpecTune speculativeCostPolicy
+ earlyLearner earlyDraftLearner
  earlyRoutes earlyExpertRoutes
 	// Prompt-prefix state cache (exact reuse across chat turns):
 	// the state after cachedIDs were fed, plus the step (logits)
@@ -1760,6 +1763,7 @@ type qwen4Step struct {
 	Logits   []float32
 	Choices  [][]ExpertChoice
 	Stats    fetchStats
+	Early earlyDraftSignature // optional draft-only sketch
 }
 
 // qwen4MoEWeights is one layer's router + sigmoid-gated shared expert,
@@ -1955,6 +1959,7 @@ func (m *qwen4Model) Forward(token int, st *qwen4State) (qwen4Step, error) {
 	step.Choices = make([][]ExpertChoice, cfg.Layers)
 	var frame expertLookaheadFrame
  probeLayer:=qwen4ProbeLayer(st.Pos,cfg.Layers)
+ earlyExit:=qwen4EarlyExit(cfg.Layers)
  var probeResidual []float32
 	defer frame.waitRoutePlan()
 	for layer := 0; layer < cfg.Layers; layer++ {
@@ -2020,6 +2025,7 @@ func (m *qwen4Model) Forward(token int, st *qwen4State) (qwen4Step, error) {
 			return step, fmt.Errorf("layer %d: %w", layer, err)
 		}
   if layer==probeLayer {probeResidual=append([]float32(nil),residual...)}
+  if layer+1==earlyExit {step.Early=earlySignature(token,residual)}
 	}
 	step.Residual = residual
 	m.prefetchLayer(0) // next token's trunk streams under the LM head
@@ -2172,7 +2178,7 @@ func (m *qwen4Model) prefillBatchJournal(prompt []int, st *qwen4State, progress 
 		// PLE page reads with embeddings and the early trunk, one chunk
 		// at a time; the existing shared fetch gate bounds network IO.
 		if cfg.PLE != nil && cfg.PLE.Layer >= 0 && cfg.PLE.Layer < cfg.Layers && speedEnvEnabled("LIGHTLLAMA_PLE_PREFILL_OVERLAP") && speedEnvEnabled("LIGHTLLAMA_PLE_OVERLAP") {
-			if pleBatchFuture!=nil && (pleFutureStart!=chunkStart || pleFutureEnd!=chunkEnd) {<-pleBatchFuture;pleBatchFuture=nil}
+			if pleBatchFuture!=nil && pleFutureStart!=chunkStart {<-pleBatchFuture;pleBatchFuture=nil}
 			if pleBatchFuture==nil {startPLE(chunkStart,chunkEnd,prevBefore)}
 		}
 
@@ -2284,8 +2290,9 @@ func (m *qwen4Model) prefillBatchJournal(prompt []int, st *qwen4State, progress 
 					result := <-pleBatchFuture
 					plePrefillJoinNS.Add(int64(time.Since(started)))
 					pleBatchFuture = nil
-					err = result.err
-					if err == nil { err = m.pleBatchApply(residuals, chunk, result.embs, st.PLE, pleW,afterPLE) }
+					embs,joinErr:=m.joinPLEPrefill(chunk,prevBefore,pleFutureEnd-pleFutureStart,result,pleCache)
+					err=joinErr
+					if err==nil{err=m.pleBatchApply(residuals,chunk,embs,st.PLE,pleW,afterPLE)}
 				} else {
 					var embs [][]float32
 					embs,err=m.pleBatchEmbeddingsCached(chunk,prevBefore,pleCache)
@@ -2293,8 +2300,9 @@ func (m *qwen4Model) prefillBatchJournal(prompt []int, st *qwen4State, progress 
 				}
 				if err != nil { return step, nil, fmt.Errorf("prefill layer %d ple: %w", layer, err) }
 				// Exact next-chunk PLE rows can be fetched while the current trunk
-				// executes. One future only; no extra weights or token guesses.
-				if !collect && !lastChunk && !canTune && nativeResources.level.Load()==0 &&
+				// executes. Under autotuning, the already-known base prefix
+				// is retained even if the next chosen chunk grows or shrinks.
+				if !collect && !lastChunk && nativeResources.level.Load()==0 &&
 					speedEnvEnabled("LIGHTLLAMA_PLE_PREFILL_PIPELINE") && speedEnvEnabled("LIGHTLLAMA_PLE_PREFILL_OVERLAP") && speedEnvEnabled("LIGHTLLAMA_PLE_OVERLAP") {
 					window:=append(append([]int(nil),prevBefore...),chunk...)
 					if keep:=cfg.PLE.NGram-1;len(window)>keep {window=window[len(window)-keep:]}
@@ -2797,7 +2805,14 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
   m.specTuneMu.Lock();specCost=m.specTune;m.specTuneMu.Unlock()
   defer func(){m.specTuneMu.Lock();m.specTune=specCost;m.specTuneMu.Unlock()}()
  }
-	draftLimit:=4
+	earlyExit:=qwen4EarlyExit(m.Cfg.Layers)
+ earlyOn:=specOn&&earlyExit>0
+ var earlyCost speculativeCostPolicy
+ if earlyOn{
+  m.earlySpecTuneMu.Lock();earlyCost=m.earlySpecTune;m.earlySpecTuneMu.Unlock()
+  defer func(){m.earlySpecTuneMu.Lock();m.earlySpecTune=earlyCost;m.earlySpecTuneMu.Unlock()}()
+ }
+ draftLimit:=4
 	var snap *qwen4StateSnapshot
 	generated := []int{}
 	emit := func(next int) error {
@@ -2814,10 +2829,12 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 			saveCache()
 			return generated, stats, hitEOS, fmt.Errorf("architecture qwen4exp: sampler returned %d", next)
 		}
+		if earlyOn {m.earlyLearner.observe(step.Early,next)}
 		if isEOS[next] {
 			hitEOS = true
 			break
 		}
+		triedNgram:=false
 		// Exact speculative round: draft must start with the token
 		// greedy sampling already chose, then every following draft
 		// token must equal greedy sampling at its verified position.
@@ -2833,6 +2850,7 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 					}
 				}
 				if len(draft) >= 2 {
+					triedNgram=true
 					trialStart:=time.Now()
 					snap = m.snapshotState(st, snap)
 					var journal *qwen4SpecJournal
@@ -2878,6 +2896,25 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 				}
 			}
 		}
+		// If there is no useful history draft, try a two-token
+		// intermediate proposal without recomputing its early layers.
+		if earlyOn&&!triedNgram&&nativeResources.level.Load()==0&&len(generated)+1<maxNew&&earlyCost.samples>=2&&len(generated)%16>=2&&earlyCost.allow(){
+			started:=time.Now()
+			snap=m.snapshotState(st,snap)
+			ids,verified,fs,drafted:=m.tryEarlySpec(st,snap,next,history,cfg,isEOS,rng,earlyExit)
+			stats.add(fs)
+			if len(ids)==0{earlyCost.observeVerified(2,0,time.Since(started))}
+			if drafted==2{recordSpeculative(2,len(ids))}
+			if len(ids)>0{
+				step=verified
+				for layer,choices:=range step.Choices{m.afterMoEForecast(layer,choices,true,false)}
+				if m.expCache!=nil&&prefetchEnabled(){m.stageEarlyRoutes(step.Choices)}
+				earlyCost.observeVerified(2,len(ids),time.Since(started))
+				fedIDs=append(fedIDs,ids...)
+				for _,id:=range ids{if err:=emit(id);err!=nil{saveCache();return generated,stats,hitEOS,err}}
+				continue
+			}
+		}
 		if err := emit(next); err != nil {
 			saveCache()
 			return generated, stats, hitEOS, err
@@ -2888,6 +2925,7 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 		normalStart:=time.Now()
 		step, err = m.Forward(next, st)
 		if specMode=="auto" && err==nil {specCost.observeNormal(time.Since(normalStart))}
+		if earlyOn&&err==nil{earlyCost.observeNormal(time.Since(normalStart))}
 		stats.add(step.Stats)
 		if err != nil {
 			stateOK = false
