@@ -20,6 +20,13 @@ type expertLookahead struct {
  rows map[[3]int]*lookaheadRow // source layer, distance, source expert
  quality [maxExpertLookahead+1]lookaheadScore
  qualityBatch [maxExpertLookahead+1]lookaheadScore
+ path string
+ dirty int
+ lastSaved time.Time
+ lead int
+ feedbackCalls int
+ lastLateNS,lastLateCount int64
+ layerNS float64
 }
 type lookaheadForecast struct { target, distance int; ids []int }
 type expertLookaheadFrame struct {
@@ -29,6 +36,7 @@ type expertLookaheadFrame struct {
  scheduled map[[2]int]bool
  cdnPlannedBytes int64
  latestRouted atomic.Int32 // layer+1, published before enqueuing route work
+ routeTime [128]atomic.Int64
  planDone chan struct{} // newest plan; owned by forward
  planPending []chan struct{} // oldest first, at most two plans in flight
 }
@@ -37,7 +45,7 @@ type expertLookaheadFrame struct {
 // the following layer routes and executes. Bound backlog and drain before
 // reusing the frame: predictions never alter actual routing.
 var routePlanJoinNS, routePlanStaleSkipped atomic.Int64
-func (f *expertLookaheadFrame) noteRouted(layer int) { f.latestRouted.Store(int32(layer+1)) }
+func (f *expertLookaheadFrame) noteRouted(layer int) { if layer>=0 && layer<len(f.routeTime){f.routeTime[layer].Store(time.Now().UnixNano())};f.latestRouted.Store(int32(layer+1)) }
 func (f *expertLookaheadFrame) nextRoutePassed(layer int) bool {
  return speedEnvEnabled("LIGHTLLAMA_ROUTE_PLAN_DEADLINE") && f.latestRouted.Load() >= int32(layer+2)
 }
@@ -70,7 +78,7 @@ var lookaheadPlanNS atomic.Int64
 func newExpertLookahead(layers, experts, distance int) *expertLookahead {
  if layers<=0 || layers>128 || experts<2 || experts>512 || distance<2 {return nil}
  distance=min(distance,maxExpertLookahead)
- return &expertLookahead{layers:layers,experts:experts,distance:distance,rows:map[[3]int]*lookaheadRow{}}
+ return &expertLookahead{layers:layers,experts:experts,distance:distance,rows:map[[3]int]*lookaheadRow{},lead:2}
 }
 
 // Sample at most four aligned positions per chunk. For single-token decode
@@ -93,7 +101,10 @@ func (p *expertLookahead) train(source, distance int, a,b [][]int) {
   for _,id:=range from {
    k:=[3]int{source,distance,id}
    r:=p.rows[k]
-   if r==nil {r=&lookaheadRow{hits:make([]uint16,p.experts)};p.rows[k]=r}
+   if r==nil {
+    if len(p.rows)>=lookaheadMaxRows(p.experts) || nativeResources.level.Load()!=0 {continue}
+    r=&lookaheadRow{hits:make([]uint16,p.experts)};p.rows[k]=r
+   }
    if r.n>=2048 {r.n/=2;for j:=range r.hits {r.hits[j]/=2}}
    r.n++
    for _,to:=range b[i] {r.hits[to]++}
@@ -135,6 +146,8 @@ func (p *expertLookahead) observe(frame *expertLookaheadFrame, layer int, choice
  for _,cs:=range choices {for _,c:=range cs {actual[c.Expert]=true}}
  p.mu.Lock()
  defer p.mu.Unlock()
+ p.dirty++
+ p.updateLead(frame,layer)
  quality:=&p.quality
  if len(choices)>1 {quality=&p.qualityBatch}
  if frame.pending==nil {frame.pending=make(map[int][]lookaheadForecast);frame.scheduled=make(map[[2]int]bool)}
@@ -154,8 +167,10 @@ func (p *expertLookahead) observe(frame *expertLookaheadFrame, layer int, choice
  frame.routes[slot],frame.routeLayer[slot]=current,layer
  if !allow {return nil}
  var plans []lookaheadForecast
- remaining:=6 // total extra expert candidates per layer, nearest first
- for d:=2;d<=p.distance && layer+d<p.layers;d++ {
+ remaining:=6 // same bounded candidate budget, lead chosen by measured wait
+ order:=p.horizonOrder()
+ for _,d:=range order {
+  if layer+d>=p.layers{continue}
   ids:=p.forecast(layer,d,current)
   if len(ids)==0 {continue}
   target:=layer+d
@@ -175,4 +190,38 @@ func (p *expertLookahead) observe(frame *expertLookaheadFrame, layer int, choice
  }
  lookaheadPlanNS.Add(int64(time.Since(started)))
  return plans
+}
+
+// Favor the horizon that can hide observed late demand waits. Other
+// horizons still generate shadow predictions and train on actual routing.
+// This is a conservative feedback heuristic, not a measured per-horizon
+// causal speed-up. Global late-wait counters may include other sessions;
+// exact inference is independent of every decision here.
+var lookaheadLeadChanges atomic.Int64
+func (p *expertLookahead) updateLead(frame *expertLookaheadFrame,layer int){
+ if !speedEnvEnabled("LIGHTLLAMA_ADAPTIVE_LOOKAHEAD"){p.lead=2;return}
+ if layer>0 && layer<len(frame.routeTime){
+  a,b:=frame.routeTime[layer-1].Load(),frame.routeTime[layer].Load()
+  if dt:=b-a;a>0 && dt>0 && dt<30_000_000_000 {
+   if p.layerNS==0{p.layerNS=float64(dt)}else{p.layerNS=.875*p.layerNS+.125*float64(dt)}
+  }
+ }
+ nowNS,nowCount:=expertPrefetchLateNS.Load(),expertPrefetchLateJoins.Load()
+ if p.feedbackCalls==0{p.lastLateNS,p.lastLateCount=nowNS,nowCount}
+ p.feedbackCalls++
+ if p.feedbackCalls<32{return}
+ dn,dc:=nowNS-p.lastLateNS,nowCount-p.lastLateCount
+ p.feedbackCalls=0
+ if p.layerNS<=0 || dn<0 || dc<0{return}
+ old:=p.lead
+ if dc>=3 && float64(dn)/float64(dc)>p.layerNS*.75 {p.lead=min(p.distance,max(2,p.lead)+1)}
+ if dc==0 {p.lead=max(2,p.lead-1)}
+ if old!=p.lead {lookaheadLeadChanges.Add(1)}
+}
+func (p *expertLookahead) horizonOrder() []int{
+ order:=make([]int,0,p.distance-1)
+ lead:=min(p.distance,max(2,p.lead))
+ order=append(order,lead)
+ for d:=2;d<=p.distance;d++{if d!=lead{order=append(order,d)}}
+ return order
 }

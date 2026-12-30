@@ -1269,7 +1269,30 @@ func (m *qwen4Model) pleBatch(residuals [][]float32, tokens, prevBefore []int, s
 type pleBatchResult struct { embs [][]float32; err error }
 
 // Exact independent row fetch: no model state is mutated.
-func (m *qwen4Model) pleBatchEmbeddings(tokens, prevBefore []int) ([][]float32, error) {
+func (m *qwen4Model) pleBatchEmbeddings(tokens,prevBefore []int)([][]float32,error){
+ return m.pleBatchEmbeddingsCached(tokens,prevBefore,nil)
+}
+func (m *qwen4Model) pleBatchEmbeddingsCached(tokens,prevBefore []int,cache *prefillExactRows[uint64]) ([][]float32,error) {
+ if !speedEnvEnabled("LIGHTLLAMA_PREFILL_EXACT_ROWS") {return m.pleBatchEmbeddingsLegacy(tokens,prevBefore)}
+ ple:=m.Cfg.PLE
+ if ple==nil || m.src.pleRow==nil {return nil,fmt.Errorf("missing PLE row source")}
+ context:=append(append([]int(nil),prevBefore...),tokens...)
+ keys:=make([]uint64,0,len(tokens)*ple.Heads)
+ for p,token:=range tokens {keys=append(keys,ple.hashRows(token,context[:len(prevBefore)+p])...)}
+ rows,err:=exactPrefillRows(keys,ple.HeadDim,cache,func(row uint64)([]float32,error){
+  started:=time.Now();defer func(){pleFetchNS.Add(int64(time.Since(started)))}()
+  pleRowsFetched.Add(1);return m.src.pleRow(row)
+ },&prefillPLERowsAvoided)
+ if err!=nil{return nil,err}
+ embs:=make([][]float32,len(tokens))
+ for p:=range tokens {
+  embs[p]=make([]float32,m.Cfg.Hidden)
+  for h:=0;h<ple.Heads;h++{copy(embs[p][h*ple.HeadDim:(h+1)*ple.HeadDim],rows[p*ple.Heads+h])}
+ }
+ return embs,nil
+}
+
+func (m *qwen4Model) pleBatchEmbeddingsLegacy(tokens, prevBefore []int) ([][]float32, error) {
 	embs := make([][]float32, len(tokens))
 	errs := make([]error, len(tokens))
 	workers := fetchParallelWorkers()
@@ -1820,7 +1843,7 @@ func (m *qwen4Model) moeBatch(layer int, xs [][]float32, w qwen4MoEWeights, fram
 			// probes, ranking, cache locks). Overlap it with demand
 			// fetch and compute; the bounded queue keeps learning in
 			// layer order without waiting at every layer boundary.
-			if asyncFrame!=nil { asyncFrame.noteRouted(layer) }
+			if len(frames)>0 && frames[0]!=nil { frames[0].noteRouted(layer) }
 			work:=func() {
 				if m.expCache!=nil {m.expCache.finishSpeculation(layer,choicesAll)}
 				// Once the next router has already run, forecasting its
@@ -2072,10 +2095,19 @@ func (m *qwen4Model) prefillBatchCollect(prompt []int, st *qwen4State, progress 
 	var frame expertLookaheadFrame
 	defer frame.waitRoutePlan()
 	var pleBatchFuture chan pleBatchResult
+	var tuner prefillChunkTuner
+	embeddingCache:=newPrefillExactRows[int]()
+	pleCache:=newPrefillExactRows[uint64]()
 	// Drain any worker before returning, including errors in trunk loading.
 	defer func() { if pleBatchFuture != nil { <-pleBatchFuture } }()
 	for chunkStart := 0; chunkStart < len(prompt); {
-		actualChunkSize:=m.adaptivePrefillChunk(chunkSize,len(prompt),collect)
+		base:=m.adaptivePrefillChunk(chunkSize,len(prompt),collect)
+		// Experiment only on long, real Metal prefills. Explicit chunk sizes,
+		// CPU/reference paths and speculative verification stay pinned.
+		canTune:=!collect && base>=64 && len(prompt)>=512 && os.Getenv("LIGHTLLAMA_PREFILL_CHUNK")=="" && os.Getenv("LIGHTLLAMA_PREFILL_AUTOTUNE")=="1"
+		if d:=activeGPUDispatcher.Load();d==nil || !d.moeSupported(){canTune=false}
+		actualChunkSize:=tuner.choose(base,canTune,int(nativeResources.level.Load()))
+		chunkStarted:=time.Now()
 		chunkEnd := chunkStart + actualChunkSize
 		if chunkEnd > len(prompt) {
 			chunkEnd = len(prompt)
@@ -2094,13 +2126,24 @@ func (m *qwen4Model) prefillBatchCollect(prompt []int, st *qwen4State, progress 
 			pleBatchFuture = make(chan pleBatchResult, 1)
 			ch := pleBatchFuture
 			go func(tokens, prev []int) {
-				embs, err := m.pleBatchEmbeddings(tokens, prev)
+				embs, err := m.pleBatchEmbeddingsCached(tokens, prev, pleCache)
 				ch <- pleBatchResult{embs, err}
 			}(chunk, prevBefore)
 		}
 
+		var residuals [][]float32
+        if speedEnvEnabled("LIGHTLLAMA_PREFILL_EXACT_ROWS") {
+         rows,err:=exactPrefillRows(chunk,cfg.Hidden,embeddingCache,m.src.embedRow,&prefillEmbeddingRowsAvoided)
+         if err!=nil{return step,nil,fmt.Errorf("prefill embeddings at %d: %w",chunkStart,err)}
+         residuals=make([][]float32,len(chunk))
+         for i,row:=range rows {
+          residual:=make([]float32,cfg.hcDim())
+          for h:=0;h<cfg.HC;h++{copy(residual[h*cfg.Hidden:(h+1)*cfg.Hidden],row)}
+          residuals[i]=residual
+         }
+        } else {
 		// Embeddings: independent row fetches, bounded-parallel.
-		residuals := make([][]float32, len(chunk))
+		residuals = make([][]float32, len(chunk))
 		embErrs := make([]error, len(chunk))
 		workers := fetchParallelWorkers()
 		if workers > len(chunk) {
@@ -2136,6 +2179,8 @@ func (m *qwen4Model) prefillBatchCollect(prompt []int, st *qwen4State, progress 
 				return step, nil, fmt.Errorf("prefill pos %d: %w", chunkStart+i, err)
 			}
 		}
+
+        }
 
 		if !collect {
 			telemetrySetPrefill(chunkStart, len(chunk))
@@ -2188,7 +2233,9 @@ func (m *qwen4Model) prefillBatchCollect(prompt []int, st *qwen4State, progress 
 					err = result.err
 					if err == nil { err = m.pleBatchApply(residuals, chunk, result.embs, st.PLE, pleW) }
 				} else {
-					err = m.pleBatch(residuals, chunk, prevBefore, st.PLE, pleW)
+					var embs [][]float32
+					embs,err=m.pleBatchEmbeddingsCached(chunk,prevBefore,pleCache)
+					if err==nil{err=m.pleBatchApply(residuals,chunk,embs,st.PLE,pleW)}
 				}
 				if err != nil { return step, nil, fmt.Errorf("prefill layer %d ple: %w", layer, err) }
 			}
@@ -2261,7 +2308,7 @@ func (m *qwen4Model) prefillBatchCollect(prompt []int, st *qwen4State, progress 
 		st.Pos += len(chunk)
 		// Last complete chunk before the final template suffix; no
 		// extra model forward or output projection is required.
-		if !lastChunk && chunkEnd+actualChunkSize >= len(prompt) && len(checkpoint) > 0 {
+		if !lastChunk && chunkEnd+max(actualChunkSize, func() int {if canTune{return tuner.size+32};return actualChunkSize}()) >= len(prompt) && len(checkpoint) > 0 {
 			checkpoint[0]()
 		}
 
@@ -2296,6 +2343,7 @@ func (m *qwen4Model) prefillBatchCollect(prompt []int, st *qwen4State, progress 
 				step.Residual, step.Mixed, step.Logits = residuals[pi], mixed, logits
 			}
 		}
+		if canTune && nativeResources.level.Load()==0 {tuner.observe(len(chunk),time.Since(chunkStarted),len(prompt)-chunkEnd)}
 		chunkStart=chunkEnd
 	}
 	return step, collected, nil
@@ -2502,6 +2550,7 @@ func hasPrefixIDs(ids, prefix []int) bool {
 func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig, eos []int, rng *rand.Rand, onToken func(int) error) ([]int, fetchStats, bool, error) {
 	var stats fetchStats
 	hitEOS := false
+	if m.lookahead!=nil {defer m.lookahead.flushCounts()}
 	if len(prompt) == 0 {
 		return nil, stats, hitEOS, fmt.Errorf("architecture qwen4exp: empty prompt")
 	}
@@ -2923,6 +2972,7 @@ func loadQwen4ModelShards(set *shardSet) (*qwen4Model, error) {
 		return nil, err
 	}
 	m.expCache = expCache
+	if m.lookahead!=nil {m.lookahead.attachStore(lookaheadStorePath(set.Model))}
 	m.gpuExpertNamespace=set.gpuNamespace.Load()
 	m.gpuTrunkNamespace=nextGPUWeightNamespace.Add(1)
 	return m, nil

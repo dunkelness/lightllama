@@ -31,3 +31,15 @@ func TestBenchtestIdentityRotation(t *testing.T){
  var buf bytes.Buffer;printBenchtest(r,&buf)
  if !strings.Contains(buf.String(),"median weekdays/ml-alt/as-found n=0 excluded=2"){t.Fatal(buf.String())}
 }
+
+func TestBenchtestLongPrefill(t *testing.T){
+ o,e:=parseBenchtest([]string{"--prefill-long","--max-new","8"},io.Discard)
+ if e!=nil{t.Fatal(e)}
+ ps,e:=benchtestProfiles(o);if e!=nil || len(ps)!=2 || ps[1].Env["LIGHTLLAMA_PREFILL_AUTOTUNE"]!="1"{t.Fatal(ps,e)}
+ runner:=func(b benchmarkOptions,h string)(benchmarkChildResult,error){
+  if len(b.Prompt)<2000 || b.MaxNew!=8 || b.Raw{t.Fatal("not long chat prompt")}
+  return benchmarkChildResult{Report:metricsReport{Runs:[]metricsRun{{Generated:1,Tokens:[]int{1}}}}},nil
+ }
+ r,e:=executeBenchtest(o,runner,io.Discard)
+ if e!=nil || len(r.Runs)!=2 || r.Runs[0].Workload!="prefill-html"{t.Fatal(r,e)}
+}

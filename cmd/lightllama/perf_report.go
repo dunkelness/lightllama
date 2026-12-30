@@ -59,6 +59,7 @@ type perfSnapshot struct {
  multiGroups,multiPositions int64
  multiFFNGroups,multiFFNPositions,ssmPairGroups int64
  prefillPositions,prefillChunks,prefillReused,prefillNS,farPlanNS int64
+ embeddingAvoided,pleAvoided,tuneUps,tuneDowns,leadChanges int64
  farPredicted,farHits,farScheduled [maxExpertLookahead+1]int64
 }
 func capturePerfSnapshot() perfSnapshot {
@@ -79,6 +80,7 @@ func capturePerfSnapshot() perfSnapshot {
  p.expertPrefetchLateJoins,p.expertPrefetchLateNS, p.plePrefillJoinNS=expertPrefetchLateJoins.Load(),expertPrefetchLateNS.Load(),plePrefillJoinNS.Load()
  for i:=range p.cdnClassCount {p.cdnClassCount[i]=cdnMissClassCount[i].Load();p.cdnClassBytes[i]=cdnMissClassBytes[i].Load()}
  p.gpuSpecSkipped=gpuSpeculationSkipped.Load()
+ p.embeddingAvoided,p.pleAvoided,p.tuneUps,p.tuneDowns,p.leadChanges=prefillEmbeddingRowsAvoided.Load(),prefillPLERowsAvoided.Load(),prefillTuneUps.Load(),prefillTuneDowns.Load(),lookaheadLeadChanges.Load()
  p.prefillPositions,p.prefillChunks,p.prefillReused,p.prefillNS,p.farPlanNS=prefillPositionCount.Load(),prefillChunkCount.Load(),prefillReusedCount.Load(),prefillTotalNS.Load(),lookaheadPlanNS.Load()
  for d:=2;d<=maxExpertLookahead;d++ {p.farPredicted[d]=lookaheadPredicted[d].Load();p.farHits[d]=lookaheadHits[d].Load();p.farScheduled[d]=lookaheadScheduled[d].Load()}
  if d:=activeGPUDispatcher.Load();d!=nil {
@@ -119,6 +121,7 @@ func formatPerfReport(t *turnStats, a,b perfSnapshot) string {
  fmt.Fprintf(&s,"[perf] trunk_gpu_hits=%d trunk_host_weight_mib_avoided=%.2f trunk_host_fallbacks=%d trunk_prefetch_skips=%d\n",b.trunkHits-a.trunkHits,float64(b.trunkBytes-a.trunkBytes)/(1<<20),b.trunkFallbacks-a.trunkFallbacks,b.trunkPrefetchSkipped-a.trunkPrefetchSkipped)
  fmt.Fprintf(&s,"[perf] plan_fast=%d plan_record_s=%.3f plan_predict_s=%.3f plan_schedule_s=%.3f head_merged_groups=%d head_merged_rows=%d\n",b.fastPlans-a.fastPlans,time.Duration(b.planRecordNS-a.planRecordNS).Seconds(),time.Duration(b.planPredictNS-a.planPredictNS).Seconds(),time.Duration(b.planScheduleNS-a.planScheduleNS).Seconds(),b.headMergedGroups-a.headMergedGroups,b.headMergedRows-a.headMergedRows)
  fmt.Fprintf(&s,"[perf] expert_plan_hits=%d expert_plan_misses=%d far_warm_skips=%d ple_page_lookups=%d ple_page_fallbacks=%d\n",b.expertPlannerHits-a.expertPlannerHits,b.expertPlannerMisses-a.expertPlannerMisses,b.expertFarWarmSkipped-a.expertFarWarmSkipped,b.plePageLookups-a.plePageLookups,b.plePageFallbacks-a.plePageFallbacks)
+ fmt.Fprintf(&s,"[perf] prefill_embedding_rows_avoided=%d ple_rows_avoided=%d prefill_tune_up=%d prefill_tune_down=%d lookahead_lead_changes=%d\n",b.embeddingAvoided-a.embeddingAvoided,b.pleAvoided-a.pleAvoided,b.tuneUps-a.tuneUps,b.tuneDowns-a.tuneDowns,b.leadChanges-a.leadChanges)
  fmt.Fprintf(&s,"[perf] prefill_tokens=%d prefill_chunks=%d reused_prompt_tokens=%d prefill_s=%.3f lookahead_plan_s=%.3f route_plan_join_s=%.3f gpu_prefill_groups=%d gpu_prefill_positions=%d",b.prefillPositions-a.prefillPositions,b.prefillChunks-a.prefillChunks,b.prefillReused-a.prefillReused,time.Duration(b.prefillNS-a.prefillNS).Seconds(),time.Duration(b.farPlanNS-a.farPlanNS).Seconds(),time.Duration(b.routeJoinNS-a.routeJoinNS).Seconds(),b.multiGroups-a.multiGroups,b.multiPositions-a.multiPositions)
  for d:=2;d<=maxExpertLookahead;d++ {fmt.Fprintf(&s," h%d_hits=%d/%d h%d_plan_chunks=%d",d,b.farHits[d]-a.farHits[d],b.farPredicted[d]-a.farPredicted[d],d,b.farScheduled[d]-a.farScheduled[d])}
  s.WriteByte('\n')

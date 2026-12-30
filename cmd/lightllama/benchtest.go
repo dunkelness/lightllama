@@ -21,7 +21,7 @@ const benchtestPrompt = "dime los dias de la semana"
 type benchtestOptions struct {
  model, backend, profiles, report string
  repeat, maxNew, timeout int
- full, json, ssdMatrix bool
+ full, json, ssdMatrix, prefillLong bool
 }
 type benchtestProfile struct {
  Name string `json:"name"`
@@ -55,19 +55,20 @@ func parseBenchtest(args []string, out io.Writer) (benchtestOptions,error) {
  if len(args)>0 && !strings.HasPrefix(args[0],"-"){o.model=args[0];args=args[1:]}
  f:=flag.NewFlagSet("benchtest",flag.ContinueOnError);f.SetOutput(out)
  f.StringVar(&o.backend,"backend",o.backend,"auto, metal or cpu")
- f.StringVar(&o.profiles,"profiles","","comma-separated: auto,ml-alt,prefetch-off,ram-only-off,deadline-off,adaptive-off")
+ f.StringVar(&o.profiles,"profiles","","comma-separated: auto,ml-alt,prefetch-off,ram-only-off,deadline-off,adaptive-off,prefill-64,prefill-128,prefill-tune,rows-off,lookahead-static")
  f.IntVar(&o.repeat,"repeat",1,"repetitions per profile (3+ recommended)")
  f.IntVar(&o.maxNew,"max-new",64,"max generated tokens per run")
  f.IntVar(&o.timeout,"timeout",600,"timeout seconds per child")
  f.StringVar(&o.report,"report","","also write JSON to a new file (never overwrites)")
  f.BoolVar(&o.full,"full",false,"all profiles and an additional coding prompt")
+ f.BoolVar(&o.prefillLong,"prefill-long",false,"synthetic long HTML context (prefill-only focused chat workload)")
  f.BoolVar(&o.json,"json",false,"JSON report on stdout")
  f.BoolVar(&o.ssdMatrix,"ssd-matrix",false,"isolated cold CDN runs at 2, 5, 10 GiB SSD caps (may be slow)")
  f.Usage=func(){fmt.Fprintln(out,"usage: lightllama benchtest [model] [options]");f.PrintDefaults()}
  if err:=f.Parse(args);err!=nil{return o,err}
  if f.NArg()!=0 || o.repeat<1 || o.repeat>20 || o.maxNew<1 || o.maxNew>1024 || o.timeout<1 || o.timeout>86400 {return o,fmt.Errorf("benchtest: invalid arguments (repeat 1..20, max-new 1..1024, timeout 1..86400)")}
  if o.backend!="auto" && o.backend!="cpu" && o.backend!="metal" {return o,fmt.Errorf("benchtest: invalid backend %q",o.backend)}
- if o.ssdMatrix && (o.full || o.profiles!="" || isLocalGGUFSpec(o.model)){return o,fmt.Errorf("benchtest: --ssd-matrix requires CDN model and cannot be combined with --full or --profiles")}
+ if o.ssdMatrix && (o.full || o.prefillLong || o.profiles!="" || isLocalGGUFSpec(o.model)){return o,fmt.Errorf("benchtest: --ssd-matrix requires CDN model and cannot be combined with --full or --profiles")}
  return o,nil
 }
 func benchtestProfiles(o benchtestOptions)([]benchtestProfile,error){
@@ -78,12 +79,18 @@ func benchtestProfiles(o benchtestOptions)([]benchtestProfile,error){
   "ram-only-off":{"LIGHTLLAMA_CDN_RAM_ONLY_PREFETCH":"0"},
   "deadline-off":{"LIGHTLLAMA_ROUTE_PLAN_DEADLINE":"0"},
   "adaptive-off":{"LIGHTLLAMA_ADAPTIVE_PREDICTION":"0"},
+  "prefill-64":{"LIGHTLLAMA_PREFILL_CHUNK":"64"},
+  "prefill-128":{"LIGHTLLAMA_PREFILL_CHUNK":"128"},
+  "prefill-tune":{"LIGHTLLAMA_PREFILL_AUTOTUNE":"1"},
+  "rows-off":{"LIGHTLLAMA_PREFILL_EXACT_ROWS":"0"},
+  "lookahead-static":{"LIGHTLLAMA_ADAPTIVE_LOOKAHEAD":"0"},
   "ssd-2g":{"LIGHTLLAMA_CACHE_BUDGET_MB":"2048"},
   "ssd-5g":{"LIGHTLLAMA_CACHE_BUDGET_MB":"5120"},
   "ssd-10g":{"LIGHTLLAMA_CACHE_BUDGET_MB":"10240"},
  }
  names:="auto,ml-alt,prefetch-off"
  if o.full {names+=",ram-only-off,deadline-off,adaptive-off"}
+ if o.prefillLong {names="auto,prefill-tune"}
  if o.profiles!="" {names=o.profiles}
  if o.ssdMatrix {names="ssd-2g,ssd-5g,ssd-10g"}
  var ps []benchtestProfile
@@ -98,6 +105,14 @@ func benchtestProfiles(o benchtestOptions)([]benchtestProfile,error){
   ps=append(ps,benchtestProfile{name,env})
  }
  return ps,nil
+}
+// Synthetic reproducible source context; never opens or changes user files.
+func benchtestLongPrompt()string {
+ var b strings.Builder
+ b.WriteString("Revisa este HTML de una calculadora. Di solo si hay etiquetas de cierre incorrectas.\n<!doctype html><html><body><main>\n")
+ for i:=0;i<32;i++ {fmt.Fprintf(&b,"<div class=\"key\"><label for=\"key%d\">Función %d</label><button id=\"key%d\" type=\"button\">Calcular</button></div>\n",i,i,i)}
+ b.WriteString("</main></body></html>")
+ return b.String()
 }
 func benchtestTokenHash(ids []int) string {
  b,_:=json.Marshal(ids);return fmt.Sprintf("%x",sha256.Sum256(b))
@@ -115,6 +130,7 @@ func executeBenchtest(o benchtestOptions,runner benchmarkRunner,progress io.Writ
  }
  workloads:=[]struct{name,prompt string}{{"weekdays",benchtestPrompt}}
  if o.full {workloads=append(workloads,struct{name,prompt string}{"coding","Crea un HTML y JavaScript de una calculadora científica. Devuelve el código completo."})}
+ if o.prefillLong {workloads=[]struct{name,prompt string}{{"prefill-html",benchtestLongPrompt()}}}
  failures:=0
  for _,w:=range workloads {
   for round:=0;round<o.repeat;round++ {

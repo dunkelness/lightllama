@@ -56,3 +56,39 @@ I/O performance but not the selected experts. Test on hardware with
 benchtest profiles auto,adaptive-off and compare token IDs and wall
 time. GPU kernel acceleration and larger prefill batches remain
 separate experiments.
+
+
+### Long-prompt prefill, exact row reuse, and adaptive lead
+
+`lightllama benchtest --prefill-long --max-new 8 --timeout 1800` runs a
+fixed synthetic HTML context with the default and experimental prefill-tune
+profiles. No files are read or written by the model. Compare prompt token
+counts, prefill wall time, TTFT, CDN demand by type, exact generated-token
+hash, avoided embedding and PLE row fetches, chunk count, and tuner events.
+Additional profiles: `prefill-64,prefill-128,rows-off,lookahead-static`.
+A long prompt may take minutes even with a warm SSD. Use --repeat 3 for
+stable comparisons; shared-cache ordering can bias results.
+
+During Qwen4 prefill, actual token IDs and actual PLE table row numbers
+are deduplicated and memoized within one generation (8 MiB each including
+estimated metadata, cleared on pressure; disabled via
+LIGHTLLAMA_PREFILL_EXACT_ROWS=0). State updates and router are unchanged.
+Direct skip-layer transition counts now persist in a bounded versioned
+per-model .lookahead.bin sidecar, atomically, on generation completion
+after sufficient observations (LIGHTLLAMA_LOOKAHEAD_PERSIST=0 disables).
+Conflicting concurrent processes may replace one another's learned counts;
+no weights or raw prompts are saved. Invalid/incompatible sidecars are
+ignored. Measured late-join duration relative to layer interval adapts
+candidate priority among the 2–4-layer horizons; the same precision gate,
+six-candidate limit and demand priority still apply. This is a global
+feedback heuristic, not horizon-specific latency attribution. Disable via
+LIGHTLLAMA_ADAPTIVE_LOOKAHEAD=0.
+
+Opt-in LIGHTLLAMA_PREFILL_AUTOTUNE=1 tests 64/96/128 position chunks on
+long real Metal prefills and reverts on >15% per-position time regression
+or resource pressure. Explicit LIGHTLLAMA_PREFILL_CHUNK remains fixed;
+CPU, collect/speculative verification and short prompts retain the previous
+path. Measurements across chunks can differ due to cache warmth and token
+mix; this is a bounded experimental controller, not an unconditional
+speed guarantee. Do not promote the tuned Metal profile to default until
+the M1 token-identity and repeatability gates pass.

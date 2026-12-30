@@ -397,3 +397,29 @@ func TestQwen4PLEPrefillOverlapIdentity(t *testing.T) {
 	if fmt.Sprint(fast.Choices) != fmt.Sprint(base.Choices) { t.Fatal("PLE overlap changed routing") }
 	assertQwen4StateEqual(t, fastState, baseState)
 }
+
+func TestQwen4ExactRowsPrefillIdentity(t *testing.T){
+ prompt:=[]int{1,2,1,2,1,2,1,2,1,2,1,2}
+ run:=func(mode string)(qwen4Step,*qwen4State){
+  t.Setenv("LIGHTLLAMA_PREFILL_EXACT_ROWS",mode)
+  m:=qwen4SyntheticModel(t,qwen4SyntheticInfo());st:=m.NewState()
+  step,e:=m.prefillBatch(prompt,st,false,time.Now());if e!=nil{t.Fatal(e)}
+  return step,st
+ }
+ a,sa:=run("0");b,sb:=run("1")
+ assertExact(t,"dedup logits",b.Logits,a.Logits)
+ assertExact(t,"dedup residual",b.Residual,a.Residual)
+ if fmt.Sprint(a.Choices)!=fmt.Sprint(b.Choices){t.Fatal("router mismatch")}
+ assertQwen4StateEqual(t,sb,sa)
+}
+func TestQwen4PrefillChunkTuner(t *testing.T){
+ var p prefillChunkTuner
+ if p.choose(64,true,0)!=64{t.Fatal(p)}
+ p.observe(64,time.Second,512)
+ if p.choose(64,true,0)!=96{t.Fatal(p)}
+ p.observe(96,1200*time.Millisecond,512)
+ if p.choose(64,true,0)!=128{t.Fatal(p)}
+ p.observe(128,4*time.Second,512)
+ if p.choose(64,true,0)!=96{t.Fatal("did not roll back",p)}
+ if p.choose(16,true,1)!=16{t.Fatal("did not honor pressure",p)}
+}

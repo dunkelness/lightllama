@@ -27,7 +27,7 @@ jobs:
         env:
           CGO_ENABLED: '0'
           LIGHTLLAMA_BACKEND: cpu
-        run: go test ./cmd/lightllama -run 'Test(ExpertPrefetchDeadline|FetchCache|IndexWiringRetention|IndexWiringAdaptivePlannerCost|Prewarm)' -count=1
+        run: go test ./cmd/lightllama -run 'Test(ExpertPrefetchDeadline|ExpertLookahead|FetchCache|IndexWiringRetention|IndexWiringAdaptivePlannerCost|Prewarm)' -count=1
       - name: Metal host syntax (mock headers)
         run: |
           if command -v clang >/dev/null 2>&1; then

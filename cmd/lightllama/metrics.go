@@ -464,6 +464,17 @@ func cacheDirBytes() int64 {
 // Pipeline counters are generation-only deltas. IO and GPU times can
 // overlap; summed waits are not mutually exclusive wall-clock phases.
 type metricsPipeline struct {
+ PrefillTokens int64 `json:"prefill_tokens"`
+ PrefillChunks int64 `json:"prefill_chunks"`
+ PrefillS float64 `json:"prefill_s"`
+ PrefillEmbeddingAvoided int64 `json:"prefill_embedding_rows_avoided"`
+ PrefillPLEAvoided int64 `json:"prefill_ple_rows_avoided"`
+ PrefillTuneUp int64 `json:"prefill_tune_up"`
+ PrefillTuneDown int64 `json:"prefill_tune_down"`
+ LookaheadLeadChanges int64 `json:"lookahead_lead_changes"`
+ LookaheadHits [maxExpertLookahead+1]int64 `json:"lookahead_hits"`
+ LookaheadPredicted [maxExpertLookahead+1]int64 `json:"lookahead_predicted"`
+ LookaheadScheduled [maxExpertLookahead+1]int64 `json:"lookahead_scheduled"`
 	Backend string `json:"backend"`
 	GPUDeviceS float64 `json:"gpu_device_s"`
 	GPUCommands int64 `json:"gpu_commands"`
@@ -899,6 +910,8 @@ func runMetricsBenchOnce(s *nativeSession, ids []int, maxNew int, plan ContextPl
 	cacheAfter := expertFetchCacheMetrics()
 	a,b:=perfBefore,perfAfter
 	run.Pipeline=&metricsPipeline{
+  PrefillTokens:b.prefillPositions-a.prefillPositions,PrefillChunks:b.prefillChunks-a.prefillChunks,PrefillS:float64(b.prefillNS-a.prefillNS)/1e9,
+  PrefillEmbeddingAvoided:b.embeddingAvoided-a.embeddingAvoided,PrefillPLEAvoided:b.pleAvoided-a.pleAvoided,PrefillTuneUp:b.tuneUps-a.tuneUps,PrefillTuneDown:b.tuneDowns-a.tuneDowns,LookaheadLeadChanges:b.leadChanges-a.leadChanges,
 		Backend:b.gpu.Backend,GPUDeviceS:float64(b.gpu.CommandNS-a.gpu.CommandNS)/1e9,
 		GPUCommands:b.gpu.Commands-a.gpu.Commands,GPUMoEExperts:b.gpu.MoEExperts-a.gpu.MoEExperts,GPUFallbacks:b.gpu.Fallbacks-a.gpu.Fallbacks,
 		IOWallS:ioWall.Seconds(),NetworkSumS:netWait.Seconds(),SSDSumS:ssdWait.Seconds(),
@@ -914,6 +927,7 @@ func runMetricsBenchOnce(s *nativeSession, ids []int, maxNew int, plan ContextPl
 		CDNRequests:cacheAfter.CDNRequests-cacheBefore.CDNRequests,PLECDNRequests:b.cdnClassCount[0]-a.cdnClassCount[0],ExpertCDNRequests:b.cdnClassCount[2]-a.cdnClassCount[2],
 		RAMOnlyBytes:b.ramOnlyAdmitted-a.ramOnlyAdmitted,RAMOnlyUsedBytes:b.ramOnlyUsed-a.ramOnlyUsed,
 	}
+ for d:=2;d<=maxExpertLookahead;d++ {run.Pipeline.LookaheadHits[d]=b.farHits[d]-a.farHits[d];run.Pipeline.LookaheadPredicted[d]=b.farPredicted[d]-a.farPredicted[d];run.Pipeline.LookaheadScheduled[d]=b.farScheduled[d]-a.farScheduled[d]}
 	run.CacheHits = cacheAfter.Hits - cacheBefore.Hits
 	run.CacheMisses = cacheAfter.Misses - cacheBefore.Misses
 	run.CacheDeduped = cacheAfter.Deduped - cacheBefore.Deduped
