@@ -61,6 +61,8 @@ type perfSnapshot struct {
  prefillPositions,prefillChunks,prefillReused,prefillNS,farPlanNS int64
  embeddingAvoided,pleAvoided,tuneUps,tuneDowns,leadChanges int64
  specTrialNS,specCooldownSkips,closerRetries int64
+ headMultiGroups,headMultiPositions,headMultiRejects,residentPrefillExperts,residentPrefillBytes,heatPromotions,stageDemandJoined,stageDemandJoinNS,stageDemandJoinTimeout int64
+ intermediateProbes,intermediateHits,intermediateNS,earlyCandidates int64
  gpuShadowHints,gpuShadowEvicted,deadlineClamps,stageSkipped int64
  farPredicted,farHits,farScheduled [maxExpertLookahead+1]int64
 }
@@ -83,6 +85,11 @@ func capturePerfSnapshot() perfSnapshot {
  for i:=range p.cdnClassCount {p.cdnClassCount[i]=cdnMissClassCount[i].Load();p.cdnClassBytes[i]=cdnMissClassBytes[i].Load()}
  p.gpuSpecSkipped=gpuSpeculationSkipped.Load()
  p.gpuShadowHints,p.gpuShadowEvicted,p.deadlineClamps,p.stageSkipped=gpuShadowHints.Load(),gpuShadowEvictedBytes.Load(),prefetchDeadlineClamps.Load(),stageProbeSkipped.Load()
+ p.earlyCandidates=earlyRouteStageCandidates.Load()
+ p.intermediateProbes,p.intermediateHits,p.intermediateNS=intermediateProbeCount.Load(),intermediateProbeHits.Load(),intermediateProbeNS.Load()
+ p.headMultiGroups,p.headMultiPositions,p.headMultiRejects=gpuHeadMultiGroups.Load(),gpuHeadMultiPositions.Load(),gpuHeadMultiRejects.Load()
+ p.residentPrefillExperts,p.residentPrefillBytes,p.heatPromotions=gpuResidentPrefillExperts.Load(),gpuResidentPrefillBytes.Load(),gpuHeatPromotions.Load()
+ p.stageDemandJoined,p.stageDemandJoinNS,p.stageDemandJoinTimeout=stageDemandJoined.Load(),stageDemandJoinNS.Load(),stageDemandJoinTimeout.Load()
  p.specTrialNS,p.specCooldownSkips,p.closerRetries=specTrialNS.Load(),specCooldownSkips.Load(),lookaheadCloserRetries.Load()
  p.embeddingAvoided,p.pleAvoided,p.tuneUps,p.tuneDowns,p.leadChanges=prefillEmbeddingRowsAvoided.Load(),prefillPLERowsAvoided.Load(),prefillTuneUps.Load(),prefillTuneDowns.Load(),lookaheadLeadChanges.Load()
  p.prefillPositions,p.prefillChunks,p.prefillReused,p.prefillNS,p.farPlanNS=prefillPositionCount.Load(),prefillChunkCount.Load(),prefillReusedCount.Load(),prefillTotalNS.Load(),lookaheadPlanNS.Load()
@@ -126,6 +133,9 @@ func formatPerfReport(t *turnStats, a,b perfSnapshot) string {
  fmt.Fprintf(&s,"[perf] trunk_gpu_hits=%d trunk_host_weight_mib_avoided=%.2f trunk_host_fallbacks=%d trunk_prefetch_skips=%d\n",b.trunkHits-a.trunkHits,float64(b.trunkBytes-a.trunkBytes)/(1<<20),b.trunkFallbacks-a.trunkFallbacks,b.trunkPrefetchSkipped-a.trunkPrefetchSkipped)
  fmt.Fprintf(&s,"[perf] plan_fast=%d plan_record_s=%.3f plan_predict_s=%.3f plan_schedule_s=%.3f head_merged_groups=%d head_merged_rows=%d\n",b.fastPlans-a.fastPlans,time.Duration(b.planRecordNS-a.planRecordNS).Seconds(),time.Duration(b.planPredictNS-a.planPredictNS).Seconds(),time.Duration(b.planScheduleNS-a.planScheduleNS).Seconds(),b.headMergedGroups-a.headMergedGroups,b.headMergedRows-a.headMergedRows)
  fmt.Fprintf(&s,"[perf] expert_plan_hits=%d expert_plan_misses=%d far_warm_skips=%d ple_page_lookups=%d ple_page_fallbacks=%d\n",b.expertPlannerHits-a.expertPlannerHits,b.expertPlannerMisses-a.expertPlannerMisses,b.expertFarWarmSkipped-a.expertFarWarmSkipped,b.plePageLookups-a.plePageLookups,b.plePageFallbacks-a.plePageFallbacks)
+ fmt.Fprintf(&s,"[perf] early_route_stage_candidates=%d\n",b.earlyCandidates-a.earlyCandidates)
+ fmt.Fprintf(&s,"[perf] intermediate_probe_hits=%d/%d intermediate_probe_s=%.3f\n",b.intermediateHits-a.intermediateHits,b.intermediateProbes-a.intermediateProbes,time.Duration(b.intermediateNS-a.intermediateNS).Seconds())
+ fmt.Fprintf(&s,"[perf] spec_head_multi_groups=%d positions=%d rejected=%d resident_prefill_experts=%d host_weight_mib_avoided=%.2f heat_promotions=%d stage_demand_joined=%d stage_join_s=%.3f stage_join_timeout=%d\n",b.headMultiGroups-a.headMultiGroups,b.headMultiPositions-a.headMultiPositions,b.headMultiRejects-a.headMultiRejects,b.residentPrefillExperts-a.residentPrefillExperts,float64(b.residentPrefillBytes-a.residentPrefillBytes)/(1<<20),b.heatPromotions-a.heatPromotions,b.stageDemandJoined-a.stageDemandJoined,time.Duration(b.stageDemandJoinNS-a.stageDemandJoinNS).Seconds(),b.stageDemandJoinTimeout-a.stageDemandJoinTimeout)
  fmt.Fprintf(&s,"[perf] spec_auto_trial_s=%.3f spec_cooldown_skips=%d lookahead_closer_retries=%d\n",time.Duration(b.specTrialNS-a.specTrialNS).Seconds(),b.specCooldownSkips-a.specCooldownSkips,b.closerRetries-a.closerRetries)
  fmt.Fprintf(&s,"[perf] prefill_embedding_rows_avoided=%d ple_rows_avoided=%d prefill_tune_up=%d prefill_tune_down=%d lookahead_lead_changes=%d\n",b.embeddingAvoided-a.embeddingAvoided,b.pleAvoided-a.pleAvoided,b.tuneUps-a.tuneUps,b.tuneDowns-a.tuneDowns,b.leadChanges-a.leadChanges)
  fmt.Fprintf(&s,"[perf] prefill_tokens=%d prefill_chunks=%d reused_prompt_tokens=%d prefill_s=%.3f lookahead_plan_s=%.3f route_plan_join_s=%.3f gpu_prefill_groups=%d gpu_prefill_positions=%d",b.prefillPositions-a.prefillPositions,b.prefillChunks-a.prefillChunks,b.prefillReused-a.prefillReused,time.Duration(b.prefillNS-a.prefillNS).Seconds(),time.Duration(b.farPlanNS-a.farPlanNS).Seconds(),time.Duration(b.routeJoinNS-a.routeJoinNS).Seconds(),b.multiGroups-a.multiGroups,b.multiPositions-a.multiPositions)

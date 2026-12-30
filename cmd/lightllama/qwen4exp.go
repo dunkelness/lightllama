@@ -123,6 +123,7 @@ type qwen4Sources struct {
 	experts  expertSource
 	embedRow func(token int) ([]float32, error)
 	lmHead   func(h []float32) ([]float32, error)
+ lmHeadMulti func([][]float32)([][]float32,bool)
 	pleRow   func(row uint64) ([]float32, error)
 	// prefetchExperts, when set, records this layer's routing and
 	// warms the predicted experts of layer+1 (shard-aware SSD
@@ -156,6 +157,9 @@ type qwen4Model struct {
 	lookahead *expertLookahead
 	prefillTuneMu sync.Mutex
 	prefillTune prefillChunkTuner
+ specTuneMu sync.Mutex
+ specTune speculativeCostPolicy
+ earlyRoutes earlyExpertRoutes
 	// Prompt-prefix state cache (exact reuse across chat turns):
 	// the state after cachedIDs were fed, plus the step (logits)
 	// that state produced. A new prompt with cachedIDs as a strict
@@ -1940,6 +1944,8 @@ func (m *qwen4Model) Forward(token int, st *qwen4State) (qwen4Step, error) {
 	}
 	step.Choices = make([][]ExpertChoice, cfg.Layers)
 	var frame expertLookaheadFrame
+ probeLayer:=qwen4ProbeLayer(st.Pos,cfg.Layers)
+ var probeResidual []float32
 	defer frame.waitRoutePlan()
 	for layer := 0; layer < cfg.Layers; layer++ {
 		telemetrySetLayer(layer, cfg.Layers)
@@ -2003,10 +2009,13 @@ func (m *qwen4Model) Forward(token int, st *qwen4State) (qwen4Step, error) {
 		if err := m.hcCombine(residual, branch, inject); err != nil {
 			return step, fmt.Errorf("layer %d: %w", layer, err)
 		}
+  if layer==probeLayer {probeResidual=append([]float32(nil),residual...)}
 	}
 	step.Residual = residual
 	m.prefetchLayer(0) // next token's trunk streams under the LM head
-	if m.expCache != nil && prefetchEnabled() { m.expCache.prefetchPredicted(0) }
+	if m.expCache!=nil && prefetchEnabled() {
+  if !m.stageEarlyRoutes(step.Choices) {m.expCache.prefetchPredicted(0)}
+ }
 	headHC, err := m.loadHC("output_hc", false)
 	if err != nil {
 		return step, err
@@ -2024,6 +2033,7 @@ func (m *qwen4Model) Forward(token int, st *qwen4State) (qwen4Step, error) {
 		return step, fmt.Errorf("lm-head: %d logits, want vocab %d", len(logits), cfg.Vocab)
 	}
 	step.Logits = logits
+ if probeResidual!=nil {m.probeIntermediateHead(probeResidual,headHC,logits)}
 	if cfg.PLE != nil {
 		st.Prev = append(st.Prev, token)
 		if keep := cfg.PLE.NGram - 1; len(st.Prev) > keep {
@@ -2343,23 +2353,22 @@ func (m *qwen4Model) prefillBatchCollect(prompt []int, st *qwen4State, progress 
 					positions = append(positions, i)
 				}
 			}
-			for _, pi := range positions {
-				mixed, _, err := m.hcMix(residuals[pi], headHC)
-				if err != nil {
-					return step, nil, err
-				}
-				logits, err := m.src.lmHead(mixed)
-				if err != nil {
-					return step, nil, fmt.Errorf("lm-head: %w", err)
-				}
-				if len(logits) != cfg.Vocab {
-					return step, nil, fmt.Errorf("lm-head: %d logits, want vocab %d", len(logits), cfg.Vocab)
-				}
-				if collect {
-					collected = append(collected, qwen4Step{Residual: residuals[pi], Mixed: mixed, Logits: logits})
-				}
-				step.Residual, step.Mixed, step.Logits = residuals[pi], mixed, logits
-			}
+			mixeds:=make([][]float32,len(positions))
+   for i,pi:=range positions {
+    mixed,_,err:=m.hcMix(residuals[pi],headHC);if err!=nil{return step,nil,err};mixeds[i]=mixed
+   }
+   var batch [][]float32
+   if collect && len(mixeds)>1 && m.src.lmHeadMulti!=nil {
+    if logits,ok:=m.src.lmHeadMulti(mixeds);ok && len(logits)==len(mixeds){batch=logits}
+   }
+   for i,pi:=range positions {
+    mixed:=mixeds[i]
+    var logits []float32
+    if batch!=nil {logits=batch[i]}else{logits,err=m.src.lmHead(mixed);if err!=nil{return step,nil,fmt.Errorf("lm-head: %w",err)}}
+    if len(logits)!=cfg.Vocab{return step,nil,fmt.Errorf("lm-head: %d logits, want vocab %d",len(logits),cfg.Vocab)}
+    if collect {collected=append(collected,qwen4Step{Residual:residuals[pi],Mixed:mixed,Logits:logits})}
+    step.Residual,step.Mixed,step.Logits=residuals[pi],mixed,logits
+   }
 		}
 		if canTune && nativeResources.level.Load()==0 {
 			tuner.observe(len(chunk),time.Since(chunkStarted),len(prompt)-chunkEnd);tuned=true
@@ -2745,6 +2754,10 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 	specMode := speculativeMode()
 	specOn := specMode != "" && cfg.sanitized().Temperature <= 0
 	var specCost speculativeCostPolicy
+ if specMode=="auto" {
+  m.specTuneMu.Lock();specCost=m.specTune;m.specTuneMu.Unlock()
+  defer func(){m.specTuneMu.Lock();m.specTune=specCost;m.specTuneMu.Unlock()}()
+ }
 	draftLimit:=4
 	var snap *qwen4StateSnapshot
 	generated := []int{}
@@ -2977,6 +2990,13 @@ func loadQwen4ModelShards(set *shardSet) (*qwen4Model, error) {
 		src.lmHead = func(h []float32) ([]float32, error) {
 			return chunkedLMHeadQuantized(h, cfg.Vocab, cfg.Hidden, lmHeadChunkRows, headType, headRaw,headNamespace)
 		}
+  src.lmHeadMulti=func(xs [][]float32)([][]float32,bool){
+   if os.Getenv("LIGHTLLAMA_METAL_SPEC_HEAD_MULTI")!="1" || !speedEnvEnabled("LIGHTLLAMA_METAL_HEAD_MERGE") || !speedEnvEnabled("LIGHTLLAMA_METAL_STABLE_WEIGHTS") || !speedEnvEnabled("LIGHTLLAMA_METAL_HEAD_BATCH"){return nil,false}
+   d:=activeGPUDispatcher.Load();if d==nil{return nil,false}
+   ranges,ok:=mergedHeadRanges(cfg.Vocab,cfg.Hidden,headType)
+   if !ok{return nil,false}
+   return d.tryResidentHeadMulti(headNamespace,headType,cfg.Hidden,cfg.Vocab,ranges,xs)
+  }
 	} else {
 		headRows, err := set.tensorRowFetcher("output.weight", cfg.Hidden)
 		if err != nil {

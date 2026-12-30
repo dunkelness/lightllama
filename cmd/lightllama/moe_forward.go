@@ -269,7 +269,11 @@ func moeForwardLogitsBatchOnRoute(xs, logitsAll [][]float32, topK, layer int, cf
 			groups[c.Expert] = append(groups[c.Expert], assignment{pos, ci})
 		}
 	}
-	if onRoute != nil {
+	var ns uint64
+ if len(namespace)>0 {ns=namespace[0]}
+ d:=activeGPUDispatcher.Load()
+ if d!=nil {d.observeExpertHeat(ns,layer,choicesAll)}
+ if onRoute != nil {
 		onRoute(choicesAll)
 	}
 	// outs[pos][choice] is written by exactly one expert job.
@@ -310,20 +314,28 @@ func moeForwardLogitsBatchOnRoute(xs, logitsAll [][]float32, topK, layer int, cf
 	// experts across 8 cores, instead of 64 competing goroutines.
 	computeSlots := max(1, min(computeWorkers(), workers))
 	perExpert := max(1, computeWorkers()/computeSlots)
-	type fetchedExpert struct {di int; w expertFFNWeights}
-	fetchOne:=func(di int)(fetchedExpert,bool){
+	type fetchedExpert struct {di int; w expertFFNWeights; resident bool}
+	fetchHost:=func(di int)(fetchedExpert,bool){
 		expert:=distinct[di]
 		w,st,err:=src(layer,expert)
 		perStats[di]=st
 		if err!=nil {perErr[di]=fmt.Errorf("layer %d expert %d: %w",layer,expert,err);return fetchedExpert{},false}
 		if w.Hidden!=hidden || !w.shapesOK() {perErr[di]=fmt.Errorf("layer %d expert %d: weight shapes gate=%d up=%d down=%d quantized=%v for hidden=%d inter=%d",layer,expert,len(w.Gate),len(w.Up),len(w.Down),w.quantized(),hidden,w.Inter);return fetchedExpert{},false}
-		return fetchedExpert{di,w},true
+		return fetchedExpert{di:di,w:w},true
 	}
-	computeOne:=func(e fetchedExpert){
+	fetchOne:=func(di int)(fetchedExpert,bool){
+  if len(xs)>1 && d!=nil && len(groups[distinct[di]])>1 && d.residentPrefillReady(ns,layer,distinct[di],hidden){return fetchedExpert{di:di,resident:true},true}
+  return fetchHost(di)
+ }
+ computeOne:=func(e fetchedExpert){
 		assign:=groups[distinct[e.di]]
 		sub:=make([][]float32,len(assign))
 		for j,a:=range assign {sub[j]=xs[a.pos]}
-		res,err:=e.w.runBatchW(sub,perExpert)
+		if e.resident {
+   if res,ok:=d.runResidentPrefillExpert(ns,layer,distinct[e.di],sub);ok {for j,a:=range assign {outs[a.pos][a.choice]=res[j]};return}
+   host,ok:=fetchHost(e.di);if !ok{return};e=host
+  }
+  res,err:=e.w.runBatchW(sub,perExpert)
 		if err!=nil {perErr[e.di]=err;return}
 		for j,a:=range assign {outs[a.pos][a.choice]=res[j]}
 	}
@@ -465,7 +477,7 @@ func moeReadyExpertBatches(d *gpuDispatcher, x []float32, layer int, experts []i
 		batch := []readyExpert{first}
 		// A short configurable coalescing interval helps slow SSD reads
 		// arrive in one GPU command instead of many singletons.
-		coalesce:=min(int64(5000),gpuEnvInt64("LIGHTLLAMA_METAL_MOE_COALESCE_US",1800))
+		coalesce:=adaptiveMoECoalesceUS(d)
 		timer := time.NewTimer(time.Duration(coalesce)*time.Microsecond)
 	collect:
 		for len(batch) < maxBatch {

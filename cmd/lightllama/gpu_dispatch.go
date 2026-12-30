@@ -79,7 +79,7 @@ type gpuCacheEntry struct {
 	protected bool
 	frequent bool
 	validated atomic.Bool // a full successful, verified GPU operation used this handle
-	fusedChecked,moeChecked atomic.Bool
+	fusedChecked,moeChecked,multiFFNChecked atomic.Bool
 	lru       *list.Element // only present while refs == 0
 }
 
@@ -121,6 +121,10 @@ type gpuDispatcher struct {
 	unsupportedTypes [64]atomic.Int64
 	moeMismatch atomic.Int64
 	multiFailed atomic.Bool
+ headMultiFailed atomic.Bool
+ headMultiChecks sync.Map
+ expertHeat map[gpuWeightIdentity]gpuExpertHeat
+ expertEpoch map[gpuWeightIdentity]uint32
  multiFFNFailed atomic.Bool
  multiFFNGroups,multiFFNPositions atomic.Int64
 	multiGroups,multiPositions atomic.Int64
@@ -269,6 +273,10 @@ func (d *gpuDispatcher) acquire(q *quantMatrix) (*gpuCacheEntry, bool) {
 	d.bytes += e.bytes
 	if e.protected {
 		d.hotBytes += e.bytes
+	} else if stable && d.expertHeatScoreLocked(key.identity)>=3 && speedEnvEnabled("LIGHTLLAMA_METAL_HOT_EXPERTS") {
+		// An actual route observed repeatedly before eviction can earn
+		// residency on re-upload rather than waiting for another cache hit.
+		if e.bytes<=d.frequentCapLocked()-d.frequentBytes {e.frequent=true;d.frequentBytes+=e.bytes;gpuHeatPromotions.Add(1)}
 	}
 	d.uploads.Add(1)
 	return e, true
@@ -504,6 +512,7 @@ func (d *gpuDispatcher) tryMultiFFN(g,u,down *quantMatrix,xs [][]float32)([][]fl
  }
  // No separate matvec verification has run on these entries; only
  // the fused multi-position operation is certified by the check above.
+ for _,e:=range entries {e.multiFFNChecked.Store(true)}
  return result,true
 }
 

@@ -2498,3 +2498,15 @@ func (m *archModel) Generate(prompt []int, maxNew int, cfg SamplerConfig, eos []
 	out, stats, _, err := m.GenerateStream(prompt, maxNew, cfg, eos, rng, nil)
 	return out, stats, err
 }
+
+// Same geometry as mergedLMHeadQuantized; immutable source keys remain unchanged.
+func mergedHeadRanges(vocab,hidden int,typ uint32)([]rowRange,bool){
+ gi,ok:=ggmlTypes[typ];if !ok||gi.blockElems<=0||hidden<=0||hidden%gi.blockElems!=0{return nil,false}
+ chunkBytes:=int64(lmHeadChunkRows)*int64(hidden/gi.blockElems)*int64(gi.blockBytes)
+ if chunkBytes<=0||chunkBytes>32<<20{return nil,false}
+ groupSize:=min(64,max(1,int((64<<20)/chunkBytes)))
+ ranges:=lmHeadChunkRanges(vocab,lmHeadChunkRows);if len(ranges)<2{return nil,false}
+ merged:=make([]rowRange,0,(len(ranges)+groupSize-1)/groupSize)
+ for i:=0;i<len(ranges);i+=groupSize {first,last:=ranges[i],ranges[min(i+groupSize,len(ranges))-1];merged=append(merged,rowRange{first.start,last.start+last.count-first.start})}
+ return merged,true
+}

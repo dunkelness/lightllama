@@ -1770,6 +1770,7 @@ type ds41ExpertCache struct {
 	residentLoader expertSource
 	stagedBytes int64
 	stagePending map[[2]int]bool
+ stageFlights map[[2]int]*expertStageFlight
 	stageKeys map[int]map[int]bool
 	stageEpoch map[int]uint64
 	stageUsed, stageLost int64
@@ -1824,8 +1825,11 @@ func (c *ds41ExpertCache) get(layer, expert int) (*ds41ExpertEntry, bool) {
 }
 
 func (c *ds41ExpertCache) fill(layer, expert int, e *ds41ExpertEntry) {
-	w, stats, err := c.inner(layer, expert)
-	c.mu.Lock()
+	var w expertFFNWeights
+ var stats fetchStats
+ var err error
+ if staged,st,ok:=c.joinExpertStage(layer,expert);ok {w,stats=staged,st}else{w,stats,err=c.inner(layer,expert)}
+ c.mu.Lock()
 	if err != nil {
 		if c.entries[[2]int{layer, expert}] == e {
 			delete(c.entries, [2]int{layer, expert})
@@ -1998,12 +2002,15 @@ func (c *ds41ExpertCache) stagePredicted(layer int, ids []int) {
 		if c.stagePending==nil { c.stagePending=map[[2]int]bool{} }
 		if c.stagePending[key] || c.entries[key]!=nil { c.mu.Unlock(); <-c.sem; continue }
 		c.stagePending[key]=true
+  if c.stageFlights==nil {c.stageFlights=make(map[[2]int]*expertStageFlight)}
+  flight:=&expertStageFlight{done:make(chan struct{})};c.stageFlights[key]=flight
 		epoch:=c.stageEpoch[layer]
 		c.mu.Unlock()
 		expertStageRequests.Add(1)
-		go func(key [2]int,epoch uint64) {
-			defer func(){ c.mu.Lock(); delete(c.stagePending,key); c.mu.Unlock(); <-c.sem }()
-			w, _, err := c.residentLoader(key[0],key[1])
+		go func(key [2]int,epoch uint64,flight *expertStageFlight) {
+			defer func(){ c.mu.Lock(); delete(c.stagePending,key); delete(c.stageFlights,key); c.mu.Unlock(); <-c.sem }()
+			w, st, err := c.residentLoader(key[0],key[1])
+   flight.w,flight.stats,flight.err=w,st,err;close(flight.done)
 			if err != nil { c.mu.Lock();c.stageLost++;c.decayStageFeedbackLocked();c.mu.Unlock();expertStageMisses.Add(1); return }
 			size := expertWeightsBytes(w)
 			c.mu.Lock()
@@ -2027,7 +2034,7 @@ func (c *ds41ExpertCache) stagePredicted(layer int, ids []int) {
 			c.stageKeys[key[0]][key[1]]=true
 			c.bytes+=size; c.stagedBytes+=size
 			expertStageReady.Add(1)
-		}(key,epoch)
+		}(key,epoch,flight)
 	}
 }
 
