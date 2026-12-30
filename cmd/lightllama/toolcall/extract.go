@@ -396,7 +396,11 @@ func (p *parser) extractGLM(content string) ([]rawCall, string, string, bool, er
 		if j := strings.Index(tail, "</tool_call>"); j >= 0 {
 			body, after, closed = tail[:j], tail[j+len("</tool_call>"):], true
 		}
-		name := strings.TrimSpace(body[:strings.Index(body, "<arg_key>")])
+		keyStart := strings.Index(body, "<arg_key>")
+		if keyStart < 0 {
+			return nil, "", "glm", true, &Error{Kind: ErrUnterminated, Format: "glm", Message: "tool block missing argument marker"}
+		}
+		name := strings.TrimSpace(body[:keyStart])
 		args := map[string]any{}
 		last := 0
 		for _, kv := range argKeyRe.FindAllStringSubmatchIndex(body, -1) {

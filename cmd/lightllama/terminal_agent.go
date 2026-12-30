@@ -313,7 +313,7 @@ func agentSystemPrompt(ws *agentWorkspace, perm agentPermission, model Model) st
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s Granted directory: %s. Use tools to read/search/write/edit files there and run shell (cwd=that dir). "+
 		"File tools cannot leave it. Permission=%s. Inspect before editing; after any change, verify it (read/search back or run the relevant test/command) before finishing. "+
-		"Never output file contents as your answer and never repeat a tool call whose result you already have. For a large rewrite use write_chunk(mode=start, offset=0), then append small complete fragments (about 400-700 tokens) at the exact byte offset in each receipt, and commit only when all source is complete. Original unchanged until commit. For small changes use edit_file. Never send a large whole-file call. "+
+		"Never output file contents as your answer and never repeat a tool call whose result you already have. For a large rewrite use write_chunk(mode=start, offset=0), then append small complete fragments (about 200-350 tokens) at the exact byte offset in each receipt, and commit only when all source is complete. Original unchanged until commit. For small changes use edit_file. Never send a large whole-file call. "+
 		"When the task is complete or genuinely blocked, call the finish tool alone with summary+verification evidence (or reply starting with FINAL:). "+
 		"If denied/failed, adapt; never repeat a denied call.",
 		agentSystemMarker, ws.root, perm)
@@ -326,7 +326,7 @@ func agentSystemPrompt(ws *agentWorkspace, perm agentPermission, model Model) st
   b.WriteString("\n\nYou can call tools. Arguments (optional marked ?):\n"+
    "list_files(path?, max?); read_file(path, offset?, limit?); search_files(query, path?, max?); "+
    "write_file(path, content); write_chunk(path, mode, offset, content?); edit_file(path, old, new); shell(command, timeout_seconds?); finish(summary, verification). "+
-   "Paths relative to root; read_file defaults to 4096 bytes; follow its next offset when there is more. offset/limit bytes, max and timeout_seconds integers, other arguments strings. "+
+   "Paths relative to root; read_file defaults to 4096 bytes; follow its next offset ONLY when there is more; EOF means stop reading and act. offset/limit bytes, max and timeout_seconds integers, other arguments strings. "+
    "edit_file old must occur exactly once; write_file overwrites with backup; shell permission applies. ")
   instruction:=toolcall.Instruction(family,nil,"auto",true)
   if _,tail,ok:=strings.Cut(instruction,"When you need a tool");ok {b.WriteString("When you need a tool"+tail)}
@@ -576,6 +576,8 @@ func (w *agentWorkspace) toolRead(args agentToolArgs) (string, error) {
 	out := fmt.Sprintf("[read_file %q offset=%d bytes=%d]\n%s", w.rel(path), args.Offset, len(data), string(data))
 	if truncated {
 		out += fmt.Sprintf("\n... [more data; read again with offset=%d]", args.Offset+int64(len(data)))
+	} else {
+		out += "\n[EOF: complete page; no further read needed]"
 	}
 	return out, nil
 }
@@ -1106,7 +1108,7 @@ func (s *chatSession) agentTurn() error {
       }
      }
     }
-    fmt.Fprintln(s.errOut,"[agent] truncated tool reply; next action limited to 1024 tokens; use write_chunk or a small edit")
+    fmt.Fprintln(s.errOut,"[agent] truncated tool reply; next action limited to 1024 tokens; use write_chunk with 200-350 token fragments or a small edit")
 			}
 			fmt.Fprintf(s.errOut, "[agent] invalid tool call: %v; asking model to repair\n", perr)
 			// No call executed: discard the invalid assistant attempt

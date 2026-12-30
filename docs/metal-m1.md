@@ -126,3 +126,9 @@ Antes de habilitar una configuración para un modelo, ejecutar
 tokens CPU/Metal. Comparar un benchmark warm repetido, con idéntico
 prompt/semilla y revisar tanto velocidad como errores y memoria.
 No elegir una configuración solo por su microbenchmark Q4_K.
+
+### Agent truncation regression and persistent speculative proposals
+
+The Mac M1 agent report exposed a panic when a truncated JSON string ended with an escape byte. The repair scanner now rejects it without slicing beyond EOF; malformed batches return no executable calls. Regression and fuzz seed tests cover the exact boundary. Agent file reads explicitly indicate EOF, and large writes are split into smaller transactional fragments; the original is untouched until commit.
+
+The optional early-layer draft learner now stores a bounded per-model, exit-layer and geometry sketch in the index cache (owner-only permissions, at most 98,316 bytes). It retains stronger votes when full; only verified target outcomes are learned. Set `LIGHTLLAMA_SPEC_LEARN_PERSIST=0` to disable persistence. The sketch contains token IDs, activation sign sketches and counts, not raw prompt text; it may still reflect local workload patterns. Separate simultaneous processes may replace each other's last saved sketch; they do not share live state. The target verification path is unchanged. Actual M1 throughput and identity still require hardware benchmarks.

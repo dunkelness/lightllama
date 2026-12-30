@@ -2809,6 +2809,7 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
  earlyOn:=specOn&&earlyExit>0
  var earlyCost speculativeCostPolicy
  if earlyOn{
+  defer m.earlyLearner.flushStore()
   m.earlySpecTuneMu.Lock();earlyCost=m.earlySpecTune;m.earlySpecTuneMu.Unlock()
   defer func(){m.earlySpecTuneMu.Lock();m.earlySpecTune=earlyCost;m.earlySpecTuneMu.Unlock()}()
  }
@@ -3125,6 +3126,9 @@ func loadQwen4ModelShards(set *shardSet) (*qwen4Model, error) {
   }
  }
  if m.lookahead!=nil {m.lookahead.attachStore(lookaheadStorePath(set.Model))}
+ if exit:=qwen4EarlyExit(cfg.Layers);exit>0&&speedEnvEnabled("LIGHTLLAMA_SPEC_LEARN_PERSIST"){
+  m.earlyLearner.attachStore(earlyDraftStorePath(set.Model,exit,cfg.Vocab,cfg.Hidden,cfg.Layers),cfg.Vocab)
+ }
 	m.gpuExpertNamespace=set.gpuNamespace.Load()
 	m.gpuTrunkNamespace=nextGPUWeightNamespace.Add(1)
 	return m, nil

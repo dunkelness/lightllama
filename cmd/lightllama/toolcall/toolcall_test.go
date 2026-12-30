@@ -368,3 +368,49 @@ func TestQwenCoderWrappedFunction(t *testing.T) {
 		}
 	}
 }
+
+
+// Mac M1 reproduction: generation stopped on a JSON escape byte while
+// writing an HTML/JS argument. The original process panicked in repair.go.
+func TestTrailingEscapeDoesNotPanicOrExecute(t *testing.T) {
+	body := `{"name":"search","arguments":{"query":"<script>let x = ` + "\\"
+	if got := singleToDoubleQuotes(body); got != body {
+		t.Fatalf("truncated string was modified: %q", got)
+	}
+	for _, suffix := range []string{"", "</tool_call>"} {
+		res, err := Parse("<tool_call>"+body+suffix, testTools, Options{Family: FamilyQwen, Parallel: true, Repair: true})
+		if err == nil || !res.Attempted || len(res.Calls) != 0 {
+			t.Fatalf("truncated source accepted: %+v %v", res, err)
+		}
+	}
+}
+
+func TestMalformedGLMBatchFailsClosed(t *testing.T) {
+	res, err := Parse("<tool_call>ping</tool_call><tool_call>search<arg_key>query</arg_key><arg_value>x</arg_value></tool_call>", testTools, Options{Parallel: true, Repair: true})
+	if err == nil || len(res.Calls) != 0 {
+		t.Fatalf("malformed mixed batch accepted: %+v %v", res, err)
+	}
+}
+
+func FuzzToolReplyTruncation(f *testing.F) {
+	for _, seed := range []string{
+		`<tool_call>{"name":"search","arguments":{"query":"a\\b\"c"}}</tool_call>`,
+		`<tool_call><function=search><parameter=query>html</parameter></function></tool_call>`,
+		`<tool_call>search<arg_key>query</arg_key><arg_value>x</arg_value></tool_call>`,
+		`[TOOL_CALLS] [{"name":"ping","arguments":{}}]`,
+	} {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, input string) {
+		if len(input) > 1024 { return }
+		for i := 0; i <= len(input); i++ {
+			// Exercise the underlying repair directly, not just the
+			// fail-closed wrapper, at every possible byte boundary.
+			_ = singleToDoubleQuotes(input[:i])
+			res, err := Parse(input[:i], testTools, Options{Parallel: true, Repair: true})
+			if err != nil && len(res.Calls) != 0 {
+				t.Fatalf("invalid reply produced executable calls: %q", input[:i])
+			}
+		}
+	})
+}

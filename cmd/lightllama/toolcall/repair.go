@@ -208,6 +208,11 @@ func singleToDoubleQuotes(s string) string {
 			j := i + 1
 			for j < len(s) {
 				if s[j] == '\\' {
+					// A partial generation can end on the escape byte.
+					// Never slice past EOF or invent the missing character.
+					if j+1 >= len(s) {
+						return s
+					}
 					j += 2
 					continue
 				}

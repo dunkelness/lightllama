@@ -24,7 +24,15 @@ func qwen4EarlyExit(layers int)int{
 type earlyDraftSignature struct{ token int; bands [3]uint8; valid bool }
 type earlyDraftKey struct{token,band int; bits uint8}
 type earlyDraftVote struct{candidate,total,margin int}
-type earlyDraftLearner struct{mu sync.Mutex;votes map[earlyDraftKey]earlyDraftVote}
+const earlyDraftLimit = 8192
+type earlyDraftLearner struct {
+ mu sync.Mutex
+ votes map[earlyDraftKey]earlyDraftVote
+ storeMu sync.Mutex
+ storePath string
+ storeVocab int
+ dirty uint64
+}
 func earlySignature(token int,x []float32)earlyDraftSignature{
  s:=earlyDraftSignature{token:token,valid:len(x)>0}
  for band:=range s.bands{
@@ -37,7 +45,15 @@ func earlySignature(token int,x []float32)earlyDraftSignature{
 func(l *earlyDraftLearner) observe(s earlyDraftSignature,next int){
  if !s.valid||next<0{return}
  l.mu.Lock();defer l.mu.Unlock()
- if l.votes==nil||len(l.votes)>8192{l.votes=make(map[earlyDraftKey]earlyDraftVote)}
+ if l.votes==nil{l.votes=make(map[earlyDraftKey]earlyDraftVote)}
+ // Age out weak entries first; do not throw away the whole learned
+ // table when a high-diversity coding task fills it.
+ if len(l.votes)+3>earlyDraftLimit{
+  target:=earlyDraftLimit-1024
+  for k,v:=range l.votes{if v.total<3||v.margin*2<v.total{delete(l.votes,k);if len(l.votes)<=target{break}}}
+  for k:=range l.votes{if len(l.votes)<=target{break};delete(l.votes,k)}
+ }
+ l.dirty++
  for b,bits:=range s.bands{
   key:=earlyDraftKey{s.token,b,bits};v:=l.votes[key]
   if v.total>=255{v.total/=2;v.margin/=2}

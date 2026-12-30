@@ -2,6 +2,8 @@ package main
 
 import (
  "math/rand"
+ "os"
+ "path/filepath"
  "reflect"
  "testing"
 )
@@ -59,4 +61,20 @@ func TestPLEPrefillJoinChangedChunkExact(t *testing.T){
   got,err:=m.joinPLEPrefill(tokens,prev,n,pleBatchResult{embs:partial},nil)
   if err!=nil||!reflect.DeepEqual(got,want){t.Fatalf("planned=%d changed exact PLE rows: %v",n,err)}
  }
+}
+
+func TestEarlyLearnerPersistentAndBounded(t *testing.T) {
+ path:=filepath.Join(t.TempDir(),"draft.bin")
+ s:=earlySignature(7,[]float32{-1,2,3,-4,5,6,7,-8,9})
+ var a,b earlyDraftLearner
+ a.attachStore(path,20000)
+ for i:=0;i<5;i++{a.observe(s,9)}
+ a.flushStore()
+ b.attachStore(path,20000)
+ if n,ok:=b.predict(s);!ok||n!=9{t.Fatalf("persisted draft %d %v",n,ok)}
+ data,err:=os.ReadFile(path);if err!=nil{t.Fatal(err)}
+ if b.loadStore(data[:len(data)-1],20000)||b.loadStore(data,19999){t.Fatal("accepted truncated or incompatible learner")}
+ if n,ok:=b.predict(s);!ok||n!=9{t.Fatal("invalid input replaced learner")}
+ for token:=100;token<10000;token++{b.observe(earlySignature(token,[]float32{1,2,3}),9)}
+ if len(b.votes)>earlyDraftLimit{t.Fatal("unbounded table")}
 }

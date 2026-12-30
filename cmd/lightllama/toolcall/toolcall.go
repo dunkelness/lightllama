@@ -224,7 +224,16 @@ func (p *parser) repair(note string) {
 }
 
 // Parse extracts, validates and canonicalises tool calls in content.
-func Parse(content string, tools []Tool, opts Options) (Result, error) {
+func Parse(content string, tools []Tool, opts Options) (result Result, parseErr error) {
+	// Model output is untrusted and may terminate at any byte. Fail closed
+	// at the protocol boundary even if an extractor has an unforeseen bug.
+	// Never return a partial batch or execute anything after a parser panic.
+	defer func() {
+		if recover() != nil {
+			result = Result{Attempted: true, Family: opts.Family}
+			parseErr = &Error{Kind: ErrInvalidJSON, Format: "parser", Message: "malformed tool reply; emit one complete smaller call"}
+		}
+	}()
 	if len(content) > maxInput {
 		return Result{Attempted: true}, &Error{Kind: ErrInputTooLarge, Message: fmt.Sprintf("%d bytes > %d", len(content), maxInput)}
 	}
