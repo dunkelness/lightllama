@@ -230,19 +230,24 @@ func TestFetchCacheDemandJoinsPrefetch(t *testing.T) {
 		<-release
 		return bytes.Repeat([]byte{'y'}, 100), nil
 	}
-	c.PrefetchAsync("next", 100, fetch)
+	key := "blk.0.ffn_gate_exps.weight:expert0"
+	before, waitBefore := expertPrefetchLateJoins.Load(), expertPrefetchLateNS.Load()
+	c.PrefetchAsync(key, 100, fetch)
 	for calls.Load() == 0 {
 		time.Sleep(time.Millisecond)
 	}
 	done := make(chan bool, 1)
 	go func() {
-		data, hit, err := c.Get("next", 100, fetch)
+		data, hit, err := c.Get(key, 100, fetch)
 		done <- err == nil && !hit && len(data) == 100
 	}()
 	time.Sleep(50 * time.Millisecond)
 	close(release)
 	if !<-done {
 		t.Fatal("demand joining prefetch failed")
+	}
+	if expertPrefetchLateJoins.Load()-before != 1 || expertPrefetchLateNS.Load() <= waitBefore {
+		t.Fatal("late prefetch demand was not measured")
 	}
 	m := c.FlushPrefetch()
 	if calls.Load() != 1 || m.Deduped != 1 || m.PrefetchUsed != 1 || m.PrefetchUsedBytes != 100 || m.CDNBytes != 100 {
@@ -812,4 +817,20 @@ func BenchmarkExpertFetchCacheColdStoreSyncVsAsync(b *testing.B) {
 			c.FlushStores()
 		})
 	}
+}
+
+func TestExpertPrefetchDeadlineReadySSD(t *testing.T) {
+	c := testFetchCache(t, 10000, 0)
+	var calls atomic.Int64
+	key := "blk.0.ffn_gate_exps.weight:expert0"
+	before := expertPrefetchReadySSD.Load()
+	if ok, err := c.Prefetch(key, 100, countingFetch(&calls, 100, 'a')); err != nil || !ok {
+		t.Fatalf("prefetch ok=%v err=%v", ok, err)
+	}
+	if !mustGet(t, c, key, 100, &calls) { t.Fatal("expected SSD hit") }
+	if !mustGet(t, c, key, 100, &calls) { t.Fatal("expected repeat SSD hit") }
+	if got := expertPrefetchReadySSD.Load() - before; got != 1 {
+		t.Fatalf("ready hits=%d, want first demand only", got)
+	}
+	if calls.Load() != 1 { t.Fatalf("fetch calls=%d, want 1", calls.Load()) }
 }

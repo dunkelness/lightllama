@@ -22,6 +22,7 @@ var (
  mergedHeadGroups,mergedHeadRows atomic.Int64
  expertPlannerHits,expertPlannerMisses,expertFarWarmSkipped atomic.Int64
  plePageLookups,plePageFallbacks atomic.Int64
+ expertPrefetchReadyRAM,expertPrefetchReadySSD,expertPrefetchLateJoins,expertPrefetchLateNS,plePrefillJoinNS atomic.Int64
 )
 // Classify actual CDN misses, not predicted cache probes. Hashed
 // embeddings can be only a few hundred bytes but pay full HTTP latency.
@@ -51,6 +52,7 @@ type perfSnapshot struct {
  expertPlannerHits,expertPlannerMisses,expertFarWarmSkipped,plePageLookups,plePageFallbacks int64
  localMissHits,localMissProbes int64
  pleFetchNS,pleJoinNS,pleRows int64
+ expertPrefetchReadyRAM,expertPrefetchReadySSD,expertPrefetchLateJoins,expertPrefetchLateNS,plePrefillJoinNS int64
  cdnClassCount,cdnClassBytes [6]int64
  multiGroups,multiPositions int64
  multiFFNGroups,multiFFNPositions,ssmPairGroups int64
@@ -69,6 +71,8 @@ func capturePerfSnapshot() perfSnapshot {
  p.plePageLookups,p.plePageFallbacks=plePageLookups.Load(),plePageFallbacks.Load()
  p.localMissHits,p.localMissProbes=localGGUFMissHits.Load(),localGGUFMissProbes.Load()
  p.pleFetchNS,p.pleJoinNS,p.pleRows=pleFetchNS.Load(),pleJoinNS.Load(),pleRowsFetched.Load()
+ p.expertPrefetchReadyRAM,p.expertPrefetchReadySSD=expertPrefetchReadyRAM.Load(),expertPrefetchReadySSD.Load()
+ p.expertPrefetchLateJoins,p.expertPrefetchLateNS, p.plePrefillJoinNS=expertPrefetchLateJoins.Load(),expertPrefetchLateNS.Load(),plePrefillJoinNS.Load()
  for i:=range p.cdnClassCount {p.cdnClassCount[i]=cdnMissClassCount[i].Load();p.cdnClassBytes[i]=cdnMissClassBytes[i].Load()}
  p.gpuSpecSkipped=gpuSpeculationSkipped.Load()
  p.prefillPositions,p.prefillChunks,p.prefillReused,p.prefillNS,p.farPlanNS=prefillPositionCount.Load(),prefillChunkCount.Load(),prefillReusedCount.Load(),prefillTotalNS.Load(),lookaheadPlanNS.Load()
@@ -105,6 +109,7 @@ func formatPerfReport(t *turnStats, a,b perfSnapshot) string {
  fmt.Fprintln(&s)
  fmt.Fprintf(&s,"[perf] local_negative_hits=%d local_path_probes=%d ple_rows=%d ple_fetch_sum_s=%.3f ple_join_s=%.3f\n",b.localMissHits-a.localMissHits,b.localMissProbes-a.localMissProbes,b.pleRows-a.pleRows,time.Duration(b.pleFetchNS-a.pleFetchNS).Seconds(),time.Duration(b.pleJoinNS-a.pleJoinNS).Seconds())
  fmt.Fprintf(&s,"[perf] predict_hits=%d predicted=%d routed=%d prefetch_used_mb=%.2f prefetch_wasted_mb=%.2f plan_calls=%d plan_s=%.3f staged=%d ready=%d used=%d dropped=%d not_local=%d\n",t.Cache.PredictHits,t.Cache.PredictTotal,t.Cache.PredictActual,float64(t.Cache.PrefetchUsedBytes)/(1<<20),float64(t.Cache.PrefetchWastedBytes)/(1<<20),b.plans-a.plans,time.Duration(b.planNS-a.planNS).Seconds(),b.requested-a.requested,b.ready-a.ready,b.used-a.used,b.dropped-a.dropped,b.misses-a.misses)
+ fmt.Fprintf(&s,"[perf] expert_prefetch_ready_ram=%d ready_ssd=%d late_joins=%d late_wait_sum_s=%.3f ple_prefill_join_s=%.3f\n",b.expertPrefetchReadyRAM-a.expertPrefetchReadyRAM,b.expertPrefetchReadySSD-a.expertPrefetchReadySSD,b.expertPrefetchLateJoins-a.expertPrefetchLateJoins,time.Duration(b.expertPrefetchLateNS-a.expertPrefetchLateNS).Seconds(),time.Duration(b.plePrefillJoinNS-a.plePrefillJoinNS).Seconds())
  fmt.Fprintf(&s,"[perf] gpu_prefill_ffn_groups=%d gpu_prefill_ffn_positions=%d gpu_ssm_pair_groups=%d\n",b.multiFFNGroups-a.multiFFNGroups,b.multiFFNPositions-a.multiFFNPositions,b.ssmPairGroups-a.ssmPairGroups)
  fmt.Fprintf(&s,"[perf] trunk_gpu_hits=%d trunk_host_weight_mib_avoided=%.2f trunk_host_fallbacks=%d trunk_prefetch_skips=%d\n",b.trunkHits-a.trunkHits,float64(b.trunkBytes-a.trunkBytes)/(1<<20),b.trunkFallbacks-a.trunkFallbacks,b.trunkPrefetchSkipped-a.trunkPrefetchSkipped)
  fmt.Fprintf(&s,"[perf] plan_fast=%d plan_record_s=%.3f plan_predict_s=%.3f plan_schedule_s=%.3f head_merged_groups=%d head_merged_rows=%d\n",b.fastPlans-a.fastPlans,time.Duration(b.planRecordNS-a.planRecordNS).Seconds(),time.Duration(b.planPredictNS-a.planPredictNS).Seconds(),time.Duration(b.planScheduleNS-a.planScheduleNS).Seconds(),b.headMergedGroups-a.headMergedGroups,b.headMergedRows-a.headMergedRows)

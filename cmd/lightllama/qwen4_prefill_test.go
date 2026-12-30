@@ -263,6 +263,8 @@ func TestQwen4PrefillBatchMatchesSequential(t *testing.T) {
 // Chunk boundaries (prompt longer than one chunk) must not change
 // results or state: chunks reload the trunk but state carries over.
 func TestQwen4PrefillBatchChunkBoundary(t *testing.T) {
+	t.Setenv("LIGHTLLAMA_PLE_PREFILL_OVERLAP", "1")
+	t.Setenv("LIGHTLLAMA_PLE_OVERLAP", "1")
 	old := qwen4PrefillChunkSize
 	qwen4PrefillChunkSize = 4
 	t.Cleanup(func() { qwen4PrefillChunkSize = old })
@@ -375,4 +377,23 @@ func TestQwen4PromptCheckpointReusesDivergentHistory(t *testing.T) {
 	if err != nil { t.Fatal(err) }
 	if fmt.Sprint(got) != fmt.Sprint(want) { t.Fatalf("rewind=%v full=%v", got, want) }
 	t.Logf("checkpoint expert slices=%d full=%d", stats.Slices, full.Slices)
+}
+
+func TestQwen4PLEPrefillOverlapIdentity(t *testing.T) {
+	t.Setenv("LIGHTLLAMA_PLE_OVERLAP", "1")
+	prompt := []int{1, 2, 15, 3, 4, 5, 6, 7}
+	run := func(mode string) (qwen4Step, *qwen4State) {
+		t.Setenv("LIGHTLLAMA_PLE_PREFILL_OVERLAP", mode)
+		m := qwen4SyntheticModel(t, qwen4SyntheticInfo())
+		st := m.NewState()
+		step, err := m.prefillBatch(prompt, st, false, time.Now())
+		if err != nil { t.Fatal(err) }
+		return step, st
+	}
+	base, baseState := run("0")
+	fast, fastState := run("1")
+	assertExact(t, "PLE overlap logits", fast.Logits, base.Logits)
+	assertExact(t, "PLE overlap residual", fast.Residual, base.Residual)
+	if fmt.Sprint(fast.Choices) != fmt.Sprint(base.Choices) { t.Fatal("PLE overlap changed routing") }
+	assertQwen4StateEqual(t, fastState, baseState)
 }

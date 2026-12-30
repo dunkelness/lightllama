@@ -23,6 +23,11 @@ jobs:
           CGO_ENABLED: '0'
           LIGHTLLAMA_BACKEND: cpu
         run: go test ./cmd/lightllama ./internal/gpu ./internal/iqgrid -run 'Test(Fused|GPU|MetalIQ|IQBackend|ResourceCoordinator|CDNGate|Qwen4|Matmat|MoE|ChatDecoder|ChatTemplate|ToolPayload|ServeToolRepairs|Agent|Think|SplitThink|ChatThink|Shard|CDNExpertSource|Top|Telemetry|GenStatus|FormatGenStatus|Progress|ChatSpeed)' -count=1
+      - name: Expert deadline cache regressions
+        env:
+          CGO_ENABLED: '0'
+          LIGHTLLAMA_BACKEND: cpu
+        run: go test ./cmd/lightllama -run 'Test(ExpertPrefetchDeadline|FetchCacheDemandJoinsPrefetch)' -count=1
       - name: Metal host syntax (mock headers)
         run: |
           if command -v clang >/dev/null 2>&1; then

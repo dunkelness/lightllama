@@ -1258,10 +1258,18 @@ func (m *qwen4Model) pleEmb(token int,prev []int,serial ...bool) ([]float32,erro
 // is the predecessor window before tokens[0]. Bit-identical to pleStep
 // per token with the window advancing.
 func (m *qwen4Model) pleBatch(residuals [][]float32, tokens, prevBefore []int, st *pleState, w pleWeights) error {
-	cfg := m.Cfg
 	if len(residuals) != len(tokens) {
 		return fmt.Errorf("qwen4exp ple: %d residuals but %d tokens", len(residuals), len(tokens))
 	}
+	embs, err := m.pleBatchEmbeddings(tokens, prevBefore)
+	if err != nil { return err }
+	return m.pleBatchApply(residuals, tokens, embs, st, w)
+}
+
+type pleBatchResult struct { embs [][]float32; err error }
+
+// Exact independent row fetch: no model state is mutated.
+func (m *qwen4Model) pleBatchEmbeddings(tokens, prevBefore []int) ([][]float32, error) {
 	embs := make([][]float32, len(tokens))
 	errs := make([]error, len(tokens))
 	workers := fetchParallelWorkers()
@@ -1283,9 +1291,14 @@ func (m *qwen4Model) pleBatch(residuals [][]float32, tokens, prevBefore []int, s
 	wg.Wait()
 	for p, err := range errs {
 		if err != nil {
-			return fmt.Errorf("ple pos %d: %w", p, err)
+			return nil, fmt.Errorf("ple pos %d: %w", p, err)
 		}
 	}
+	return embs, nil
+}
+
+func (m *qwen4Model) pleBatchApply(residuals [][]float32, tokens []int, embs [][]float32, st *pleState, w pleWeights) error {
+	cfg := m.Cfg
 	keyAll, err := w.Key.matmat(embs, cfg.hcDim(), cfg.Hidden)
 	if err != nil {
 		return err
@@ -2050,6 +2063,9 @@ func (m *qwen4Model) prefillBatchCollect(prompt []int, st *qwen4State, progress 
 	step.Choices = make([][]ExpertChoice, cfg.Layers)
 	var frame expertLookaheadFrame
 	defer frame.waitRoutePlan()
+	var pleBatchFuture chan pleBatchResult
+	// Drain any worker before returning, including errors in trunk loading.
+	defer func() { if pleBatchFuture != nil { <-pleBatchFuture } }()
 	for chunkStart := 0; chunkStart < len(prompt); {
 		actualChunkSize:=m.adaptivePrefillChunk(chunkSize,len(prompt),collect)
 		chunkEnd := chunkStart + actualChunkSize
@@ -2063,6 +2079,17 @@ func (m *qwen4Model) prefillBatchCollect(prompt []int, st *qwen4State, progress 
 		lastChunk := chunkEnd == len(prompt)
 		startPos := st.Pos
 		prevBefore := append([]int(nil), st.Prev...)
+		// All prompt IDs and their predecessor windows are exact. Overlap
+		// PLE page reads with embeddings and the early trunk, one chunk
+		// at a time; the existing shared fetch gate bounds network IO.
+		if cfg.PLE != nil && cfg.PLE.Layer >= 0 && cfg.PLE.Layer < cfg.Layers && speedEnvEnabled("LIGHTLLAMA_PLE_PREFILL_OVERLAP") && speedEnvEnabled("LIGHTLLAMA_PLE_OVERLAP") {
+			pleBatchFuture = make(chan pleBatchResult, 1)
+			ch := pleBatchFuture
+			go func(tokens, prev []int) {
+				embs, err := m.pleBatchEmbeddings(tokens, prev)
+				ch <- pleBatchResult{embs, err}
+			}(chunk, prevBefore)
+		}
 
 		// Embeddings: independent row fetches, bounded-parallel.
 		residuals := make([][]float32, len(chunk))
@@ -2144,9 +2171,18 @@ func (m *qwen4Model) prefillBatchCollect(prompt []int, st *qwen4State, progress 
 			}
 
 			if cfg.PLE != nil && cfg.PLE.Layer == layer {
-				if err := m.pleBatch(residuals, chunk, prevBefore, st.PLE, pleW); err != nil {
-					return step, nil, fmt.Errorf("prefill layer %d ple: %w", layer, err)
+				var err error
+				if pleBatchFuture != nil {
+					started := time.Now()
+					result := <-pleBatchFuture
+					plePrefillJoinNS.Add(int64(time.Since(started)))
+					pleBatchFuture = nil
+					err = result.err
+					if err == nil { err = m.pleBatchApply(residuals, chunk, result.embs, st.PLE, pleW) }
+				} else {
+					err = m.pleBatch(residuals, chunk, prevBefore, st.PLE, pleW)
 				}
+				if err != nil { return step, nil, fmt.Errorf("prefill layer %d ple: %w", layer, err) }
 			}
 			mixed, injects, err := m.hcMixBatch(residuals, attnHC)
 			if err != nil {

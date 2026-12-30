@@ -944,6 +944,7 @@ func (c *expertFetchCache) get(key string, want int64, fetch func() ([]byte, boo
 					c.mu.Unlock()
 					return nil, true, nil
 				}
+				if expertDemand && e.prefetched { expertPrefetchReadyRAM.Add(1) }
 				c.memClearPrefetchedLocked(e)
 				c.memLRU.MoveToBack(e.elem)
 				if se := c.lookupLocked(key); se != nil && se.ready {
@@ -969,7 +970,13 @@ func (c *expertFetchCache) get(key string, want int64, fetch func() ([]byte, boo
 			if !prefetch {
 				endWait = ioWaitBegin()
 			}
+			var prefetchWait time.Time
+			if expertDemand && call.prefetch { prefetchWait = time.Now() }
 			<-call.done
+			if !prefetchWait.IsZero() {
+				expertPrefetchLateJoins.Add(1)
+				expertPrefetchLateNS.Add(int64(time.Since(prefetchWait)))
+			}
 			if call.local {
 				endWait(ioLocal)
 			} else {
@@ -1045,6 +1052,7 @@ func (c *expertFetchCache) get(key string, want int64, fetch func() ([]byte, boo
 				c.mu.Unlock()
 				continue // refetch via CDN below
 			}
+			if expertDemand && e.prefetched && !e.used { expertPrefetchReadySSD.Add(1) }
 			c.markUsedLocked(e)
 			c.memAdmitLocked(key, data)
 			c.metrics.Hits++
