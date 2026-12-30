@@ -1,0 +1,60 @@
+package main
+
+import (
+ "bytes"
+ "fmt"
+ "os"
+ "path/filepath"
+ "strings"
+ "testing"
+)
+
+func TestRecoverTruncatedAgentDraft(t *testing.T) {
+ prefix:=strings.Repeat("línea completa\n",20)
+ raw:=`<tool_call>{"name":"write_file","arguments":{"path":"x.html","content":"`+strings.ReplaceAll(prefix,"\n",`\n`)+"incomplete"
+ path,got,ok:=recoverTruncatedAgentWrite(raw)
+ if !ok||path!="x.html"||got!=prefix{t.Fatalf("salvage: %q %q %v",path,got,ok)}
+ for _,bad:=range []string{raw+`"}}</tool_call>`,`<tool_call>{"name":"shell","arguments":{"path":"x.html","content":"`+raw,raw+"<tool_call>"} {
+  if _,_,ok:=recoverTruncatedAgentWrite(bad);ok{t.Fatal("ambiguous or complete call recovered")}
+ }
+}
+
+func TestAgentDraftAtomicAndConflict(t *testing.T){
+ root:=t.TempDir()
+ w,err:=newAgentWorkspace(root);if err!=nil{t.Fatal(err)}
+ file:=filepath.Join(root,"x.html")
+ if err=os.WriteFile(file,[]byte("original"),0600);err!=nil{t.Fatal(err)}
+ st:=&agentTaskState{}
+ step:=func(mode,path,content string,off int64)error{_,err:=st.applyDraft(w,agentToolArgs{Mode:mode,Path:path,Content:content,Offset:off});return err}
+ if err=step("start","x.html","<html>",0);err!=nil{t.Fatal(err)}
+ if err=step("append","x.html","ok",1);err==nil{t.Fatal("invalid offset accepted")}
+ if err=step("append","../outside","ok",6);err==nil{t.Fatal("escape accepted")}
+ if err=step("append","x.html","ok</html>",6);err!=nil{t.Fatal(err)}
+ if b,_:=os.ReadFile(file);string(b)!="original"{t.Fatal("draft altered original")}
+ if err=os.WriteFile(file,[]byte("user change"),0600);err!=nil{t.Fatal(err)}
+ if err=step("commit","x.html","",15);err==nil{t.Fatal("concurrent change overwritten")}
+ if b,_:=os.ReadFile(file);string(b)!="user change"{t.Fatal("original lost")}
+ if err=step("discard","x.html","",15);err!=nil{t.Fatal(err)}
+ if err=step("start","x.html","<html>ok</html>",0);err!=nil{t.Fatal(err)}
+ if err=step("commit","x.html","",15);err!=nil{t.Fatal(err)}
+ if b,_:=os.ReadFile(file);string(b)!="<html>ok</html>"||st.DraftPath!=""{t.Fatalf("commit=%q state=%+v",b,st)}
+}
+
+func TestAgentDraftRecoveryEndToEnd(t *testing.T){
+ root:=t.TempDir()
+ t.Setenv("LIGHTLLAMA_MAX_NEW","")
+ prefix:=strings.Repeat("complete line\n",20)
+ raw:=`<tool_call>{"name":"write_file","arguments":{"path":"x.html","content":"`+strings.ReplaceAll(prefix,"\n",`\n`)+"incomplete"
+ rest:="</html>"
+ replies:=[]string{raw,
+ fmt.Sprintf(`<tool_call>{"name":"write_chunk","arguments":{"path":"x.html","mode":"append","offset":%d,"content":%q}}</tool_call>`,len(prefix),rest),
+ fmt.Sprintf(`<tool_call>{"name":"write_chunk","arguments":{"path":"x.html","mode":"commit","offset":%d}}</tool_call>`,len(prefix)+len(rest)),
+ `<tool_call>{"name":"read_file","arguments":{"path":"x.html"}}</tool_call>`,
+ "FINAL: creado y verificado."}
+ var out,errOut bytes.Buffer
+ var seen [][]ChatMessage
+ if err:=runChat([]string{"--files",root,"--permission","full","qwen2.5:0.5b","crea x.html"},strings.NewReader(""),&out,&errOut,false,capturingAgentDeps(&replies,&seen));err!=nil{t.Fatalf("%v\n%s",err,errOut.String())}
+ if b,_:=os.ReadFile(filepath.Join(root,"x.html"));string(b)!=prefix+rest{t.Fatalf("file=%q",b)}
+ if st:=loadAgentTask(t,root);st.Status!=agentTaskCompleted||st.Mutations!=1||!st.Verified||st.DraftPath!=""{t.Fatalf("state=%+v",st)}
+ if !strings.Contains(errOut.String(),"recovered")||seenContains(seen,"incomplete"){t.Fatalf("recovery failed: %s",errOut.String())}
+}

@@ -298,7 +298,9 @@ func agentTools() []toolcall.Tool {
 			Parameters: schema(`"query":`+str("literal text to find")+`,"path":`+str("subdirectory relative to root, default .")+`,"max":`+num("max matches, default 50"), `"query"`)},
 		{Name: "write_file", Description: "Create or overwrite a file inside the granted root (backup + diff are recorded).",
 			Parameters: schema(`"path":`+str("file relative to root")+`,"content":`+str("full new content"), `"path","content"`)},
-		{Name: "edit_file", Description: "Replace one exact, unique occurrence of old with new in a file inside the granted root.",
+		{Name: "write_chunk", Description: "Transactional large source rewrite: start/append chunks, then commit a complete file. Original untouched until commit. Use byte offset from last receipt.",
+   Parameters: schema(`"path":`+str("target file")+`,"mode":`+str("start, append, commit or discard")+`,"offset":`+num("exact byte offset from receipt; start uses 0")+`,"content":`+str("small source fragment; empty for commit/discard"), `"path","mode","offset"`)},
+  {Name: "edit_file", Description: "Replace one exact, unique occurrence of old with new in a file inside the granted root.",
 			Parameters: schema(`"path":`+str("file relative to root")+`,"old":`+str("exact text to replace, must occur once")+`,"new":`+str("replacement text"), `"path","old","new"`)},
 		{Name: "shell", Description: "Run a shell command with cwd = granted root. Any command is allowed subject to the permission mode; output is captured. No timeout unless timeout_seconds is set; Ctrl-C cancels.",
 			Parameters: schema(`"command":`+str("shell command line")+`,"timeout_seconds":`+num("optional; omit or 0 for no timeout"), `"command"`)},
@@ -311,7 +313,7 @@ func agentSystemPrompt(ws *agentWorkspace, perm agentPermission, model Model) st
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s Granted directory: %s. Use tools to read/search/write/edit files there and run shell (cwd=that dir). "+
 		"File tools cannot leave it. Permission=%s. Inspect before editing; after any change, verify it (read/search back or run the relevant test/command) before finishing. "+
-		"Never output file contents as your answer and never repeat a tool call whose result you already have. For long source files use several small complete edit_file calls (one function/section per call, preferably under 800 generated tokens). For a new file, write a valid small skeleton first, then insert sections using unique anchors. Never send an entire large rewrite in one call. "+
+		"Never output file contents as your answer and never repeat a tool call whose result you already have. For a large rewrite use write_chunk(mode=start, offset=0), then append small complete fragments (about 400-700 tokens) at the exact byte offset in each receipt, and commit only when all source is complete. Original unchanged until commit. For small changes use edit_file. Never send a large whole-file call. "+
 		"When the task is complete or genuinely blocked, call the finish tool alone with summary+verification evidence (or reply starting with FINAL:). "+
 		"If denied/failed, adapt; never repeat a denied call.",
 		agentSystemMarker, ws.root, perm)
@@ -323,7 +325,7 @@ func agentSystemPrompt(ws *agentWorkspace, perm agentPermission, model Model) st
   // but do not spend hundreds of remote-prefill tokens on JSON schemas.
   b.WriteString("\n\nYou can call tools. Arguments (optional marked ?):\n"+
    "list_files(path?, max?); read_file(path, offset?, limit?); search_files(query, path?, max?); "+
-   "write_file(path, content); edit_file(path, old, new); shell(command, timeout_seconds?); finish(summary, verification). "+
+   "write_file(path, content); write_chunk(path, mode, offset, content?); edit_file(path, old, new); shell(command, timeout_seconds?); finish(summary, verification). "+
    "Paths relative to root; read_file defaults to 4096 bytes; follow its next offset when there is more. offset/limit bytes, max and timeout_seconds integers, other arguments strings. "+
    "edit_file old must occur exactly once; write_file overwrites with backup; shell permission applies. ")
   instruction:=toolcall.Instruction(family,nil,"auto",true)
@@ -338,6 +340,7 @@ type agentToolArgs struct {
 	Path           string `json:"path"`
 	Query          string `json:"query"`
 	Content        string `json:"content"`
+ Mode string `json:"mode"`
 	Old            string `json:"old"`
 	New            string `json:"new"`
 	Command        string `json:"command"`
@@ -395,7 +398,7 @@ func (w *agentWorkspace) activityForCall(call toolcall.Call, state string) activ
 		rec.kind, rec.path = "leyendo", displayPath(args.Path)
 	case "search_files":
 		rec.kind, rec.path, rec.detail = "buscando", displayPath(orDot(args.Path)), args.Query
-	case "write_file":
+	case "write_file", "write_chunk":
 		rec.kind, rec.path = "escribiendo", displayPath(args.Path)
 		rec.detail = fmt.Sprintf("%d bytes", len(args.Content))
 	case "edit_file":
@@ -828,6 +831,7 @@ func describeCall(call toolcall.Call) string {
 		return fmt.Sprintf("search_files %q in %s", args.Query, orDot(args.Path))
 	case "write_file":
 		return fmt.Sprintf("write_file %s (%d bytes)", args.Path, len(args.Content))
+ case "write_chunk": return fmt.Sprintf("write_chunk %s %s offset=%d (%d new bytes)",args.Mode,args.Path,args.Offset,len(args.Content))
 	case "edit_file":
 		return fmt.Sprintf("edit_file %s", args.Path)
 	default:
@@ -901,7 +905,7 @@ func (s *chatSession) enableAgent(root string, perm agentPermission) error {
 	s.agentWS = ws
 	s.agentPerm = perm
 	s.refreshAgentSystem()
-	fmt.Fprintf(s.out, "Agent on: files=%s permission=%s (tools: list/read/search/write/edit/shell/finish; /permission ask|auto|full, /files off to revoke)\n", ws.root, perm)
+	fmt.Fprintf(s.out, "Agent on: files=%s permission=%s (tools: list/read/search/write/chunk/edit/shell/finish; /permission ask|auto|full, /files off to revoke)\n", ws.root, perm)
 	if saved, err := ws.loadTask(); err != nil {
 		fmt.Fprintf(s.errOut, "[agent] %v\n", err)
 	} else if saved.unfinished() {
@@ -985,16 +989,17 @@ func (s *chatSession) agentTurn() error {
 	s.refreshAgentSystem()
 	state := s.beginAgentTask()
 	s.agentNewLimit = agentInitialOutputLimit(state.Task)
+ if state.DraftPath!="" {s.agentNewLimit=1024}
 	// Changing Qwen reasoning effort changes the FIRST system token
 	// sequence and invalidates the entire KV/SSM prefix. Once an
 	// automatic-mode repair switches it off, keep it stable until
 	// the task ends instead of alternating low/off on every step.
-	stableRepairOff := s.thinkMode == "auto" && s.usesThinkingPrompt() && state.resumed &&
+	stableRepairOff := s.thinkMode == "auto" && s.usesThinkingPrompt() && (state.resumed || agentTaskHasVerb(state.Task,agentFileActionVerbs)) &&
 		!s.thinkBudgetSet && strings.TrimSpace(os.Getenv("LIGHTLLAMA_AGENT_THINK_TOKENS")) == "" &&
 		!strings.EqualFold(strings.TrimSpace(os.Getenv("LIGHTLLAMA_AGENT_RESUME_ACTION_FIRST")), "0")
 	if stableRepairOff {
 		s.thinkForceOff = true
-		fmt.Fprintln(s.errOut, "[agent] resumed automatic task in action-first mode; /think on overrides")
+		fmt.Fprintln(s.errOut, "[agent] automatic task in action-first mode; /think on overrides")
 	}
 	defer func() { s.agentNewLimit = 0; s.thinkForceOff = false }()
 	maxSteps := agentMaxSteps() // 0 = unlimited
@@ -1042,6 +1047,10 @@ func (s *chatSession) agentTurn() error {
 		s.statusPrefix = fmt.Sprintf("[agent] step %d/%s", state.Step, agentStepsLabel(maxSteps))
 		err := s.turn()
 		s.statusPrefix = ""
+		if s.agentInterrupted {
+			if len(s.history)>0 && s.history[len(s.history)-1].Role=="assistant" {s.history=s.history[:len(s.history)-1]}
+			return s.pauseAgentTask(state,"generation interrupted by user; no pending tool executed")
+		}
 		if err != nil {
 			state.Status = agentTaskPaused
 			state.PauseReason = err.Error()
@@ -1081,16 +1090,23 @@ func (s *chatSession) agentTurn() error {
 			var protocolErr *toolcall.Error
 			if errors.As(perr, &protocolErr) && protocolErr.Kind == toolcall.ErrUnterminated &&
 				strings.TrimSpace(os.Getenv("LIGHTLLAMA_MAX_NEW")) == "" {
-				// Give genuinely truncated source/tool JSON a larger
-				// bounded allowance on the next attempt, not more
-				// thinking. Explicit operator caps remain exact.
-				oldLimit:=max(512,s.agentNewLimit)
-				s.agentNewLimit = min(4096, oldLimit*2)
-				fmt.Fprintf(s.errOut, "[agent] truncated tool reply; next max_new=%d; split source into smaller complete edits\n", s.agentNewLimit)
-				if oldLimit>=4096 {
-					s.history=s.history[:len(s.history)-1]
-					return s.pauseAgentTask(state,"tool call still truncated at 4096 tokens; resume with smaller edits or set LIGHTLLAMA_MAX_NEW explicitly")
-				}
+    // Never regenerate thousands of lost tokens. Recover only a
+    // well-formed path and complete source lines from a single
+    // truncated Hermes write into a private, uncommitted draft.
+    s.agentNewLimit=1024
+    if state.DraftPath=="" {
+     if path,content,ok:=recoverTruncatedAgentWrite(reply);ok {
+      if receipt,err:=state.startDraft(s.agentWS,path,content);err==nil {
+       s.history=s.history[:len(s.history)-1]
+       state.RepairStreak=0
+       fmt.Fprintf(s.errOut,"[agent] recovered %d bytes into a private draft; original unchanged\n",len(content))
+       s.history=append(s.history,ChatMessage{Role:"user",Content:receipt})
+       s.persistAgentTask(state)
+       continue
+      }
+     }
+    }
+    fmt.Fprintln(s.errOut,"[agent] truncated tool reply; next action limited to 1024 tokens; use write_chunk or a small edit")
 			}
 			fmt.Fprintf(s.errOut, "[agent] invalid tool call: %v; asking model to repair\n", perr)
 			// No call executed: discard the invalid assistant attempt
@@ -1155,14 +1171,22 @@ func (s *chatSession) agentTurn() error {
 				continue
 			}
 			what := s.agentWS.previewCall(call)
-			activityID := beginCurrentActivity(s.agentWS.activityForCall(call, "waiting"))
-			if needsConfirm(s.agentPerm, call.Name) && !s.confirm(what) {
+   confirmNeeded:=needsConfirm(s.agentPerm,call.Name)
+   resultName:=call.Name
+   if call.Name=="write_chunk" {
+    confirmNeeded=args.Mode=="commit" && s.agentPerm==permAsk
+    if args.Mode=="commit" {resultName="write_file";what+="\n"+state.draftPreview(s.agentWS,args)}
+   }
+   activityID := beginCurrentActivity(s.agentWS.activityForCall(call, "waiting"))
+			if confirmNeeded && !s.confirm(what) {
 				finishCurrentActivity(activityID, "denied")
 				fmt.Fprintf(s.errOut, "[agent] denied: %s\n", what)
 				s.agentWS.logEvent("denied", map[string]any{"tool": call.Name, "what": what})
-				state.noteToolResult(call.Name, args, "", nil, true)
+				state.noteToolResult(resultName, args, "", nil, true)
 				results = append(results, fmt.Sprintf("Tool result (%s): DENIED by user (permission=%s). Do not retry this call; adapt or explain.", call.Name, s.agentPerm))
-				progress = true // a denial is information, not stall
+				state.lastCallSig=sig
+				state.lastResultText="DENIED"
+				progress = true // a first denial is information, repeated denial is a duplicate
 				continue
 			}
 			fmt.Fprintf(s.errOut, "[agent] tool %s\n", what)
@@ -1179,13 +1203,19 @@ func (s *chatSession) agentTurn() error {
 					return line
 				})
 			}
-			out, terr := s.agentWS.executeActivity(call, activityID)
+			var out string;var terr error
+   if call.Name=="write_chunk" {
+    updateCurrentActivity(activityID,func(r *activityRecord){r.state="running"})
+    out,terr=state.applyDraft(s.agentWS,args)
+    if terr!=nil{finishCurrentActivity(activityID,"failed")}else{finishCurrentActivity(activityID,"done")}
+    if state.DraftPath!="" {s.agentNewLimit=1024}
+   }else{out,terr=s.agentWS.executeActivity(call,activityID)}
 			if live != nil {
 				live.Stop()
 			}
 			cur, _, _, _ := sharedActivitySnapshot(time.Now())
 			summary := formatCurrentActivity(cur)
-			state.noteToolResult(call.Name, args, out, terr, false)
+			state.noteToolResult(resultName, args, out, terr, false)
 			if terr != nil {
 				fmt.Fprintf(s.errOut, "[agent] tool %s failed: %v (%s)\n", call.Name, terr, summary)
 				results = append(results, fmt.Sprintf("Tool result (%s): ERROR: %v", call.Name, terr))
@@ -1193,7 +1223,7 @@ func (s *chatSession) agentTurn() error {
 				continue
 			}
 			fmt.Fprintf(s.errOut, "[agent] tool %s done in %s (%d chars) %s\n", call.Name, time.Since(t0).Round(time.Millisecond), len(out), summary)
-			results = append(results, fmt.Sprintf("Tool result (%s):\n%s", call.Name, agentContextToolResult(call.Name,out)))
+			results = append(results, fmt.Sprintf("Tool result (%s):\n%s", call.Name, agentContextToolResult(resultName,out)))
 			if call.Name != "shell" {
 				state.lastCallSig = sig
 				state.lastResultText = out

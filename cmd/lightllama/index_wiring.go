@@ -1704,7 +1704,7 @@ func (p *warmIndexPlanState) fastCost(hits,misses int64,layer,token int,predictN
    p.refresh=8
    // >=99% demand hits and >=1ms mean predictor work: sample less
    // often. >=99.7% and >=2ms: sample every 32 layers.
-   if speedEnvEnabled("LIGHTLLAMA_ADAPTIVE_PREDICTION") && p.active {
+   if strings.TrimSpace(os.Getenv("LIGHTLLAMA_ADAPTIVE_PREDICTION")) != "0" && p.active {
     mean:=(predictNS-p.predictNS)/int64(p.calls)
     if dm*100<=dh+dm && mean>=1_000_000 {p.refresh=16}
     if dm*333<=dh+dm && mean>=2_000_000 {p.refresh=32}

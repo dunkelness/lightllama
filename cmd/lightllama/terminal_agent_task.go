@@ -88,6 +88,9 @@ type agentTaskState struct {
 	FinalSummary      string `json:"final_summary,omitempty"`
 	Verification      string `json:"verification,omitempty"`
 	PauseReason       string `json:"pause_reason,omitempty"`
+ DraftPath string `json:"draft_path,omitempty"`
+ DraftContent string `json:"draft_content,omitempty"`
+ DraftOriginalHash string `json:"draft_original_hash,omitempty"`
 	CreatedAt         string `json:"created_at"`
 	UpdatedAt         string `json:"updated_at"`
 
@@ -379,8 +382,8 @@ func (s *chatSession) beginAgentTask() *agentTaskState {
 // old speculative reasoning or generated write payloads. Missing old file
 // content remains available on disk via a bounded read_file page.
 const (
-	agentResumeContextChars = 8000
-	agentActiveContextChars = 16000
+	agentResumeContextChars = 3200
+	agentActiveContextChars = 12000
 	agentEvidenceChars = 6500
 )
 
@@ -421,6 +424,7 @@ func (s *chatSession) compactAgentHistory(st *agentTaskState, resume bool) {
 	// legacy result is explicitly marked as an excerpt, never a full file.
 	var evidence []string
 	remaining := agentEvidenceChars
+ if resume {remaining=2200}
 	for i := len(s.history)-1; i >= 0 && remaining > 256 && len(evidence) < 3; i-- {
 		m := s.history[i]
 		if m.Role != "user" || !strings.HasPrefix(m.Content, "Tool result (") {
@@ -446,7 +450,8 @@ func (s *chatSession) compactAgentHistory(st *agentTaskState, resume bool) {
 	if st.LastReadPath != "" {
 		fmt.Fprintf(&b, "Last read path=%q. The file may have changed; read a small exact section again if needed.\n", st.LastReadPath)
 	}
-	fmt.Fprintln(&b, "Old tool payloads and rejected replies omitted to avoid reprocessing them. Never assume omitted content; inspect needed pages on disk. Continue with the next complete tool call; after mutations verify, then finish.")
+	if st.DraftPath!="" {fmt.Fprintln(&b,st.draftReceipt())}
+ fmt.Fprintln(&b, "Old tool payloads and rejected replies omitted to avoid reprocessing them. Never assume omitted content; inspect needed pages on disk. Continue with the next complete tool call; after mutations verify, then finish.")
 	for i := len(evidence)-1; i >= 0; i-- {
 		fmt.Fprintf(&b, "\n%s\n", evidence[i])
 	}
@@ -473,7 +478,7 @@ func (s *chatSession) appendResumeInstruction(st *agentTaskState) {
 		"[LightLlama agent] Resume the unfinished task below. Work already done is in the history above "+
 			"(%d tool calls, %d mutations, verified=%v); do not repeat completed mutations. Re-read only exact sections you need if their old results were omitted. "+
 			"Emit the next tool call, or finish with the finish tool / a FINAL: answer with verification evidence.\nTask: %s",
-		st.ToolCalls, st.Mutations, st.Verified, st.Task)})
+		st.ToolCalls, st.Mutations, st.Verified, st.Task)+"\n"+st.draftReceipt()})
 }
 
 func truncateAgentLine(s string, max int) string {
@@ -590,7 +595,8 @@ func (st *agentTaskState) assessFinal(reply string) (summary string, accept bool
 	if t == "" {
 		return "", false, "empty reply: emit a tool call, or a FINAL: answer"
 	}
-	if st.looksLikeFileEcho(t) {
+	if st.DraftPath!="" {return "",false,"an uncommitted source draft remains; append the next fragment, then commit or discard it explicitly"}
+ if st.looksLikeFileEcho(t) {
 		return "", false, "that reply is file content, not a tool call or a final answer; do not output file contents as your answer"
 	}
 	summary, explicit := stripFinalMarker(t)
@@ -624,21 +630,17 @@ func (st *agentTaskState) assessFinal(reply string) (summary string, accept bool
 		!st.ShellRan && st.ToolCalls > 0 {
 		return "", false, "the task asks to run something and no shell command has run yet"
 	}
-	if lastShellFailed {
-		if !st.VerificationAsked {
-			return "", false, st.verificationReason(false, true)
-		}
-		// Verification was already requested once and the model
-		// still answers plainly: accept, recording its text as
-		// the verification claim rather than looping forever.
-		return t, true, ""
-	}
+	if r:=st.finishGateReason(t);r!="" {return "",false,r}
+	if lastShellFailed && !st.VerificationAsked {return "",false,st.verificationReason(false,true)}
 	return t, true, ""
 }
 
 func (st *agentTaskState) finishGateReason(summary string) string {
+ if st.DraftPath!="" {return "finish rejected: source draft not committed; finish write_chunk or explicitly discard if blocked"}
 	low := strings.ToLower(summary)
 	blocked := strings.Contains(low, "blocked") || strings.Contains(low, "bloquead") || strings.Contains(low, "cannot") || strings.Contains(low, "no puedo")
+	if !blocked && st.LastShellExit!=nil && *st.LastShellExit!=0 {return st.verificationReason(false,true)}
+	if !blocked && st.Mutations>0 && agentTaskHasVerb(st.Task,[]string{"funcione","funcionen","verifica","verificar","comprueba","comprobar","tests","test","prueba","probar"}) && (!st.Verified || !st.ShellRan || st.LastShellExit==nil || *st.LastShellExit!=0) {return "functional verification required: run the relevant test/check after the last change, or explicitly report why blocked; do not claim success"}
 	if agentTaskHasVerb(st.Task, agentFileActionVerbs) && st.Mutations == 0 && st.DeniedMutations == 0 && !blocked {
 		return "finish rejected: the task asks for a file change but no write/edit has succeeded yet; inspect the file and make the change, do not claim success"
 	}
@@ -661,14 +663,14 @@ func (st *agentTaskState) verificationReason(needsVerification, lastShellFailed 
 // non-progress reply. It restates the task and the exact next
 // moves, because small models lose the thread after a big read.
 func (st *agentTaskState) repairInstruction(reason string) string {
-	if strings.Contains(reason,"truncated") || strings.Contains(reason,"unterminated") {reason += "; DO NOT retry the same large output. Write a small valid skeleton or edit ONE section using a unique anchor, then continue with more complete edits. Keep each tool payload under about 800 tokens. Never use a giant shell command to write source; prefer write_file and small edit_file calls"}
+	if strings.Contains(reason,"truncated") || strings.Contains(reason,"unterminated") {reason += "; DO NOT retry the same large output. Use write_chunk start/append/commit for large source, or edit ONE section using a unique anchor. Keep each tool payload under about 600 tokens. Never use a giant shell command to write source"}
 	return fmt.Sprintf("[LightLlama agent repair %d/%d] %s.\nOriginal task: %s\n"+
 		"Progress so far: %d tool calls, %d mutations, verified=%v, last tool=%s. "+
 		"Do not repeat a tool call whose result you already have. "+
 		"Next, emit exactly one complete tool call in the native format from the system instructions; do not combine formats. "+
 		"or, only if the task is truly complete or blocked, call the finish tool / reply starting with \"FINAL:\" plus a summary and the verification evidence (what you ran/read and its result).",
 		st.RepairStreak, agentMaxRepairStreak, reason, st.Task,
-		st.ToolCalls, st.Mutations, st.Verified, orNoneTool(st.LastTool))
+		st.ToolCalls, st.Mutations, st.Verified, orNoneTool(st.LastTool))+"\n"+st.draftReceipt()
 }
 
 func orNoneTool(s string) string {
@@ -696,6 +698,7 @@ func (st *agentTaskState) noteToolResult(name string, args agentToolArgs, out st
 	case "write_file", "edit_file":
 		st.Mutations++
 		st.Verified = false
+		st.LastShellExit = nil
 		if args.Path != "" && !agentContainsString(st.WrittenPaths, args.Path) {
 			st.WrittenPaths = append(st.WrittenPaths, args.Path)
 		}
@@ -703,9 +706,7 @@ func (st *agentTaskState) noteToolResult(name string, args agentToolArgs, out st
 		st.ShellRan = true
 		if exit, ok := parseShellExit(out); ok {
 			st.LastShellExit = &exit
-			if exit == 0 && st.Mutations > 0 {
-				st.Verified = true
-			}
+			if st.Mutations > 0 {st.Verified=exit==0}
 		}
 	case "read_file":
 		st.lastReadText = out
@@ -717,11 +718,7 @@ func (st *agentTaskState) noteToolResult(name string, args agentToolArgs, out st
 			excerpt = excerpt[:4000]
 		}
 		st.LastReadExcerpt = excerpt
-		if st.Mutations > 0 {
-			st.Verified = true
-		}
-	case "list_files", "search_files":
-		if st.Mutations > 0 {
+		if st.Mutations > 0 && agentContainsString(st.WrittenPaths,args.Path) {
 			st.Verified = true
 		}
 	}

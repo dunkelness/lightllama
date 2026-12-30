@@ -334,7 +334,8 @@ type chatSession struct {
 	agentWS         *agentWorkspace
 	agentPerm       agentPermission
 	agentFirstChunk atomic.Bool
-	agentNewLimit   int // temporary bounded expansion after truncated tool JSON
+	agentNewLimit   int // temporary bounded output allowance for agent actions
+	agentInterrupted bool
 	// Live one-line progress (progress_ux.go): statusPrefix is set
 	// by agentTurn ("[agent] step 2/20"); live is the current
 	// turn's renderer, nil between turns.
@@ -471,6 +472,7 @@ func (s *chatSession) turn() error {
 		s.deps.setEffort(s.thinkEffort())
 	}
 	s.thinkBudgetHit = false
+	s.agentInterrupted = false
 	startsInThink := s.startsInThinkGuess()
 	parser := newChatThinkParser(startsInThink)
 	budget := s.agentThinkBudget()
@@ -613,7 +615,8 @@ func (s *chatSession) turn() error {
 		text = cleanAgentReply(text)
 	}
 	if interrupted.Load() {
-		s.errPrintf("\nrun: generation interrupted (Ctrl-C); partial reply kept\n")
+		s.agentInterrupted = s.agentWS != nil
+		s.errPrintf("\nrun: generation interrupted (Ctrl-C)\n")
 	}
 	if s.agentWS == nil {
 		if streamed == 0 && strings.TrimSpace(text) != "" {
