@@ -341,3 +341,36 @@ LIGHTLLAMA_MAX_NEW=4 lightllama hello qwen4:35b-a3b "Hola"
 lightllama benchmark qwen4:35b-a3b --mode warm --repeat 3 --max-new 4 --timeout 1800 --markdown
 LIGHTLLAMA_DEEP_INDEX=1 LIGHTLLAMA_ML_PREDICTOR=1 lightllama run qwen4:35b-a3b
 ```
+
+
+## Automatic A/B diagnostic: `benchtest`
+
+Run `lightllama benchtest` for Qwen4 35B-A3B, or supply another model.
+The fixed Spanish weekday question is rendered with the model's chat template.
+Default: 64 generated tokens, one repetition of each of auto, alternative online
+ML learner, and next-layer prefetch disabled. On Apple Silicon the profile pins
+Metal, SIMD rows, verification, and fetch parallelism 16. `--max-new 160`
+covers the usual full response. `--repeat 3` is recommended for comparison.
+`--full` also compares RAM-only CDN prefetch, route-plan deadlines, and adaptive
+prediction disabled individually, plus a coding prompt (chat only; no tools).
+`--profiles auto,ml-alt` limits the matrix. `--report benchtest.json` creates
+a new JSON file; `--json` emits JSON instead of the text report.
+`--ssd-matrix` is an intentionally slower separate measurement with isolated
+2/5/10 GiB SSD caps (may use up to 17 GiB of temporary chunk storage), first
+run cold, later rounds as-found. Real cache is never deleted. Normal runs
+use the real cache as found and can populate it; rotation reduces but cannot
+eliminate learned-state/cache-order bias. Failed runs continue and return a
+nonzero status with the report. Timeouts default to 600 seconds per child.
+
+The report includes token identity (exact token-ID hash against the reference
+profile per prompt), medians excluding mismatches, TTFT incl. load, decode and
+overall throughput, p95 inter-token latency, cache bytes and CDN traffic, GPU
+device time, I/O wall and summed waits, planner costs, late expert joins and
+speculative usefulness. Parallel time sums overlap and must not be added as
+elapsed time. Peak RSS is not unified physical footprint. The report does not
+automatically change settings or certify quality across all prompts.
+The default index learner already adapts from routing observations across runs;
+the alternative learner is opt-in. The router always chooses exact experts.
+New: when demand is queued on the CDN gate, adaptive prediction stops adding
+speculative network work for the current plan; previously this gate applied
+only to the warm fast path. Local staging and learning still occur first.

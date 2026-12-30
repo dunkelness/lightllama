@@ -1,0 +1,33 @@
+package main
+
+import (
+ "bytes"
+ "io"
+ "strings"
+ "testing"
+)
+func TestBenchtestProfiles(t *testing.T){
+ o,e:=parseBenchtest([]string{"test:model","--backend","metal","--repeat","2"},io.Discard)
+ if e!=nil || o.model!="test:model" || o.repeat!=2{t.Fatalf("%+v %v",o,e)}
+ ps,e:=benchtestProfiles(o);if e!=nil || len(ps)!=3{t.Fatalf("%+v %v",ps,e)}
+ if ps[1].Env["LIGHTLLAMA_ML_PREDICTOR"]!="1" || ps[2].Env["LIGHTLLAMA_PREFETCH"]!="0" || ps[0].Env["LIGHTLLAMA_PREFETCH"]!=""{t.Fatal(ps)}
+ o.profiles="auto,auto";if _,e=benchtestProfiles(o);e==nil{t.Fatal("duplicate profile accepted")}
+}
+func TestBenchtestIdentityRotation(t *testing.T){
+ o:=benchtestOptions{model:"fake",backend:"cpu",repeat:2,maxNew:4,timeout:1}
+ var order []string
+ runner:=func(b benchmarkOptions,h string)(benchmarkChildResult,error){
+  p:="auto";ids:=[]int{1,2}
+  if b.Env["LIGHTLLAMA_ML_PREDICTOR"]=="1"{p="ml-alt";ids=[]int{1,3}}
+  if b.Env["LIGHTLLAMA_PREFETCH"]=="0"{p="prefetch-off"}
+  if b.Raw || b.Prompt!=benchtestPrompt{t.Fatal("not chat prompt")}
+  order=append(order,p)
+  return benchmarkChildResult{Report:metricsReport{Runs:[]metricsRun{{Generated:2,Tokens:ids,DecodeTokPerS:2}}}},nil
+ }
+ r,e:=executeBenchtest(o,runner,io.Discard)
+ if e!=nil || len(r.Runs)!=6{t.Fatalf("%+v %v",r,e)}
+ if strings.Join(order,",")!="auto,ml-alt,prefetch-off,ml-alt,prefetch-off,auto"{t.Fatal(order)}
+ if r.Runs[1].Identity!="DIFF" || r.Runs[2].Identity!="match"{t.Fatal(r.Runs)}
+ var buf bytes.Buffer;printBenchtest(r,&buf)
+ if !strings.Contains(buf.String(),"median weekdays/ml-alt/as-found n=0 excluded=2"){t.Fatal(buf.String())}
+}

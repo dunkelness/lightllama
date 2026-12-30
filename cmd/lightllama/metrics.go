@@ -461,7 +461,40 @@ func cacheDirBytes() int64 {
 
 // ---- bench run --------------------------------------------------------
 
+// Pipeline counters are generation-only deltas. IO and GPU times can
+// overlap; summed waits are not mutually exclusive wall-clock phases.
+type metricsPipeline struct {
+	Backend string `json:"backend"`
+	GPUDeviceS float64 `json:"gpu_device_s"`
+	GPUCommands int64 `json:"gpu_commands"`
+	GPUMoEExperts int64 `json:"gpu_moe_experts"`
+	GPUFallbacks int64 `json:"gpu_fallbacks"`
+	IOWallS float64 `json:"io_wall_s"`
+	NetworkSumS float64 `json:"network_sum_s"`
+	SSDSumS float64 `json:"ssd_sum_s"`
+	GateSumS float64 `json:"gate_sum_s"`
+	RouteJoinS float64 `json:"route_join_s"`
+	PlanSumS float64 `json:"plan_sum_s"`
+	PLEJoinS float64 `json:"ple_join_s"`
+	PLEPrefillJoinS float64 `json:"ple_prefill_join_s"`
+	LateExpertJoins int64 `json:"late_expert_joins"`
+	LateExpertWaitS float64 `json:"late_expert_wait_s"`
+	ReadyRAM int64 `json:"ready_ram"`
+	ReadySSD int64 `json:"ready_ssd"`
+	StalePlans int64 `json:"stale_plans"`
+	Predicted int64 `json:"predicted"`
+	PredictHits int64 `json:"predict_hits"`
+	Routed int64 `json:"routed"`
+	PrefetchUsedBytes int64 `json:"prefetch_used_bytes"`
+	PrefetchWastedBytes int64 `json:"prefetch_wasted_bytes"`
+	CDNRequests int64 `json:"cdn_requests"`
+	PLECDNRequests int64 `json:"ple_cdn_requests"`
+	ExpertCDNRequests int64 `json:"expert_cdn_requests"`
+	RAMOnlyBytes int64 `json:"ram_only_bytes"`
+	RAMOnlyUsedBytes int64 `json:"ram_only_used_bytes"`
+}
 type metricsRun struct {
+	Pipeline *metricsPipeline `json:"pipeline,omitempty"`
 	CacheState        string         `json:"cache_state,omitempty"` // first-as-found | warm-repeat-same-process
 	PromptTokens      int            `json:"prompt_tokens"`
 	Generated         int            `json:"generated_tokens"`
@@ -759,6 +792,9 @@ func runMetricsBenchOnce(s *nativeSession, ids []int, maxNew int, plan ContextPl
 	run.PromptTokens = len(ids)
 	trace := &metricsTrace{Model: s.m.Name, Source: "native", PromptTokens: append([]int(nil), ids...)}
 	cacheBefore := expertFetchCacheMetrics()
+	perfBefore := capturePerfSnapshot()
+	ioTrack := startIOWaitTracking()
+	defer func(){ if ioTrack!=nil {ioTrack.stop()} }()
 	ssdBefore := cacheDirBytes()
 	sampler := startRSSSampler(20 * time.Millisecond)
 	start := time.Now()
@@ -849,12 +885,35 @@ func runMetricsBenchOnce(s *nativeSession, ids []int, maxNew int, plan ContextPl
 		}
 	}
 	total := time.Since(start)
+	ioTrack.stop()
+	ioTrack.mu.Lock()
+	ioWall, netWait, ssdWait := ioTrack.ioWall, ioTrack.waits[ioNetwork], ioTrack.waits[ioSSD]
+	ioTrack.mu.Unlock()
+	ioTrack=nil
+	perfAfter := capturePerfSnapshot()
 	run.PeakRSSBytes = sampler.Peak()
 	run.HWMBytes = processHWMBytes()
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
 	run.HeapAllocBytes, run.HeapSysBytes = ms.HeapAlloc, ms.HeapSys
 	cacheAfter := expertFetchCacheMetrics()
+	a,b:=perfBefore,perfAfter
+	run.Pipeline=&metricsPipeline{
+		Backend:b.gpu.Backend,GPUDeviceS:float64(b.gpu.CommandNS-a.gpu.CommandNS)/1e9,
+		GPUCommands:b.gpu.Commands-a.gpu.Commands,GPUMoEExperts:b.gpu.MoEExperts-a.gpu.MoEExperts,GPUFallbacks:b.gpu.Fallbacks-a.gpu.Fallbacks,
+		IOWallS:ioWall.Seconds(),NetworkSumS:netWait.Seconds(),SSDSumS:ssdWait.Seconds(),
+		GateSumS:float64(cacheAfter.CDNGateWaitDemandMs-cacheBefore.CDNGateWaitDemandMs)/1000,
+		RouteJoinS:float64(b.routeJoinNS-a.routeJoinNS)/1e9,PlanSumS:float64(b.planNS-a.planNS)/1e9,
+		PLEJoinS:float64(b.pleJoinNS-a.pleJoinNS)/1e9,PLEPrefillJoinS:float64(b.plePrefillJoinNS-a.plePrefillJoinNS)/1e9,
+		LateExpertJoins:b.expertPrefetchLateJoins-a.expertPrefetchLateJoins,LateExpertWaitS:float64(b.expertPrefetchLateNS-a.expertPrefetchLateNS)/1e9,
+		ReadyRAM:b.expertPrefetchReadyRAM-a.expertPrefetchReadyRAM,ReadySSD:b.expertPrefetchReadySSD-a.expertPrefetchReadySSD,
+		StalePlans:b.stalePlans-a.stalePlans,Predicted:cacheAfter.PredictTotal-cacheBefore.PredictTotal,
+		PredictHits:cacheAfter.PredictHits-cacheBefore.PredictHits,Routed:cacheAfter.PredictActual-cacheBefore.PredictActual,
+		PrefetchUsedBytes:cacheAfter.PrefetchUsedBytes-cacheBefore.PrefetchUsedBytes,
+		PrefetchWastedBytes:cacheAfter.PrefetchWastedBytes-cacheBefore.PrefetchWastedBytes,
+		CDNRequests:cacheAfter.CDNRequests-cacheBefore.CDNRequests,PLECDNRequests:b.cdnClassCount[0]-a.cdnClassCount[0],ExpertCDNRequests:b.cdnClassCount[2]-a.cdnClassCount[2],
+		RAMOnlyBytes:b.ramOnlyAdmitted-a.ramOnlyAdmitted,RAMOnlyUsedBytes:b.ramOnlyUsed-a.ramOnlyUsed,
+	}
 	run.CacheHits = cacheAfter.Hits - cacheBefore.Hits
 	run.CacheMisses = cacheAfter.Misses - cacheBefore.Misses
 	run.CacheDeduped = cacheAfter.Deduped - cacheBefore.Deduped

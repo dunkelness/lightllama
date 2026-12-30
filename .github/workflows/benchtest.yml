@@ -1,0 +1,17 @@
+name: Benchtest regression
+on: [push, pull_request]
+jobs:
+  benchtest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Benchtest and metrics
+        env:
+          CGO_ENABLED: '0'
+          LIGHTLLAMA_BACKEND: cpu
+        run: go test ./cmd/lightllama -run 'Test(Benchtest|Benchmark|Metrics)' -count=1
+      - name: Portable M1 compile
+        run: GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build -o /tmp/lightllama-m1 ./cmd/lightllama

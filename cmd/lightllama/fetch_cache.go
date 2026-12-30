@@ -1773,9 +1773,15 @@ func (s *shardSet) prefetchNextLayerPlan(layer int, choices []ExpertChoice, stag
 		stage(layer+1,stageIDs)
 	}
 	budget:=prefetchCallBudgetBytes()
-	if fast {
+	// Record routing and stage local weights first. If real demand is
+	// already queued on the CDN gate, do not add more speculative
+	// network work, even on a cold/non-Metal route. The next layer
+	// re-evaluates congestion; exact router/demand are unchanged.
+	if fast || speedEnvEnabled("LIGHTLLAMA_ADAPTIVE_PREDICTION") {
 		_,waiting:=globalCDNGate.Load().load()
 		if waiting>0 {return 0}
+	}
+	if fast {
 		if budget<0 || budget>2<<20 {budget=2<<20}
 	}
 	scheduled,_:=s.schedulePredictedExperts(layer+1,predicted,budget)

@@ -1103,7 +1103,7 @@ func usage() { usageTo(os.Stdout) }
 
 func usageTo(w io.Writer) {
 	fmt.Fprintln(w, "Usage: lightllama [command]")
-	fmt.Fprintln(w, "Commands: run list pull show rm cp create serve ps stop top search analyze fit capabilities fetch-experts engine inspect index index-bundle cache prewarm plan bench selftest context load-test fetch-decode memory compact search-memory native index-project project-search context-auto agent write-file doctor gpu-selftest arch-map native-run hello hello-compare tokenize metrics validate benchmark mlx update version")
+	fmt.Fprintln(w, "Commands: run list pull show rm cp create serve ps stop top search analyze fit capabilities fetch-experts engine inspect index index-bundle cache prewarm plan bench selftest context load-test fetch-decode memory compact search-memory native index-project project-search context-auto agent write-file doctor gpu-selftest arch-map native-run hello hello-compare tokenize metrics validate benchmark benchtest mlx update version")
 	fmt.Fprintln(w, "Chat: lightllama run [--verbose|--debug] <model> [prompt...]  (clean replies + one live status line on stderr: phase/bar/layer/experts/chunk/cache/CDN/elapsed/ETA/tok/s; agent tools show leyendo/escribiendo/buscando fichero+ruta or ejecutando comando exacto (truncado seguro) with tool/cwd/elapsed/PID/exit, LIGHTLLAMA_STATUS=0 disables; in the REPL /debug toggles technical logs + per-reply stats, /stats shows TTFT, tok/s, tokens, RAM, network/SSD/compute split, CDN/cache, experts, engine, context/KV; LIGHTLLAMA_ENGINE=native|llama|mlx)")
 	fmt.Fprintln(w, "Top: lightllama top [--once] [--json] [--interval 1s] [--pid N] [--width N] [--no-color]  (htop-like live view from another terminal: per-core CPU bars (Linux), RAM/swap/disk/CDN/SSD bars, sessions, model/phase/layer/token/experts, current activity (agent tool file/command/cwd/elapsed/PID/exit, chunk/expert/CDN), queues, predictor, index, ETA; keys q/r/p/?/+/-/n/N; LIGHTLLAMA_TOP=0 disables publishing)")
 	fmt.Fprintln(w, "Agent: lightllama agent <model> [--files <dir>] [--permission ask|auto|full] [prompt...]  (terminal agent, no DSH: model tools list/read/search/write/edit/shell over the granted dir; in run REPL /files:<dir> [task], /permission, /agent; progress+TTFT on stderr)")
@@ -1132,7 +1132,7 @@ func main() {
 	// `prewarm --help` has its own detailed help; every other
 	// command's leading --help/-h shows the general usage.
 	if len(args) > 0 && (args[0] == "--help" || args[0] == "-h") &&
-		cmd != "prewarm" && cmd != "warm-cache" && cmd != "benchmark" && cmd != "metrics" && cmd != "index" && cmd != "index-bundle" && cmd != "update" && cmd != "cache" && cmd != "top" {
+		cmd != "prewarm" && cmd != "warm-cache" && cmd != "benchmark" && cmd != "benchtest" && cmd != "metrics" && cmd != "index" && cmd != "index-bundle" && cmd != "update" && cmd != "cache" && cmd != "top" {
 		usage()
 		return
 	}
@@ -1405,6 +1405,8 @@ func main() {
 		// isolated empty cache home for cold, warm median excludes
 		// cold; see benchmark.go, docs/benchmark.md.
 		must(runBenchmarkCommand(args, os.Stdout))
+	case "benchtest":
+		must(runBenchtestCommand(args, os.Stdout, os.Stderr))
 	case "mlx":
 		must(runMLX(args))
 	case "hello-compare":
