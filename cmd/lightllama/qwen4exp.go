@@ -1338,7 +1338,7 @@ func (m *qwen4Model) pleBatchEmbeddingsLegacy(tokens, prevBefore []int) ([][]flo
 	return embs, nil
 }
 
-func (m *qwen4Model) pleBatchApply(residuals [][]float32, tokens []int, embs [][]float32, st *pleState, w pleWeights) error {
+func (m *qwen4Model) pleBatchApply(residuals [][]float32, tokens []int, embs [][]float32, st *pleState, w pleWeights, after ...func(int,*pleState)) error {
 	cfg := m.Cfg
 	keyAll, err := w.Key.matmat(embs, cfg.hcDim(), cfg.Hidden)
 	if err != nil {
@@ -1352,6 +1352,7 @@ func (m *qwen4Model) pleBatchApply(residuals [][]float32, tokens []int, embs [][
 		if err := m.pleApply(residuals[p], keyAll[p], valueAll[p], w, st); err != nil {
 			return fmt.Errorf("ple pos %d: %w", p, err)
 		}
+		if len(after)>0 && after[0]!=nil {after[0](p,st)}
 	}
 	return nil
 }
@@ -1814,6 +1815,10 @@ func (m *qwen4Model) moeStep(layer int, x []float32, frames ...*expertLookaheadF
 // grouped by expert (moeForwardLogitsBatch: one fetch + one matmat
 // per distinct expert, not per position). Bit-identical per position.
 func (m *qwen4Model) moeBatch(layer int, xs [][]float32, w qwen4MoEWeights, frames ...*expertLookaheadFrame) ([][]float32, [][]ExpertChoice, fetchStats, error) {
+	return m.moeBatchMode(layer,xs,w,true,frames...)
+}
+
+func (m *qwen4Model) moeBatchMode(layer int,xs [][]float32,w qwen4MoEWeights,learn bool,frames ...*expertLookaheadFrame)([][]float32,[][]ExpertChoice,fetchStats,error){
 	cfg := m.Cfg
 	var stats fetchStats
 	logitsAll, err := w.router.matmat(xs, cfg.ExpertCount, cfg.Hidden)
@@ -1855,6 +1860,11 @@ func (m *qwen4Model) moeBatch(layer int, xs [][]float32, w qwen4MoEWeights, fram
     var asyncFrame *expertLookaheadFrame
     if len(frames)>0 && frames[0]!=nil && speedEnvEnabled("LIGHTLLAMA_ROUTE_PLAN_OVERLAP") {asyncFrame=frames[0]}
 	onRoute := func(choicesAll [][]ExpertChoice) {
+		if !learn {
+			// speculative candidates are not actual generated routes yet.
+			if m.expCache!=nil {m.expCache.finishSpeculation(layer,choicesAll)}
+			return
+		}
 		if len(choicesAll) > 0 {
 			choices := append([]ExpertChoice(nil), choicesAll[len(choicesAll)-1]...)
 			// Index prediction/retention can be costly (local range
@@ -2093,6 +2103,10 @@ func (m *qwen4Model) prefillBatch(prompt []int, st *qwen4State, progress bool, g
 // still runs layer-major once per chunk; only the head runs per
 // collected position.
 func (m *qwen4Model) prefillBatchCollect(prompt []int, st *qwen4State, progress bool, genStart time.Time, collect bool, checkpoint ...func()) (qwen4Step, []qwen4Step, error) {
+	return m.prefillBatchJournal(prompt,st,progress,genStart,collect,nil,checkpoint...)
+}
+
+func (m *qwen4Model) prefillBatchJournal(prompt []int, st *qwen4State, progress bool, genStart time.Time, collect bool, journal *qwen4SpecJournal, checkpoint ...func()) (qwen4Step, []qwen4Step, error) {
 	var step qwen4Step
 	var collected []qwen4Step
 	cfg := m.Cfg
@@ -2119,6 +2133,7 @@ func (m *qwen4Model) prefillBatchCollect(prompt []int, st *qwen4State, progress 
 	var frame expertLookaheadFrame
 	defer frame.waitRoutePlan()
 	var pleBatchFuture chan pleBatchResult
+	pleFutureStart,pleFutureEnd:=-1,-1
 	var tuner prefillChunkTuner
 	var tuned bool
 	if !collect && os.Getenv("LIGHTLLAMA_PREFILL_AUTOTUNE")=="1" {
@@ -2126,6 +2141,12 @@ func (m *qwen4Model) prefillBatchCollect(prompt []int, st *qwen4State, progress 
 	}
 	embeddingCache:=newPrefillExactRows[int]()
 	pleCache:=newPrefillExactRows[uint64]()
+	startPLE:=func(start,end int,prev []int){
+		pleBatchFuture=make(chan pleBatchResult,1)
+		pleFutureStart,pleFutureEnd=start,end
+		ch:=pleBatchFuture
+		go func(tokens,previous []int){embs,err:=m.pleBatchEmbeddingsCached(tokens,previous,pleCache);ch<-pleBatchResult{embs,err}}(prompt[start:end],append([]int(nil),prev...))
+	}
 	// Drain any worker before returning, including errors in trunk loading.
 	defer func() { if pleBatchFuture != nil { <-pleBatchFuture } }()
 	for chunkStart := 0; chunkStart < len(prompt); {
@@ -2151,14 +2172,12 @@ func (m *qwen4Model) prefillBatchCollect(prompt []int, st *qwen4State, progress 
 		// PLE page reads with embeddings and the early trunk, one chunk
 		// at a time; the existing shared fetch gate bounds network IO.
 		if cfg.PLE != nil && cfg.PLE.Layer >= 0 && cfg.PLE.Layer < cfg.Layers && speedEnvEnabled("LIGHTLLAMA_PLE_PREFILL_OVERLAP") && speedEnvEnabled("LIGHTLLAMA_PLE_OVERLAP") {
-			pleBatchFuture = make(chan pleBatchResult, 1)
-			ch := pleBatchFuture
-			go func(tokens, prev []int) {
-				embs, err := m.pleBatchEmbeddingsCached(tokens, prev, pleCache)
-				ch <- pleBatchResult{embs, err}
-			}(chunk, prevBefore)
+			if pleBatchFuture!=nil && (pleFutureStart!=chunkStart || pleFutureEnd!=chunkEnd) {<-pleBatchFuture;pleBatchFuture=nil}
+			if pleBatchFuture==nil {startPLE(chunkStart,chunkEnd,prevBefore)}
 		}
 
+		// Journals are only valid for a single verifier chunk.
+		if journal!=nil && (chunkStart!=0 || !lastChunk) {journal=nil}
 		var residuals [][]float32
         if speedEnvEnabled("LIGHTLLAMA_PREFILL_EXACT_ROWS") {
          rows,err:=exactPrefillRows(chunk,cfg.Hidden,embeddingCache,m.src.embedRow,&prefillEmbeddingRowsAvoided)
@@ -2213,6 +2232,11 @@ func (m *qwen4Model) prefillBatchCollect(prompt []int, st *qwen4State, progress 
 		if !collect {
 			telemetrySetPrefill(chunkStart, len(chunk))
 		}
+		var collectedChoices [][][]ExpertChoice
+		if collect && lastChunk {
+			collectedChoices=make([][][]ExpertChoice,len(chunk))
+			for i:=range collectedChoices{collectedChoices[i]=make([][]ExpertChoice,cfg.Layers)}
+		}
 		for layer := 0; layer < cfg.Layers; layer++ {
 			telemetrySetLayer(layer, cfg.Layers)
 			m.prefetchLayer(layer + 1) // stream next trunk under this layer
@@ -2253,19 +2277,29 @@ func (m *qwen4Model) prefillBatchCollect(prompt []int, st *qwen4State, progress 
 
 			if cfg.PLE != nil && cfg.PLE.Layer == layer {
 				var err error
+				var afterPLE func(int,*pleState)
+				if journal!=nil {afterPLE=journal.capturePLE}
 				if pleBatchFuture != nil {
 					started := time.Now()
 					result := <-pleBatchFuture
 					plePrefillJoinNS.Add(int64(time.Since(started)))
 					pleBatchFuture = nil
 					err = result.err
-					if err == nil { err = m.pleBatchApply(residuals, chunk, result.embs, st.PLE, pleW) }
+					if err == nil { err = m.pleBatchApply(residuals, chunk, result.embs, st.PLE, pleW,afterPLE) }
 				} else {
 					var embs [][]float32
 					embs,err=m.pleBatchEmbeddingsCached(chunk,prevBefore,pleCache)
-					if err==nil{err=m.pleBatchApply(residuals,chunk,embs,st.PLE,pleW)}
+					if err==nil{err=m.pleBatchApply(residuals,chunk,embs,st.PLE,pleW,afterPLE)}
 				}
 				if err != nil { return step, nil, fmt.Errorf("prefill layer %d ple: %w", layer, err) }
+				// Exact next-chunk PLE rows can be fetched while the current trunk
+				// executes. One future only; no extra weights or token guesses.
+				if !collect && !lastChunk && !canTune && nativeResources.level.Load()==0 &&
+					speedEnvEnabled("LIGHTLLAMA_PLE_PREFILL_PIPELINE") && speedEnvEnabled("LIGHTLLAMA_PLE_PREFILL_OVERLAP") && speedEnvEnabled("LIGHTLLAMA_PLE_OVERLAP") {
+					window:=append(append([]int(nil),prevBefore...),chunk...)
+					if keep:=cfg.PLE.NGram-1;len(window)>keep {window=window[len(window)-keep:]}
+					startPLE(chunkEnd,min(len(prompt),chunkEnd+base),window)
+				}
 			}
 			mixed, injects, err := m.hcMixBatch(residuals, attnHC)
 			if err != nil {
@@ -2273,7 +2307,9 @@ func (m *qwen4Model) prefillBatchCollect(prompt []int, st *qwen4State, progress 
 			}
 			var branch [][]float32
 			if cfg.Recurrent[layer] {
-				branch, err = ssm.StepBatch(mixed, st.SSM[layer])
+				var afterSSM func(int,*ssmState)
+				if journal!=nil {afterSSM=func(p int,state *ssmState){journal.captureSSM(layer,p,state)}}
+				branch, err = ssm.StepBatch(mixed, st.SSM[layer],afterSSM)
 				if err != nil {
 					return step, nil, fmt.Errorf("prefill layer %d ssm: %w", layer, err)
 				}
@@ -2296,7 +2332,7 @@ func (m *qwen4Model) prefillBatchCollect(prompt []int, st *qwen4State, progress 
 			if err != nil {
 				return step, nil, fmt.Errorf("prefill layer %d: %w", layer, err)
 			}
-			branch, choicesAll, stats, err := m.moeBatch(layer, mixed, moeW, &frame)
+			branch, choicesAll, stats, err := m.moeBatchMode(layer, mixed, moeW, !collect,&frame)
 			step.Stats.add(stats)
 			if err != nil {
 				return step, nil, fmt.Errorf("prefill layer %d moe: %w", layer, err)
@@ -2305,6 +2341,7 @@ func (m *qwen4Model) prefillBatchCollect(prompt []int, st *qwen4State, progress 
 			// inside moeBatch (last position's routing).
 			if lastChunk {
 				step.Choices[layer] = choicesAll[len(choicesAll)-1]
+				if collect {for i:=range collectedChoices{collectedChoices[i][layer]=choicesAll[i]}}
 			}
 			for i := range chunk {
 				if err := m.hcCombine(residuals[i], branch[i], injects[i]); err != nil {
@@ -2334,6 +2371,7 @@ func (m *qwen4Model) prefillBatchCollect(prompt []int, st *qwen4State, progress 
 			st.Prev = append([]int(nil), window...)
 		}
 		st.Pos += len(chunk)
+		if journal!=nil {journal.finish(st,prevBefore,chunk,cfg)}
 		// Last complete chunk before the final template suffix; no
 		// extra model forward or output projection is required.
 		if !lastChunk && chunkEnd+max(actualChunkSize, func() int {if canTune{return tuner.size+32};return actualChunkSize}()) >= len(prompt) && len(checkpoint) > 0 {
@@ -2367,7 +2405,7 @@ func (m *qwen4Model) prefillBatchCollect(prompt []int, st *qwen4State, progress 
     var logits []float32
     if batch!=nil {logits=batch[i]}else{logits,err=m.src.lmHead(mixed);if err!=nil{return step,nil,fmt.Errorf("lm-head: %w",err)}}
     if len(logits)!=cfg.Vocab{return step,nil,fmt.Errorf("lm-head: %d logits, want vocab %d",len(logits),cfg.Vocab)}
-    if collect {collected=append(collected,qwen4Step{Residual:residuals[pi],Mixed:mixed,Logits:logits})}
+    if collect {collected=append(collected,qwen4Step{Residual:residuals[pi],Mixed:mixed,Logits:logits,Choices:collectedChoices[pi]})}
     step.Residual,step.Mixed,step.Logits=residuals[pi],mixed,logits
    }
 		}
@@ -2797,35 +2835,46 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 				if len(draft) >= 2 {
 					trialStart:=time.Now()
 					snap = m.snapshotState(st, snap)
-					vStep, collected, vErr := m.prefillBatchCollect(draft, st, false, genStart, true)
+					var journal *qwen4SpecJournal
+					if speedEnvEnabled("LIGHTLLAMA_SPEC_PARTIAL") {
+						journal=newQwen4SpecJournal(st,snap,len(draft),speedEnvMB("LIGHTLLAMA_SPEC_CHECKPOINT_MB",64))
+					}
+					vStep, collected, vErr := m.prefillBatchJournal(draft, st, false, genStart, true,journal)
 					stats.add(vStep.Stats)
-					accepted := vErr == nil && len(collected) == len(draft)
-					if accepted {
-						for i := 0; i+1 < len(draft); i++ {
-							hist := append(append([]int(nil), history...), draft[:i+1]...)
-							if sampleLogits(collected[i].Logits, cfg, hist, rng) != draft[i+1] {
-								accepted = false
-								break
-							}
+					verified:=0
+					if vErr==nil && len(collected)==len(draft) {
+						// The first token was sampled by the full target before
+						// drafting. Check every later token with its own prefix.
+						verified=1
+						hist:=append(append([]int(nil),history...),draft[0])
+						for i:=0;i+1<len(draft);i++ {
+							if sampleLogits(collected[i].Logits,cfg,hist,rng)!=draft[i+1]{break}
+							verified++
+							hist=append(hist,draft[i+1])
 						}
 					}
-					if accepted {
-						if specMode=="auto" {specCost.observeTrial(len(draft),true,time.Since(trialStart))}
-						recordSpeculative(len(draft), len(draft))
-						step = collected[len(collected)-1]
-						fedIDs = append(fedIDs, draft...)
-						for _, d := range draft {
-							if err := emit(d); err != nil {
-								saveCache()
-								return generated, stats, hitEOS, err
-							}
+					accepted:=verified
+					if accepted!=len(draft){
+						var partial *qwen4StateSnapshot
+						accepted,partial=journal.checkpoint(verified)
+						if partial!=nil{m.restoreState(st,partial)}else{m.restoreState(st,snap)}
+					}
+					if specMode=="auto"{specCost.observeVerified(len(draft),accepted,time.Since(trialStart))}
+					recordSpeculative(len(draft),accepted)
+					if accepted>0{
+						step=collected[accepted-1]
+						// Train only from the last actually accepted route, as
+						// ordinary batched prefill does. Rejected guesses never
+						// enter the persistent predictor's transition counts.
+						for layer,choices:=range step.Choices {m.afterMoEForecast(layer,choices,true,false)}
+						if m.expCache!=nil && prefetchEnabled(){m.stageEarlyRoutes(step.Choices)}
+						fedIDs=append(fedIDs,draft[:accepted]...)
+						for _,d:=range draft[:accepted]{
+							if err:=emit(d);err!=nil{saveCache();return generated,stats,hitEOS,err}
 						}
 						continue
 					}
-					recordSpeculative(len(draft), 0)
-					m.restoreState(st, snap)
-					if specMode=="auto" {specCost.observeTrial(len(draft),false,time.Since(trialStart))}
-					// fall through: emit next normally below
+					// No exact prefix checkpoint: normal single-token fallback.
 				}
 			}
 		}

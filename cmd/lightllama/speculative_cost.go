@@ -25,14 +25,17 @@ func (p *speculativeCostPolicy) draftLimit() int {
  if p.limit==0 {return 2};return p.limit
 }
 func (p *speculativeCostPolicy) observeTrial(n int,accepted bool,d time.Duration){
- if d<=0 || n<2{return}
+ verified:=0;if accepted{verified=n};p.observeVerified(n,verified,d)
+}
+// Count only exact committed tokens, including a partially verified draft.
+func (p *speculativeCostPolicy) observeVerified(n,verified int,d time.Duration){
+ if d<=0 || n<2 || verified<0 || verified>n{return}
  specTrialNS.Add(int64(d))
- saved:=0.0
- if accepted {saved=float64(n)}
+ saved:=float64(verified)
  if p.trials==0 {p.trialNS=float64(d);p.savedForwards=saved}else{p.trialNS=.7*p.trialNS+.3*float64(d);p.savedForwards=.7*p.savedForwards+.3*saved}
  p.trials++
  p.limit=p.draftLimit()
- if !accepted {p.limit=max(2,p.limit-1)}else if p.samples>=2 && float64(d)<float64(n)*p.normalNS*.85 {p.limit=min(4,p.limit+1)}
+ if verified<n {p.limit=max(2,p.limit-1)}else if p.samples>=2 && float64(d)<float64(n)*p.normalNS*.85 {p.limit=min(4,p.limit+1)}
  if p.trials>=2 && p.samples>=2 && p.trialNS>=p.savedForwards*p.normalNS*.9 {
   p.cooldown=16
   p.limit=2

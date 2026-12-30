@@ -81,6 +81,8 @@ func benchtestProfiles(o benchtestOptions)([]benchtestProfile,error){
   "auto":{},
   "spec-auto":{"LIGHTLLAMA_SPECULATIVE":"auto"},
   "spec-ngram":{"LIGHTLLAMA_SPECULATIVE":"ngram"},
+  "spec-partial-off":{"LIGHTLLAMA_SPECULATIVE":"auto","LIGHTLLAMA_SPEC_PARTIAL":"0"},
+  "ple-pipeline-off":{"LIGHTLLAMA_PLE_PREFILL_PIPELINE":"0"},
   "spec-head":{"LIGHTLLAMA_SPECULATIVE":"auto","LIGHTLLAMA_METAL_SPEC_HEAD_MULTI":"1"},
   "resident-prefill-off":{"LIGHTLLAMA_METAL_RESIDENT_PREFILL_EXPERTS":"0"},
   "heat-off":{"LIGHTLLAMA_METAL_EXPERT_HEAT":"0"},

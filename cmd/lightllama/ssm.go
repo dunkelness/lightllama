@@ -591,7 +591,7 @@ func (l *ssmLayer) Step(x []float32, state *ssmState) ([]float32, error) {
 // in order, since position p's state is position p-1's output. That
 // split is exact: projections are position-independent, the core is
 // not. Results and final state are bit-identical to Step per position.
-func (l *ssmLayer) StepBatch(xs [][]float32, state *ssmState) ([][]float32, error) {
+func (l *ssmLayer) StepBatch(xs [][]float32, state *ssmState, after ...func(int,*ssmState)) ([][]float32, error) {
 	cfg, w := l.Cfg, l.Weights
 	if err := state.validate(cfg); err != nil {
 		return nil, err
@@ -617,6 +617,7 @@ func (l *ssmLayer) StepBatch(xs [][]float32, state *ssmState) ([][]float32, erro
 	os := make([][]float32, len(xs))
 	for p := range xs {
 		os[p] = l.stepCore(qkvzAll[p], baAll[p], state)
+		if len(after)>0 && after[0]!=nil {after[0](p,state)}
 	}
 	return ssmMatmat(w.QOut, w.Out, os, cfg.Hidden, cfg.valueDim())
 }

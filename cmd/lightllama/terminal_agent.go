@@ -994,7 +994,7 @@ func (s *chatSession) agentTurn() error {
 	// sequence and invalidates the entire KV/SSM prefix. Once an
 	// automatic-mode repair switches it off, keep it stable until
 	// the task ends instead of alternating low/off on every step.
-	stableRepairOff := s.thinkMode == "auto" && s.usesThinkingPrompt() && (state.resumed || agentTaskHasVerb(state.Task,agentFileActionVerbs)) &&
+	stableRepairOff := s.thinkMode == "auto" && s.usesThinkingPrompt() && (state.resumed || (agentTaskHasVerb(state.Task,agentFileActionVerbs) && os.Getenv("LIGHTLLAMA_AGENT_ACTION_FIRST")=="1")) &&
 		!s.thinkBudgetSet && strings.TrimSpace(os.Getenv("LIGHTLLAMA_AGENT_THINK_TOKENS")) == "" &&
 		!strings.EqualFold(strings.TrimSpace(os.Getenv("LIGHTLLAMA_AGENT_RESUME_ACTION_FIRST")), "0")
 	if stableRepairOff {
