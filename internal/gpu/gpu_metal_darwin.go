@@ -81,8 +81,17 @@ func init() {
 			if useSIMD && (rows=="1" || rows=="force") {
 				fastNames:=append([]string(nil),baseNames...)
 				for _,name:=range []string{"ll_matvec_iq1_s_simdrows","ll_matvec_iq3_s_simdrows","ll_matvec_iq2_xxs_simdrows","ll_matvec_iq2_xs_simdrows","ll_matvec_iq2_s_simdrows","ll_matvec_iq3_xxs_simdrows","ll_matvec_iq1_m_simdrows","ll_matvec_iq4_xs_simdrows","ll_matvec_q5_k_simdrows","ll_matvec_bf16_simdrows","ll_matvec_q4_k_simdrows"} {fastNames=append(fastNames,name)}
-				h=create("#define LL_METAL_SIMD_ROWS 1\n"+src,fastNames)
-				if h!=nil {fmt.Fprintln(os.Stderr,"metal: experimental 8-row SIMD kernels enabled")} else {
+				groupRows := os.Getenv("LIGHTLLAMA_METAL_SIMD_GROUP_ROWS")
+                if groupRows != "2" && groupRows != "4" && groupRows != "8" {
+                    groupRows = "8"
+                }
+                extended := os.Getenv("LIGHTLLAMA_METAL_SIMD_EXTENDED") == "1"
+                if extended {
+                    fastNames = append(fastNames, "ll_matvec_f32_simdrows", "ll_matvec_f16_simdrows",
+                        "ll_matvec_iq4_nl_simdrows", "ll_matvec_q4_0_simdrows", "ll_matvec_q8_0_simdrows", "ll_matvec_q6_k_simdrows")
+                }
+                h=create("#define LL_METAL_SIMD_ROWS 1\n#define LL_METAL_SIMD_GROUP_ROWS "+groupRows+"\n"+src,fastNames)
+                if h!=nil {fmt.Fprintf(os.Stderr,"metal: experimental %s-row SIMD kernels enabled (extended=%t)\n",groupRows,extended)} else {
 					fmt.Fprintln(os.Stderr,"metal: SIMD-row initialization failed; using standard kernels:",cstrMetal(errBuf))
 				}
 			}

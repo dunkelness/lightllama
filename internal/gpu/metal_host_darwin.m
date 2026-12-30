@@ -38,6 +38,11 @@ typedef struct {
     char last_kernel[64];
     id<MTLComputePipelineState> last_pipe; // borrowed, may be nil
     int simd_rows_enabled;
+    unsigned int simd_group_rows;
+    // Borrowed entries; pipeline dictionary owns them for the handle lifetime.
+    struct { char name[64]; id<MTLComputePipelineState> pipe; int simd; } pipe_cache[64];
+    // Resident dictionary owns buffers; invalidate matching entries on free.
+    struct { unsigned long long ident; id<MTLBuffer> buffer; } resident_cache[4096];
     int last_simd_rows;
 } ll_metal_handle;
 
@@ -88,6 +93,9 @@ void *ll_metal_create(const char *source, const char *names_csv,
         if (!h) { ll_metal_set_err(err, cap, @"out of memory"); return NULL; }
         h->next_id = 1;
         h->simd_rows_enabled = strstr(source, "#define LL_METAL_SIMD_ROWS 1") != NULL;
+        h->simd_group_rows=8;
+        if(strstr(source,"#define LL_METAL_SIMD_GROUP_ROWS 2\n")) h->simd_group_rows=2;
+        if(strstr(source,"#define LL_METAL_SIMD_GROUP_ROWS 4\n")) h->simd_group_rows=4;
         h->device = MTLCreateSystemDefaultDevice(); // +1, owned by handle
         if (!h->device) {
             ll_metal_set_err(err, cap, @"MTLCreateSystemDefaultDevice returned nil");
@@ -177,15 +185,28 @@ unsigned long long ll_metal_gpu_ns(void *vh) {
 // Optional fast pipeline exists only when the experimental source and
 // name list were successfully compiled. Other kernels retain their grid.
 static id<MTLComputePipelineState> ll_metal_select_pipeline(ll_metal_handle *h,const char *kernel,int *simd_rows) {
+    unsigned int hash=2166136261u;
+    for(const unsigned char *p=(const unsigned char *)kernel;*p;++p) hash=(hash^*p)*16777619u;
+    unsigned int slot=hash&63u;
+    if(h->pipe_cache[slot].pipe && strcmp(h->pipe_cache[slot].name,kernel)==0) {
+        *simd_rows=h->pipe_cache[slot].simd;
+        return h->pipe_cache[slot].pipe;
+    }
     *simd_rows=0;
     id<MTLComputePipelineState> pipe=nil;
     if(h->simd_rows_enabled && strncmp(kernel,"ll_matvec_",10)==0) {
         char fast[96];
         snprintf(fast,sizeof(fast),"%s_simdrows",kernel);
         pipe=[h->pipelines objectForKey:[NSString stringWithUTF8String:fast]];
-        if(pipe) {*simd_rows=1;return pipe;}
+        if(pipe) *simd_rows=1;
     }
-    return [h->pipelines objectForKey:[NSString stringWithUTF8String:kernel]];
+    if(!pipe) pipe=[h->pipelines objectForKey:[NSString stringWithUTF8String:kernel]];
+    if(pipe && strlen(kernel)<sizeof(h->pipe_cache[slot].name)) {
+        strcpy(h->pipe_cache[slot].name,kernel);
+        h->pipe_cache[slot].pipe=pipe;
+        h->pipe_cache[slot].simd=*simd_rows;
+    }
+    return pipe;
 }
 
 static int ll_metal_run_common(ll_metal_handle *h, const char *kernel,
@@ -236,8 +257,8 @@ static int ll_metal_run_common(ll_metal_handle *h, const char *kernel,
         [enc setBuffer:buf_b offset:0 atIndex:1];
         [enc setBuffer:buf_out offset:0 atIndex:2];
         [enc setBytes:params length:(NSUInteger)params_bytes atIndex:3];
-        [enc dispatchThreadgroups:MTLSizeMake(simd_rows ? (grid_x+7u)/8u : grid_x, grid_y, 1)
-            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(simd_rows ? (grid_x+h->simd_group_rows-1u)/h->simd_group_rows : grid_x, grid_y, 1)
+            threadsPerThreadgroup:MTLSizeMake(simd_rows ? 32u*h->simd_group_rows : 256u, 1, 1)];
         [enc endEncoding];
         [cmd commit];
         [cmd waitUntilCompleted];
@@ -305,6 +326,8 @@ unsigned long long ll_metal_upload(void *vh,
     }
 }
 
+static id<MTLBuffer> ll_metal_resident(ll_metal_handle *h, unsigned long long ident);
+
 int ll_metal_run_resident(void *vh, unsigned long long buf_id,
                                  const char *kernel,
                                  const float *b, size_t b_count,
@@ -314,8 +337,7 @@ int ll_metal_run_resident(void *vh, unsigned long long buf_id,
                                  char *err, int cap) {
     ll_metal_handle *h = vh;
     @autoreleasepool {
-        id<MTLBuffer> buf_a = [h->buffers
-            objectForKey:[NSNumber numberWithUnsignedLongLong:buf_id]]; // borrowed
+        id<MTLBuffer> buf_a = ll_metal_resident(h,buf_id); // borrowed
         return ll_metal_run_common(h, kernel, buf_a, b, b_count, out,
                                    out_count, params, params_bytes,
                                    grid_x, grid_y, err, cap);
@@ -347,8 +369,8 @@ static int ll_metal_encode(ll_metal_handle *h, id<MTLCommandBuffer> cmd,
     [enc setBuffer:b offset:0 atIndex:1];
     [enc setBuffer:out offset:out_offset atIndex:2];
     [enc setBytes:params length:48 atIndex:3];
-    [enc dispatchThreadgroups:MTLSizeMake(simd_rows ? (groups+7u)/8u : groups, 1, 1)
-        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    [enc dispatchThreadgroups:MTLSizeMake(simd_rows ? (groups+h->simd_group_rows-1u)/h->simd_group_rows : groups, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(simd_rows ? 32u*h->simd_group_rows : 256u, 1, 1)];
     [enc endEncoding];
     return 1;
 }
@@ -369,7 +391,15 @@ static int ll_metal_group_finish(ll_metal_handle *h, id<MTLCommandBuffer> cmd, i
 }
 
 static id<MTLBuffer> ll_metal_resident(ll_metal_handle *h, unsigned long long ident) {
-    return [h->buffers objectForKey:[NSNumber numberWithUnsignedLongLong:ident]];
+    unsigned int slot=(unsigned int)(ident&4095u);
+    if(h->resident_cache[slot].ident==ident && h->resident_cache[slot].buffer)
+        return h->resident_cache[slot].buffer;
+    id<MTLBuffer> buf=[h->buffers objectForKey:[NSNumber numberWithUnsignedLongLong:ident]];
+    if(buf) {
+        h->resident_cache[slot].ident=ident;
+        h->resident_cache[slot].buffer=buf;
+    }
+    return buf;
 }
 
 // Independent projections write non-overlapping output ranges.
@@ -538,7 +568,7 @@ static int ll_metal_encode_parallel(ll_metal_handle *h, id<MTLComputeCommandEnco
     [enc setBuffer:b offset:bi atIndex:1];
     [enc setBuffer:out offset:oo atIndex:2];
     [enc setBytes:p length:48 atIndex:3];
-    [enc dispatchThreadgroups:MTLSizeMake(simd_rows ? (groups+7u)/8u : groups,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
+    [enc dispatchThreadgroups:MTLSizeMake(simd_rows ? (groups+h->simd_group_rows-1u)/h->simd_group_rows : groups,1,1) threadsPerThreadgroup:MTLSizeMake(simd_rows ? 32u*h->simd_group_rows : 256u,1,1)];
     return 1;
 }
 
@@ -706,6 +736,11 @@ int ll_metal_run_ffn_multi(void *vh, const unsigned long long *ids,
 void ll_metal_free_buffer(void *vh, unsigned long long buf_id) {
     ll_metal_handle *h = vh;
     @autoreleasepool {
+        unsigned int slot=(unsigned int)(buf_id&4095u);
+        if(h->resident_cache[slot].ident==buf_id) {
+            h->resident_cache[slot].buffer=nil;
+            h->resident_cache[slot].ident=0;
+        }
         [h->buffers removeObjectForKey:
             [NSNumber numberWithUnsignedLongLong:buf_id]];
     }

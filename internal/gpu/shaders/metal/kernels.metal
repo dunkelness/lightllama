@@ -1579,8 +1579,11 @@ kernel void ll_matvec_q5_k(LL_MATVEC_ARGS) {
 // threadgroup. Same encoded weights/dequantization; no group barriers.
 // Host checks execution width and uses ceiling(rows/8) threadgroups.
 #if defined(LL_METAL_SIMD_ROWS) && __METAL_VERSION__ >= 210
+#ifndef LL_METAL_SIMD_GROUP_ROWS
+#define LL_METAL_SIMD_GROUP_ROWS 8u
+#endif
 kernel void ll_matvec_iq1_s_simdrows(LL_MATVEC_ARGS) {
-    uint row=(tgid.y*tpg.x+tgid.x)*8u+tid/32u;
+    uint row=(tgid.y*tpg.x+tgid.x)*LL_METAL_SIMD_GROUP_ROWS+tid/32u;
     if(row>=p.rows) return;
     uint lane32=tid%32u;
     device const uchar *rowp = a + ulong(row) * p.row_stride_bytes;
@@ -1605,7 +1608,7 @@ kernel void ll_matvec_iq1_s_simdrows(LL_MATVEC_ARGS) {
 }
 
 kernel void ll_matvec_iq3_s_simdrows(LL_MATVEC_ARGS) {
-    uint row=(tgid.y*tpg.x+tgid.x)*8u+tid/32u;
+    uint row=(tgid.y*tpg.x+tgid.x)*LL_METAL_SIMD_GROUP_ROWS+tid/32u;
     if(row>=p.rows) return;
     uint lane32=tid%32u;
     device const uchar *rowp = a + ulong(row) * p.row_stride_bytes;
@@ -1631,7 +1634,7 @@ kernel void ll_matvec_iq3_s_simdrows(LL_MATVEC_ARGS) {
 }
 
 kernel void ll_matvec_iq2_xxs_simdrows(LL_MATVEC_ARGS) {
-    uint row=(tgid.y*tpg.x+tgid.x)*8u+tid/32u;
+    uint row=(tgid.y*tpg.x+tgid.x)*LL_METAL_SIMD_GROUP_ROWS+tid/32u;
     if(row>=p.rows) return;
     uint lane32=tid%32u;
     device const uchar *rowp=a+ulong(row)*p.row_stride_bytes;
@@ -1655,7 +1658,7 @@ kernel void ll_matvec_iq2_xxs_simdrows(LL_MATVEC_ARGS) {
 }
 
 kernel void ll_matvec_iq2_xs_simdrows(LL_MATVEC_ARGS) {
-    uint row=(tgid.y*tpg.x+tgid.x)*8u+tid/32u;
+    uint row=(tgid.y*tpg.x+tgid.x)*LL_METAL_SIMD_GROUP_ROWS+tid/32u;
     if(row>=p.rows) return;
     uint lane32=tid%32u;
     device const uchar *rowp=a+ulong(row)*p.row_stride_bytes;
@@ -1679,7 +1682,7 @@ kernel void ll_matvec_iq2_xs_simdrows(LL_MATVEC_ARGS) {
 }
 
 kernel void ll_matvec_iq2_s_simdrows(LL_MATVEC_ARGS) {
-    uint row=(tgid.y*tpg.x+tgid.x)*8u+tid/32u;
+    uint row=(tgid.y*tpg.x+tgid.x)*LL_METAL_SIMD_GROUP_ROWS+tid/32u;
     if(row>=p.rows) return;
     uint lane32=tid%32u;
     device const uchar *rowp=a+ulong(row)*p.row_stride_bytes;
@@ -1702,7 +1705,7 @@ kernel void ll_matvec_iq2_s_simdrows(LL_MATVEC_ARGS) {
 }
 
 kernel void ll_matvec_iq3_xxs_simdrows(LL_MATVEC_ARGS) {
-    uint row=(tgid.y*tpg.x+tgid.x)*8u+tid/32u;
+    uint row=(tgid.y*tpg.x+tgid.x)*LL_METAL_SIMD_GROUP_ROWS+tid/32u;
     if(row>=p.rows) return;
     uint lane32=tid%32u;
     device const uchar *rowp=a+ulong(row)*p.row_stride_bytes;
@@ -1726,7 +1729,7 @@ kernel void ll_matvec_iq3_xxs_simdrows(LL_MATVEC_ARGS) {
 }
 
 kernel void ll_matvec_iq1_m_simdrows(LL_MATVEC_ARGS) {
-    uint row=(tgid.y*tpg.x+tgid.x)*8u+tid/32u;
+    uint row=(tgid.y*tpg.x+tgid.x)*LL_METAL_SIMD_GROUP_ROWS+tid/32u;
     if(row>=p.rows) return;
     uint lane32=tid%32u;
     device const uchar *rowp=a+ulong(row)*p.row_stride_bytes;
@@ -1752,7 +1755,7 @@ kernel void ll_matvec_iq1_m_simdrows(LL_MATVEC_ARGS) {
 }
 
 kernel void ll_matvec_iq4_xs_simdrows(LL_MATVEC_ARGS) {
-    uint row=(tgid.y*tpg.x+tgid.x)*8u+tid/32u;
+    uint row=(tgid.y*tpg.x+tgid.x)*LL_METAL_SIMD_GROUP_ROWS+tid/32u;
     if(row>=p.rows) return;
     uint lane32=tid%32u;
     device const uchar *rowp=a+ulong(row)*p.row_stride_bytes;
@@ -1774,7 +1777,7 @@ kernel void ll_matvec_iq4_xs_simdrows(LL_MATVEC_ARGS) {
 }
 
 kernel void ll_matvec_q5_k_simdrows(LL_MATVEC_ARGS) {
-    uint row=(tgid.y*tpg.x+tgid.x)*8u+tid/32u;
+    uint row=(tgid.y*tpg.x+tgid.x)*LL_METAL_SIMD_GROUP_ROWS+tid/32u;
     if(row>=p.rows) return;
     uint lane32=tid%32u;
     device const uchar *rowp=a+ulong(row)*p.row_stride_bytes;
@@ -1797,7 +1800,7 @@ kernel void ll_matvec_q5_k_simdrows(LL_MATVEC_ARGS) {
 }
 
 kernel void ll_matvec_q4_k_simdrows(LL_MATVEC_ARGS) {
-    uint row=(tgid.y*tpg.x+tgid.x)*8u+tid/32u;
+    uint row=(tgid.y*tpg.x+tgid.x)*LL_METAL_SIMD_GROUP_ROWS+tid/32u;
     if(row>=p.rows) return;
     uint lane32=tid%32u;
     device const uchar *rowp=a+ulong(row)*p.row_stride_bytes;
@@ -1815,7 +1818,7 @@ kernel void ll_matvec_q4_k_simdrows(LL_MATVEC_ARGS) {
     if(lane32==0u) out[row]=total;
 }
 kernel void ll_matvec_bf16_simdrows(LL_MATVEC_ARGS) {
-    uint row=(tgid.y*tpg.x+tgid.x)*8u+tid/32u;
+    uint row=(tgid.y*tpg.x+tgid.x)*LL_METAL_SIMD_GROUP_ROWS+tid/32u;
     if(row>=p.rows) return;
     uint lane32=tid%32u;
     device const uchar *w=a+ulong(row)*p.row_stride_bytes;
@@ -1823,6 +1826,106 @@ kernel void ll_matvec_bf16_simdrows(LL_MATVEC_ARGS) {
     for(uint c=lane32;c<p.cols;c+=32u) acc+=as_type<float>(ll_u16(w+2u*c)<<16u)*b[c];
     float total=simd_sum(acc);
     if(lane32==0u) out[row]=total;
+}
+
+kernel void ll_matvec_f32_simdrows(LL_MATVEC_ARGS) {
+    uint row=(tgid.y*tpg.x+tgid.x)*LL_METAL_SIMD_GROUP_ROWS+tid/32u;
+    if(row>=p.rows) return;
+    uint lane=tid%32u;
+    float acc=0.0f;
+    device const float *w = reinterpret_cast<device const float *>(a) + ulong(row)*p.cols;
+    for(uint c=lane;c<p.cols;c+=32u) acc+=w[c]*b[c];
+    float total=simd_sum(acc);
+    if(lane==0u) out[row]=total;
+}
+
+kernel void ll_matvec_f16_simdrows(LL_MATVEC_ARGS) {
+    uint row=(tgid.y*tpg.x+tgid.x)*LL_METAL_SIMD_GROUP_ROWS+tid/32u;
+    if(row>=p.rows) return;
+    uint lane=tid%32u;
+    float acc=0.0f;
+    device const half *w = reinterpret_cast<device const half *>(a) + ulong(row)*p.cols;
+    for(uint c=lane;c<p.cols;c+=32u) acc+=float(w[c])*b[c];
+    float total=simd_sum(acc);
+    if(lane==0u) out[row]=total;
+}
+
+kernel void ll_matvec_q4_0_simdrows(LL_MATVEC_ARGS) {
+    uint row=(tgid.y*tpg.x+tgid.x)*LL_METAL_SIMD_GROUP_ROWS+tid/32u;
+    if(row>=p.rows) return;
+    uint lane=tid%32u;
+    float acc=0.0f;
+    device const uchar *rowp=a+ulong(row)*p.row_stride_bytes;
+    for(uint blk=0u;blk<p.blocks_per_row;++blk) {
+        uint c=32u*blk+lane;
+        if(c>=p.cols) continue;
+        device const uchar *q=rowp+ulong(blk)*18u;
+        uint code=(uint(q[2u+lane%16u])>>(4u*(lane/16u)))&15u;
+        float w=ll_f16(q)*float(int(code)-8);
+        acc+=w*b[c];
+    }
+    float total=simd_sum(acc);
+    if(lane==0u) out[row]=total;
+}
+
+kernel void ll_matvec_iq4_nl_simdrows(LL_MATVEC_ARGS) {
+    uint row=(tgid.y*tpg.x+tgid.x)*LL_METAL_SIMD_GROUP_ROWS+tid/32u;
+    if(row>=p.rows) return;
+    uint lane=tid%32u;
+    float acc=0.0f;
+    device const uchar *rowp=a+ulong(row)*p.row_stride_bytes;
+    for(uint blk=0u;blk<p.blocks_per_row;++blk) {
+        uint c=32u*blk+lane;
+        if(c>=p.cols) continue;
+        device const uchar *q=rowp+ulong(blk)*18u;
+        uint code=(uint(q[2u+lane%16u])>>(4u*(lane/16u)))&15u;
+        float w=ll_f16(q)*float(ll_iq4nl_codebook[code]);
+        acc+=w*b[c];
+    }
+    float total=simd_sum(acc);
+    if(lane==0u) out[row]=total;
+}
+
+kernel void ll_matvec_q8_0_simdrows(LL_MATVEC_ARGS) {
+    uint row=(tgid.y*tpg.x+tgid.x)*LL_METAL_SIMD_GROUP_ROWS+tid/32u;
+    if(row>=p.rows) return;
+    uint lane=tid%32u;
+    float acc=0.0f;
+    device const uchar *rowp=a+ulong(row)*p.row_stride_bytes;
+    for(uint blk=0u;blk<p.blocks_per_row;++blk) {
+        uint c=32u*blk+lane;
+        if(c>=p.cols) continue;
+        device const uchar *q=rowp+ulong(blk)*34u;
+        float w=ll_f16(q)*float(int(char(q[2u+lane])));
+        acc+=w*b[c];
+    }
+    float total=simd_sum(acc);
+    if(lane==0u) out[row]=total;
+}
+
+kernel void ll_matvec_q6_k_simdrows(LL_MATVEC_ARGS) {
+    uint row=(tgid.y*tpg.x+tgid.x)*LL_METAL_SIMD_GROUP_ROWS+tid/32u;
+    if(row>=p.rows) return;
+    uint lane=tid%32u;
+    float acc=0.0f;
+    device const uchar *rowp=a+ulong(row)*p.row_stride_bytes;
+    for(uint blk=0u;blk<p.blocks_per_row;++blk) {
+        device const uchar *q=rowp+ulong(blk)*210u;
+        float d=ll_f16(q+208u);
+        for(uint i=lane;i<256u;i+=32u) {
+            uint c=blk*256u+i;
+            if(c>=p.cols) continue;
+            uint h=i/128u, quad=(i%128u)/32u, l=i%32u;
+            uint low=uint(q[h*64u+(quad%2u)*32u+l]);
+            uint high=uint(q[128u+h*32u+l]);
+            uint code=((low>>(4u*(quad/2u)))&15u)|(((high>>(2u*quad))&3u)<<4u);
+            uint si=h*8u+l/16u+quad*2u;
+            float ds=d*float(int(char(q[192u+si])));
+            acc+=(ds*float(int(code)-32))*b[c];
+        }
+    }
+    float total=simd_sum(acc);
+    if(lane==0u) out[row]=total;
 }
 #endif
 

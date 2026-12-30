@@ -103,3 +103,24 @@ ejecución Metal sin la salida de `gpu-selftest metal` es falso.
   todavía: esos modelos seguirán en CPU aunque el gate pase.
 - CUDA/Vulkan no tienen ruta residente: `LIGHTLLAMA_BACKEND=cuda|vulkan`
   se declara sin residente y ejecuta en CPU.
+
+## Ajuste general SIMD (experimental)
+
+Estas rutas son independientes de la arquitectura: se seleccionan por tipo de
+tensor compatible, tanto para modelos densos como MoE.
+
+- `LIGHTLLAMA_METAL_SIMD_ROWS=1`: activa la ruta de varias filas.
+- `LIGHTLLAMA_METAL_SIMD_GROUP_ROWS=2|4|8`: prueba 64, 128 o 256 hilos por
+  grupo; 8 conserva el valor previo. Valores no válidos usan 8.
+- `LIGHTLLAMA_METAL_SIMD_EXTENDED=1`: añade F32, F16, IQ4_NL, Q4_0,
+  Q8_0 y Q6_K a las rutas de varias filas. Desactivado por defecto.
+  No cambia la cuantización de los pesos. Puede cambiar el orden de suma.
+- La caché nativa de pipelines y referencias a buffers residentes se usa
+  independientemente de las opciones SIMD; las referencias se invalidan al
+  liberar los buffers.
+
+Antes de habilitar una configuración para un modelo, ejecutar
+`gpu-selftest metal` con las mismas variables y el gate de identidad de
+tokens CPU/Metal. Comparar un benchmark warm repetido, con idéntico
+prompt/semilla y revisar tanto velocidad como errores y memoria.
+No elegir una configuración solo por su microbenchmark Q4_K.
