@@ -52,3 +52,9 @@ time. These are diagnostic counts, not a measured improvement. Compare exact
 token hashes and real M1 latency/footprint before concluding a speed-up.
 
 - Early-token wraparound: while projecting the current token's output, learn successive actual routing overlap in the first four layers and stage at most eight likely local experts for the next token, excluding verified GPU residents. Disable with LIGHTLLAMA_EARLY_ROUTE_STAGE=0. Existing horizon prediction retains responsibility for CDN admissions.
+
+## Exact per-model rows and benchmark telemetry
+
+The immutable embedding and PLE row cache is bounded to 4 MiB each (8 MiB total), evicts LRU rows, and clears on memory pressure. It is shared across calls in one loaded Qwen4 model. Keys are actual token IDs or actual PLE table row IDs, never contextual activations. Disable with LIGHTLLAMA_MODEL_EXACT_ROWS=0. The final prompt position also seeds early-route staging; rejected speculative drafts do not seed that path.
+
+The JSON pipeline report now includes all new experimental counters, including actual speculative rounds, accepted/drafted tokens, verification cost, intermediate probe accuracy, model row hits, resident experts reused, and avoided host weights. Use profiles model-rows-off and early-stage-off to isolate these paths. No speed claim is made without hardware data.
