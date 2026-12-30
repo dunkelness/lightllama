@@ -947,3 +947,61 @@ func TestExpertPrefetchDeadlinePublishBeforeDisk(t *testing.T) {
 	unblock()
 	c.FlushPrefetch()
 }
+
+// GPU hints must never evict a RAM-only slice or let optional prefetch
+// displace demanded RAM; if Metal evicts immediately, SSD still serves
+// the exact bytes without another network transfer.
+func TestFetchCacheGPUShadowEvictionCoordinatesDurableFallback(t *testing.T) {
+ t.Setenv("LIGHTLLAMA_ASYNC_STORE","0")
+ c:=testFetchCache(t,1024,200)
+ var calls atomic.Int64
+ mustGet(t,c,"cold",100,&calls)
+ mustGet(t,c,"gpu",100,&calls)
+ c.markGPUBacked("gpu",100)
+ c.mu.Lock()
+ if v:=c.memVictimLocked(true);v!=nil {c.mu.Unlock();t.Fatal("prediction evicted demanded GPU shadow")}
+ c.mu.Unlock()
+ mustGet(t,c,"new",100,&calls)
+ c.mu.Lock()
+ if c.memIndex["gpu"]!=nil || c.memIndex["cold"]==nil {c.mu.Unlock();t.Fatal("did not evict duplicate first")}
+ c.mu.Unlock()
+ if !mustGet(t,c,"gpu",100,&calls) || calls.Load()!=3 {t.Fatal("GPU eviction fallback should be an exact SSD cache hit")}
+}
+
+func TestFetchCacheGPUShadowClearsOnDemandOrLostSSD(t *testing.T) {
+ t.Setenv("LIGHTLLAMA_ASYNC_STORE","0")
+ c:=testFetchCache(t,1024,200)
+ var calls atomic.Int64
+ mustGet(t,c,"a",100,&calls)
+ mustGet(t,c,"b",100,&calls)
+ c.markGPUBacked("b",100)
+ mustGet(t,c,"b",100,&calls)
+ c.mu.Lock()
+ if c.memGPUShadow.Len()!=0 {c.mu.Unlock();t.Fatal("host demand did not cancel GPU hint")}
+ c.mu.Unlock()
+ c.markGPUBacked("b",100)
+ c.mu.Lock()
+ e:=c.lookupLocked("b")
+ c.removeEntryLocked(e,true)
+ c.mu.Unlock()
+ c.markGPUBacked("b",100)
+ c.mu.Lock()
+ if c.memGPUShadow.Len()!=0 {c.mu.Unlock();t.Fatal("RAM-only entry marked redundant")}
+ c.mu.Unlock()
+ mustGet(t,c,"c",100,&calls)
+ if !mustGet(t,c,"b",100,&calls) || calls.Load()!=3 {t.Fatal("RAM-only backup should be retained")}
+}
+
+func TestFetchCacheSpeculativeRAMLRUTracksRetentionAndDemand(t *testing.T) {
+ c:=testFetchCache(t,1024,100)
+ c.mu.Lock()
+ defer c.mu.Unlock()
+ if !c.memAdmitLocked("demand",make([]byte,20)) || !c.memAdmitPrefetchLocked("p1",make([]byte,20)) || !c.memAdmitPrefetchLocked("p2",make([]byte,20)){t.Fatal("admission")}
+ if c.memVictimLocked(true).key!="p1" {t.Fatal("wrong speculative LRU")}
+ c.memMoveLocked(c.memIndex["p1"],true)
+ if c.memVictimLocked(true).key!="p2" {t.Fatal("retention did not update speculative LRU")}
+ c.memClearPrefetchedLocked(c.memIndex["p2"])
+ if c.memVictimLocked(true).key!="p1" {t.Fatal("demand did not clear speculative LRU")}
+ c.memRemoveLocked(c.memIndex["p1"])
+ if c.memVictimLocked(true)!=nil || c.memPrefetched!=0 || c.memSpecLRU.Len()!=0 {t.Fatal("speculative LRU not empty")}
+}

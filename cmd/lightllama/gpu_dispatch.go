@@ -783,6 +783,98 @@ func (d *gpuDispatcher) runTrunkVec(w weightMatrix,x []float32)([]float32,bool) 
 }
 
 
+
+
+// A prefill batch must not reload the host bytes of a verified GPU-only
+// trunk proxy. Pin the immutable resident entry across all positions and
+// run the same multivec kernel as tryMulti, with the same first-use check.
+// On any refusal, the caller recomputes the entire batch from the host.
+func (d *gpuDispatcher) runTrunkMulti(w weightMatrix, xs [][]float32) ([][]float32, bool) {
+ b,ok:=d.backend.(gpu.ResidentMultiVecBackend)
+ if !ok || d.backend.Kind()!=gpu.KindMetal || d.multiFailed.Load() ||
+    !speedEnvEnabled("LIGHTLLAMA_METAL_TRUNK_PREFILL") || !speedEnvEnabled("LIGHTLLAMA_METAL_PREFILL_MULTI") ||
+    len(xs)<2 || w.rows<=0 || w.cols<=0 || w.rows%4!=0 || w.cols%4!=0 {return nil,false}
+ for _,x:=range xs {if len(x)!=w.cols{return nil,false}}
+ entries,ok:=d.pinTrunk([]weightMatrix{w},false);if !ok{return nil,false}
+ defer d.releaseEntries(entries)
+ e:=entries[0]
+ if !gpu.MatVecSupportedTypeFor(d.backend.Kind(),e.key.typ) {return nil,false}
+ results:=make([][]float32,len(xs))
+ batch:=max(2,min(16,int(gpuEnvInt64("LIGHTLLAMA_METAL_PREFILL_POSITIONS",8))))
+ for start:=0;start<len(xs);{
+  n:=min(batch,len(xs)-start)
+  flatX,flatOut:=make([]float32,n*w.cols),make([]float32,n*w.rows)
+  for i:=0;i<n;i++{copy(flatX[i*w.cols:],xs[start+i])}
+  begin:=time.Now()
+  var err error
+  if n==1 {err=e.mat.MatVecQ(context.Background(),flatX,flatOut)} else {err=b.MatVecMultiQ(context.Background(),e.mat,flatX,flatOut,n)}
+  elapsed:=time.Since(begin);d.commandWallNS.Add(int64(elapsed))
+  if err!=nil {d.multiFailed.Store(true);return nil,false}
+  if !d.verifyOnce(gpuVerificationKey{op:6,g:e.key.typ},func()bool{
+   host,err:=w.trunk.load();if err!=nil||host.q==nil{return false}
+   for i:=0;i<n;i++{if !gpuCheckRows(host.q,xs[start+i],flatOut[i*w.rows:(i+1)*w.rows]){return false}}
+   return true
+  }) {return nil,false}
+  for i:=0;i<n;i++{results[start+i]=flatOut[i*w.rows:(i+1)*w.rows:(i+1)*w.rows]}
+  d.dispatched.Add(int64(n));d.commands.Add(1)
+  if n>1 {d.multiGroups.Add(1);d.multiPositions.Add(int64(n))}
+  recordCompute(elapsed,int64(n)*int64(w.rows)*int64(w.cols))
+  start+=n
+ }
+ gpuTrunkHits.Add(1);gpuTrunkBytes.Add(int64(e.key.length))
+ return results,true
+}
+
+// Shared expert gate/up/down for multiple positions, all pinned resident.
+// The same fused multi-position kernel and first-use verification as
+// tryMultiFFN; no raw host load after the numerical gate has passed.
+func (d *gpuDispatcher) runTrunkMultiFFN(g,u,down weightMatrix,xs [][]float32)([][]float32,bool) {
+ b,ok:=d.backend.(gpu.ResidentMultiFFNBackend)
+ if !ok || d.backend.Kind()!=gpu.KindMetal || d.multiFFNFailed.Load() ||
+  !speedEnvEnabled("LIGHTLLAMA_METAL_TRUNK_PREFILL") ||
+  !speedEnvEnabled("LIGHTLLAMA_METAL_PREFILL_FFN") || !speedEnvEnabled("LIGHTLLAMA_METAL_FUSION") ||
+  !speedEnvEnabled("LIGHTLLAMA_METAL_PROJECTIONS_PARALLEL") || len(xs)<2 ||
+  g.rows<=0||g.cols<=0||g.rows%4!=0||g.cols%4!=0||u.rows!=g.rows||u.cols!=g.cols||
+  down.rows!=g.cols||down.cols!=g.rows {return nil,false}
+ for _,x:=range xs {if len(x)!=g.cols{return nil,false}}
+ entries,ok:=d.pinTrunk([]weightMatrix{g,u,down},false);if !ok{return nil,false}
+ defer d.releaseEntries(entries)
+ for _,e:=range entries {if !gpu.MatVecSupportedTypeFor(d.backend.Kind(),e.key.typ){return nil,false}}
+ results:=make([][]float32,len(xs))
+ batch:=max(2,min(16,int(gpuEnvInt64("LIGHTLLAMA_METAL_PREFILL_POSITIONS",8))))
+ for start:=0;start<len(xs);{
+  n:=min(batch,len(xs)-start)
+  flatX,flatOut:=make([]float32,n*g.cols),make([]float32,n*down.rows)
+  for i:=0;i<n;i++{copy(flatX[i*g.cols:],xs[start+i])}
+  begin:=time.Now()
+  var err error
+  if n==1 {
+   grouped,ok:=d.grouped();if !ok{return nil,false}
+   err=grouped.FusedFFNQ(context.Background(),entries[0].mat,entries[1].mat,entries[2].mat,flatX,flatOut)
+  } else {err=b.FusedFFNMultiQ(context.Background(),entries[0].mat,entries[1].mat,entries[2].mat,flatX,flatOut,n)}
+  elapsed:=time.Since(begin);d.commandWallNS.Add(int64(elapsed))
+  if err!=nil{d.multiFFNFailed.Store(true);return nil,false}
+  if !d.verifyOnce(gpuVerificationKey{op:9,g:entries[0].key.typ,u:entries[1].key.typ,down:entries[2].key.typ},func()bool {
+   hg,eg:=g.trunk.load();hu,eu:=u.trunk.load();hd,ed:=down.trunk.load()
+   if eg!=nil||eu!=nil||ed!=nil||hg.q==nil||hu.q==nil||hd.q==nil{return false}
+   gate,up:=make([]float32,g.rows),make([]float32,u.rows)
+   for i:=0;i<n;i++ {
+    hg.q.matvecCPUInto(xs[start+i],gate,0);hu.q.matvecCPUInto(xs[start+i],up,0)
+    for j:=range gate{gate[j]=silu(gate[j])*up[j]}
+    if !gpuCheckRows(hd.q,gate,flatOut[i*down.rows:(i+1)*down.rows]){return false}
+   }
+   return true
+  }) {return nil,false}
+  for i:=0;i<n;i++ {results[start+i]=flatOut[i*down.rows:(i+1)*down.rows:(i+1)*down.rows]}
+  d.dispatched.Add(int64(n*3));d.commands.Add(1);d.fusedFFN.Add(int64(n))
+  if n>1{d.multiFFNGroups.Add(1);d.multiFFNPositions.Add(int64(n))}
+  recordCompute(elapsed,int64(n)*int64(g.rows)*int64(g.cols)*3)
+  start+=n
+ }
+ for _,e:=range entries{gpuTrunkHits.Add(1);gpuTrunkBytes.Add(int64(e.key.length))}
+ return results,true
+}
+
 func (d *gpuDispatcher) runTrunkBatch(ws []weightMatrix,x []float32)([][]float32,bool) {
  b,ok:=d.grouped();if !ok || len(ws)<2 || len(ws)>8{return nil,false}
  entries,ok:=d.pinTrunk(ws,false);if !ok{return nil,false}

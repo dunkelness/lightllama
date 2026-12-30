@@ -423,3 +423,28 @@ func TestQwen4PrefillChunkTuner(t *testing.T){
  if p.choose(64,true,0)!=96{t.Fatal("did not roll back",p)}
  if p.choose(16,true,1)!=16{t.Fatal("did not honor pressure",p)}
 }
+
+
+// A completed compressed QSA block is immutable until rollback. Compare
+// identical full and incremental states after a rejected suffix, including
+// a branch that changes the final incomplete block.
+func TestQwen4QSAPooledCacheAndRollback(t *testing.T) {
+ t.Setenv("LIGHTLLAMA_QSA_POOLED_CACHE","1")
+ m:=qwen4SyntheticModel(t,qwen4SyntheticInfo())
+ st:=m.NewState()
+ prompt:=[]int{1,2,3,4,5,6,7,8,9}
+ if _,err:=m.prefillBatch(prompt,st,false,time.Now());err!=nil{t.Fatal(err)}
+ var cached bool
+ for _,qs:=range st.QSA{if qs!=nil && len(qs.IdxPooled)>0{cached=true}}
+ if !cached{t.Fatal("test prompt did not exercise pooled index cache")}
+ snap:=m.snapshotState(st,nil)
+ if _,err:=m.prefillBatch([]int{10,11,12},st,false,time.Now());err!=nil{t.Fatal(err)}
+ m.restoreState(st,snap)
+ got,err:=m.prefillBatch([]int{5,3,1},st,false,time.Now());if err!=nil{t.Fatal(err)}
+ t.Setenv("LIGHTLLAMA_QSA_POOLED_CACHE","0")
+ base:=qwen4SyntheticModel(t,qwen4SyntheticInfo())
+ wantState:=base.NewState()
+ want,err:=base.prefillBatch(append(append([]int(nil),prompt...),5,3,1),wantState,false,time.Now());if err!=nil{t.Fatal(err)}
+ assertExact(t,"pooled rollback logits",got.Logits,want.Logits)
+ assertQwen4StateEqual(t,st,wantState)
+}

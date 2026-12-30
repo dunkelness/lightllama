@@ -794,3 +794,68 @@ func TestGPUSSMIndependentPairIncludesSmall(t *testing.T) {
  closeEnough(t,v,av);closeEnough(t,w,bv)
  if fake.uploads!=2||d.commands.Load()!=2{t.Fatal("wrong resident pair counts")}
 }
+
+
+func TestGPUTrunkDirectMultiPrefill(t *testing.T) {
+ t.Setenv("LIGHTLLAMA_METAL_STABLE_WEIGHTS","1")
+ t.Setenv("LIGHTLLAMA_METAL_TRUNK_DIRECT","1")
+ t.Setenv("LIGHTLLAMA_METAL_TRUNK_PREFILL","1")
+ t.Setenv("LIGHTLLAMA_METAL_PREFILL_MULTI","1")
+ t.Setenv("LIGHTLLAMA_METAL_PREFILL_POSITIONS","4")
+ fake:=&fakeMultiBackend{fakeResidentBackend:&fakeResidentBackend{Reference:gpu.NewReference()}}
+ d,err:=newGPUDispatcher(fake,"multi trunk",1,16<<20);if err!=nil{t.Fatal(err)}
+ prev:=activeGPUDispatcher.Swap(d);defer activeGPUDispatcher.Store(prev)
+ q,x:=testQ4KMatrix(t,64,512,123)
+ q.gpuIdentity=gpuWeightIdentity{987,-2,1,0}
+ if !d.tryMatVec(q,x,make([]float32,q.rows)){t.Fatal("warm GPU")}
+ reads:=0
+ loader:=func()(weightMatrix,error){reads++;return weightMatrix{q:q,rows:q.rows,cols:q.cols},nil}
+ proxy,ok:=residentTrunkMatrix(q.gpuIdentity,q.rows,q.cols,loader)
+ if !ok{t.Fatal("proxy")}
+ xs:=make([][]float32,9)
+ for i:=range xs{xs[i]=append([]float32(nil),x...);xs[i][i]+=float32(i+1)}
+ d.verify=true // first multi-position check may read host weights once
+ got,err:=proxy.matmat(xs,q.rows,q.cols);if err!=nil{t.Fatal(err)}
+ for i,v:=range xs{want:=make([]float32,q.rows);q.matvecCPUInto(v,want,1);closeEnough(t,got[i],want)}
+ before:=reads
+ if before!=1 || fake.batches!=2 || fake.uploads!=1{t.Fatalf("reads=%d batches=%d uploads=%d",reads,fake.batches,fake.uploads)}
+ if _,err:=proxy.matmat(xs,q.rows,q.cols);err!=nil||reads!=before{t.Fatalf("second batch reloaded: err=%v reads=%d",err,reads)}
+ d.resizeBudget(0)
+ got,err=proxy.matmat(xs,q.rows,q.cols);if err!=nil{t.Fatal(err)}
+ if reads!=before+1{t.Fatalf("eviction must use exact host fallback: reads=%d",reads)}
+ for i,v:=range xs{want:=make([]float32,q.rows);q.matvecCPUInto(v,want,1);closeEnough(t,got[i],want)}
+}
+
+func TestGPUTrunkDirectMultiFFNPrefill(t *testing.T) {
+ t.Setenv("LIGHTLLAMA_METAL_STABLE_WEIGHTS","1")
+ t.Setenv("LIGHTLLAMA_METAL_TRUNK_DIRECT","1")
+ t.Setenv("LIGHTLLAMA_METAL_TRUNK_PREFILL","1")
+ t.Setenv("LIGHTLLAMA_METAL_FUSION","1")
+ t.Setenv("LIGHTLLAMA_METAL_PREFILL_FFN","1")
+ t.Setenv("LIGHTLLAMA_METAL_PROJECTIONS_PARALLEL","1")
+ t.Setenv("LIGHTLLAMA_METAL_PREFILL_POSITIONS","4")
+ fake:=&fakeMultiFFNBackend{fakeGroupedBackend:&fakeGroupedBackend{fakeResidentBackend:&fakeResidentBackend{Reference:gpu.NewReference()},inter:256}}
+ d,err:=newGPUDispatcher(fake,"multi trunk FFN",1,16<<20);if err!=nil{t.Fatal(err)}
+ prev:=activeGPUDispatcher.Swap(d);defer activeGPUDispatcher.Store(prev)
+ g,x:=testQ4KMatrix(t,256,512,201);u,_:=testQ4KMatrix(t,256,512,202);down,_:=testQ4KMatrix(t,512,256,203)
+ qs:=[]*quantMatrix{g,u,down}
+ for i,q:=range qs{q.gpuIdentity=gpuWeightIdentity{999,-2,i+1,0};if !d.tryMatVec(q,make([]float32,q.cols),make([]float32,q.rows)){t.Fatal("warm")}}
+ reads:=0
+ ws:=make([]weightMatrix,len(qs))
+ for i,q:=range qs{qq:=q;w,ok:=residentTrunkMatrix(q.gpuIdentity,q.rows,q.cols,func()(weightMatrix,error){reads++;return weightMatrix{q:qq,rows:qq.rows,cols:qq.cols},nil});if !ok{t.Fatal("proxy")};ws[i]=w}
+ xs:=make([][]float32,8)
+ for i:=range xs{xs[i]=append([]float32(nil),x...);xs[i][i]+=float32(i+1)}
+ d.verify=true
+ got,ok:=d.runTrunkMultiFFN(ws[0],ws[1],ws[2],xs);if !ok{t.Fatal("resident fused batch failed")}
+ for i,v:=range xs {
+  gate,up,want:=make([]float32,256),make([]float32,256),make([]float32,512)
+  g.matvecCPUInto(v,gate,1);u.matvecCPUInto(v,up,1)
+  for j:=range gate{gate[j]=silu(gate[j])*up[j]}
+  down.matvecCPUInto(gate,want,1);closeEnough(t,got[i],want)
+ }
+ before:=reads
+ if before!=3 || fake.batches!=2 || fake.uploads!=3{t.Fatalf("reads=%d batches=%d uploads=%d",reads,fake.batches,fake.uploads)}
+ if _,err:=ffnWeightMatricesBatch(xs,ws[0],ws[1],ws[2],512,256);err!=nil||reads!=before{t.Fatalf("unexpected second batch host reads: %d err=%v",reads,err)}
+ fake.failMulti=true
+ if got,ok:=d.runTrunkMultiFFN(ws[0],ws[1],ws[2],xs);ok||got!=nil||!d.multiFFNFailed.Load(){t.Fatal("partial output accepted")}
+}

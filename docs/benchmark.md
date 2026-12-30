@@ -410,3 +410,7 @@ path. Measurements across chunks can differ due to cache warmth and token
 mix; this is a bounded experimental controller, not an unconditional
 speed guarantee. Do not promote the tuned Metal profile to default until
 the M1 token-identity and repeatability gates pass.
+
+## Long agent-like prefill diagnosis
+
+`--prefill-long --prefill-rows 128` increases the synthetic HTML test size (default 32). Use `--profiles auto --max-new 8 --timeout 3600` first; this is a stress test, not a quick chat test. Cost lines separately report actual prefill tokens/s and decode milliseconds/token; 5 generated tokens/s requires 200 ms/token. Use `--profiles auto,cache-coord-off,time-budget-off,stage-probe-off` to isolate cache policy changes after the coordinated cache implementation is installed. A token hash mismatch excludes the run from medians. Agent protocol tests remain separate; this bench intentionally never writes user files.

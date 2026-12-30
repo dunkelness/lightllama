@@ -43,3 +43,21 @@ func TestBenchtestLongPrefill(t *testing.T){
  r,e:=executeBenchtest(o,runner,io.Discard)
  if e!=nil || len(r.Runs)!=2 || r.Runs[0].Workload!="prefill-html"{t.Fatal(r,e)}
 }
+
+func TestBenchtestLargePromptCost(t *testing.T) {
+ o,e:=parseBenchtest([]string{"--prefill-long","--prefill-rows","128","--profiles","auto","--max-new","8"},io.Discard)
+ if e!=nil {t.Fatal(e)}
+ if _,e=parseBenchtest([]string{"--prefill-rows","128"},io.Discard);e==nil {t.Fatal("rows accepted without long")}
+ run:=func(b benchmarkOptions,h string)(benchmarkChildResult,error){
+  if strings.Count(b.Prompt,"<button")!=128 {t.Fatal("incorrect HTML size")}
+  return benchmarkChildResult{Report:metricsReport{Runs:[]metricsRun{{PromptTokens:6000,Generated:8,Tokens:[]int{1},DecodeTokPerS:2.5,Pipeline:&metricsPipeline{PrefillTokens:6000,PrefillS:1200}}}}},nil
+ }
+ r,e:=executeBenchtest(o,run,io.Discard)
+ if e!=nil || len(r.Runs)!=1 || r.Runs[0].PrefillTokPerS!=5 || r.Runs[0].DecodeMSPerToken!=400 || r.Runs[0].PromptTokens!=6000 {t.Fatal(r,e)}
+}
+
+func TestBenchtestCacheControls(t *testing.T) {
+ o:=benchtestOptions{backend:"cpu",profiles:"auto,cache-coord-off,time-budget-off,stage-probe-off"}
+ p,e:=benchtestProfiles(o)
+ if e!=nil || len(p)!=4 || p[1].Env["LIGHTLLAMA_CACHE_COORDINATION"]!="0" || p[2].Env["LIGHTLLAMA_PREFETCH_TIME_BUDGET"]!="0" || p[3].Env["LIGHTLLAMA_STAGE_PROBE"]!="0" {t.Fatal(p,e)}
+}

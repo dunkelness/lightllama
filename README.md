@@ -2,6 +2,8 @@
 
 ## Development status · 2026-12-30
 
+- **Agent latency / 5 tok/s validation:** [reproduction and technical research](docs/agent-prefill-recovery.md). Measure long prompt prefill separately from decode and validate actual tool completion. `benchtest --prefill-long --prefill-rows 128 --profiles auto --max-new 8 --timeout 3600` reproduces an agent-sized context without touching user files.
+
 - **Exact prefill row reuse and persistent lookahead:** bounded token/PLE row deduplication, learned skip-layer routing counts persisted per model, adaptive lead based on actual late joins. Experimental Metal long-prompt chunk tuning via `benchtest --prefill-long --max-new 8 --timeout 1800`.
 
 - **Agent latency and adaptive planning:** metadata-only pre-inspection, compact validated tools, bounded larger edit output and adaptive warm Metal scoring. See [agent latency](docs/qwen4-agent-latency.md).
