@@ -249,6 +249,8 @@ type expertFetchCache struct {
 	// memSpecLRU supplies O(1) victims even when it is nonzero.
 	memPrefetched int
 	inflight      map[string]*fetchCall
+	diskReads map[*fetchCacheEntry]*sharedDiskRead
+	readChunk func(string) ([]byte, error) // test seam; nil uses os.ReadFile
 	// unusedPrefetchBytes is the evictable-by-prefetch total
 	// (prefetched, unused, ready, unpinned), maintained on every
 	// entry transition so admission is O(1) instead of an LRU scan
@@ -866,6 +868,52 @@ func (c *expertFetchCache) hasStored(key string, want int64) bool {
 // readResidentOnly is a speculative RAM-stage read, not a demand.
  // Never call a fetch closure or issue CDN I/O; a missing/invalid copy
  // simply lets the true router's demand path handle it later.
+// sharedDiskRead deduplicates reads of the same immutable SSD entry,
+ // independently of the CDN singleflight. Entries remain pinned until each
+ // waiter has its bytes. Caller holds c.mu; it is held again on return.
+type sharedDiskRead struct {
+ done chan struct{}
+ data []byte
+ err error
+}
+func (c *expertFetchCache) readDiskLocked(e *fetchCacheEntry,demand bool)([]byte,error) {
+ before:=prefetchContrib(e)
+ e.pins++
+ c.adjustPrefetchContribLocked(e,before)
+ call:=c.diskReads[e]
+ owner:=call==nil
+ if owner {
+  call=&sharedDiskRead{done:make(chan struct{})}
+  if c.diskReads==nil {c.diskReads=make(map[*fetchCacheEntry]*sharedDiskRead)}
+  c.diskReads[e]=call
+ }
+ reader:=c.readChunk
+ if reader==nil {reader=os.ReadFile}
+ path,size,key:=e.path,e.size,e.key
+ c.mu.Unlock()
+ endWait:=func(ioCategory){}
+ if demand {endWait=ioWaitBegin()}
+ if owner {
+  act:=beginChunkActivity(key,size,!demand,"ssd")
+  data,err:=reader(path)
+  finishChunkActivity(act,"ssd",err)
+  endWait(ioSSD)
+  c.mu.Lock()
+  call.data,call.err=data,err
+  delete(c.diskReads,e)
+  close(call.done)
+ }else{
+  <-call.done
+  endWait(ioSSD)
+  c.mu.Lock()
+  if call.err==nil && int64(len(call.data))==size {ssdReadJoined.Add(1);ssdReadBytesAvoided.Add(size)}
+ }
+ before=prefetchContrib(e)
+ e.pins--
+ if c.lookupLocked(key)==e {c.adjustPrefetchContribLocked(e,before)}
+ return call.data,call.err
+}
+
 func (c *expertFetchCache) readResidentOnly(key string, want int64) ([]byte,bool) {
 	c.mu.Lock()
 	c.ensureScannedLocked()
@@ -879,18 +927,15 @@ func (c *expertFetchCache) readResidentOnly(key string, want int64) ([]byte,bool
 		c.mu.Unlock()
 		return nil,false
 	}
-	before:=prefetchContrib(e)
-	e.pins++
-	c.adjustPrefetchContribLocked(e,before)
-	path,size:=e.path,e.size
+	data,err:=c.readDiskLocked(e,false)
+	valid:=err==nil && int64(len(data))==e.size && c.lookupLocked(key)==e
+	// Stage and later demand can share the immutable byte slice. The
+	// speculative admission policy cannot evict demanded RAM.
+	if valid && nativeResources.level.Load()==0 && speedEnvEnabled("LIGHTLLAMA_SHARED_SSD_STAGE_RAM") {
+		c.memAdmitPrefetchLocked(key,data)
+	}
 	c.mu.Unlock()
-	data,err:=os.ReadFile(path)
-	c.mu.Lock()
-	before=prefetchContrib(e)
-	e.pins--
-	c.adjustPrefetchContribLocked(e,before)
-	c.mu.Unlock()
-	if err!=nil || int64(len(data))!=size { return nil,false }
+	if !valid {return nil,false}
 	return data,true
 }
 
@@ -1125,20 +1170,9 @@ func (c *expertFetchCache) get(key string, want int64, fetch func() ([]byte, boo
 				c.mu.Unlock()
 				return nil, true, nil
 			}
-			before := prefetchContrib(e)
-			e.pins++
-			c.adjustPrefetchContribLocked(e, before)
 			path, size, mtime := e.path, e.size, e.mtime
-			c.mu.Unlock()
-			endWait := ioWaitBegin()
-			chunkAct := beginChunkActivity(key, size, false, "ssd")
-			data, err := os.ReadFile(path)
-			finishChunkActivity(chunkAct, "ssd", err)
-			endWait(ioSSD)
-			c.mu.Lock()
-			before = prefetchContrib(e)
-			e.pins--
-			c.adjustPrefetchContribLocked(e, before)
+			data, err := c.readDiskLocked(e,true)
+			if c.lookupLocked(key)!=e {c.mu.Unlock();continue}
 			if err != nil || (want > 0 && int64(len(data)) != want) || int64(len(data)) != size {
 				if cur := c.lookupLocked(key); cur == e {
 					c.removeEntryLocked(e, true)

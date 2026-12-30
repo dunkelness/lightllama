@@ -137,3 +137,15 @@ func TestExpertLookaheadAdaptiveStageProbeRecoversAndHasKillSwitch(t *testing.T)
  c.stageUsed=0
  if !c.stageProbeAllowedLocked() {t.Fatal("kill switch ignored")}
 }
+
+func TestMoELookaheadSparseScoringAndDecay(t *testing.T) {
+ p:=newExpertLookahead(8,256,4)
+ for i:=0;i<32;i++ {p.train(0,2,[][]int{{1}},[][]int{{7,129,255}})}
+ got:=p.forecast(0,2,[][]int{{1}})
+ if !reflect.DeepEqual(got,[]int{7,129,255}) {t.Fatalf("sparse IDs=%v",got)}
+ r:=p.rows[[3]int{0,2,1}]
+ r.n=2048;r.hits[7]=1;r.rebuildActive()
+ p.train(0,2,[][]int{{1}},[][]int{{129}})
+ if r.hits[7]!=0 || r.active[0]&(1<<7)!=0 {t.Fatal("decayed zero remained active")}
+ for j,h:=range r.hits {if (h!=0)!=(r.active[j/64]&(uint64(1)<<uint(j%64))!=0){t.Fatalf("stale mask %d",j)}}
+}

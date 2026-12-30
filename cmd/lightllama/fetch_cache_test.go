@@ -1005,3 +1005,38 @@ func TestFetchCacheSpeculativeRAMLRUTracksRetentionAndDemand(t *testing.T) {
  c.memRemoveLocked(c.memIndex["p1"])
  if c.memVictimLocked(true)!=nil || c.memPrefetched!=0 || c.memSpecLRU.Len()!=0 {t.Fatal("speculative LRU not empty")}
 }
+
+func TestFetchCacheSSDSingleflightSharedStageDemand(t *testing.T) {
+ c:=testFetchCache(t,1024,0)
+ var calls,reads atomic.Int64
+ mustGet(t,c,"shared",100,&calls)
+ started,release:=make(chan struct{}),make(chan struct{})
+ var once sync.Once
+ defer once.Do(func(){close(release)})
+ c.readChunk=func(path string)([]byte,error){
+  if reads.Add(1)==1 {close(started)}
+  <-release
+  return os.ReadFile(path)
+ }
+ type result struct { data []byte; ok bool; err error }
+ results:=make(chan result,3)
+ go func(){data,ok:=c.readResidentOnly("shared",100);results<-result{data:data,ok:ok}}()
+ select {case <-started:case <-time.After(5*time.Second):t.Fatal("stage did not start")}
+ for i:=0;i<2;i++ {go func(){data,ok,err:=c.Get("shared",100,countingFetch(&calls,100,'s'));results<-result{data,ok,err}}()}
+ deadline:=time.Now().Add(5*time.Second)
+ for {
+  c.mu.Lock();e:=c.lookupLocked("shared");pinned:=e!=nil && e.pins==3;c.mu.Unlock()
+  if pinned {break}
+  if time.Now().After(deadline){t.Fatal("demand did not join stage")}
+  time.Sleep(time.Millisecond)
+ }
+ once.Do(func(){close(release)})
+ var first []byte
+ for i:=0;i<3;i++ {
+  select {case r:=<-results:
+   if r.err!=nil || !r.ok || len(r.data)!=100 || r.data[0]!='s' {t.Fatalf("bad shared result: %+v",r)}
+   if first==nil {first=r.data}else if &first[0]!=&r.data[0]{t.Fatal("duplicated SSD buffer")}
+  case <-time.After(5*time.Second):t.Fatal("waiter did not complete")}
+ }
+ if reads.Load()!=1 || calls.Load()!=1 || c.Metrics().SSDHits!=2 {t.Fatalf("reads=%d CDN=%d metrics=%+v",reads.Load(),calls.Load(),c.Metrics())}
+}

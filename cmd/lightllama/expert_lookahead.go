@@ -1,6 +1,7 @@
 package main
 
 import (
+ "math/bits"
  "sync"
  "sync/atomic"
  "time"
@@ -11,10 +12,15 @@ import (
 // Sparse row allocation and uint16 counts bound the model to about 16 MiB
 // at 40 layers / 256 experts, with periodic decay for changing workloads.
 const maxExpertLookahead = 4
-type lookaheadRow struct { n uint16; hits []uint16 }
+type lookaheadRow struct { n uint16; hits []uint16; active [8]uint64 }
+func (r *lookaheadRow) rebuildActive(){
+ clear(r.active[:])
+ for i,h:=range r.hits {if h!=0 {r.active[i/64]|=uint64(1)<<uint(i%64)}}
+}
 type lookaheadScore struct { hits, total int64 }
 type expertLookahead struct {
  mu sync.Mutex
+ storeMu sync.Mutex // serialize snapshots without holding the training lock during disk writes
  layers, experts, distance int
  rows map[[3]int]*lookaheadRow // source layer, distance, source expert
  quality [maxExpertLookahead+1]lookaheadScore
@@ -105,9 +111,9 @@ func (p *expertLookahead) train(source, distance int, a,b [][]int) {
     if len(p.rows)>=lookaheadMaxRows(p.experts) || nativeResources.level.Load()!=0 {continue}
     r=&lookaheadRow{hits:make([]uint16,p.experts)};p.rows[k]=r
    }
-   if r.n>=2048 {r.n/=2;for j:=range r.hits {r.hits[j]/=2}}
+   if r.n>=2048 {r.n/=2;for j:=range r.hits {r.hits[j]/=2};r.rebuildActive()}
    r.n++
-   for _,to:=range b[i] {r.hits[to]++}
+   for _,to:=range b[i] {r.hits[to]++;r.active[to/64]|=uint64(1)<<uint(to%64)}
   }
  }
 }
@@ -124,7 +130,15 @@ func (p *expertLookahead) forecast(layer,distance int, routes [][]int) []int {
    w:=float64(min(r.n,32))
    weight+=w
    denom:=float64(r.n)+6
-   for to,count:=range r.hits {if count>0 {scores[to]+=w*(float64(count)+6*base)/denom}}
+   // Walk nonzero observations in ascending order, preserving exactly
+   // the previous score arithmetic while avoiding scans of cold IDs.
+   for word,mask:=range r.active {
+    for mask!=0 {
+     to:=word*64+bits.TrailingZeros64(mask)
+     scores[to]+=w*(float64(r.hits[to])+6*base)/denom
+     mask&=mask-1
+    }
+   }
   }
   if weight<12 {continue}
   for to,s:=range scores {best[to]=max(best[to],s/weight)}

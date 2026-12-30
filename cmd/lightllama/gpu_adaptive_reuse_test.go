@@ -30,6 +30,8 @@ func TestGPUResidentPrefillExpertReuse(t *testing.T){
  want,ok:=d.tryMultiFFN(g,u,down,xs);if !ok{t.Fatal("warm")}
  got,ok:=d.runResidentPrefillExpert(111,2,7,xs);if !ok||f.uploads!=3{t.Fatal("resident path reloaded weights")}
  for i:=range want{if !sameFloatBits(got[i],want[i]){t.Fatal("different batch results")}}
+ single,ok:=d.runResidentPrefillExpert(111,2,7,xs[:1]);if !ok || len(single)!=1 || f.uploads!=3 {t.Fatal("singleton reused resident weights incorrectly")}
+ for i,v:=range want[0] {if diff:=single[0][i]-v;diff>0.001||diff< -0.001 {t.Fatalf("singleton differs: %g",diff)}}
  f.failMulti=true
  if got,ok:=d.runResidentPrefillExpert(111,2,7,xs);ok||got!=nil{t.Fatal("accepted failed batch")}
 }

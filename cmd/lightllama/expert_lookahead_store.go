@@ -47,6 +47,7 @@ func (p *expertLookahead) loadCounts(data []byte)bool{
   if rows[key]!=nil{return false}
   r:=&lookaheadRow{n:uint16(n),hits:make([]uint16,p.experts)}
   for i:=range r.hits {v:=u16(off+8+2*i);if v>n{return false};r.hits[i]=uint16(v)}
+  r.rebuildActive()
   rows[key]=r
  }
  p.mu.Lock();p.rows=rows;p.quality=quality;p.qualityBatch=batch;p.mu.Unlock()
@@ -54,6 +55,8 @@ func (p *expertLookahead) loadCounts(data []byte)bool{
 }
 func (p *expertLookahead) flushCounts(){
  if p==nil || p.path=="" {return}
+ p.storeMu.Lock()
+ defer p.storeMu.Unlock()
  p.mu.Lock()
  // Avoid copying and writing many MiB after each short agent step.
  // Save when enough new routes accumulated, at most once per 2 min.
@@ -67,11 +70,11 @@ func (p *expertLookahead) flushCounts(){
  binary.LittleEndian.PutUint32(count[:],uint32(len(p.rows)));b.Write(count[:])
  for _,qs:=range []*[maxExpertLookahead+1]lookaheadScore{&p.quality,&p.qualityBatch} {for _,q:=range qs {put(int(q.hits));put(int(q.total))}}
  for k,r:=range p.rows {put(k[0]);put(k[1]);put(k[2]);put(int(r.n));for _,h:=range r.hits{put(int(h))}}
- dirty:=p.dirty;p.lastSaved=time.Now()
+ dirty:=p.dirty
  p.mu.Unlock()
  if b.Len()>lookaheadStoreLimit{return}
  if err:=os.MkdirAll(filepath.Dir(p.path),0700);err!=nil{return}
  if err:=writeFileAtomicGraceful(p.path,b.Bytes(),0600,".lookahead-*.tmp");err!=nil{return}
- p.mu.Lock();p.dirty=max(0,p.dirty-dirty);p.mu.Unlock()
+ p.mu.Lock();p.dirty=max(0,p.dirty-dirty);p.lastSaved=time.Now();p.mu.Unlock()
 }
 func lookaheadStorePath(m Model)string{return strings.TrimSuffix(indexMLPath(m),".ml.json")+".lookahead.bin"}

@@ -25,3 +25,20 @@ func TestExpertLookaheadAdaptiveHorizon(t *testing.T){
  x:=p.horizonOrder()
  if len(x)!=3 || x[0]!=4 || x[1]!=2 || x[2]!=3{t.Fatal(x)}
 }
+
+func TestExpertLookaheadFailedSaveRetries(t *testing.T) {
+ t.Setenv("LIGHTLLAMA_LOOKAHEAD_PERSIST","1")
+ dir:=filepath.Join(t.TempDir(),"blocked")
+ if err:=os.WriteFile(dir,[]byte("file"),0600);err!=nil {t.Fatal(err)}
+ p:=newExpertLookahead(5,8,4)
+ p.attachStore(filepath.Join(dir,"model.lookahead.bin"))
+ p.train(0,2,[][]int{{1}},[][]int{{3}})
+ p.dirty=64
+ p.flushCounts()
+ if p.dirty!=64 || !p.lastSaved.IsZero(){t.Fatal("failed save consumed retry window")}
+ if err:=os.Remove(dir);err!=nil{t.Fatal(err)}
+ p.flushCounts()
+ q:=newExpertLookahead(5,8,4);q.attachStore(p.path)
+ r:=q.rows[[3]int{0,2,1}]
+ if r==nil || r.hits[3]!=1 || r.active[0]&(1<<3)==0 {t.Fatal("learned row not restored")}
+}

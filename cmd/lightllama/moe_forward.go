@@ -324,7 +324,7 @@ func moeForwardLogitsBatchOnRoute(xs, logitsAll [][]float32, topK, layer int, cf
 		return fetchedExpert{di:di,w:w},true
 	}
 	fetchOne:=func(di int)(fetchedExpert,bool){
-  if len(xs)>1 && d!=nil && len(groups[distinct[di]])>1 && d.residentPrefillReady(ns,layer,distinct[di],hidden){return fetchedExpert{di:di,resident:true},true}
+  if len(xs)>1 && d!=nil && (len(groups[distinct[di]])>1 || speedEnvEnabled("LIGHTLLAMA_METAL_RESIDENT_PREFILL_SINGLE")) && d.residentPrefillReady(ns,layer,distinct[di],hidden){return fetchedExpert{di:di,resident:true},true}
   return fetchHost(di)
  }
  computeOne:=func(e fetchedExpert){

@@ -353,7 +353,9 @@ func (s *chatSession) beginAgentTask() *agentTaskState {
 			cur.PauseReason = ""
 			cur.RepairStreak = 0
 			cur.resumed = true
-			s.compactAgentHistory(cur, true)
+			// The live session can still reuse its native prefix checkpoint.
+			// Only cold resumes need the smaller persisted-history checkpoint.
+			s.compactAgentHistory(cur, !s.nativeOK || s.deps.mode!="native")
 			s.appendResumeInstruction(cur)
 			fmt.Fprintf(s.errOut, "[agent] resuming task (step %d, %d tool calls so far): %s\n",
 				cur.Step, cur.ToolCalls, truncateAgentLine(cur.Task, 120))
@@ -437,6 +439,11 @@ func (s *chatSession) compactAgentHistory(st *agentTaskState, resume bool) {
 	limit := agentActiveContextChars
 	if resume {
 		limit = agentResumeContextChars
+	} else if s.nativeOK && s.deps.mode=="native" && nativeResources.level.Load()==0 && speedEnvEnabled("LIGHTLLAMA_AGENT_PREFIX_REUSE") {
+		// A modest append-only window avoids invalidating a warm prefix
+		// merely to remove a few hundred old tokens. Under pressure keep
+		// the original bound; cold/persisted resume remains unchanged.
+		limit = 18000
 	}
 	before := 0
 	for _, m := range s.history {

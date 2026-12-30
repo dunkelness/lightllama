@@ -89,7 +89,7 @@ func (d *gpuDispatcher) residentPrefillReady(ns uint64,layer,id,hidden int)bool{
  _,ok:=d.residentPrefillEntriesLocked(ns,layer,id,hidden);return ok
 }
 func (d *gpuDispatcher) runResidentPrefillExpert(ns uint64,layer,id int,xs [][]float32)([][]float32,bool){
- if len(xs)<2{return nil,false}
+ if len(xs)==0{return nil,false}
  hidden:=len(xs[0]);for _,x:=range xs {if len(x)!=hidden{return nil,false}}
  if !d.residentPrefillReady(ns,layer,id,hidden){return nil,false}
  b:=d.backend.(gpu.ResidentMultiFFNBackend)

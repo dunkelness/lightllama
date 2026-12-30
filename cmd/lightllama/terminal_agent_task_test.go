@@ -457,3 +457,16 @@ func TestTerminalAgentPreReadMediumSourceAndStreamBoundary(t *testing.T){
   `<tool_call>{"name":"finish","arguments":{"summary":"done","verification":"checked"}}</tool_call> and more`,
  }{if agentCompleteStreamAction(reply,m){t.Fatalf("unsafe early stop: %s",reply)}}
 }
+
+func TestAgentTaskWarmPrefixAvoidsPrematureCompaction(t *testing.T) {
+ t.Setenv("LIGHTLLAMA_AGENT_CHECKPOINT","1")
+ t.Setenv("LIGHTLLAMA_AGENT_PREFIX_REUSE","1")
+ var errOut bytes.Buffer
+ task:=&agentTaskState{Task:"check source"}
+ s:=&chatSession{deps:chatDeps{mode:"native"},nativeOK:true,errOut:&errOut,
+  history:[]ChatMessage{{Role:"user",Content:strings.Repeat("x",13000)}}}
+ s.compactAgentHistory(task,false)
+ if len(s.history)!=1 || len(s.history[0].Content)!=13000 {t.Fatal("warm prefix was discarded")}
+ s.compactAgentHistory(task,true)
+ if len(s.history)==1 && len(s.history[0].Content)==13000 {t.Fatal("cold resume failed to compact")}
+}
