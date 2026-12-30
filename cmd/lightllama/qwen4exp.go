@@ -178,6 +178,7 @@ type qwen4Model struct {
 	// QSA arrays are append-only; only mutable SSM/PLE data is copied.
 	cachedPromptIDs []int
 	cachedPromptSnap *qwen4StateSnapshot
+	cachedPromptStep qwen4Step // exact end checkpoint logits, if available
 	cachedStableIDs []int
 	cachedStableSnap *qwen4StateSnapshot
 }
@@ -2116,6 +2117,7 @@ func (m *qwen4Model) prefillBatchJournal(prompt []int, st *qwen4State, progress 
 	var step qwen4Step
 	var collected []qwen4Step
 	cfg := m.Cfg
+	earlyExit := qwen4EarlyExit(cfg.Layers)
 	if len(prompt) == 0 {
 		return step, nil, fmt.Errorf("architecture qwen4exp: empty prompt")
 	}
@@ -2142,7 +2144,7 @@ func (m *qwen4Model) prefillBatchJournal(prompt []int, st *qwen4State, progress 
 	pleFutureStart,pleFutureEnd:=-1,-1
 	var tuner prefillChunkTuner
 	var tuned bool
-	if !collect && os.Getenv("LIGHTLLAMA_PREFILL_AUTOTUNE")=="1" {
+	if !collect && speedEnvEnabled("LIGHTLLAMA_PREFILL_AUTOTUNE") {
 		m.prefillTuneMu.Lock();tuner=m.prefillTune;m.prefillTuneMu.Unlock()
 	}
 	embeddingCache:=newPrefillExactRows[int]()
@@ -2159,7 +2161,7 @@ func (m *qwen4Model) prefillBatchJournal(prompt []int, st *qwen4State, progress 
 		base:=m.adaptivePrefillChunk(chunkSize,len(prompt),collect)
 		// Experiment only on long, real Metal prefills. Explicit chunk sizes,
 		// CPU/reference paths and speculative verification stay pinned.
-		canTune:=!collect && base>=64 && len(prompt)>=512 && os.Getenv("LIGHTLLAMA_PREFILL_CHUNK")=="" && os.Getenv("LIGHTLLAMA_PREFILL_AUTOTUNE")=="1"
+		canTune:=!collect && base>=64 && len(prompt)>=512 && os.Getenv("LIGHTLLAMA_PREFILL_CHUNK")=="" && speedEnvEnabled("LIGHTLLAMA_PREFILL_AUTOTUNE")
 		if d:=activeGPUDispatcher.Load();d==nil || !d.moeSupported(){canTune=false}
 		actualChunkSize:=tuner.choose(base,canTune,int(nativeResources.level.Load()))
 		chunkStarted:=time.Now()
@@ -2239,6 +2241,8 @@ func (m *qwen4Model) prefillBatchJournal(prompt []int, st *qwen4State, progress 
 			telemetrySetPrefill(chunkStart, len(chunk))
 		}
 		var collectedChoices [][][]ExpertChoice
+		var earlySigs []earlyDraftSignature
+		if lastChunk && earlyExit>0 {earlySigs=make([]earlyDraftSignature,len(chunk))}
 		if collect && lastChunk {
 			collectedChoices=make([][][]ExpertChoice,len(chunk))
 			for i:=range collectedChoices{collectedChoices[i]=make([][]ExpertChoice,cfg.Layers)}
@@ -2356,6 +2360,9 @@ func (m *qwen4Model) prefillBatchJournal(prompt []int, st *qwen4State, progress 
 					return step, nil, fmt.Errorf("prefill layer %d: %w", layer, err)
 				}
 			}
+			if layer+1==earlyExit && len(earlySigs)>0 {
+				if collect {for i,token:=range chunk {earlySigs[i]=earlySignature(token,residuals[i])}} else {i:=len(chunk)-1;earlySigs[i]=earlySignature(chunk[i],residuals[i])}
+			}
 			if progress {
 				extra := ""
 				if m.rawCache != nil {
@@ -2413,8 +2420,10 @@ func (m *qwen4Model) prefillBatchJournal(prompt []int, st *qwen4State, progress 
     var logits []float32
     if batch!=nil {logits=batch[i]}else{logits,err=m.src.lmHead(mixed);if err!=nil{return step,nil,fmt.Errorf("lm-head: %w",err)}}
     if len(logits)!=cfg.Vocab{return step,nil,fmt.Errorf("lm-head: %d logits, want vocab %d",len(logits),cfg.Vocab)}
-    if collect {collected=append(collected,qwen4Step{Residual:residuals[pi],Mixed:mixed,Logits:logits,Choices:collectedChoices[pi]})}
-    step.Residual,step.Mixed,step.Logits=residuals[pi],mixed,logits
+    var sig earlyDraftSignature
+    if len(earlySigs)>0 {sig=earlySigs[pi]}
+    if collect {collected=append(collected,qwen4Step{Residual:residuals[pi],Mixed:mixed,Logits:logits,Choices:collectedChoices[pi],Early:sig})}
+    step.Residual,step.Mixed,step.Logits,step.Early=residuals[pi],mixed,logits,sig
    }
 		}
 		if canTune && nativeResources.level.Load()==0 {
@@ -2681,7 +2690,7 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 		step = m.cachedStep
 		recordPromptCache(reused)
 	} else if cacheOn && m.cachedState != nil && m.cachedPromptSnap != nil &&
-		len(m.cachedPromptIDs) > 0 && len(prompt) > len(m.cachedPromptIDs) &&
+		len(m.cachedPromptIDs) > 0 && (len(prompt) > len(m.cachedPromptIDs) || (len(prompt)==len(m.cachedPromptIDs)&&len(m.cachedPromptStep.Logits)==m.Cfg.Vocab)) &&
 		hasPrefixIDs(prompt, m.cachedPromptIDs) {
 		// History re-encoding (thinking tags, invalid tool output or
 		// whitespace) can diverge after a shared prompt. Rewind the
@@ -2690,6 +2699,7 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 		m.restoreState(st, m.cachedPromptSnap)
 		reused = len(m.cachedPromptIDs)
 		prefill = prompt[reused:]
+		if len(prefill)==0 {step=m.cachedPromptStep}
 		recordPromptCache(reused)
 	} else if cacheOn && m.cachedState != nil && m.cachedStableSnap != nil &&
 		len(m.cachedStableIDs) > 0 && len(prompt) > len(m.cachedStableIDs) &&
@@ -2718,6 +2728,7 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 	}
 	var checkpointIDs []int
 	var checkpointSnap *qwen4StateSnapshot
+	var checkpointStep qwen4Step
 	checkpoint := func() {
 		if !cacheOn || st.Pos <= 0 || st.Pos > len(prompt) || st.Pos > promptCacheMaxTokens() {
 			return
@@ -2746,6 +2757,7 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 	// Drop the old rollback copy once it has been consumed.
 	if cacheOn {
 		m.cachedPromptIDs, m.cachedPromptSnap = nil, nil
+		m.cachedPromptStep=qwen4Step{}
 		m.cachedStableIDs, m.cachedStableSnap = nil, nil
 	}
 	// fedIDs/step always describe the state exactly (for the cache
@@ -2759,6 +2771,7 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 		if stateOK && len(fedIDs) > 0 && len(fedIDs) <= promptCacheMaxTokens() {
 			m.cachedState, m.cachedIDs, m.cachedStep = st, append([]int(nil), fedIDs...), step
 			m.cachedPromptIDs, m.cachedPromptSnap = checkpointIDs, checkpointSnap
+			m.cachedPromptStep=checkpointStep
 			if checkpointSnap == nil && stableSnap != nil {
 				m.cachedPromptIDs, m.cachedPromptSnap = stableIDs, stableSnap
 			} else {
@@ -2767,6 +2780,7 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 		} else {
 			m.cachedState, m.cachedIDs, m.cachedStep = nil, nil, qwen4Step{}
 			m.cachedPromptIDs, m.cachedPromptSnap = nil, nil
+			m.cachedPromptStep=qwen4Step{}
 			m.cachedStableIDs, m.cachedStableSnap = nil, nil
 		}
 	}
@@ -2798,7 +2812,33 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 		prefillTotalNS.Add(int64(time.Since(prefillStart)))
 	}
 	if checkpointSnap == nil { checkpoint() }
+ // Preserve the full prompt for long agent turns, including exact logits;
+ // keep the preceding rollback checkpoint only if both fit the same cap.
+ // No KV copy: snapshots hold recurrent state plus QSA prefix lengths.
+ if cacheOn && checkpointSnap!=nil && speedEnvEnabled("LIGHTLLAMA_PROMPT_END_CHECKPOINT") &&
+  len(step.Logits)==m.Cfg.Vocab && st.Pos==len(prompt) && nativeResources.level.Load()==0 {
+  var floats int64
+  for _,ss:=range st.SSM{if ss!=nil{floats+=int64(len(ss.Conv)+len(ss.Delta))}}
+  if st.PLE!=nil{for _,row:=range st.PLE.History{floats+=int64(len(row))}}
+  limit:=speedEnvMB("LIGHTLLAMA_PROMPT_CHECKPOINT_MB",128)
+  logitsBytes:=int64(len(step.Logits))*4
+  if len(prompt)>=256 && len(checkpointIDs)<len(prompt) && st.Pos<=promptCacheMaxTokens() &&
+   floats*8+logitsBytes<=limit {
+   stableIDs,stableSnap=checkpointIDs,checkpointSnap
+   checkpointIDs=append([]int(nil),prompt...)
+   checkpointSnap=m.snapshotState(st,nil)
+  }
+  if len(checkpointIDs)==len(prompt) && floats*4+logitsBytes<=limit {
+   if stableSnap!=nil&&floats*8+logitsBytes>limit {stableIDs,stableSnap=nil,nil}
+   checkpointStep=qwen4Step{Logits:append([]float32(nil),step.Logits...),Early:step.Early}
+  }
+ }
 	specMode := speculativeMode()
+ // The cost-controlled greedy verifier is safe to try on a native GPU.
+ // Explicit off remains off; CPU runs train but do not speculate by default.
+ if strings.TrimSpace(os.Getenv("LIGHTLLAMA_SPECULATIVE"))=="" {
+  if d:=activeGPUDispatcher.Load();d!=nil&&d.moeSupported(){specMode="auto"}
+ }
 	specOn := specMode != "" && cfg.sanitized().Temperature <= 0
 	var specCost speculativeCostPolicy
  if specMode=="auto" {
@@ -2806,10 +2846,11 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
   defer func(){m.specTuneMu.Lock();m.specTune=specCost;m.specTuneMu.Unlock()}()
  }
 	earlyExit:=qwen4EarlyExit(m.Cfg.Layers)
- earlyOn:=specOn&&earlyExit>0
+ earlyLearnOn:=earlyExit>0&&cfg.sanitized().Temperature<=0
+ earlyOn:=specOn&&earlyLearnOn
+ if earlyLearnOn{defer m.earlyLearner.flushStore()}
  var earlyCost speculativeCostPolicy
  if earlyOn{
-  defer m.earlyLearner.flushStore()
   m.earlySpecTuneMu.Lock();earlyCost=m.earlySpecTune;m.earlySpecTuneMu.Unlock()
   defer func(){m.earlySpecTuneMu.Lock();m.earlySpecTune=earlyCost;m.earlySpecTuneMu.Unlock()}()
  }
@@ -2830,7 +2871,7 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 			saveCache()
 			return generated, stats, hitEOS, fmt.Errorf("architecture qwen4exp: sampler returned %d", next)
 		}
-		if earlyOn {m.earlyLearner.observe(step.Early,next)}
+		if earlyLearnOn {m.earlyLearner.observe(step.Early,next)}
 		if isEOS[next] {
 			hitEOS = true
 			break
@@ -2867,7 +2908,10 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 						verified=1
 						hist:=append(append([]int(nil),history...),draft[0])
 						for i:=0;i+1<len(draft);i++ {
-							if sampleLogits(collected[i].Logits,cfg,hist,rng)!=draft[i+1]{break}
+							target:=sampleLogits(collected[i].Logits,cfg,hist,rng)
+							// The prefix up to i is exact, even if its proposed successor is wrong.
+							if earlyLearnOn&&target>=0&&target==draft[i+1]{m.earlyLearner.observe(collected[i].Early,target)}
+							if target!=draft[i+1]{break}
 							verified++
 							hist=append(hist,draft[i+1])
 						}
@@ -2899,7 +2943,7 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 		}
 		// If there is no useful history draft, try a two-token
 		// intermediate proposal without recomputing its early layers.
-		if earlyOn&&!triedNgram&&nativeResources.level.Load()==0&&len(generated)+1<maxNew&&earlyCost.samples>=2&&len(generated)%16>=2&&earlyCost.allow(){
+		if earlyOn&&!triedNgram&&nativeResources.level.Load()==0&&len(generated)+1<maxNew&&earlyCost.samples>=2&&len(generated)%16>=2&&earlyCost.allow()&&(m.earlyLearner.mayPredict(next)||os.Getenv("LIGHTLLAMA_SPEC_EARLY_HEAD")=="1"){
 			started:=time.Now()
 			snap=m.snapshotState(st,snap)
 			ids,verified,fs,drafted:=m.tryEarlySpec(st,snap,next,history,cfg,isEOS,rng,earlyExit)

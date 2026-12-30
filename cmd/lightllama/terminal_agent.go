@@ -313,7 +313,7 @@ func agentSystemPrompt(ws *agentWorkspace, perm agentPermission, model Model) st
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s Granted directory: %s. Use tools to read/search/write/edit files there and run shell (cwd=that dir). "+
 		"File tools cannot leave it. Permission=%s. Inspect before editing; after any change, verify it (read/search back or run the relevant test/command) before finishing. "+
-		"Never output file contents as your answer and never repeat a tool call whose result you already have. For a large rewrite use write_chunk(mode=start, offset=0), then append small complete fragments (about 200-350 tokens) at the exact byte offset in each receipt, and commit only when all source is complete. Original unchanged until commit. For small changes use edit_file. Never send a large whole-file call. "+
+		"Never output file contents as your answer and never repeat a tool call whose result you already have. A write_chunk or finish must be emitted alone, then wait for the receipt. For a large rewrite use write_chunk(mode=start, offset=0), then append small complete fragments (about 200-350 tokens) at the exact byte offset in each receipt, and commit only when all source is complete. Original unchanged until commit. For small changes use edit_file. Never send a large whole-file call. "+
 		"When the task is complete or genuinely blocked, call the finish tool alone with summary+verification evidence (or reply starting with FINAL:). "+
 		"If denied/failed, adapt; never repeat a denied call.",
 		agentSystemMarker, ws.root, perm)
@@ -1543,4 +1543,17 @@ func agentContextToolResult(name,out string) string {
   return first+"\nMutation applied. Verify the changed file or run tests before finishing."
  }
  return out
+}
+
+
+// A transaction fragment or finish is explicitly a standalone action.
+// Stop the text stream at a strictly valid closing delimiter; no tool is
+// executed here. The normal agent parser, permission and commit gates
+// still validate the complete returned reply.
+func agentCompleteStreamAction(text string, model Model) bool {
+ text=strings.TrimSpace(text)
+ if !strings.HasSuffix(text,"</tool_call>")&&!strings.HasSuffix(text,"</function>"){return false}
+ res,err:=toolcall.Parse(text,agentTools(),toolcall.Options{Family:toolcall.DetectFamily("",model.Architecture,model.Name),Parallel:false,MaxCalls:1,Repair:false})
+ if err!=nil||len(res.Calls)!=1||len(res.Repairs)!=0||strings.TrimSpace(res.Content)!=""{return false}
+ return res.Calls[0].Name=="write_chunk"||res.Calls[0].Name=="finish"
 }

@@ -436,3 +436,24 @@ func TestAgentNamedSourceAhead(t *testing.T){
  t.Setenv("LIGHTLLAMA_AGENT_NAMED_READ_BYTES","0")
  if _,out:=ws.namedSourceAhead("mejora small.html");out!=""{t.Fatal("opt-out ignored")}
 }
+
+
+func TestTerminalAgentPreReadMediumSourceAndStreamBoundary(t *testing.T){
+ t.Setenv("LIGHTLLAMA_AGENT_NAMED_READ_BYTES","")
+ root:=t.TempDir()
+ ws,err:=newAgentWorkspace(root);if err!=nil{t.Fatal(err)}
+ source:=strings.Repeat("x",6353)
+ if err=os.WriteFile(filepath.Join(root,"calc.html"),[]byte(source),0600);err!=nil{t.Fatal(err)}
+ if name,out:=ws.namedSourceAhead("mejora calc.html");name!="calc.html"||!strings.Contains(out,source)||!strings.Contains(out,"EOF"){t.Fatal("medium source was not pre-read exactly")}
+ m:=Model{Name:"qwen4"}
+ for _,reply:=range []string{
+  `<tool_call>{"name":"finish","arguments":{"summary":"done","verification":"checked"}}</tool_call>`,
+  `<tool_call>{"name":"write_chunk","arguments":{"path":"calc.html","mode":"start","offset":0,"content":"abc"}}</tool_call>`,
+ }{if !agentCompleteStreamAction(reply,m){t.Fatalf("complete standalone action not detected: %s",reply)}}
+ for _,reply:=range []string{
+  `<tool_call>{"name":"write_chunk","arguments":{"path":"calc.html","mode":"start","offset":0,"content":"</tool_call>`,
+  `<tool_call>{"name":"finish","arguments":{"summary":"done","verification":"checked"}}`,
+  `<tool_call>{"name":"read_file","arguments":{"path":"calc.html"}}</tool_call>`,
+  `<tool_call>{"name":"finish","arguments":{"summary":"done","verification":"checked"}}</tool_call> and more`,
+ }{if agentCompleteStreamAction(reply,m){t.Fatalf("unsafe early stop: %s",reply)}}
+}

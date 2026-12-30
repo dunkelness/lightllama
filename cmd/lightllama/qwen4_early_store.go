@@ -49,6 +49,7 @@ func (l *earlyDraftLearner) loadStore(b []byte, vocab int) bool {
 	}
 	l.mu.Lock()
 	l.votes, l.dirty = votes, 0
+	l.rebuildEligibleLocked()
 	l.mu.Unlock()
 	return true
 }

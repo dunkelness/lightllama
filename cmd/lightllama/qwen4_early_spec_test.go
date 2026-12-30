@@ -6,15 +6,16 @@ import (
  "path/filepath"
  "reflect"
  "testing"
+ "time"
 )
 func TestQwen4EarlyLearnerConservativeVotes(t *testing.T){
  var l earlyDraftLearner
  s:=earlySignature(7,[]float32{-1,2,3,-4,5,6,7,-8,9})
- if _,ok:=l.predict(s);ok{t.Fatal("untrained sketch proposed token")}
+ if _,ok:=l.predict(s);ok||l.mayPredict(s.token){t.Fatal("untrained sketch proposed token")}
  for i:=0;i<3;i++{l.observe(s,9)}
- if n,ok:=l.predict(s);!ok||n!=9{t.Fatalf("learned %d %v",n,ok)}
+ if n,ok:=l.predict(s);!ok||n!=9||!l.mayPredict(s.token){t.Fatalf("learned %d %v",n,ok)}
  for i:=0;i<3;i++{l.observe(s,10)}
- if _,ok:=l.predict(s);ok{t.Fatal("conflicting sketch should abstain")}
+ if _,ok:=l.predict(s);ok||l.mayPredict(s.token){t.Fatal("conflicting sketch should abstain")}
 }
 func TestQwen4EarlySpecSharedLayersExact(t *testing.T){
  t.Setenv("LIGHTLLAMA_BACKEND","cpu")
@@ -71,10 +72,25 @@ func TestQwen4EarlyLearnerPersistentAndBounded(t *testing.T) {
  for i:=0;i<5;i++{a.observe(s,9)}
  a.flushStore()
  b.attachStore(path,20000)
- if n,ok:=b.predict(s);!ok||n!=9{t.Fatalf("persisted draft %d %v",n,ok)}
+ if n,ok:=b.predict(s);!ok||n!=9||!b.mayPredict(s.token){t.Fatalf("persisted draft %d %v",n,ok)}
  data,err:=os.ReadFile(path);if err!=nil{t.Fatal(err)}
  if b.loadStore(data[:len(data)-1],20000)||b.loadStore(data,19999){t.Fatal("accepted truncated or incompatible learner")}
  if n,ok:=b.predict(s);!ok||n!=9{t.Fatal("invalid input replaced learner")}
  for token:=100;token<10000;token++{b.observe(earlySignature(token,[]float32{1,2,3}),9)}
  if len(b.votes)>earlyDraftLimit{t.Fatal("unbounded table")}
+}
+
+
+func TestQwen4BatchedEarlySignaturesExact(t *testing.T){
+ t.Setenv("LIGHTLLAMA_BACKEND","cpu")
+ t.Setenv("LIGHTLLAMA_SPEC_EARLY_LAYER","1")
+ m:=qwen4SyntheticModel(t,qwen4SyntheticInfo())
+ ids:=[]int{1,2,3,4}
+ _,steps,err:=m.prefillBatchCollect(ids,m.NewState(),false,time.Now(),true)
+ if err!=nil||len(steps)!=len(ids){t.Fatalf("batch steps=%d err=%v",len(steps),err)}
+ st:=m.NewState()
+ for i,id:=range ids{
+  want,err:=m.Forward(id,st);if err!=nil{t.Fatal(err)}
+  if !steps[i].Early.valid||steps[i].Early!=want.Early||!reflect.DeepEqual(steps[i].Logits,want.Logits){t.Fatalf("batched early signature/target differs at %d",i)}
+ }
 }

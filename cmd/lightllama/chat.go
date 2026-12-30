@@ -479,6 +479,8 @@ func (s *chatSession) turn() error {
 	printer := &thinkPrinter{s: s, budget: budget}
 	thinkChars := 0
 	contentChars := 0
+	var agentStream strings.Builder
+	stopCompleteAction:=s.agentWS!=nil&&speedEnvEnabled("LIGHTLLAMA_AGENT_STOP_COMPLETE_TOOL")
 	resumeStatus := func() {
 		if gen == nil || !statusLineEnabled(s.errOut) {
 			return
@@ -502,6 +504,7 @@ func (s *chatSession) turn() error {
 		}
 		if d.Content != "" {
 			contentChars += len(d.Content)
+			if stopCompleteAction {agentStream.WriteString(d.Content)}
 			if printer.started && !printer.closed && s.live != nil {
 				s.live.Stop()
 			}
@@ -533,6 +536,7 @@ func (s *chatSession) turn() error {
 			for _, d := range parser.push(chunk) {
 				emitDelta(d)
 			}
+			if stopCompleteAction&&!parser.inThink&&agentCompleteStreamAction(agentStream.String(),s.opts.model){return false}
 			// Budget forcing only while still inside think with
 			// no content yet: a chunk that closes </think> and
 			// already carries the answer/tool call must not be

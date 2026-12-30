@@ -310,9 +310,9 @@ func (w *agentWorkspace) preInspect(prompt string) string {
 // Avoid a full model turn just to request read_file. Large or ambiguous
 // inputs retain the metadata-only path; no mutation or shell is performed.
 func(w *agentWorkspace) namedSourceAhead(prompt string)(name,out string){
- limit:=2048
+ limit:=8192
  if raw:=strings.TrimSpace(os.Getenv("LIGHTLLAMA_AGENT_NAMED_READ_BYTES"));raw!=""{
-  if n,err:=strconv.Atoi(raw);err==nil&&n>=0&&n<=4096{limit=n}
+  if n,err:=strconv.Atoi(raw);err==nil&&n>=0&&n<=agentMaxReadBytes{limit=n}
  }
  if limit==0||!agentTaskHasVerb(prompt,agentFileActionVerbs){return "",""}
  seen:=map[string]bool{}

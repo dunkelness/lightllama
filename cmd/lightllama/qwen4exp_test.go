@@ -740,3 +740,24 @@ func TestQwen4PLEParallelAndOverlapExact(t *testing.T) {
  if _,err:=m.pleEmb(5,nil);err!=nil {t.Fatal(err)}
  if peak.Load()<2 {t.Fatal("PLE row requests did not overlap")}
 }
+
+
+func TestQwen4ExactLongPromptEndCheckpoint(t *testing.T){
+ t.Setenv("LIGHTLLAMA_BACKEND","cpu")
+ t.Setenv("LIGHTLLAMA_PROMPT_CACHE","1")
+ t.Setenv("LIGHTLLAMA_PROMPT_CHECKPOINT","1")
+ t.Setenv("LIGHTLLAMA_PROMPT_END_CHECKPOINT","1")
+ t.Setenv("LIGHTLLAMA_PROMPT_CHECKPOINT_MB","128")
+ t.Setenv("LIGHTLLAMA_SPECULATIVE","off")
+ t.Setenv("LIGHTLLAMA_PREFILL_BATCH","1")
+ old:=qwen4PrefillChunkSize;qwen4PrefillChunkSize=64;defer func(){qwen4PrefillChunkSize=old}()
+ m:=qwen4SyntheticModel(t,qwen4SyntheticInfo())
+ prompt:=make([]int,256)
+ for i:=range prompt{prompt[i]=(i+1)%m.Cfg.Vocab}
+ cfg:=SamplerConfig{Temperature:0,RepeatPenalty:1}
+ want,_,err:=m.Generate(prompt,3,cfg,nil,nil);if err!=nil{t.Fatal(err)}
+ if len(m.cachedPromptIDs)!=len(prompt)||len(m.cachedPromptStep.Logits)!=m.Cfg.Vocab{t.Fatalf("missing full end checkpoint: %d / %d",len(m.cachedPromptIDs),len(prompt))}
+ before:=phaseStatsSnapshot()
+ got,_,err:=m.Generate(prompt,3,cfg,nil,nil);if err!=nil||!slices.Equal(got,want){t.Fatalf("retry changed output %v want %v err=%v",got,want,err)}
+ if d:=diffPhase(before,phaseStatsSnapshot());d.PromptCacheReusedToks!=int64(len(prompt)){t.Fatalf("retry reused %d / %d",d.PromptCacheReusedToks,len(prompt))}
+}

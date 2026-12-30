@@ -12,10 +12,11 @@ import (
 // Experimental shared-compute early exit. Only greedy target verification
 // may accept an emitted token. A proposal is never an answer.
 var earlySpecTrials,earlySpecDrafted,earlySpecAccepted,earlySpecReusedLayers,earlySpecLearned,earlySpecHead atomic.Int64
+var earlyDraftObservations,earlyDraftNoCandidate atomic.Int64
 
 func qwen4EarlyExit(layers int)int{
  raw:=os.Getenv("LIGHTLLAMA_SPEC_EARLY_LAYER")
- if raw=="auto" && layers>=2{return max(1,layers/2)}
+ if (raw=="" || raw=="auto") && layers>=2{return max(1,layers/2)}
  n,err:=strconv.Atoi(raw);if err!=nil||n<1||n>=layers{return 0};return n
 }
 
@@ -28,6 +29,7 @@ const earlyDraftLimit = 8192
 type earlyDraftLearner struct {
  mu sync.Mutex
  votes map[earlyDraftKey]earlyDraftVote
+ eligible map[int]int // count of sufficiently confident signatures per token
  storeMu sync.Mutex
  storePath string
  storeVocab int
@@ -42,24 +44,42 @@ func earlySignature(token int,x []float32)earlyDraftSignature{
  }
  return s
 }
+func earlyVoteEligible(v earlyDraftVote) bool {
+ return v.total>=3&&v.margin>=2&&v.margin*2>=v.total
+}
+func(l *earlyDraftLearner) rebuildEligibleLocked(){
+ l.eligible=make(map[int]int)
+ for k,v:=range l.votes{if earlyVoteEligible(v){l.eligible[k.token]++}}
+}
+func(l *earlyDraftLearner) mayPredict(token int)bool{
+ l.mu.Lock();defer l.mu.Unlock()
+ ok:=l.eligible[token]>=2
+ if !ok{earlyDraftNoCandidate.Add(1)}
+ return ok
+}
 func(l *earlyDraftLearner) observe(s earlyDraftSignature,next int){
  if !s.valid||next<0{return}
  l.mu.Lock();defer l.mu.Unlock()
  if l.votes==nil{l.votes=make(map[earlyDraftKey]earlyDraftVote)}
+ if l.eligible==nil{l.rebuildEligibleLocked()}
  // Age out weak entries first; do not throw away the whole learned
  // table when a high-diversity coding task fills it.
  if len(l.votes)+3>earlyDraftLimit{
   target:=earlyDraftLimit-1024
   for k,v:=range l.votes{if v.total<3||v.margin*2<v.total{delete(l.votes,k);if len(l.votes)<=target{break}}}
   for k:=range l.votes{if len(l.votes)<=target{break};delete(l.votes,k)}
+  l.rebuildEligibleLocked()
  }
  l.dirty++
+ earlyDraftObservations.Add(1)
  for b,bits:=range s.bands{
   key:=earlyDraftKey{s.token,b,bits};v:=l.votes[key]
+  wasEligible:=earlyVoteEligible(v)
   if v.total>=255{v.total/=2;v.margin/=2}
   v.total++
   if v.margin==0{v.candidate=next;v.margin=1}else if v.candidate==next{v.margin++}else{v.margin--}
   l.votes[key]=v
+  if now:=earlyVoteEligible(v);now!=wasEligible{if now{l.eligible[s.token]++}else{l.eligible[s.token]--;if l.eligible[s.token]==0{delete(l.eligible,s.token)}}}
  }
 }
 func(l *earlyDraftLearner) predict(s earlyDraftSignature)(int,bool){
@@ -68,7 +88,7 @@ func(l *earlyDraftLearner) predict(s earlyDraftSignature)(int,bool){
  var candidates [3]int;var eligible [3]bool
  for b,bits:=range s.bands{
   v:=l.votes[earlyDraftKey{s.token,b,bits}]
-  if v.total>=3&&v.margin>=2&&v.margin*2>=v.total{eligible[b]=true;candidates[b]=v.candidate}
+  if earlyVoteEligible(v){eligible[b]=true;candidates[b]=v.candidate}
  }
  for i:=range candidates{if eligible[i]{for j:=i+1;j<len(candidates);j++{if eligible[j]&&candidates[i]==candidates[j]{return candidates[i],true}}}}
  return 0,false
@@ -92,13 +112,24 @@ func(m *qwen4Model) earlyPrev(prev,tokens []int)[]int{
 // advanced until all layers for all candidates have been evaluated.
 func(m *qwen4Model) earlyLayers(st *qwen4State,ids,prev []int,residuals [][]float32,choices [][][]ExpertChoice,start,end,pos,offset int,j *qwen4SpecJournal)(stats fetchStats,err error){
  cfg:=m.Cfg
+ // Exact PLE rows are independent of trunk arithmetic. Preload only
+ // when the layer range has useful compute before the PLE join.
+ var pleFuture chan pleBatchResult
+ if cfg.PLE!=nil&&cfg.PLE.Layer>start&&cfg.PLE.Layer<end&&nativeResources.level.Load()==0&&speedEnvEnabled("LIGHTLLAMA_PLE_OVERLAP"){
+  pleFuture=make(chan pleBatchResult,1)
+  ch:=pleFuture
+  go func(){embs,e:=m.pleBatchEmbeddings(ids,prev);ch<-pleBatchResult{embs,e}}()
+ }
+ defer func(){if pleFuture!=nil{<-pleFuture}}()
  for layer:=start;layer<end;layer++{
   telemetrySetLayer(layer,cfg.Layers)
   m.prefetchLayer(layer+1)
   name:=fmt.Sprintf("blk.%d.",layer)
   if cfg.PLE!=nil&&cfg.PLE.Layer==layer{
    w,e:=m.loadPLE(layer);if e!=nil{return stats,e}
-   embs,e:=m.pleBatchEmbeddings(ids,prev);if e!=nil{return stats,e}
+   var embs [][]float32
+   if pleFuture!=nil{r:=<-pleFuture;pleFuture=nil;embs,e=r.embs,r.err}else{embs,e=m.pleBatchEmbeddings(ids,prev)}
+   if e!=nil{return stats,e}
    e=m.pleBatchApply(residuals,ids,embs,st.PLE,w,func(p int,state *pleState){j.capturePLE(offset+p,state)})
    if e!=nil{return stats,e}
   }
@@ -148,7 +179,7 @@ func(m *qwen4Model) tryEarlySpec(st *qwen4State,base *qwen4StateSnapshot,first i
  head,e:=m.loadHC("output_hc",false);if e!=nil{return}
  hist:=append(append([]int(nil),history...),first)
  second,ok:=m.earlyLearner.predict(sig)
- if ok{earlySpecLearned.Add(1)}else if speedEnvEnabled("LIGHTLLAMA_SPEC_EARLY_HEAD"){
+ if ok{earlySpecLearned.Add(1)}else if os.Getenv("LIGHTLLAMA_SPEC_EARLY_HEAD")=="1"{
   mixed,_,err:=m.hcMix(x,head)
   if err==nil{if logits,err:=m.src.lmHead(mixed);err==nil&&len(logits)==m.Cfg.Vocab{second=sampleLogits(logits,cfg,hist,rng);ok=true;earlySpecHead.Add(1)}}
  }
