@@ -58,3 +58,13 @@ func TestAgentDraftRecoveryEndToEnd(t *testing.T){
  if st:=loadAgentTask(t,root);st.Status!=agentTaskCompleted||st.Mutations!=1||!st.Verified||st.DraftPath!=""{t.Fatalf("state=%+v",st)}
  if !strings.Contains(errOut.String(),"recovered")||seenContains(seen,"incomplete"){t.Fatalf("recovery failed: %s",errOut.String())}
 }
+
+func TestAgentFunctionalFinishGate(t *testing.T) {
+ st:=&agentTaskState{Task:"mejora x.html y que funcione", Mutations:1, Verified:true}
+ if _,ok,_:=st.assessFinal("FINAL: funciona.");ok{t.Fatal("unrun functional test accepted")}
+ exit:=0
+ st.ShellRan=true;st.LastShellExit=&exit
+ if _,ok,reason:=st.assessFinal("FINAL: probado.");!ok{t.Fatalf("successful check rejected: %s",reason)}
+ exit=1
+ if _,ok,_:=st.assessFinal("FINAL: funciona.");ok{t.Fatal("failed test accepted")}
+}

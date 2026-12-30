@@ -464,6 +464,27 @@ func cacheDirBytes() int64 {
 // Pipeline counters are generation-only deltas. IO and GPU times can
 // overlap; summed waits are not mutually exclusive wall-clock phases.
 type metricsPipeline struct {
+ ModelEmbeddingHits int64 `json:"model_embedding_row_hits"`
+ ModelPLEHits int64 `json:"model_ple_row_hits"`
+ SpecHeadGroups int64 `json:"spec_head_multi_groups"`
+ SpecHeadPositions int64 `json:"spec_head_multi_positions"`
+ SpecHeadRejects int64 `json:"spec_head_multi_rejects"`
+ ResidentPrefillExperts int64 `json:"resident_prefill_experts"`
+ ResidentPrefillBytes int64 `json:"resident_prefill_host_weight_bytes_avoided"`
+ HeatPromotions int64 `json:"expert_heat_promotions"`
+ StageDemandJoined int64 `json:"stage_demand_joined"`
+ StageDemandJoinS float64 `json:"stage_demand_join_s"`
+ StageDemandJoinTimeout int64 `json:"stage_demand_join_timeout"`
+ EarlyCandidates int64 `json:"early_route_stage_candidates"`
+ IntermediateHits int64 `json:"intermediate_probe_hits"`
+ IntermediateProbes int64 `json:"intermediate_probe_count"`
+ IntermediateS float64 `json:"intermediate_probe_s"`
+ SpecTrialS float64 `json:"spec_auto_trial_s"`
+ SpecCooldownSkips int64 `json:"spec_cooldown_skips"`
+ LookaheadCloserRetries int64 `json:"lookahead_closer_retries"`
+ SpecRounds int64 `json:"spec_rounds"`
+ SpecDrafted int64 `json:"spec_drafted"`
+ SpecAccepted int64 `json:"spec_accepted"`
  PrefillTokens int64 `json:"prefill_tokens"`
  PrefillChunks int64 `json:"prefill_chunks"`
  PrefillS float64 `json:"prefill_s"`
@@ -804,6 +825,7 @@ func runMetricsBenchOnce(s *nativeSession, ids []int, maxNew int, plan ContextPl
 	trace := &metricsTrace{Model: s.m.Name, Source: "native", PromptTokens: append([]int(nil), ids...)}
 	cacheBefore := expertFetchCacheMetrics()
 	perfBefore := capturePerfSnapshot()
+ specBefore:=phaseStatsSnapshot()
 	ioTrack := startIOWaitTracking()
 	defer func(){ if ioTrack!=nil {ioTrack.stop()} }()
 	ssdBefore := cacheDirBytes()
@@ -902,6 +924,7 @@ func runMetricsBenchOnce(s *nativeSession, ids []int, maxNew int, plan ContextPl
 	ioTrack.mu.Unlock()
 	ioTrack=nil
 	perfAfter := capturePerfSnapshot()
+ specAfter:=phaseStatsSnapshot()
 	run.PeakRSSBytes = sampler.Peak()
 	run.HWMBytes = processHWMBytes()
 	var ms runtime.MemStats
@@ -910,6 +933,13 @@ func runMetricsBenchOnce(s *nativeSession, ids []int, maxNew int, plan ContextPl
 	cacheAfter := expertFetchCacheMetrics()
 	a,b:=perfBefore,perfAfter
 	run.Pipeline=&metricsPipeline{
+  ModelEmbeddingHits:b.modelEmbeddingHits-a.modelEmbeddingHits,ModelPLEHits:b.modelPLEHits-a.modelPLEHits,
+  SpecHeadGroups:b.headMultiGroups-a.headMultiGroups,SpecHeadPositions:b.headMultiPositions-a.headMultiPositions,SpecHeadRejects:b.headMultiRejects-a.headMultiRejects,
+  ResidentPrefillExperts:b.residentPrefillExperts-a.residentPrefillExperts,ResidentPrefillBytes:b.residentPrefillBytes-a.residentPrefillBytes,HeatPromotions:b.heatPromotions-a.heatPromotions,
+  StageDemandJoined:b.stageDemandJoined-a.stageDemandJoined,StageDemandJoinS:float64(b.stageDemandJoinNS-a.stageDemandJoinNS)/1e9,StageDemandJoinTimeout:b.stageDemandJoinTimeout-a.stageDemandJoinTimeout,
+  EarlyCandidates:b.earlyCandidates-a.earlyCandidates,IntermediateHits:b.intermediateHits-a.intermediateHits,IntermediateProbes:b.intermediateProbes-a.intermediateProbes,IntermediateS:float64(b.intermediateNS-a.intermediateNS)/1e9,
+  SpecTrialS:float64(b.specTrialNS-a.specTrialNS)/1e9,SpecCooldownSkips:b.specCooldownSkips-a.specCooldownSkips,LookaheadCloserRetries:b.closerRetries-a.closerRetries,
+  SpecRounds:specAfter.SpecRounds-specBefore.SpecRounds,SpecDrafted:specAfter.SpecDrafted-specBefore.SpecDrafted,SpecAccepted:specAfter.SpecAccepted-specBefore.SpecAccepted,
   PrefillTokens:b.prefillPositions-a.prefillPositions,PrefillChunks:b.prefillChunks-a.prefillChunks,PrefillS:float64(b.prefillNS-a.prefillNS)/1e9,
   PrefillEmbeddingAvoided:b.embeddingAvoided-a.embeddingAvoided,PrefillPLEAvoided:b.pleAvoided-a.pleAvoided,PrefillTuneUp:b.tuneUps-a.tuneUps,PrefillTuneDown:b.tuneDowns-a.tuneDowns,LookaheadLeadChanges:b.leadChanges-a.leadChanges,
 		Backend:b.gpu.Backend,GPUDeviceS:float64(b.gpu.CommandNS-a.gpu.CommandNS)/1e9,

@@ -2341,6 +2341,7 @@ func (m *qwen4Model) prefillBatchCollect(prompt []int, st *qwen4State, progress 
 		}
 
 		m.prefetchLayer(0) // next chunk/token trunk under head+embedding
+		if lastChunk && !collect && m.expCache!=nil && prefetchEnabled() {m.stageEarlyRoutes(step.Choices)}
 		if lastChunk {
 			headHC, err := m.loadHC("output_hc", false)
 			if err != nil {
@@ -3023,7 +3024,20 @@ func loadQwen4ModelShards(set *shardSet) (*qwen4Model, error) {
 		return nil, err
 	}
 	m.expCache = expCache
-	if m.lookahead!=nil {m.lookahead.attachStore(lookaheadStorePath(set.Model))}
+ // Dequantized embedding/PLE rows are immutable for this model. Reuse
+ // actual token/row IDs across decode positions and chat turns; never
+ // cache a contextual hidden state under a token-only key.
+ if speedEnvEnabled("LIGHTLLAMA_MODEL_EXACT_ROWS") {
+  emb:=newModelExactRows[int](4<<20,cfg.Hidden)
+  embed:=m.src.embedRow
+  m.src.embedRow=func(token int)([]float32,error){return emb.get(token,embed,&modelEmbeddingHits)}
+  if cfg.PLE!=nil {
+   ple:=newModelExactRows[uint64](4<<20,cfg.PLE.HeadDim)
+   row:=m.src.pleRow
+   m.src.pleRow=func(id uint64)([]float32,error){return ple.get(id,row,&modelPLEHits)}
+  }
+ }
+ if m.lookahead!=nil {m.lookahead.attachStore(lookaheadStorePath(set.Model))}
 	m.gpuExpertNamespace=set.gpuNamespace.Load()
 	m.gpuTrunkNamespace=nextGPUWeightNamespace.Add(1)
 	return m, nil
