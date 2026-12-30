@@ -4,6 +4,9 @@ package main
 // The per-launch token and exact Host/Origin checks protect file-agent and
 // model registration endpoints from other pages (including other localhost ports).
 import (
+ "bytes"
+ "encoding/json"
+ "io"
  "crypto/rand"
  "crypto/subtle"
  "embed"
@@ -91,7 +94,7 @@ func (h *webHarness) ServeHTTP(w http.ResponseWriter,r *http.Request) {
   case "/web/api/pull":h.pull(w,r)
   case "/web/api/agent":
    webAgentHandler(w,r,h.releaseForAgent)
-  case "/api/chat":h.api.ServeHTTP(w,r)
+  case "/api/chat":h.chat(w,r)
   }
  default:http.NotFound(w,r)
  }
@@ -117,6 +120,18 @@ func(h *webHarness) pull(w http.ResponseWriter,r *http.Request) {
  if _,e:=resolveServeModel(p.Model);e!=nil{badRequest(w,r,"%v",e);return}
  if _,_,e:=pullModel(p.Model,inspectShardModel);e!=nil{writeAPIError(w,r,500,"pull",e.Error());return}
  writeJSON(w,map[string]any{"ok":true,"model":p.Model})
+}
+func(h *webHarness) chat(w http.ResponseWriter,r *http.Request) {
+ // Reuse the current model across turns, but do not retain multiple full
+ // native sessions on a memory-constrained desktop when the selector changes.
+ var raw json.RawMessage
+ if !decodeJSONBody(w,r,&raw){return}
+ var p struct{Model string `json:"model"`}
+ if e:=json.Unmarshal(raw,&p);e!=nil{badRequest(w,r,"invalid chat request");return}
+ m,e:=resolveServeModel(p.Model);if e!=nil{badRequest(w,r,"%v",e);return}
+ for _,loaded:=range h.serve.loadedModels(){if loaded.model.Name!=m.Name {h.releaseForAgent();break}}
+ r.Body=io.NopCloser(bytes.NewReader(raw));r.ContentLength=int64(len(raw))
+ h.api.ServeHTTP(w,r)
 }
 func(h *webHarness) releaseForAgent() {
  // Avoid two full engines occupying unified memory. Child starts only when
