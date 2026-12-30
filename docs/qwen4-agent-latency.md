@@ -33,3 +33,26 @@ and cross-layer resident graphs may be needed for that target. Exact
 speculative decoding is an opt-in alternative; compare its acceptance
 and overhead instead of assuming it wins. Verify real model tool actions
 with restricted workspace permissions.
+
+
+### 2026-12-30 follow-up: diagnose time-to-action
+
+Observed on M1 (16 GiB): first step 3,147 prompt tokens, 1,254.7 s
+TTFT, 2,494.55 MiB CDN, 20,134 cache misses. Step 2 reused 3,136
+tokens but added 2,383 new tokens (1,007.5 s TTFT). Step 3 re-prefilled
+5,790 tokens after the reasoning-template change (2,304 s TTFT).
+Later steps generated 512/1024/2048 tokens of incomplete tool payloads.
+No successful mutation occurred in that trace. The bottleneck was
+repeated prefill plus truncated generation, not a slow filesystem tool.
+
+The compact agent changes are above in agent.md. The adaptive index
+planner now uses measured cumulative prediction time and demand-only
+expert hit/miss windows (64 calls) to select full-scoring sampling
+intervals of 8/16/32 layers in warm Metal decode. A cold burst restores
+full scoring. Real routing and persistent learner updates stay exact.
+This is a feedback controller, not a pretrained prediction model or
+an automatically verified best hardware configuration. It may change
+I/O performance but not the selected experts. Test on hardware with
+benchtest profiles auto,adaptive-off and compare token IDs and wall
+time. GPU kernel acceleration and larger prefill batches remain
+separate experiments.

@@ -1737,7 +1737,7 @@ func (s *shardSet) prefetchNextLayerPlan(layer int, choices []ExpertChoice, stag
 	extra := prefetchExtraExperts()
 	// Learn whether lower-ranked guesses pay off. A weak marginal
 	// rank gets no extra speculative CDN work; never change true topK.
-	if speedEnvEnabled("LIGHTLLAMA_ADAPTIVE_PREDICTION") {
+	if !fast && speedEnvEnabled("LIGHTLLAMA_ADAPTIVE_PREDICTION") {
 		ps := c.predictor.statsSnapshot()
 		for extra>0 {
 			rank:=len(choices)+extra-1

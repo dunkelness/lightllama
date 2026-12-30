@@ -310,11 +310,24 @@ func agentSystemPrompt(ws *agentWorkspace, perm agentPermission, model Model) st
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s Granted directory: %s. Use tools to read/search/write/edit files there and run shell (cwd=that dir). "+
 		"File tools cannot leave it. Permission=%s. Inspect before editing; after any change, verify it (read/search back or run the relevant test/command) before finishing. "+
-		"Never output file contents as your answer and never repeat a tool call whose result you already have. For long source files prefer several small edits with complete arguments, not truncated tool JSON. "+
+		"Never output file contents as your answer and never repeat a tool call whose result you already have. For long source files use several small complete edit_file calls (one function/section per call, preferably under 800 generated tokens). For a new file, write a valid small skeleton first, then insert sections using unique anchors. Never send an entire large rewrite in one call. "+
 		"When the task is complete or genuinely blocked, call the finish tool alone with summary+verification evidence (or reply starting with FINAL:). "+
 		"If denied/failed, adapt; never repeat a denied call.",
 		agentSystemMarker, ws.root, perm)
-	b.WriteString(toolcall.Instruction(toolcall.DetectFamily("", model.Architecture, model.Name), agentTools(), "auto", true))
+	family:=toolcall.DetectFamily("", model.Architecture, model.Name)
+ if !speedEnvEnabled("LIGHTLLAMA_AGENT_COMPACT_PROMPT") {
+  b.WriteString(toolcall.Instruction(family,agentTools(),"auto",true))
+ } else {
+  // Retain the native protocol syntax and the full runtime schema validator,
+  // but do not spend hundreds of remote-prefill tokens on JSON schemas.
+  b.WriteString("\n\nYou can call tools. Arguments (optional marked ?):\n"+
+   "list_files(path?, max?); read_file(path, offset?, limit?); search_files(query, path?, max?); "+
+   "write_file(path, content); edit_file(path, old, new); shell(command, timeout_seconds?); finish(summary, verification). "+
+   "Paths relative to root; offset/limit bytes, max and timeout_seconds integers, other arguments strings. "+
+   "edit_file old must occur exactly once; write_file overwrites with backup; shell permission applies. ")
+  instruction:=toolcall.Instruction(family,nil,"auto",true)
+  if _,tail,ok:=strings.Cut(instruction,"When you need a tool");ok {b.WriteString("When you need a tool"+tail)}
+ }
 	return b.String()
 }
 
@@ -955,7 +968,7 @@ func (s *chatSession) agentTurn() error {
 	}
 	s.refreshAgentSystem()
 	state := s.beginAgentTask()
-	s.agentNewLimit = 0
+	s.agentNewLimit = agentInitialOutputLimit(state.Task)
 	// Changing Qwen reasoning effort changes the FIRST system token
 	// sequence and invalidates the entire KV/SSM prefix. Once an
 	// automatic-mode repair switches it off, keep it stable until
@@ -974,8 +987,12 @@ func (s *chatSession) agentTurn() error {
 		}
 		fmt.Fprintf(s.errOut, "[agent] repair %d/%d: %s\n", state.RepairStreak, agentMaxRepairStreak, reason)
 		// A correction is an action, not another long reasoning step.
-		s.thinkForceOff = true
-		stableRepairOff = s.thinkMode == "auto"
+		// Only a reasoning-only reply warrants changing the template.
+		// Protocol/verification repair keeps the existing KV/SSM prefix.
+		if strings.Contains(reason, "thinking budget") || strings.Contains(reason, "empty reply") {
+			s.thinkForceOff = true
+			stableRepairOff = s.thinkMode == "auto"
+		}
 		if strings.Contains(reason, "verify") || strings.Contains(reason, "failed (exit=") {
 			state.VerificationAsked = true
 		}
@@ -1024,6 +1041,8 @@ func (s *chatSession) agentTurn() error {
 			// thinking off. Counts toward stall, not a step cap.
 			fmt.Fprintf(s.errOut, "[agent] think budget reached (%d tokens); forcing tool call/final answer with think off\n", s.agentThinkBudget())
 			s.thinkForceOff = true
+			// Do not retain an empty/aborted assistant reply in the next prompt.
+			s.history = s.history[:len(s.history)-1]
 			if rerr := repair("thinking budget reached without a tool call or final answer"); rerr != nil {
 				return rerr
 			}
@@ -1042,8 +1061,13 @@ func (s *chatSession) agentTurn() error {
 				// Give genuinely truncated source/tool JSON a larger
 				// bounded allowance on the next attempt, not more
 				// thinking. Explicit operator caps remain exact.
-				s.agentNewLimit = min(2048, max(512, s.agentNewLimit)*2)
-				fmt.Fprintf(s.errOut, "[agent] truncated tool reply; next max_new=%d\n", s.agentNewLimit)
+				oldLimit:=max(512,s.agentNewLimit)
+				s.agentNewLimit = min(4096, oldLimit*2)
+				fmt.Fprintf(s.errOut, "[agent] truncated tool reply; next max_new=%d; split source into smaller complete edits\n", s.agentNewLimit)
+				if oldLimit>=4096 {
+					s.history=s.history[:len(s.history)-1]
+					return s.pauseAgentTask(state,"tool call still truncated at 4096 tokens; resume with smaller edits or set LIGHTLLAMA_MAX_NEW explicitly")
+				}
 			}
 			fmt.Fprintf(s.errOut, "[agent] invalid tool call: %v; asking model to repair\n", perr)
 			// No call executed: discard the invalid assistant attempt
@@ -1099,7 +1123,7 @@ func (s *chatSession) agentTurn() error {
 				fmt.Fprintf(s.errOut, "[agent] duplicate %s call suppressed (result already in context)\n", call.Name)
 				results = append(results, fmt.Sprintf(
 					"Tool result (%s): DUPLICATE call suppressed; you already have this exact result:\n%s\nDo not call %s with the same arguments again; take the next step of the task or finish.",
-					call.Name, state.lastResultText, call.Name))
+					call.Name, "(already present in history; not copied again)", call.Name))
 				batchFailed = true // not progress; repair streak applies below
 				continue
 			}
@@ -1142,7 +1166,7 @@ func (s *chatSession) agentTurn() error {
 				continue
 			}
 			fmt.Fprintf(s.errOut, "[agent] tool %s done in %s (%d chars) %s\n", call.Name, time.Since(t0).Round(time.Millisecond), len(out), summary)
-			results = append(results, fmt.Sprintf("Tool result (%s):\n%s", call.Name, out))
+			results = append(results, fmt.Sprintf("Tool result (%s):\n%s", call.Name, agentContextToolResult(call.Name,out)))
 			if call.Name != "shell" {
 				state.lastCallSig = sig
 				state.lastResultText = out
@@ -1186,7 +1210,8 @@ func (s *chatSession) agentTurn() error {
 		}
 		if progress && !batchFailed {
 			state.RepairStreak = 0
-			s.agentNewLimit = 0
+			// Keep the successful task's allowance across steps rather than
+			// forcing another 512/1024/2048-token failed rewrite.
 			s.thinkForceOff = stableRepairOff
 		} else if !progress {
 			// Whole batch was duplicates/failures: stall accounting.
@@ -1440,4 +1465,23 @@ func cleanAgentReply(text string) string {
 		return strings.TrimSpace(text[:idx])
 	}
 	return strings.TrimSpace(text)
+}
+
+ // Mutations get space to emit complete code from the first attempt.
+ // Talk/list/read tasks keep the ordinary 512-token default. An explicit
+ // LIGHTLLAMA_MAX_NEW always wins in chat.turn.
+func agentInitialOutputLimit(task string) int {
+ if agentTaskHasVerb(task,agentFileActionVerbs) {return 2048}
+ return 512
+}
+
+// The generated patch is already in the assistant tool call. Sending the
+// diff back doubles that source in expensive prefill. Keep the receipt,
+// including backup path; real file reads/tests remain available.
+func agentContextToolResult(name,out string) string {
+ if name=="write_file" || name=="edit_file" {
+  first,_,_:=strings.Cut(out,"\n")
+  return first+"\nMutation applied. Verify the changed file or run tests before finishing."
+ }
+ return out
 }

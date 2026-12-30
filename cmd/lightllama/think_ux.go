@@ -73,7 +73,7 @@ func (s *chatSession) thinkEffort() string {
 
 // agentThinkBudget caps thinking tokens per agent step.
 // LIGHTLLAMA_AGENT_THINK_TOKENS overrides; 0 = unlimited.
-// Default 96 in automatic agent mode; explicit on/override remain available.
+// Default 192 in automatic agent mode; explicit on/override remain available.
 // This limits slow speculative reasoning rather than output tokens.
 func (s *chatSession) agentThinkBudget() int {
 	if s.thinkEffort() == "off" { return 0 }
@@ -88,7 +88,7 @@ func (s *chatSession) agentThinkBudget() int {
 	if s.agentWS == nil || s.thinkMode == "on" {
 		return 0 // plain chat / explicit on: user asked to watch it think
 	}
-	return 96
+	return 192
 }
 
 // startsInThinkGuess: templates that open <think> in the

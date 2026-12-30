@@ -692,3 +692,13 @@ func TestIndexWiringBothOptInsSingleRoute(t *testing.T) {
 		t.Fatalf("metricsString=%q", s)
 	}
 }
+
+func TestIndexWiringAdaptivePlannerCost(t *testing.T){
+ t.Setenv("LIGHTLLAMA_ADAPTIVE_PREDICTION","1")
+ var p warmIndexPlanState
+ p.fastCost(0,0,1,1,0)
+ for i:=1;i<=64;i++ {p.fastCost(int64(i*24),0,1,1,int64(i)*3_000_000)}
+ if !p.active || p.refresh!=32 {t.Fatalf("warm expensive predictor did not reduce scoring: %+v",p)}
+ if p.fastCost(1536,12,1,1,195_000_000) {t.Fatal("cold burst should restore expensive scoring")}
+ if p.active {t.Fatal("cold burst did not disable fast mode")}
+}

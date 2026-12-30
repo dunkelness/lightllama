@@ -278,41 +278,28 @@ func isAgentResumePrompt(prompt string) bool {
 // beginAgentTask decides, for the newest user message already in
 // history, whether this turn resumes a persisted/in-memory
 func (w *agentWorkspace) preInspect(prompt string) string {
-	var b strings.Builder
-	seen := map[string]bool{}
-	for _, word := range strings.Fields(prompt) {
-		name := strings.Trim(word, "`\"'(),:;[]{}<>")
-		if name == "" || seen[name] || !strings.Contains(name, ".") {
-			continue
-		}
-		seen[name] = true
-		path, err := w.resolve(name)
-		if err != nil {
-			continue
-		}
-		data, err := os.ReadFile(path)
-		if err != nil || len(data) > 32768 {
-			continue
-		}
-		fmt.Fprintf(&b, "[LightLlama pre-inspection] Current content of %s:\n%s\n", name, string(data))
-	}
-	if b.Len() == 0 {
-		if entries, err := os.ReadDir(w.root); err == nil {
-			var names []string
-			for _, e := range entries {
-				if e.Name() != ".lightllama-agent" {
-					names = append(names, e.Name())
-				}
-			}
-			if len(names) > 0 {
-				fmt.Fprintf(&b, "[LightLlama pre-inspection] Files in granted root: %s\n", strings.Join(names, ", "))
-			}
-		}
-	}
-	if b.Len() > 0 {
-		b.WriteString("Use this context; do not ask for file contents. Emit the next tool call now.\n")
-	}
-	return b.String()
+ // Only metadata here. A full file must be requested once through
+ // read_file; eager source injection was then duplicated by the agent.
+ var b strings.Builder
+ seen:=map[string]bool{}
+ for _,word:=range strings.Fields(prompt) {
+  name:=strings.Trim(word,"`\"'(),:;[]{}<>")
+  if name=="" || seen[name] || !strings.Contains(name,".") {continue}
+  seen[name]=true
+  path,err:=w.resolve(name);if err!=nil {continue}
+  info,err:=os.Stat(path);if err!=nil || !info.Mode().IsRegular(){continue}
+  fmt.Fprintf(&b,"[Workspace] %s exists (%d bytes); content not loaded. Read it once if needed.\n",name,info.Size())
+  if b.Len()>1000 {break}
+ }
+ if b.Len()==0 {
+  if entries,err:=os.ReadDir(w.root);err==nil {
+   var names []string
+   for _,e:=range entries {if e.Name()!=".lightllama-agent" {names=append(names,e.Name());if len(names)>=40{break}}}
+   if len(names)>0 {fmt.Fprintf(&b,"[Workspace] Root entries (up to 40): %s\n",strings.Join(names,", "))}
+  }
+ }
+ if b.Len()>0 {b.WriteString("Use this metadata; read only files needed for the task. Emit the next tool call now.\n")}
+ return b.String()
 }
 
 // unfinished task or starts a new one, and persists it before the
@@ -332,6 +319,7 @@ func (s *chatSession) beginAgentTask() *agentTaskState {
 		if resume || prompt == cur.Task {
 			cur.Status = agentTaskRunning
 			cur.PauseReason = ""
+			cur.RepairStreak = 0
 			cur.resumed = true
 			s.appendResumeInstruction(cur)
 			fmt.Fprintf(s.errOut, "[agent] resuming task (step %d, %d tool calls so far): %s\n",
@@ -351,6 +339,7 @@ func (s *chatSession) beginAgentTask() *agentTaskState {
 		if resume || prompt == saved.Task {
 			saved.Status = agentTaskRunning
 			saved.PauseReason = ""
+			saved.RepairStreak = 0
 			saved.Model = s.opts.model.Name
 			saved.Permission = string(s.agentPerm)
 			saved.resumed = true
@@ -414,7 +403,7 @@ var (
 		"crea", "crear", "escribe", "escribir", "modifica", "modificar",
 		"edita", "editar", "arregla", "arreglar", "implementa", "implementar",
 		"borra", "borrar", "elimina", "añade", "anade", "agrega", "cambia",
-		"corrige", "corregir", "repara", "reparar", "soluciona", "solucionar",
+		"mejora", "mejorar", "optimiza", "optimizar", "improve", "optimize", "corrige", "corregir", "repara", "reparar", "soluciona", "solucionar",
 		"cambiar", "actualiza", "actualizar", "refactoriza", "genera",
 		"create", "write", "edit", "modify", "fix", "implement", "delete",
 		"remove", "add", "change", "update", "refactor", "generate", "make",
@@ -573,6 +562,7 @@ func (st *agentTaskState) verificationReason(needsVerification, lastShellFailed 
 // non-progress reply. It restates the task and the exact next
 // moves, because small models lose the thread after a big read.
 func (st *agentTaskState) repairInstruction(reason string) string {
+	if strings.Contains(reason,"truncated") || strings.Contains(reason,"unterminated") {reason += "; DO NOT retry the same large output. Write a small valid skeleton or edit ONE section using a unique anchor, then continue with more complete edits. Keep each tool payload under about 800 tokens"}
 	return fmt.Sprintf("[LightLlama agent repair %d/%d] %s.\nOriginal task: %s\n"+
 		"Progress so far: %d tool calls, %d mutations, verified=%v, last tool=%s. "+
 		"Do not repeat a tool call whose result you already have. "+

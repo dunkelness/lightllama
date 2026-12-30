@@ -1679,27 +1679,41 @@ func (s *shardSet) recordChoices(layer int, choices []ExpertChoice) {
 // layers; periodically refresh the full blend and immediately recover
 // on a colder request window.
 type warmIndexPlanState struct {
- hits,misses int64
- calls int
+ hits,misses,predictNS int64
+ calls,refresh int
  initialized,active bool
 }
+// Feedback uses expert demand misses (not speculative probes) and actual
+// planner cost. When warm, expensive scoring is sampled rather than running
+// on every layer. The exact router and learning of its choices are untouched.
+// A cold burst exits the cheap mode immediately; the window is bounded.
 func (p *warmIndexPlanState) fast(hits,misses int64,layer,token int) bool {
- if !p.initialized || hits<p.hits || misses<p.misses {
-  *p=warmIndexPlanState{hits:hits,misses:misses,initialized:true}
+ return p.fastCost(hits,misses,layer,token,expertPlanPredictNS.Load())
+}
+func (p *warmIndexPlanState) fastCost(hits,misses int64,layer,token int,predictNS int64) bool {
+ if !p.initialized || hits<p.hits || misses<p.misses || predictNS<p.predictNS {
+  *p=warmIndexPlanState{hits:hits,misses:misses,predictNS:predictNS,initialized:true,refresh:8}
   return false
  }
  p.calls++
  dh,dm:=hits-p.hits,misses-p.misses
- // These are expert-only observations. Hysteresis avoids repeatedly
- // falling back to expensive pricing on an occasional missing expert.
- // A burst of >5% expert misses still switches to full pricing immediately.
- if dm>=8 && dm*20>dh+dm {p.active=false}
+ if dm>=8 && dm*20>dh+dm {p.active=false;p.refresh=8}
  if p.calls>=64 {
-  if dh+dm>=256 {p.active=dm*50<=dh+dm}
-  p.hits,p.misses,p.calls=hits,misses,0
+  if dh+dm>=256 {
+   p.active=dm*50<=dh+dm
+   p.refresh=8
+   // >=99% demand hits and >=1ms mean predictor work: sample less
+   // often. >=99.7% and >=2ms: sample every 32 layers.
+   if speedEnvEnabled("LIGHTLLAMA_ADAPTIVE_PREDICTION") && p.active {
+    mean:=(predictNS-p.predictNS)/int64(p.calls)
+    if dm*100<=dh+dm && mean>=1_000_000 {p.refresh=16}
+    if dm*333<=dh+dm && mean>=2_000_000 {p.refresh=32}
+   }
+  }
+  p.hits,p.misses,p.predictNS,p.calls=hits,misses,predictNS,0
  }
- // Periodic full pricing rotates across all layers and token positions.
- return p.active && (layer+token)%8!=0
+ period:=max(8,p.refresh)
+ return p.active && (layer+token)%period!=0
 }
 func (w *indexWiring) fastWarmPlan(layer int,hits,misses int64) bool {
  w.mu.Lock();defer w.mu.Unlock()
@@ -1708,7 +1722,7 @@ func (w *indexWiring) fastWarmPlan(layer int,hits,misses int64) bool {
 
 func (w *indexWiring) skipWarmFarPlan(layer int) bool {
  w.mu.Lock();defer w.mu.Unlock()
- return w.warmPlan.active && (layer+w.tokenPos)%8!=0
+ return w.warmPlan.active && (layer+w.tokenPos)%max(8,w.warmPlan.refresh)!=0
 }
 
 // predictNextExperts is the single prediction route: it ranks

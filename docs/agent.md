@@ -128,3 +128,29 @@ thinking at 192 tokens/step (`LIGHTLLAMA_AGENT_THINK_TOKENS`, or
 call/final answer next step with thinking off. `/think off` also sets
 effort=off in the chat template. Each agent step prints think
 mode/effort/budget and an ETA from the last measured tok/s.
+
+
+### Slow remote MoE model: avoid repeating expensive prefill
+
+The M1 report showed 3,147 prompt tokens (TTFT 1,254.7 s), then a
+second read of the same file, a change in thinking effort forcing 5,790
+tokens of prefill, and three truncated 512/1024/2048-token tool calls.
+The agent now pre-inspects metadata rather than injecting whole files,
+uses compact tool signatures (the exact same runtime JSON schema still
+validates each call), starts modification tasks with a 2,048-token
+allowance, keeps that allowance across successful steps and asks for
+small complete edits on truncation. One expansion to 4,096 is permitted;
+another truncation at that cap pauses resumably instead of re-running
+the same giant response. Explicit LIGHTLLAMA_MAX_NEW is respected.
+Automatic thinking budget is 192 instead of 96 to avoid premature
+template switches; invalid protocol/verification alone does not change
+reasoning effort. Mutation receipts do not echo the generated diff into
+the next model prompt; backups and exact file writes remain unchanged.
+Set LIGHTLLAMA_AGENT_COMPACT_PROMPT=0 for full schema prompts.
+
+A user can resume explicitly after a stall; the consecutive repair
+streak starts fresh. This does not bypass permission checks or execute
+truncated text. Large programs should use a valid skeleton followed by
+small edit_file insertions and real validation, not a single enormous
+write call. Existing task history may be expensive following a process
+restart; new tasks start with metadata instead of eager file content.

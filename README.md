@@ -2,6 +2,8 @@
 
 ## Development status · 2026-12-30
 
+- **Agent latency and adaptive planning:** metadata-only pre-inspection, compact validated tools, bounded larger edit output and adaptive warm Metal scoring. See [agent latency](docs/qwen4-agent-latency.md).
+
 - **Automated A/B diagnostics:** `lightllama benchtest` compares the default, alternate ML predictor and prefetch disabled with a fixed chat prompt and token-identity check. Use `--repeat 3 --max-new 160` for stronger comparisons; `--full` adds a coding workload. See [benchmark notes](docs/benchmark.md).
 
 - **[Current status and roadmap](docs/current-status.md)** — measured M1 results,

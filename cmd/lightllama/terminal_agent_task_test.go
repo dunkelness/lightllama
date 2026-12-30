@@ -328,3 +328,18 @@ func TestAgentTaskCorruptStateMovedAside(t *testing.T) {
 		t.Fatalf("state=%+v", st)
 	}
 }
+
+func TestAgentTaskCompactContextAndBudget(t *testing.T) {
+ root:=t.TempDir()
+ body:=strings.Repeat("SENTINEL_SOURCE_123\n",300)
+ if err:=os.WriteFile(filepath.Join(root,"long.html"),[]byte(body),0600);err!=nil{t.Fatal(err)}
+ ws,err:=newAgentWorkspace(root);if err!=nil{t.Fatal(err)}
+ pre:=ws.preInspect("mejora long.html")
+ if strings.Contains(pre,"SENTINEL_SOURCE") || !strings.Contains(pre,"content not loaded") {t.Fatal(pre)}
+ if agentInitialOutputLimit("mejora long.html")!=2048 || agentInitialOutputLimit("lista archivos")!=512 {t.Fatal("incorrect output allowance")}
+ out:=agentContextToolResult("edit_file","edited long.html (backup=x)\n"+body)
+ if strings.Contains(out,"SENTINEL_SOURCE") || !strings.Contains(out,"backup=x"){t.Fatal(out)}
+ st:=&agentTaskState{Task:"mejora long.html"}
+ if _,ok,_:=st.assessFinal("Es una calculadora.");ok{t.Fatal("claimed completion without mutation")}
+ if !strings.Contains(st.repairInstruction("unterminated tool call"),"ONE section"){t.Fatal("missing chunk repair instruction")}
+}
