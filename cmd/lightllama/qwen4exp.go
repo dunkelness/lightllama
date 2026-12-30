@@ -1659,13 +1659,16 @@ func (m *qwen4Model) prefetchLayer(layer int) {
 // shard-aware SSD prefetch hook does it. Also appends to the router
 // trace when LIGHTLLAMA_EXPERT_TRACE is set.
 func (m *qwen4Model) afterMoE(layer int, choices []ExpertChoice,decode ...bool) {
+	m.afterMoEForecast(layer, choices, len(decode)>0 && decode[0], true)
+}
+func (m *qwen4Model) afterMoEForecast(layer int, choices []ExpertChoice, decode, forecast bool) {
 	if len(choices) == 0 {
 		return
 	}
 	recordExpertTrace(layer, choices)
 	if m.expCache != nil {
 		m.expCache.record(layer, choices)
-		if m.expCache.residentLoader == nil && prefetchEnabled() && layer+1 < m.Cfg.Layers {
+		if forecast && m.expCache.residentLoader == nil && prefetchEnabled() && layer+1 < m.Cfg.Layers {
 			m.expCache.prefetchPredicted(layer + 1)
 		}
 	}
@@ -1674,8 +1677,8 @@ func (m *qwen4Model) afterMoE(layer int, choices []ExpertChoice,decode ...bool) 
 	// joins these prefetches through the chunk-cache singleflight,
 	// so the RAM expert cache above does not double-pull CDN bytes.
 	// Last layer has no next layer to warm: record only.
-	if layer+1 < m.Cfg.Layers {
-		if m.src.prefetchExpertsMode!=nil {m.src.prefetchExpertsMode(layer,choices,len(decode)>0 && decode[0])} else if m.src.prefetchExperts != nil {
+	if forecast && layer+1 < m.Cfg.Layers {
+		if m.src.prefetchExpertsMode!=nil {m.src.prefetchExpertsMode(layer,choices,decode)} else if m.src.prefetchExperts != nil {
 			m.src.prefetchExperts(layer, choices)
 		}
 	} else if m.src.recordExperts != nil {
@@ -1817,11 +1820,16 @@ func (m *qwen4Model) moeBatch(layer int, xs [][]float32, w qwen4MoEWeights, fram
 			// probes, ranking, cache locks). Overlap it with demand
 			// fetch and compute; the bounded queue keeps learning in
 			// layer order without waiting at every layer boundary.
+			if asyncFrame!=nil { asyncFrame.noteRouted(layer) }
 			work:=func() {
 				if m.expCache!=nil {m.expCache.finishSpeculation(layer,choicesAll)}
-				m.afterMoE(layer, choices,len(xs)==1)
+				// Once the next router has already run, forecasting its
+				// route cannot hide a miss. Keep exact training in order.
+				forecast:=asyncFrame==nil || m.src.recordExperts==nil || !asyncFrame.nextRoutePassed(layer)
+				if !forecast { routePlanStaleSkipped.Add(1) }
+				m.afterMoEForecast(layer, choices,len(xs)==1,forecast)
 				if m.lookahead!=nil && len(frames)>0 && frames[0]!=nil {
-					plans:=m.lookahead.observe(frames[0],layer,choicesAll,prefetchEnabled() && nativeResources.level.Load()==0)
+					plans:=m.lookahead.observe(frames[0],layer,choicesAll,forecast && prefetchEnabled() && nativeResources.level.Load()==0)
 					if m.src.prefetchFar!=nil {
 						capBytes:=int64(48<<20);if len(xs)>1 {capBytes=96<<20}
 						frames[0].cdnPlannedBytes+=m.src.prefetchFar(plans,max(0,capBytes-frames[0].cdnPlannedBytes),len(xs)==1)

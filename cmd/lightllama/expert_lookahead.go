@@ -28,6 +28,7 @@ type expertLookaheadFrame struct {
  pending map[int][]lookaheadForecast
  scheduled map[[2]int]bool
  cdnPlannedBytes int64
+ latestRouted atomic.Int32 // layer+1, published before enqueuing route work
  planDone chan struct{} // newest plan; owned by forward
  planPending []chan struct{} // oldest first, at most two plans in flight
 }
@@ -35,7 +36,11 @@ type expertLookaheadFrame struct {
 // Keep two ordered plans in flight. One may be learning/retaining while
 // the following layer routes and executes. Bound backlog and drain before
 // reusing the frame: predictions never alter actual routing.
-var routePlanJoinNS atomic.Int64
+var routePlanJoinNS, routePlanStaleSkipped atomic.Int64
+func (f *expertLookaheadFrame) noteRouted(layer int) { f.latestRouted.Store(int32(layer+1)) }
+func (f *expertLookaheadFrame) nextRoutePassed(layer int) bool {
+ return speedEnvEnabled("LIGHTLLAMA_ROUTE_PLAN_DEADLINE") && f.latestRouted.Load() >= int32(layer+2)
+}
 func (f *expertLookaheadFrame) waitRoutePlan() {
  if f.planDone==nil {return}
  started:=time.Now();<-f.planDone;routePlanJoinNS.Add(int64(time.Since(started)))

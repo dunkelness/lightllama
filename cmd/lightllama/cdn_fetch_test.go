@@ -475,3 +475,17 @@ func TestColdWarmLayerFetchAB(t *testing.T) {
 		t.Fatalf("warm RAM grossly slower than cold CDN: cold=%v ssd=%v ram=%v", coldElapsed, ssdElapsed, ramElapsed)
 	}
 }
+
+func TestCDNGateStrictIdleReserve(t *testing.T) {
+	g:=newCDNGate(4)
+	g.reserveIdle=true
+	for i:=0;i<3;i++ {g.acquire(true)}
+	done:=make(chan struct{})
+	go func(){g.acquire(false);close(done)}()
+	select {
+	case <-done:
+	case <-time.After(2*time.Second):t.Fatal("exact demand blocked behind speculative traffic")
+	}
+	g.release(false)
+	for i:=0;i<3;i++ {g.release(true)}
+}

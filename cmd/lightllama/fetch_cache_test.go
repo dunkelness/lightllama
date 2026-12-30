@@ -834,3 +834,113 @@ func TestExpertPrefetchDeadlineReadySSD(t *testing.T) {
 	}
 	if calls.Load() != 1 { t.Fatalf("fetch calls=%d, want 1", calls.Load()) }
 }
+
+func TestExpertPrefetchDeadlineRAMOnly(t *testing.T) {
+	t.Setenv("LIGHTLLAMA_CDN_RAM_ONLY_PREFETCH", "1")
+	c := testFetchCache(t, 0, 300)
+	var calls atomic.Int64
+	key := "blk.0.ffn_gate_exps.weight:expert0"
+	before := cdnRAMOnlyAdmittedBytes.Load()
+	used := cdnRAMOnlyUsedBytes.Load()
+	if ok, err := c.Prefetch(key, 100, countingFetch(&calls, 100, 'a')); err != nil || !ok {
+		t.Fatalf("RAM-only prefetch ok=%v err=%v", ok, err)
+	}
+	if m := c.Metrics(); m.StoredBytes != 0 || m.MemStoredBytes != 100 {
+		t.Fatalf("unexpected SSD/RAM accounting %+v", m)
+	}
+	if !mustGet(t, c, key, 100, &calls) || calls.Load() != 1 {
+		t.Fatal("demand failed to reuse RAM-only prefetch")
+	}
+	if cdnRAMOnlyAdmittedBytes.Load()-before != 100 || cdnRAMOnlyUsedBytes.Load()-used != 100 {
+		t.Fatal("RAM-only byte accounting failed")
+	}
+	if action, _ := c.applyRetention(key, 100, .001); action != retentionDemoted {
+		t.Fatalf("prediction evicted proven RAM data: %s", action)
+	}
+	if !mustGet(t, c, key, 100, &calls) || calls.Load()!=1 {
+		t.Fatal("demoted but proven RAM data lost")
+	}
+	// Fill RAM with confirmed demands. Speculation cannot displace them.
+	mustGet(t,c,"b",100,&calls)
+	mustGet(t,c,"c",100,&calls)
+	old := calls.Load()
+	if ok, err := c.Prefetch("blk.0.ffn_gate_exps.weight:expert1",100,countingFetch(&calls,100,'b')); err!=nil || ok || calls.Load()!=old {
+		t.Fatalf("speculation must not evict proven RAM: ok=%v err=%v",ok,err)
+	}
+}
+
+func TestExpertPrefetchDeadlineRetryFailedSpeculation(t *testing.T) {
+	c := testFetchCache(t, 10000, 0)
+	key := "blk.0.ffn_gate_exps.weight:expert0"
+	started, release := make(chan struct{}), make(chan struct{})
+	c.PrefetchAsync(key,100,func()([]byte,error){close(started);<-release;return nil,errors.New("temporary prefetch failure")})
+	<-started
+	var calls atomic.Int64
+	done := make(chan error,1)
+	go func(){
+		data,_,err:=c.Get(key,100,countingFetch(&calls,100,'x'))
+		if err==nil && len(data)!=100 {err=fmt.Errorf("wrong length %d",len(data))}
+		done<-err
+	}()
+	time.Sleep(50*time.Millisecond)
+	close(release)
+	select {
+	case err:=<-done: if err!=nil {t.Fatal(err)}
+	case <-time.After(2*time.Second): t.Fatal("demand stuck behind failed speculation")
+	}
+	c.FlushPrefetch()
+	if calls.Load()!=1 { t.Fatalf("exact fetches=%d",calls.Load()) }
+}
+
+func TestExpertPrefetchDeadlineSmallAsyncStore(t *testing.T) {
+	t.Setenv("LIGHTLLAMA_CDN_ASYNC_SMALL_STORE","1")
+	c := testFetchCache(t, 1<<20, 1<<20)
+	c.asyncStore=true
+	started,release:=make(chan struct{}),make(chan struct{})
+	var once sync.Once
+	unblock:=func(){once.Do(func(){close(release)})}
+	defer func(){unblock();c.FlushStores()}()
+	c.storeChunk=func(dir,path string,data []byte)error{close(started);<-release;return writeChunkAtomic(dir,path,data)}
+	var calls atomic.Int64
+	key:="blk.0.ffn_gate_exps.weight:expert1"
+	done:=make(chan error,1)
+	go func(){_,_,err:=c.Get(key, 200<<10,countingFetch(&calls,200<<10,'z'));done<-err}()
+	select {
+	case err:=<-done:if err!=nil {t.Fatal(err)}
+	case <-time.After(2*time.Second):t.Fatal("expert demand waited for small disk store")
+	}
+	<-started
+	if !c.storePendingKey(key) {t.Fatal("expected pending disk write")}
+	unblock()
+	c.FlushStores()
+	if c.storePendingKey(key) {t.Fatal("disk write not drained")}
+}
+
+func TestExpertPrefetchDeadlinePublishBeforeDisk(t *testing.T) {
+	c:=testFetchCache(t,1<<20,1<<20)
+	c.asyncStore=false // even inline persistence must not block joined demand
+	fetchStarted, fetchRelease := make(chan struct{}),make(chan struct{})
+	storeStarted, storeRelease := make(chan struct{}),make(chan struct{})
+	var once sync.Once
+	unblock:=func(){once.Do(func(){close(storeRelease)})}
+	defer func(){unblock();c.FlushPrefetch()}()
+	c.storeChunk=func(dir,path string,data []byte)error{close(storeStarted);<-storeRelease;return writeChunkAtomic(dir,path,data)}
+	key:="blk.0.ffn_gate_exps.weight:expert0"
+	c.PrefetchAsync(key,100,func()([]byte,error){close(fetchStarted);<-fetchRelease;return bytes.Repeat([]byte{'a'},100),nil})
+	<-fetchStarted
+	var calls atomic.Int64
+	done:=make(chan error,1)
+	go func(){data,_,err:=c.Get(key,100,countingFetch(&calls,100,'b'))
+		if err==nil && !bytes.Equal(data,bytes.Repeat([]byte{'a'},100)) {err=errors.New("changed data")}
+		done<-err}()
+	time.Sleep(50*time.Millisecond)
+	close(fetchRelease)
+	<-storeStarted
+	select {
+	case err:=<-done:if err!=nil {t.Fatal(err)}
+	case <-time.After(2*time.Second):t.Fatal("demand still waiting for SSD")
+	}
+	if calls.Load()!=0 {t.Fatal("duplicate network fetch")}
+	unblock()
+	c.FlushPrefetch()
+}

@@ -117,3 +117,58 @@ before overhead. Even a single 1 MB miss is 27 ms plus latency. Prefetching
 weights is not viable over that network; the majority of repeatedly used
 weights must stay resident or be on local storage. Neither caching nor
 prediction changes model quality when exact demands are always honored.
+
+
+## CDN-first pipeline (second iteration)
+
+The distinguishing target is not only offloading weights from memory to a
+local full-model file: keep remote GGUF ranges as backing storage and cache
+only useful slices locally. Remote loading itself has precedent:
+[Model Streamer](https://github.com/dsx-ai-factory/model-streamer) supports
+concurrent ranged object storage reads, bounded staging buffers and
+concurrent copies to GPU during model loading. Its
+[object-storage worker](https://github.com/dsx-ai-factory/model-streamer/blob/master/cpp/streamer/impl/object_storage_worker/object_storage_worker.h),
+[staging pool](https://github.com/dsx-ai-factory/model-streamer/blob/master/cpp/streamer/impl/device_io/staging_pool/staging_pool.h)
+and [chunk splitter](https://github.com/dsx-ai-factory/model-streamer/blob/master/cpp/streamer/impl/chunk_splitter/chunk_splitter.h)
+were inspected. The distinction LightLlama aims to demonstrate is ongoing
+selective per-token MoE retrieval and continued inference without requiring
+a complete local checkpoint. This is not a claim of historical priority.
+
+Changes:
+- Demand-proven RAM is demoted rather than deleted by a low-confidence
+  retention forecast. Normal bounded LRU still decides under pressure.
+- Expert prefetch can directly use genuinely free RAM when the SSD cannot
+  admit a chunk. It never evicts proven RAM to speculate; queue/in-flight
+  admission remains bounded. A/B: LIGHTLLAMA_CDN_RAM_ONLY_PREFETCH=0.
+- If a fetched block is already retained in RAM, a demand joining the
+  fetch does not wait for an inline SSD write. The pinned SSD placeholder
+  protects the gap if RAM is evicted. Small PLE and expert stores (>=1KiB)
+  can use the existing bounded async pool. A/B:
+  LIGHTLLAMA_CDN_ASYNC_SMALL_STORE=0 (or global LIGHTLLAMA_ASYNC_STORE=0).
+- A failed speculative fetch joined by exact demand is retried once as
+  demand; no change to errors after the retry or exact byte validation.
+- Qwen4 route planning checks whether the next router has already run
+  when a queued plan starts. If stale, retain exact learning but skip
+  useless next-layer forecasting and speculative far work for that plan.
+  A/B: LIGHTLLAMA_ROUTE_PLAN_DEADLINE=0. Running expensive plans are not
+  cancelled; this is a bounded first step, not a fully preemptive pipeline.
+- Optional LIGHTLLAMA_CDN_STRICT_RESERVE=1 keeps demand slots free even
+  during idle gaps (default off because it may slow cold prewarm). Same
+  congestion limit and minimum speculative floor as before.
+- New per-turn counters: stale_route_plans, cdn_ram_only_admitted_mib,
+  ram_only_used_mib, ram_only_wasted_mib, async_small_stores.
+
+Test matrix: full native CPU tests; blocked disk write with concurrent demand
+and byte identity; SSD budget zero with RAM-only prefetch and proven-data
+protection; speculative failure followed by exact retry; strict idle gate
+reserve; stale route deadline and explicit kill switch. Cold/warm M1 A/B still
+required. RAM-only speculative bytes may be lost at shutdown; offline
+prewarm must use a sufficient SSD budget and verify persisted coverage.
+
+Next: deadline promotion of in-flight reads at the CDN gate, latency-aware
+range merging of exact neighboring slices (there is already an offline
+coalescer in distribution.go but no live integration yet), reusable bounded
+staging buffers, and real route-trace replay. Compare no-disk, small-disk,
+normal-disk configurations without deleting users' existing caches or
+changing quantization. Measure request count, gap bytes, critical-path
+waits and token identity, not just throughput or cache hit rate.

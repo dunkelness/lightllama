@@ -101,3 +101,14 @@ func TestMoEWarmPlanHysteresis(t *testing.T) {
  if p.fast(529,12,1,0) {t.Fatal("miss burst must resume full planning")}
  if p.fast(0,0,1,0) {t.Fatal("reset must be cold")}
 }
+
+func TestMoERoutePlanDeadline(t *testing.T) {
+ t.Setenv("LIGHTLLAMA_ROUTE_PLAN_DEADLINE","1")
+ var frame expertLookaheadFrame
+ frame.noteRouted(1)
+ if frame.nextRoutePassed(1) {t.Fatal("next route has not run")}
+ frame.noteRouted(2)
+ if !frame.nextRoutePassed(1) || frame.nextRoutePassed(2) {t.Fatal("wrong layer deadline")}
+ t.Setenv("LIGHTLLAMA_ROUTE_PLAN_DEADLINE","0")
+ if frame.nextRoutePassed(1) {t.Fatal("deadline kill switch ignored")}
+}

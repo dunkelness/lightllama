@@ -175,6 +175,7 @@ type cdnGate struct {
 	waitDemand int
 	nextTicket int64
 	headTicket int64
+	reserveIdle bool // optional strict demand lane, immutable once published
 }
 
 func newCDNGate(capacity int) *cdnGate {
@@ -208,7 +209,7 @@ func (g *cdnGate) acquire(prefetch bool) time.Duration {
 		floor := max(1, g.limit/8)
 		total := g.inDemand + g.inPrefetch
 		if ticket == g.headTicket && total < g.limit && g.waitDemand == 0 &&
-			(g.inDemand == 0 || total < g.limit-reserve || g.inPrefetch < floor) {
+			((g.inDemand == 0 && !g.reserveIdle) || total < g.limit-reserve || g.inPrefetch < floor) {
 			break
 		}
 		g.cond.Wait()
@@ -382,7 +383,11 @@ func (c *cdnRedirectCache) invalidate(raw string) {
 var globalCDNRedirects atomic.Pointer[cdnRedirectCache]
 
 func init() {
-	globalCDNGate.Store(newCDNGate(cap(rangeFetchSem)))
+	gate := newCDNGate(cap(rangeFetchSem))
+	// A/B option: keep demand slots free even between layer requests.
+	// Default retains the old full-link warm-up behavior.
+	gate.reserveIdle = os.Getenv("LIGHTLLAMA_CDN_STRICT_RESERVE") == "1"
+	globalCDNGate.Store(gate)
 	globalCDNRedirects.Store(newCDNRedirectCache())
 }
 
