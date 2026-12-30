@@ -40,6 +40,7 @@ import "C"
 import (
 	"fmt"
 	"os"
+	"runtime"
 	"strings"
 	"unsafe"
 )
@@ -113,7 +114,21 @@ func init() {
 	})
 }
 
-type metalRunner struct{ h unsafe.Pointer }
+type metalRunner struct{
+ h unsafe.Pointer
+ sharedPins map[uint64]*runtime.Pinner // protected by nativeBackend.mu; all commands synchronous
+}
+func (r *metalRunner) uploadSharedResident(a []byte)(uint64,error){
+ n:=sharedPageLength(a,os.Getpagesize())
+ if n==0{return 0,fmt.Errorf("gpu: shared weights need complete aligned pages")}
+ pin:=new(runtime.Pinner)
+ pin.Pin(&a[0])
+ id:=uint64(C.ll_metal_upload_shared(r.h,unsafe.Pointer(&a[0]),C.size_t(n)))
+ if id==0 {pin.Unpin();return 0,fmt.Errorf("gpu: Metal rejected shared pages")}
+ if r.sharedPins==nil {r.sharedPins=make(map[uint64]*runtime.Pinner)}
+ r.sharedPins[id]=pin
+ return id,nil
+}
 
 func (r *metalRunner) run(kernel string, a []byte, b, out []float32, p Params, gridX, gridY uint32) error {
 	if len(b) == 0 || len(out) == 0 {
@@ -309,6 +324,7 @@ func (r *metalRunner) freeResident(id uint64) error {
 	if r.h != nil {
 		C.ll_metal_free_buffer(r.h, C.ulonglong(id))
 	}
+ if p:=r.sharedPins[id];p!=nil {delete(r.sharedPins,id);p.Unpin()}
 	return nil
 }
 
@@ -317,6 +333,7 @@ func (r *metalRunner) close() error {
 		C.ll_metal_destroy(r.h)
 		r.h = nil
 	}
+ for id,p:=range r.sharedPins {p.Unpin();delete(r.sharedPins,id)}
 	return nil
 }
 

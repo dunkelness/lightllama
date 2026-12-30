@@ -594,6 +594,14 @@ func (b *nativeBackend) ResidentSupported() bool { return b.factory.resident }
 // bindings (CUDA/Vulkan today) return ErrUnsupported so the engine
 // falls back to CPU rather than uploading per launch.
 func (b *nativeBackend) UploadMatVecQ(typ uint32, weights []byte, rows, cols int) (ResidentMatrix, error) {
+ return b.uploadMatVecQ(typ,weights,rows,cols,false)
+}
+// UploadSharedMatVecQ requires immutable bytes for the resident's lifetime.
+// If the optional shared route refuses the allocation, use an ordinary copy.
+func (b *nativeBackend) UploadSharedMatVecQ(typ uint32, weights []byte, rows, cols int) (ResidentMatrix,error){
+ return b.uploadMatVecQ(typ,weights,rows,cols,true)
+}
+func (b *nativeBackend) uploadMatVecQ(typ uint32, weights []byte, rows, cols int,shared bool) (ResidentMatrix, error) {
 	p, err := MatVecShape(typ, len(weights), rows, cols, cols, rows)
 	if err != nil {
 		return nil, err
@@ -621,7 +629,14 @@ func (b *nativeBackend) UploadMatVecQ(typ uint32, weights []byte, rows, cols int
 	if b.kind == KindVulkan {
 		a = PackU32LE(a)
 	}
-	id, err := rr.uploadResident(a)
+	var id uint64
+ if shared && b.kind==KindMetal && SharedWeightsEnabled() {
+  if sr,ok:=b.runner.(interface{uploadSharedResident([]byte)(uint64,error)});ok {
+   id,err=sr.uploadSharedResident(a)
+   if id!=0 && err==nil {sharedUploadCount.Add(1);sharedUploadBytes.Add(int64(len(a)))}else{id=0;sharedUploadFallbacks.Add(1)}
+  }
+ }
+ if id==0 {id,err=rr.uploadResident(a)}
 	if err != nil {
 		return nil, fmt.Errorf("gpu: %s upload %dx%d: %w", b.kind, rows, cols, err)
 	}

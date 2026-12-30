@@ -29,6 +29,8 @@ type expertLookahead struct {
  dirty int
  lastSaved time.Time
  lead int
+ modeLead [2]int // independent learned decode/prefill horizons
+ feedbackMode int
  feedbackCalls int
  lastLateNS,lastLateCount int64
  layerNS float64
@@ -237,6 +239,9 @@ func (p *expertLookahead) updateLead(frame *expertLookaheadFrame,layer int,batch
  }
  p.layerNS=*ns
  if !speedEnvEnabled("LIGHTLLAMA_ADAPTIVE_LOOKAHEAD"){p.lead=2;return}
+ mode:=0;if batch {mode=1}
+ if p.feedbackMode!=mode {p.feedbackMode=mode;p.feedbackCalls=0}
+ p.lead=min(p.distance,max(2,p.modeLead[mode]))
  nowNS,nowCount:=expertPrefetchLateNS.Load(),expertPrefetchLateJoins.Load()
  if p.feedbackCalls==0{p.lastLateNS,p.lastLateCount=nowNS,nowCount}
  p.feedbackCalls++
@@ -247,7 +252,8 @@ func (p *expertLookahead) updateLead(frame *expertLookaheadFrame,layer int,batch
  old:=p.lead
  if dc>=3 && float64(dn)/float64(dc)>p.layerNS*.75 {p.lead=min(p.distance,max(2,p.lead)+1)}
  if dc==0 {p.lead=max(2,p.lead-1)}
- if old!=p.lead {lookaheadLeadChanges.Add(1)}
+ p.modeLead[mode]=p.lead
+ if old!=p.lead {lookaheadLeadChanges.Add(1);p.dirty++}
 }
 func (p *expertLookahead) horizonOrder() []int{
  order:=make([]int,0,p.distance-1)

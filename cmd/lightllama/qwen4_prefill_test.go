@@ -416,9 +416,12 @@ func TestQwen4PrefillChunkTuner(t *testing.T){
  var p prefillChunkTuner
  if p.choose(64,true,0)!=64{t.Fatal(p)}
  p.observe(64,time.Second,512)
+ p.observe(64,time.Second,512)
  if p.choose(64,true,0)!=96{t.Fatal(p)}
  p.observe(96,1200*time.Millisecond,512)
+ p.observe(96,1200*time.Millisecond,512)
  if p.choose(64,true,0)!=128{t.Fatal(p)}
+ p.observe(128,4*time.Second,512)
  p.observe(128,4*time.Second,512)
  if p.choose(64,true,0)!=96{t.Fatal("did not roll back",p)}
  if p.choose(16,true,1)!=16{t.Fatal("did not honor pressure",p)}

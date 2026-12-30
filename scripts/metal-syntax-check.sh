@@ -116,6 +116,7 @@ enum { MTLResourceStorageModeShared = 0 };
 - (id<MTLCommandQueue>)newCommandQueue;
 - (id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)fn error:(NSError **)err;
 - (id<MTLBuffer>)newBufferWithBytes:(const void *)bytes length:(NSUInteger)len options:(MTLResourceOptions)opts;
+- (id<MTLBuffer>)newBufferWithBytesNoCopy:(void *)bytes length:(NSUInteger)len options:(MTLResourceOptions)opts deallocator:(id)deallocator;
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)len options:(MTLResourceOptions)opts;
 @end
 id<MTLDevice> MTLCreateSystemDefaultDevice(void);

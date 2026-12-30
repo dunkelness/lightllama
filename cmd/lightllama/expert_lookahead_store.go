@@ -32,12 +32,18 @@ func (p *expertLookahead) loadCounts(data []byte)bool{
  version:=u16(10)
  offset:=16
  var quality, batch [maxExpertLookahead+1]lookaheadScore
- if version==1 {
+ if version==1 || version==2 {
   offset+=lookaheadQualityBytes
   if len(data)<offset{return false}
   pos:=16
   for _,qs:=range []*[maxExpertLookahead+1]lookaheadScore{&quality,&batch} {for i:=range qs {h,n:=u16(pos),u16(pos+2);pos+=4;if h>n || n>512{return false};qs[i]=lookaheadScore{hits:int64(h),total:int64(n)}}}
  } else if version!=0{return false}
+ var leads [2]int
+ if version==2 {
+  if len(data)<offset+4{return false}
+  for i:=range leads {leads[i]=u16(offset+2*i);if leads[i]<2 || leads[i]>p.distance{return false}}
+  offset+=4
+ }
  if count>lookaheadMaxRows(p.experts) || count<0 || len(data)!=offset+count*stride{return false}
  rows:=make(map[[3]int]*lookaheadRow,count)
  for off:=offset;off<len(data);off+=stride{
@@ -50,7 +56,7 @@ func (p *expertLookahead) loadCounts(data []byte)bool{
   r.rebuildActive()
   rows[key]=r
  }
- p.mu.Lock();p.rows=rows;p.quality=quality;p.qualityBatch=batch;p.mu.Unlock()
+ p.mu.Lock();p.rows=rows;p.quality=quality;p.qualityBatch=batch;p.modeLead=leads;p.mu.Unlock()
  return true
 }
 func (p *expertLookahead) flushCounts(){
@@ -62,13 +68,14 @@ func (p *expertLookahead) flushCounts(){
  // Save when enough new routes accumulated, at most once per 2 min.
  if p.dirty<64 || (!p.lastSaved.IsZero() && time.Since(p.lastSaved)<2*time.Minute){p.mu.Unlock();return}
  var b bytes.Buffer
- b.Grow(16+lookaheadQualityBytes+len(p.rows)*(8+2*p.experts))
+ b.Grow(20+lookaheadQualityBytes+len(p.rows)*(8+2*p.experts))
  b.WriteString(lookaheadStoreMagic)
  put:=func(v int){var a [2]byte;binary.LittleEndian.PutUint16(a[:],uint16(v));b.Write(a[:])}
- put(p.layers);put(p.experts);put(p.distance);put(1)
+ put(p.layers);put(p.experts);put(p.distance);put(2)
  var count [4]byte
  binary.LittleEndian.PutUint32(count[:],uint32(len(p.rows)));b.Write(count[:])
  for _,qs:=range []*[maxExpertLookahead+1]lookaheadScore{&p.quality,&p.qualityBatch} {for _,q:=range qs {put(int(q.hits));put(int(q.total))}}
+ for _,lead:=range p.modeLead {put(min(p.distance,max(2,lead)))}
  for k,r:=range p.rows {put(k[0]);put(k[1]);put(k[2]);put(int(r.n));for _,h:=range r.hits{put(int(h))}}
  dirty:=p.dirty
  p.mu.Unlock()

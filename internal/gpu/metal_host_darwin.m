@@ -326,6 +326,22 @@ unsigned long long ll_metal_upload(void *vh,
     }
 }
 
+unsigned long long ll_metal_upload_shared(void *vh, void *a, size_t padded_bytes) {
+    ll_metal_handle *h = vh;
+    @autoreleasepool {
+        if (!h || !a || !padded_bytes) return 0;
+        // The Go caller pins the immutable backing allocation and owns its
+        // lifetime. No deallocator may free Go heap memory.
+        id<MTLBuffer> buf = [h->device newBufferWithBytesNoCopy:a
+            length:padded_bytes options:MTLResourceStorageModeShared deallocator:nil];
+        if (!buf) return 0;
+        unsigned long long ident = h->next_id++;
+        [h->buffers setObject:buf forKey:[NSNumber numberWithUnsignedLongLong:ident]];
+        [buf release];
+        return ident;
+    }
+}
+
 static id<MTLBuffer> ll_metal_resident(ll_metal_handle *h, unsigned long long ident);
 
 int ll_metal_run_resident(void *vh, unsigned long long buf_id,

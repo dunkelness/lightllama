@@ -346,7 +346,20 @@ func moeForwardLogitsBatchOnRoute(xs, logitsAll [][]float32, topK, layer int, cf
 		// extra resident weights while CPU/GPU compute and IO overlap.
 		order:=make([]int,len(distinct))
 		for i:=range order {order[i]=i}
-		sort.SliceStable(order,func(i,j int)bool{return len(groups[distinct[order[i]]])>len(groups[distinct[order[j]]])})
+		// Prefer experts already on Metal before uploads can evict them.
+		// Snapshot is advisory: fetchOne rechecks residency and computeOne
+		// falls back to exact host weights if an eviction races with us.
+		resident:=make([]bool,len(distinct))
+		if d!=nil && speedEnvEnabled("LIGHTLLAMA_METAL_PREFILL_RESIDENT_FIRST") {
+			for di,e:=range distinct {
+				if len(groups[e])>1 || speedEnvEnabled("LIGHTLLAMA_METAL_RESIDENT_PREFILL_SINGLE") {resident[di]=d.residentPrefillReady(ns,layer,e,hidden)}
+			}
+		}
+		sort.SliceStable(order,func(i,j int)bool{
+			a,b:=order[i],order[j]
+			if resident[a]!=resident[b]{return resident[a]}
+			return len(groups[distinct[a]])>len(groups[distinct[b]])
+		})
 		jobs:=make(chan int,len(order))
 		for _,di:=range order {jobs<-di};close(jobs)
 		ready:=make(chan fetchedExpert,min(4,computeSlots))

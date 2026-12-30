@@ -73,6 +73,8 @@ func exactPrefillRows[K comparable](keys []K,width int,cache *prefillExactRows[K
 type prefillChunkTuner struct {
  size,base,prior int
  priorNS float64
+ sampleNS float64
+ samples int
  trying,blocked bool
  blockedSamples int
 }
@@ -89,11 +91,16 @@ func (t *prefillChunkTuner) observe(n int,elapsed time.Duration,remaining int){
   t.blocked=false;t.blockedSamples=0
  }
  ns:=float64(elapsed.Nanoseconds())/float64(n)
+ // Require two complete chunks at each candidate size. A single CDN
+ // miss or GPU cold upload must not decide the next several thousand tokens.
+ t.sampleNS+=ns;t.samples++
+ if t.samples<2{return}
+ ns=t.sampleNS/float64(t.samples);t.sampleNS=0;t.samples=0
  if t.trying && ns>t.priorNS*1.15 {
   t.size=t.prior;t.trying=false;t.blocked=true;prefillTuneDowns.Add(1);return
  }
  t.trying=false
- if t.size>=128 || remaining<t.size+32{return}
+ if t.size>=128 || remaining<2*(t.size+32){return}
  t.prior,t.priorNS=t.size,ns
  t.size=min(128,t.size+32);t.trying=true;prefillTuneUps.Add(1)
 }

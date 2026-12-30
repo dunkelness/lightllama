@@ -53,6 +53,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/dunkelness/lightllama/internal/gpu"
 )
 
 const (
@@ -896,6 +898,7 @@ func (c *expertFetchCache) readDiskLocked(e *fetchCacheEntry,demand bool)([]byte
  if owner {
   act:=beginChunkActivity(key,size,!demand,"ssd")
   data,err:=reader(path)
+  if err==nil && strings.Contains(key,":expert") && nativeResources.level.Load()==0 {data=gpu.PrepareSharedWeightBytes(data)}
   finishChunkActivity(act,"ssd",err)
   endWait(ioSSD)
   c.mu.Lock()
@@ -1228,6 +1231,7 @@ func (c *expertFetchCache) get(key string, want int64, fetch func() ([]byte, boo
 		if err == nil && want > 0 && int64(len(data)) != want {
 			err = fmt.Errorf("chunk %s: fetched %d bytes, want %d", key, len(data), want)
 		}
+		if err==nil && strings.Contains(key,":expert") && nativeResources.level.Load()==0 {data=gpu.PrepareSharedWeightBytes(data)}
 		// Disk budget: never store into the free-space reserve. The
 		// slice is still served; it just is not persisted (and a
 		// prefetch that cannot persist is counted skipped, since

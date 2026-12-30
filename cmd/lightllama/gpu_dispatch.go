@@ -257,7 +257,11 @@ func (d *gpuDispatcher) acquire(q *quantMatrix) (*gpuCacheEntry, bool) {
 		}
 	}
 	startedGPU := time.Now()
-	mat, err := d.resident.UploadMatVecQ(q.typ, q.data, q.rows, q.cols)
+	var mat gpu.ResidentMatrix
+ var err error
+ if shared,ok:=d.resident.(gpu.SharedResidentBackend);ok && stable && q.gpuTransient && gpu.SharedWeightsEnabled() {
+  mat,err=shared.UploadSharedMatVecQ(q.typ,q.data,q.rows,q.cols)
+ } else {mat,err=d.resident.UploadMatVecQ(q.typ,q.data,q.rows,q.cols)}
 	d.uploadWallNS.Add(int64(time.Since(startedGPU)))
 	if err != nil {
 		d.fallbackError.Add(1)

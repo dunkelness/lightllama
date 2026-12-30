@@ -41,6 +41,9 @@ unsigned long long ll_metal_upload(void *vh,
                                           size_t a_bytes,
                                           char *err, int cap);
 
+/* Aligned shared host bytes, owned and pinned by Go until buffer release. */
+unsigned long long ll_metal_upload_shared(void *vh, void *a, size_t padded_bytes);
+
 /* Grouped launches: one synchronous command buffer, same weights as
  * ordinary resident matvec. Params are packed 48-byte records. */
 int ll_metal_run_batch(void *vh, const char *kernel, int kernel_stride,
