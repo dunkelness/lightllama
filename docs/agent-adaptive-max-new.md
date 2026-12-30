@@ -13,9 +13,10 @@ The cap was shrinking instead of adapting. Long prefill amplified each retry.
   offset. No partial source is committed and no partial shell/edit executes.
   A completed explicit write_chunk commit still checks permission and original
   file fingerprint. If source cannot be recovered, re-ask with a larger cap.
-- Default auto action-first for explicit file mutations; /think on and
-  explicit reasoning budgets retain their behavior. Set
-  LIGHTLLAMA_AGENT_ACTION_FIRST=0 for the previous new-task behavior.
+- Preserve automatic thinking for new tasks, including visible reasoning.
+  Optional LIGHTLLAMA_AGENT_ACTION_FIRST=1 prioritizes tool actions for explicit
+  file mutations. Resumed or stalled tasks retain the existing action-first
+  policy; /think on and explicit reasoning budgets keep their behavior.
 - Exact simple directory-listing requests execute locally without model
   prefill. Other requests still use the agent. LIGHTLLAMA_AGENT_DIRECT_LIST=0
   restores inference for those phrases. Follow-ups across directory grants
