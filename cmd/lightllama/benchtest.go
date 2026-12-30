@@ -20,7 +20,7 @@ import (
 const benchtestPrompt = "dime los dias de la semana"
 type benchtestOptions struct {
  model, backend, profiles, report string
- repeat, maxNew, timeout int
+ repeat, maxNew, timeout, prefillRows int
  full, json, ssdMatrix, prefillLong bool
 }
 type benchtestProfile struct {
@@ -35,6 +35,9 @@ type benchtestRun struct {
  Env map[string]string `json:"env"`
  Wall, Load, TTFT, Decode, Overall, P95 float64
  Tokens int
+ PromptTokens int `json:"prompt_tokens"`
+ PrefillTokPerS float64 `json:"prefill_tok_s"`
+ DecodeMSPerToken float64 `json:"decode_ms_per_token"`
  TokenHash string
  Identity string
  EOS bool
@@ -62,11 +65,13 @@ func parseBenchtest(args []string, out io.Writer) (benchtestOptions,error) {
  f.StringVar(&o.report,"report","","also write JSON to a new file (never overwrites)")
  f.BoolVar(&o.full,"full",false,"all profiles and an additional coding prompt")
  f.BoolVar(&o.prefillLong,"prefill-long",false,"synthetic long HTML context (prefill-only focused chat workload)")
+ f.IntVar(&o.prefillRows,"prefill-rows",32,"HTML rows in long context (128 approximates a large agent prompt)")
  f.BoolVar(&o.json,"json",false,"JSON report on stdout")
  f.BoolVar(&o.ssdMatrix,"ssd-matrix",false,"isolated cold CDN runs at 2, 5, 10 GiB SSD caps (may be slow)")
  f.Usage=func(){fmt.Fprintln(out,"usage: lightllama benchtest [model] [options]");f.PrintDefaults()}
  if err:=f.Parse(args);err!=nil{return o,err}
  if f.NArg()!=0 || o.repeat<1 || o.repeat>20 || o.maxNew<1 || o.maxNew>1024 || o.timeout<1 || o.timeout>86400 {return o,fmt.Errorf("benchtest: invalid arguments (repeat 1..20, max-new 1..1024, timeout 1..86400)")}
+ if o.prefillRows<1 || o.prefillRows>256 || (!o.prefillLong && o.prefillRows!=32) {return o,fmt.Errorf("benchtest: --prefill-rows 1..256 requires --prefill-long")}
  if o.backend!="auto" && o.backend!="cpu" && o.backend!="metal" {return o,fmt.Errorf("benchtest: invalid backend %q",o.backend)}
  if o.ssdMatrix && (o.full || o.prefillLong || o.profiles!="" || isLocalGGUFSpec(o.model)){return o,fmt.Errorf("benchtest: --ssd-matrix requires CDN model and cannot be combined with --full or --profiles")}
  return o,nil
@@ -107,10 +112,12 @@ func benchtestProfiles(o benchtestOptions)([]benchtestProfile,error){
  return ps,nil
 }
 // Synthetic reproducible source context; never opens or changes user files.
-func benchtestLongPrompt()string {
+func benchtestLongPrompt(rows ...int)string {
+ n:=32
+ if len(rows)>0 && rows[0]>0 {n=rows[0]}
  var b strings.Builder
  b.WriteString("Revisa este HTML de una calculadora. Di solo si hay etiquetas de cierre incorrectas.\n<!doctype html><html><body><main>\n")
- for i:=0;i<32;i++ {fmt.Fprintf(&b,"<div class=\"key\"><label for=\"key%d\">Función %d</label><button id=\"key%d\" type=\"button\">Calcular</button></div>\n",i,i,i)}
+ for i:=0;i<n;i++ {fmt.Fprintf(&b,"<div class=\"key\"><label for=\"key%d\">Función %d</label><button id=\"key%d\" type=\"button\">Calcular</button></div>\n",i,i,i)}
  b.WriteString("</main></body></html>")
  return b.String()
 }
@@ -130,7 +137,7 @@ func executeBenchtest(o benchtestOptions,runner benchmarkRunner,progress io.Writ
  }
  workloads:=[]struct{name,prompt string}{{"weekdays",benchtestPrompt}}
  if o.full {workloads=append(workloads,struct{name,prompt string}{"coding","Crea un HTML y JavaScript de una calculadora científica. Devuelve el código completo."})}
- if o.prefillLong {workloads=[]struct{name,prompt string}{{"prefill-html",benchtestLongPrompt()}}}
+ if o.prefillLong {workloads=[]struct{name,prompt string}{{"prefill-html",benchtestLongPrompt(o.prefillRows)}}}
  failures:=0
  for _,w:=range workloads {
   for round:=0;round<o.repeat;round++ {
@@ -149,6 +156,9 @@ func executeBenchtest(o benchtestOptions,runner benchmarkRunner,progress io.Writ
     if len(child.Report.Runs)==1 {
      m:=child.Report.Runs[0];tot:=sumMetricsPhases(append(append([]metricsPhase(nil),child.Report.Phases...),m.Phases...))
      r.TTFT=m.TTFTInclLoadSecs;r.Decode=m.DecodeTokPerS;r.Overall=m.OverallTokPerS;r.P95=m.TokenLatencyP95Ms
+     r.PromptTokens=m.PromptTokens
+     if m.Pipeline!=nil && m.Pipeline.PrefillS>0 {r.PrefillTokPerS=float64(m.Pipeline.PrefillTokens)/m.Pipeline.PrefillS}
+     if r.Decode>0 {r.DecodeMSPerToken=1000/r.Decode}
      r.Tokens=m.Generated;r.EOS=m.HitEOS;r.TokenHash=benchtestTokenHash(m.Tokens);r.Pipeline=m.Pipeline
      r.CDNBytes=tot.CDNBytes;r.CDNFetched=tot.CDNFetches;r.CacheHits=tot.CacheHits;r.CacheMisses=tot.CacheMisses;r.RAMHits=tot.MemHits;r.LocalHits=tot.LocalHits
      if r.State=="cold-empty" && (r.LocalHits>0 || child.Report.LocalModelPath!=""){r.Error="not CDN-cold: local weights used"}
@@ -174,6 +184,7 @@ func printBenchtest(rep benchtestReport,out io.Writer){
  for _,p:=range rep.Profiles {b,_:=json.Marshal(p.Env);fmt.Fprintf(out,"profile %s %s\n",p.Name,b)}
  for _,r:=range rep.Runs {
   fmt.Fprintf(out,"%s %s #%d cache=%s tokens=%d eos=%t identity=%s hash=%s decode=%.3f tok/s ttft_incl_load=%.3fs overall=%.3f wall=%.3fs load=%.3fs p95=%.1fms cdn=%.2fMiB fetches=%d hits=%d ram_hits=%d misses=%d local_hits=%d peak_rss=%.1fMiB cache_before=%.1fMiB cache_after=%.1fMiB error=%q\n",r.Workload,r.Profile,r.Round,r.State,r.Tokens,r.EOS,r.Identity,r.TokenHash,r.Decode,r.TTFT,r.Overall,r.Wall,r.Load,r.P95,float64(r.CDNBytes)/(1<<20),r.CDNFetched,r.CacheHits,r.RAMHits,r.CacheMisses,r.LocalHits,float64(r.PeakRSS)/(1<<20),float64(r.CacheBytesBefore)/(1<<20),float64(r.CacheBytesAfter)/(1<<20),r.Error)
+  fmt.Fprintf(out,"  cost prompt_tokens=%d prefill_tok_s=%.3f decode_ms_per_token=%.1f target_5_tok_s_ms=200\n",r.PromptTokens,r.PrefillTokPerS,r.DecodeMSPerToken)
   if r.Pipeline!=nil {b,_:=json.Marshal(r.Pipeline);fmt.Fprintf(out,"pipeline %s\n",b)}
  }
  // Keep cold and as-found separate; mismatched tokens cannot enter medians.
