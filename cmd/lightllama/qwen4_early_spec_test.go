@@ -7,7 +7,7 @@ import (
  "reflect"
  "testing"
 )
-func TestEarlyLearnerConservativeVotes(t *testing.T){
+func TestQwen4EarlyLearnerConservativeVotes(t *testing.T){
  var l earlyDraftLearner
  s:=earlySignature(7,[]float32{-1,2,3,-4,5,6,7,-8,9})
  if _,ok:=l.predict(s);ok{t.Fatal("untrained sketch proposed token")}
@@ -50,7 +50,7 @@ func TestQwen4EarlySpecSharedLayersExact(t *testing.T){
  }
 }
 
-func TestPLEPrefillJoinChangedChunkExact(t *testing.T){
+func TestQwen4PLEPrefillJoinChangedChunkExact(t *testing.T){
  m:=qwen4SyntheticModel(t,qwen4SyntheticInfo())
  prev:=[]int{1,2}
  tokens:=[]int{3,4,5,6}
@@ -63,7 +63,7 @@ func TestPLEPrefillJoinChangedChunkExact(t *testing.T){
  }
 }
 
-func TestEarlyLearnerPersistentAndBounded(t *testing.T) {
+func TestQwen4EarlyLearnerPersistentAndBounded(t *testing.T) {
  path:=filepath.Join(t.TempDir(),"draft.bin")
  s:=earlySignature(7,[]float32{-1,2,3,-4,5,6,7,-8,9})
  var a,b earlyDraftLearner
