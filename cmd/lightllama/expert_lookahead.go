@@ -27,8 +27,9 @@ type expertLookahead struct {
  feedbackCalls int
  lastLateNS,lastLateCount int64
  layerNS float64
+ layerNSBatch, layerNSDecode float64 // do not mix 64-position prefill and single-token layer times
 }
-type lookaheadForecast struct { target, distance int; ids []int }
+type lookaheadForecast struct { target, distance int; ids []int; deadlineNS int64 }
 type expertLookaheadFrame struct {
  routes [maxExpertLookahead+1][][]int
  routeLayer [maxExpertLookahead+1]int
@@ -147,7 +148,7 @@ func (p *expertLookahead) observe(frame *expertLookaheadFrame, layer int, choice
  p.mu.Lock()
  defer p.mu.Unlock()
  p.dirty++
- p.updateLead(frame,layer)
+ p.updateLead(frame,layer,len(choices)>1)
  quality:=&p.quality
  if len(choices)>1 {quality=&p.qualityBatch}
  if frame.pending==nil {frame.pending=make(map[int][]lookaheadForecast);frame.scheduled=make(map[[2]int]bool)}
@@ -174,7 +175,7 @@ func (p *expertLookahead) observe(frame *expertLookaheadFrame, layer int, choice
   ids:=p.forecast(layer,d,current)
   if len(ids)==0 {continue}
   target:=layer+d
-  frame.pending[target]=append(frame.pending[target],lookaheadForecast{target,d,ids})
+  frame.pending[target]=append(frame.pending[target],lookaheadForecast{target:target,distance:d,ids:ids})
   q:=quality[d]
   // Far horizons start as shadow forecasts until measured precision is
   // useful; distance two can start early on sufficiently strong rows.
@@ -186,7 +187,11 @@ func (p *expertLookahead) observe(frame *expertLookaheadFrame, layer int, choice
    if frame.scheduled[k] || remaining<=0 {continue}
    frame.scheduled[k]=true;selected=append(selected,id);remaining--
   }
-  if len(selected)>0 {plans=append(plans,lookaheadForecast{target,d,selected})}
+  if len(selected)>0 {
+   deadline:=int64(0)
+   if routedAt:=frame.routeTime[layer].Load();routedAt>0 && p.layerNS>0 {deadline=routedAt+int64(float64(d)*p.layerNS)}
+   plans=append(plans,lookaheadForecast{target:target,distance:d,ids:selected,deadlineNS:deadline})
+  }
  }
  lookaheadPlanNS.Add(int64(time.Since(started)))
  return plans
@@ -198,14 +203,17 @@ func (p *expertLookahead) observe(frame *expertLookaheadFrame, layer int, choice
 // causal speed-up. Global late-wait counters may include other sessions;
 // exact inference is independent of every decision here.
 var lookaheadLeadChanges atomic.Int64
-func (p *expertLookahead) updateLead(frame *expertLookaheadFrame,layer int){
- if !speedEnvEnabled("LIGHTLLAMA_ADAPTIVE_LOOKAHEAD"){p.lead=2;return}
+func (p *expertLookahead) updateLead(frame *expertLookaheadFrame,layer int,batch bool){
+ ns:=&p.layerNSDecode
+ if batch {ns=&p.layerNSBatch}
  if layer>0 && layer<len(frame.routeTime){
   a,b:=frame.routeTime[layer-1].Load(),frame.routeTime[layer].Load()
   if dt:=b-a;a>0 && dt>0 && dt<30_000_000_000 {
-   if p.layerNS==0{p.layerNS=float64(dt)}else{p.layerNS=.875*p.layerNS+.125*float64(dt)}
+   if *ns==0{*ns=float64(dt)}else{*ns=.875 * (*ns)+.125*float64(dt)}
   }
  }
+ p.layerNS=*ns
+ if !speedEnvEnabled("LIGHTLLAMA_ADAPTIVE_LOOKAHEAD"){p.lead=2;return}
  nowNS,nowCount:=expertPrefetchLateNS.Load(),expertPrefetchLateJoins.Load()
  if p.feedbackCalls==0{p.lastLateNS,p.lastLateCount=nowNS,nowCount}
  p.feedbackCalls++
@@ -224,4 +232,18 @@ func (p *expertLookahead) horizonOrder() []int{
  order=append(order,lead)
  for d:=2;d<=p.distance;d++{if d!=lead{order=append(order,d)}}
  return order
+}
+
+// Bound optional CDN bytes by the observed time until the target layer.
+// EWMA throughput is per request, not aggregate; allow at most four
+// speculative transfer lanes, shrinking as the gate fills. Keep 25% of
+// the estimate for latency/variance. Unknown throughput retains the
+// existing byte cap so a first run can gather measurements.
+func deadlinePrefetchBytes(cap,remainingNS,bps int64,inflight int) int64 {
+ if cap<=0 || remainingNS<=0 {return 0}
+ if bps<=0 {return cap}
+ lanes:=max(1,4-min(3,inflight))
+ est:=float64(remainingNS)/1e9*float64(bps)*float64(lanes)*0.75
+ if est>=float64(cap) {return cap}
+ return int64(est)
 }

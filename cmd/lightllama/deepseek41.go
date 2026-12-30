@@ -49,6 +49,7 @@ import (
 	"os"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -1772,6 +1773,7 @@ type ds41ExpertCache struct {
 	stageKeys map[int]map[int]bool
 	stageEpoch map[int]uint64
 	stageUsed, stageLost int64
+	stageGateCalls uint64
 	budget int64
 	adaptive bool
 	sem    chan struct{}
@@ -1811,7 +1813,7 @@ func (c *ds41ExpertCache) get(layer, expert int) (*ds41ExpertEntry, bool) {
 		c.clock++
 		e.lastUse = c.clock
 		if e.demands<65535 {e.demands++}
-		if e.staged { e.staged=false; c.stagedBytes-=e.bytes; delete(c.stageKeys[layer],expert); c.stageUsed++; expertStageUsed.Add(1) }
+		if e.staged { e.staged=false; c.stagedBytes-=e.bytes; delete(c.stageKeys[layer],expert); c.stageUsed++; c.decayStageFeedbackLocked(); expertStageUsed.Add(1) }
 		return e, false
 	}
 	e = &ds41ExpertEntry{ready: make(chan struct{}),demands:1}
@@ -1917,8 +1919,26 @@ func (c *ds41ExpertCache) dropStageLocked(key [2]int,e *ds41ExpertEntry) {
 	delete(c.stageKeys[key[0]],key[1])
 	c.stageLost++
 	expertStageDropped.Add(1)
+	c.decayStageFeedbackLocked()
+}
+
+// Count not only speculative entries that miss their router, but also
+// slow/failed reads that never become resident. In a long prefill these
+// were previously invisible to adaptation and could waste nearly every
+// host staging request. Periodic probes can recover when locality changes.
+func (c *ds41ExpertCache) decayStageFeedbackLocked() {
 	if c.stageUsed+c.stageLost>=512 {c.stageUsed/=2;c.stageLost/=2}
 }
+func (c *ds41ExpertCache) stageProbeAllowedLocked() bool {
+	if !speedEnvEnabled("LIGHTLLAMA_STAGE_PROBE") {return true}
+	c.stageGateCalls++
+	total:=c.stageUsed+c.stageLost
+	if total<32 {return true}
+	if c.stageUsed*10<total {return c.stageGateCalls%16==0}
+	if c.stageUsed*5<total {return c.stageGateCalls%4==0}
+	return true
+}
+var stageProbeSkipped atomic.Int64
 
 // At the exact router decision, release unused speculative weights of this
 // layer immediately. An outstanding read for this epoch cannot be admitted
@@ -1961,6 +1981,8 @@ func (c *ds41ExpertCache) stageVictimLocked(need int64) ([2]int,*ds41ExpertEntry
 // demand or starts a CDN fetch. Only cold confirmed entries may be reclaimed.
 func (c *ds41ExpertCache) stagePredicted(layer int, ids []int) {
 	if c.residentLoader == nil || nativeResources.level.Load() > 0 { return }
+	c.mu.Lock();allow:=c.stageProbeAllowedLocked();c.mu.Unlock()
+	if !allow {stageProbeSkipped.Add(int64(len(ids)));return}
 	for _, id := range ids {
 		key := [2]int{layer,id}
 		c.mu.Lock()
@@ -1982,18 +2004,18 @@ func (c *ds41ExpertCache) stagePredicted(layer int, ids []int) {
 		go func(key [2]int,epoch uint64) {
 			defer func(){ c.mu.Lock(); delete(c.stagePending,key); c.mu.Unlock(); <-c.sem }()
 			w, _, err := c.residentLoader(key[0],key[1])
-			if err != nil { expertStageMisses.Add(1); return }
+			if err != nil { c.mu.Lock();c.stageLost++;c.decayStageFeedbackLocked();c.mu.Unlock();expertStageMisses.Add(1); return }
 			size := expertWeightsBytes(w)
 			c.mu.Lock()
 			defer c.mu.Unlock()
 			budget := c.budget
 			if c.adaptive { budget=resourceScaledBudget(budget,nativeResources.level.Load()) }
 			if c.entries[key]!=nil || size<=0 || c.stageEpoch[key[0]]!=epoch || c.stagedBytes+size>c.stageLimitLocked(budget) || nativeResources.level.Load()>0 {
-				expertStageDropped.Add(1); return
+				c.stageLost++;c.decayStageFeedbackLocked();expertStageDropped.Add(1); return
 			}
 			if need:=c.bytes+size-budget;need>0 {
 				victimKey,victim:=c.stageVictimLocked(need)
-				if victim==nil {expertStageDropped.Add(1);return}
+				if victim==nil {c.stageLost++;c.decayStageFeedbackLocked();expertStageDropped.Add(1);return}
 				delete(c.entries,victimKey);c.bytes-=victim.bytes
 			}
 			e := &ds41ExpertEntry{w:w,bytes:size,ready:make(chan struct{}),staged:true}

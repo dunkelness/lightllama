@@ -60,6 +60,7 @@ type perfSnapshot struct {
  multiFFNGroups,multiFFNPositions,ssmPairGroups int64
  prefillPositions,prefillChunks,prefillReused,prefillNS,farPlanNS int64
  embeddingAvoided,pleAvoided,tuneUps,tuneDowns,leadChanges int64
+ gpuShadowHints,gpuShadowEvicted,deadlineClamps,stageSkipped int64
  farPredicted,farHits,farScheduled [maxExpertLookahead+1]int64
 }
 func capturePerfSnapshot() perfSnapshot {
@@ -80,6 +81,7 @@ func capturePerfSnapshot() perfSnapshot {
  p.expertPrefetchLateJoins,p.expertPrefetchLateNS, p.plePrefillJoinNS=expertPrefetchLateJoins.Load(),expertPrefetchLateNS.Load(),plePrefillJoinNS.Load()
  for i:=range p.cdnClassCount {p.cdnClassCount[i]=cdnMissClassCount[i].Load();p.cdnClassBytes[i]=cdnMissClassBytes[i].Load()}
  p.gpuSpecSkipped=gpuSpeculationSkipped.Load()
+ p.gpuShadowHints,p.gpuShadowEvicted,p.deadlineClamps,p.stageSkipped=gpuShadowHints.Load(),gpuShadowEvictedBytes.Load(),prefetchDeadlineClamps.Load(),stageProbeSkipped.Load()
  p.embeddingAvoided,p.pleAvoided,p.tuneUps,p.tuneDowns,p.leadChanges=prefillEmbeddingRowsAvoided.Load(),prefillPLERowsAvoided.Load(),prefillTuneUps.Load(),prefillTuneDowns.Load(),lookaheadLeadChanges.Load()
  p.prefillPositions,p.prefillChunks,p.prefillReused,p.prefillNS,p.farPlanNS=prefillPositionCount.Load(),prefillChunkCount.Load(),prefillReusedCount.Load(),prefillTotalNS.Load(),lookaheadPlanNS.Load()
  for d:=2;d<=maxExpertLookahead;d++ {p.farPredicted[d]=lookaheadPredicted[d].Load();p.farHits[d]=lookaheadHits[d].Load();p.farScheduled[d]=lookaheadScheduled[d].Load()}
@@ -117,6 +119,7 @@ func formatPerfReport(t *turnStats, a,b perfSnapshot) string {
  fmt.Fprintf(&s,"[perf] predict_hits=%d predicted=%d routed=%d prefetch_used_mb=%.2f prefetch_wasted_mb=%.2f plan_calls=%d plan_s=%.3f staged=%d ready=%d used=%d dropped=%d not_local=%d\n",t.Cache.PredictHits,t.Cache.PredictTotal,t.Cache.PredictActual,float64(t.Cache.PrefetchUsedBytes)/(1<<20),float64(t.Cache.PrefetchWastedBytes)/(1<<20),b.plans-a.plans,time.Duration(b.planNS-a.planNS).Seconds(),b.requested-a.requested,b.ready-a.ready,b.used-a.used,b.dropped-a.dropped,b.misses-a.misses)
  fmt.Fprintf(&s,"[perf] expert_prefetch_ready_ram=%d ready_ssd=%d late_joins=%d late_wait_sum_s=%.3f ple_prefill_join_s=%.3f\n",b.expertPrefetchReadyRAM-a.expertPrefetchReadyRAM,b.expertPrefetchReadySSD-a.expertPrefetchReadySSD,b.expertPrefetchLateJoins-a.expertPrefetchLateJoins,time.Duration(b.expertPrefetchLateNS-a.expertPrefetchLateNS).Seconds(),time.Duration(b.plePrefillJoinNS-a.plePrefillJoinNS).Seconds())
  fmt.Fprintf(&s,"[perf] stale_route_plans=%d cdn_ram_only_admitted_mib=%.3f ram_only_used_mib=%.3f ram_only_wasted_mib=%.3f async_small_stores=%d\n",b.stalePlans-a.stalePlans,float64(b.ramOnlyAdmitted-a.ramOnlyAdmitted)/(1<<20),float64(b.ramOnlyUsed-a.ramOnlyUsed)/(1<<20),float64(b.ramOnlyWasted-a.ramOnlyWasted)/(1<<20),b.asyncSmallStores-a.asyncSmallStores)
+ fmt.Fprintf(&s,"[perf] gpu_shadow_hints=%d gpu_shadow_evicted_mib=%.2f prefetch_deadline_clamps=%d stage_probe_skipped=%d\n",b.gpuShadowHints-a.gpuShadowHints,float64(b.gpuShadowEvicted-a.gpuShadowEvicted)/(1<<20),b.deadlineClamps-a.deadlineClamps,b.stageSkipped-a.stageSkipped)
  fmt.Fprintf(&s,"[perf] gpu_prefill_ffn_groups=%d gpu_prefill_ffn_positions=%d gpu_ssm_pair_groups=%d\n",b.multiFFNGroups-a.multiFFNGroups,b.multiFFNPositions-a.multiFFNPositions,b.ssmPairGroups-a.ssmPairGroups)
  fmt.Fprintf(&s,"[perf] trunk_gpu_hits=%d trunk_host_weight_mib_avoided=%.2f trunk_host_fallbacks=%d trunk_prefetch_skips=%d\n",b.trunkHits-a.trunkHits,float64(b.trunkBytes-a.trunkBytes)/(1<<20),b.trunkFallbacks-a.trunkFallbacks,b.trunkPrefetchSkipped-a.trunkPrefetchSkipped)
  fmt.Fprintf(&s,"[perf] plan_fast=%d plan_record_s=%.3f plan_predict_s=%.3f plan_schedule_s=%.3f head_merged_groups=%d head_merged_rows=%d\n",b.fastPlans-a.fastPlans,time.Duration(b.planRecordNS-a.planRecordNS).Seconds(),time.Duration(b.planPredictNS-a.planPredictNS).Seconds(),time.Duration(b.planScheduleNS-a.planScheduleNS).Seconds(),b.headMergedGroups-a.headMergedGroups,b.headMergedRows-a.headMergedRows)

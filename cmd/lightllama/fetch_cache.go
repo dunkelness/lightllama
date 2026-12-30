@@ -51,6 +51,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -219,6 +220,8 @@ type fetchMemEntry struct {
 	prefetched bool // admitted by prefetch, not yet demanded: evict first
 	ramOnlyPrefetch bool // no SSD copy was admitted
 	elem       *list.Element
+	prefetchElem *list.Element // same ordering as memLRU, only speculative entries
+	gpuShadowElem *list.Element // durable host copy while GPU had verified weights
 }
 
 type fetchCall struct {
@@ -238,12 +241,12 @@ type expertFetchCache struct {
 	index     map[string]*fetchCacheEntry
 	stored    int64
 	memLRU    *list.List // *fetchMemEntry
+	memSpecLRU *list.List // speculative-only LRU; O(1) victim selection
+	memGPUShadow *list.List // eligible only for demand eviction
 	memIndex  map[string]*fetchMemEntry
 	memStored int64
-	// memPrefetched counts flagged RAM entries, so victim choice
-	// is O(1) when none exist (the steady state once predictions
-	// are demanded) instead of scanning the whole RAM LRU on
-	// every admission.
+	// memPrefetched is retained as an exact accounting invariant;
+	// memSpecLRU supplies O(1) victims even when it is nonzero.
 	memPrefetched int
 	inflight      map[string]*fetchCall
 	// unusedPrefetchBytes is the evictable-by-prefetch total
@@ -304,6 +307,8 @@ func newExpertFetchCache(cfg fetchCacheConfig) *expertFetchCache {
 		lru:            list.New(),
 		index:          map[string]*fetchCacheEntry{},
 		memLRU:         list.New(),
+		memSpecLRU:     list.New(),
+		memGPUShadow:   list.New(),
 		memIndex:       map[string]*fetchMemEntry{},
 		inflight:       map[string]*fetchCall{},
 		prefetchQueued: map[string]bool{},
@@ -396,6 +401,8 @@ func (c *expertFetchCache) adjustPrefetchContribLocked(e *fetchCacheEntry, befor
 }
 
 func (c *expertFetchCache) removeEntryLocked(e *fetchCacheEntry, deleteFile bool) {
+	// Never keep a GPU-shadow eviction hint once its durable backup is lost.
+	if me:=c.memIndex[e.key]; me!=nil { c.memClearGPUShadowLocked(me) }
 	c.unusedPrefetchBytes -= prefetchContrib(e)
 	if cur, ok := c.index[e.key]; ok && cur == e {
 		delete(c.index, e.key)
@@ -439,14 +446,14 @@ func (c *expertFetchCache) applyRetention(key string, want int64, reuseProb floa
 	if me, ok := c.memIndex[key]; ok && (want <= 0 || int64(len(me.data)) == want) {
 		switch {
 		case reuseProb >= 0.35:
-			c.memLRU.MoveToBack(me.elem)
+			if me.gpuShadowElem==nil {c.memMoveLocked(me,true)}
 			action = retentionPromoted
 		case reuseProb < 0.03:
 			if !me.prefetched {
 				// Demand already proved this data useful. Prediction
 				// can change rank, but cannot create a miss by itself.
 				// Especially important if RAM holds the only copy.
-				c.memLRU.MoveToFront(me.elem)
+				c.memMoveLocked(me,false)
 				action = retentionDemoted
 				break
 			}
@@ -455,7 +462,7 @@ func (c *expertFetchCache) applyRetention(key string, want int64, reuseProb floa
 			evictedBytes += int64(len(me.data))
 			action = retentionEvicted
 		case reuseProb < 0.12:
-			c.memLRU.MoveToFront(me.elem)
+			c.memMoveLocked(me,false)
 			action = retentionDemoted
 		}
 	}
@@ -591,6 +598,8 @@ func (c *expertFetchCache) prefetchCanFitLocked(key string, want int64) bool {
 
 // memRemoveLocked drops one RAM entry, keeping counters exact.
 func (c *expertFetchCache) memRemoveLocked(e *fetchMemEntry) {
+	c.memClearGPUShadowLocked(e)
+	if e.prefetchElem!=nil {c.memSpecLRU.Remove(e.prefetchElem);e.prefetchElem=nil}
 	c.memLRU.Remove(e.elem)
 	delete(c.memIndex, e.key)
 	c.memStored -= int64(len(e.data))
@@ -606,7 +615,9 @@ func (c *expertFetchCache) memRemoveLocked(e *fetchMemEntry) {
 
 // memClearPrefetchedLocked marks a RAM entry demanded/proven.
 func (c *expertFetchCache) memClearPrefetchedLocked(e *fetchMemEntry) {
+	c.memClearGPUShadowLocked(e) // CPU demand makes this host copy useful again
 	if e.prefetched {
+		if e.prefetchElem!=nil {c.memSpecLRU.Remove(e.prefetchElem);e.prefetchElem=nil}
 		e.prefetched = false
 		c.memPrefetched--
 		if e.ramOnlyPrefetch {
@@ -617,31 +628,68 @@ func (c *expertFetchCache) memClearPrefetchedLocked(e *fetchMemEntry) {
 	}
 }
 
-// memVictimLocked picks the RAM eviction victim: the coldest
-// prefetched-not-yet-demanded entry first (a prediction must never
-// displace proven data), else — demand admission only — the coldest
-// entry overall. prefetchOnly refuses demanded victims, so a
-// prefetch that cannot fit by evicting other prefetches is simply
-// not kept in RAM (it is still on SSD).
+// memMoveLocked maintains the filtered LRU in exactly the same order as
+// the full RAM cache. An isolated speculative entry must not make every
+// unrelated demand eviction scan thousands of demanded chunks.
+func (c *expertFetchCache) memMoveLocked(e *fetchMemEntry, hot bool) {
+	if hot {
+		c.memLRU.MoveToBack(e.elem)
+		if e.prefetchElem!=nil {c.memSpecLRU.MoveToBack(e.prefetchElem)}
+	} else {
+		c.memLRU.MoveToFront(e.elem)
+		if e.prefetchElem!=nil {c.memSpecLRU.MoveToFront(e.prefetchElem)}
+	}
+}
+
+var gpuShadowHints, gpuShadowEvictedBytes, prefetchDeadlineClamps atomic.Int64
+
+func (c *expertFetchCache) memClearGPUShadowLocked(e *fetchMemEntry) {
+	if e.gpuShadowElem!=nil {
+		c.memGPUShadow.Remove(e.gpuShadowElem)
+		e.gpuShadowElem=nil
+	}
+}
+
+// A verified GPU-resident expert is a good candidate to relinquish
+// duplicated host cache bytes, but ONLY if a durable disk fallback exists.
+// This is an eviction priority, not an immediate removal, pin or GPU
+// lifetime promise. If Metal evicts the weights next, exact demand falls
+// through the normal host/SSD/CDN path. Never mark RAM-only entries.
+func (c *expertFetchCache) markGPUBacked(key string,want int64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	me:=c.memIndex[key]
+	if me==nil || me.prefetched || me.gpuShadowElem!=nil || int64(len(me.data))!=want {return}
+	e:=c.lookupLocked(key)
+	if e==nil || !e.ready || e.size!=want {return}
+	me.gpuShadowElem=c.memGPUShadow.PushBack(me)
+	gpuShadowHints.Add(1)
+}
+
+// Demand evicts unused speculative entries, then verified duplicate
+// GPU-backed RAM copies with durable SSD backups, then plain LRU. A
+// speculative admission can NEVER evict a demanded RAM entry.
 func (c *expertFetchCache) memVictimLocked(prefetchOnly bool) *fetchMemEntry {
-	if c.memPrefetched == 0 {
-		if prefetchOnly {
-			return nil
+	if el:=c.memSpecLRU.Front();el!=nil {return el.Value.(*fetchMemEntry)}
+	if prefetchOnly {return nil}
+	for el:=c.memGPUShadow.Front();el!=nil;el=c.memGPUShadow.Front() {
+		me:=el.Value.(*fetchMemEntry)
+		e:=c.lookupLocked(me.key)
+		if e!=nil && e.ready && e.size==int64(len(me.data)) {
+			// Cache index tracks internal removals; stat also rejects
+			// a backup deleted/truncated externally since our hint.
+			if info,err:=os.Stat(e.path);err==nil && info.Size()==e.size {
+				return me
+			}
 		}
-		if front := c.memLRU.Front(); front != nil {
-			return front.Value.(*fetchMemEntry)
-		}
-		return nil
+		c.memClearGPUShadowLocked(me)
 	}
-	for el := c.memLRU.Front(); el != nil; el = el.Next() {
-		if e := el.Value.(*fetchMemEntry); e.prefetched {
-			return e
-		}
-	}
-	return nil // unreachable while memPrefetched is exact
+	if front:=c.memLRU.Front();front!=nil {return front.Value.(*fetchMemEntry)}
+	return nil
 }
 
 func (c *expertFetchCache) memEvictLocked(e *fetchMemEntry) {
+	if e.gpuShadowElem!=nil {gpuShadowEvictedBytes.Add(int64(len(e.data)))}
 	c.memRemoveLocked(e)
 	c.metrics.MemEvictions++
 }
@@ -697,6 +745,7 @@ func (c *expertFetchCache) memAdmitPrefetchLocked(key string, data []byte) bool 
 	c.memIndex[key] = e
 	c.memStored += int64(len(data))
 	c.memPrefetched++
+	e.prefetchElem=c.memSpecLRU.PushBack(e)
 	c.metrics.PrefetchRAMAdmitted++
 	c.metrics.PrefetchRAMBytes += int64(len(data))
 	return true
@@ -1766,7 +1815,7 @@ func (s *shardSet) prefetchNextLayerPlan(layer int, choices []ExpertChoice, stag
 	expertPlanPredictNS.Add(int64(time.Since(predictStart)))
 	scheduleStart:=time.Now()
 	defer func(){expertPlanScheduleNS.Add(int64(time.Since(scheduleStart)))}()
-	if len(decode)>0 && decode[0] {predicted=filterGPUResidentPredictions(s.gpuNamespace.Load(),layer+1,predicted)}
+	if len(decode)>0 && decode[0] {predicted=s.filterResidentExpertForecast(layer+1,predicted)}
 	if stage!=nil && len(predicted)>0 {
 		stageIDs:=predicted
 		if fast {stageIDs=stageIDs[:min(2,len(stageIDs))]}
@@ -1786,6 +1835,35 @@ func (s *shardSet) prefetchNextLayerPlan(layer int, choices []ExpertChoice, stag
 	}
 	scheduled,_:=s.schedulePredictedExperts(layer+1,predicted,budget)
 	return scheduled
+}
+
+// Keep the GPU lock out of the SSD/RAM cache critical section: the
+// existing residency filter returns a snapshot, then we label only the
+// experts skipped by that snapshot. All keys use the exact tensor geometry
+// and namespace used by normal demand (including split/fused tensor files).
+func (s *shardSet) filterResidentExpertForecast(layer int, ids []int) []int {
+	out:=filterGPUResidentPredictions(s.gpuNamespace.Load(),layer,ids)
+	if len(out)==len(ids) || !speedEnvEnabled("LIGHTLLAMA_CACHE_COORDINATION") {return out}
+	c:=defaultExpertFetchCache()
+	for _,id:=range ids {
+		keep:=false
+		for _,next:=range out {if next==id {keep=true;break}}
+		if keep {continue}
+		for _,part:=range []string{"gate","up","down","gate_up"} {
+			name:=fmt.Sprintf("blk.%d.ffn_%s_exps.weight",layer,part)
+			sm,t,start,size,ok:=s.indexExpertSliceRange(name,id)
+			if !ok {
+				st,found:=s.tensor(name)
+				if !found {continue}
+				sm,t=s.shardModel(st.Shard),st.Tensor
+				var err error
+				start,size,err=expertSliceGeometry(s.Shards[st.Shard],t,id)
+				if err!=nil {continue}
+			}
+			c.markGPUBacked(expertCacheKey(sm,t,id,start,size),size)
+		}
+	}
+	return out
 }
 
 // Same geometry, cache deduplication and demand-priority pool for every
@@ -1873,13 +1951,20 @@ func (s *shardSet) prefetchLookahead(plans []lookaheadForecast, stage func(int,[
 	for _,p:=range plans {
 		if nativeResources.level.Load()!=0 {break}
 		ids:=p.ids
-		if decode {ids=filterGPUResidentPredictions(s.gpuNamespace.Load(),p.target,ids)}
+		if decode {ids=s.filterResidentExpertForecast(p.target,ids)}
 		if len(ids)==0 {continue}
 		if stage!=nil {stage(p.target,ids)}
 		// Far speculation must not compete with queued real demand.
 		_,waiting:=globalCDNGate.Load().load()
 		if waiting>0 || budget<=0 {continue}
-		n,spent:=s.schedulePredictedExperts(p.target,ids,budget)
+		planBudget:=budget
+		if speedEnvEnabled("LIGHTLLAMA_PREFETCH_TIME_BUDGET") && p.deadlineNS>0 {
+			inflight,_:=globalCDNGate.Load().load()
+			planBudget=deadlinePrefetchBytes(budget,p.deadlineNS-time.Now().UnixNano(),globalCDNThroughput.snapshot(),inflight)
+			if planBudget<budget {prefetchDeadlineClamps.Add(1)}
+		}
+		if planBudget<=0 {continue}
+		n,spent:=s.schedulePredictedExperts(p.target,ids,planBudget)
 		budget-=spent
 		lookaheadScheduled[p.distance].Add(int64(n))
 	}

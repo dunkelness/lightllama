@@ -112,3 +112,28 @@ func TestMoERoutePlanDeadline(t *testing.T) {
  t.Setenv("LIGHTLLAMA_ROUTE_PLAN_DEADLINE","0")
  if frame.nextRoutePassed(1) {t.Fatal("deadline kill switch ignored")}
 }
+
+func TestPrefetchDeadlineBudget(t *testing.T) {
+ const capBytes=int64(24<<20)
+ if got:=deadlinePrefetchBytes(capBytes,100_000_000,0,0);got!=capBytes {t.Fatal("cold EWMA",got)}
+ if got:=deadlinePrefetchBytes(capBytes,0,10<<20,0);got!=0 {t.Fatal("already late",got)}
+ idle:=deadlinePrefetchBytes(capBytes,100_000_000,10<<20,0)
+ busy:=deadlinePrefetchBytes(capBytes,100_000_000,10<<20,3)
+ if idle<=busy || busy<=0 || idle>=capBytes {t.Fatalf("bad deadline adaptation: %d / %d",idle,busy)}
+ if got:=deadlinePrefetchBytes(capBytes,1_000_000_000,1<<30,0);got!=capBytes {t.Fatal("hard cap",got)}
+}
+
+func TestAdaptiveStageProbeRecoversAndHasKillSwitch(t *testing.T) {
+ t.Setenv("LIGHTLLAMA_STAGE_PROBE","1")
+ c:=newDS41ExpertCache(nil,1024)
+ if !c.stageProbeAllowedLocked() {t.Fatal("cold probe rejected")}
+ c.stageLost=100;c.stageUsed=1;c.stageGateCalls=0
+ allowed:=0
+ for i:=0;i<32;i++ {if c.stageProbeAllowedLocked(){allowed++}}
+ if allowed!=2 {t.Fatalf("low utility must allow occasional probes, got %d",allowed)}
+ c.stageUsed=80
+ if !c.stageProbeAllowedLocked() {t.Fatal("useful staging not restored")}
+ t.Setenv("LIGHTLLAMA_STAGE_PROBE","0")
+ c.stageUsed=0
+ if !c.stageProbeAllowedLocked() {t.Fatal("kill switch ignored")}
+}
