@@ -1207,18 +1207,26 @@ func (s *chatSession) agentTurn() error {
 		"explicit LIGHTLLAMA_AGENT_MAX_STEPS=%d reached for this turn", maxSteps))
 }
 
-// parseFilesDirective recognises `/files:<path> [task...]` and
-// `/files <path> [task...]` at the start of a line/prompt. The path
-// is the first whitespace-free token after the directive (quote it
-// in --files for paths with spaces).
+// parseFilesDirective recognises the explicit /files: and files:
+// spellings (including pasted Markdown's escaped colon), plus /files
+// followed by whitespace. Bare "files" is not a command, so ordinary
+// prose cannot accidentally enable the agent. Quote paths with spaces.
 func parseFilesDirective(line string) (path, task string, ok bool) {
 	trimmed := strings.TrimSpace(line)
 	var rest string
 	switch {
 	case strings.HasPrefix(trimmed, "/files:"):
 		rest = strings.TrimSpace(strings.TrimPrefix(trimmed, "/files:"))
-	case strings.HasPrefix(trimmed, "/files "):
-		rest = strings.TrimSpace(strings.TrimPrefix(trimmed, "/files "))
+	case strings.HasPrefix(trimmed, "files:"):
+		rest = strings.TrimSpace(strings.TrimPrefix(trimmed, "files:"))
+	case strings.HasPrefix(trimmed, `/files\:`):
+		rest = strings.TrimSpace(strings.TrimPrefix(trimmed, `/files\:`))
+	case strings.HasPrefix(trimmed, `files\:`):
+		rest = strings.TrimSpace(strings.TrimPrefix(trimmed, `files\:`))
+	case trimmed == "/files":
+		return "", "", true
+	case strings.HasPrefix(trimmed, "/files ") || strings.HasPrefix(trimmed, "/files\t"):
+		rest = strings.TrimSpace(trimmed[len("/files"):])
 	default:
 		return "", "", false
 	}

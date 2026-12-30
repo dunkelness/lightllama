@@ -792,7 +792,7 @@ const chatHelp = `Available Commands:
   /stats               Last-response and session statistics (TTFT, tok/s,
                        tokens, RAM, CDN/cache, experts, engine, context/KV)
   /files:<dir> [task]  Grant agent tools over <dir> (+subdirs): list/read/
-                       search/write/edit/shell. /files off revokes.
+                       search/write/edit/shell. files:<dir> also works; /files off revokes.
   /permission <mode>   Agent permissions: ask|auto|full
   /agent               Show agent status
   /clear               Clear session context (keeps the system message)
@@ -927,7 +927,15 @@ func runChat(args []string, in io.Reader, out, errOut io.Writer, interactive boo
 			if line == "" {
 				continue
 			}
-		} else if path, task, ok := parseFilesDirective(line); ok && task != "" && path != "off" {
+		} else if path, task, ok := parseFilesDirective(line); ok {
+			// Recognise aliases even without a task (or when revoking).
+			// Never send explicit file directives to the language model.
+			if path == "" || path == "off" || task == "" {
+				if err := s.agentCommand(line, strings.Fields(line)); err != nil {
+					fmt.Fprintln(errOut, "Error:", err)
+				}
+				continue
+			}
 			if err := s.enableAgent(path, s.agentPerm); err != nil {
 				fmt.Fprintln(errOut, "Error:", err)
 				continue

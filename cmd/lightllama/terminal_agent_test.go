@@ -209,3 +209,45 @@ func TestTerminalAgentPreviewDiff(t *testing.T) {
 		t.Fatalf("preview=%q", preview)
 	}
 }
+
+func TestTerminalAgentFilesAliases(t *testing.T) {
+    for _, prefix := range []string{"/files:", "files:", `/files\:`, `files\:`, "/files ", "/files\t"} {
+        t.Run(prefix, func(t *testing.T) {
+            for _, inline := range []bool{false,true} {
+                path := filepath.Join(t.TempDir(), "con espacios")
+                if err := os.MkdirAll(path, 0o755); err != nil { t.Fatal(err) }
+                replies := []string{
+                    `<tool_call>{"name":"write_file","arguments":{"path":"x.txt","content":"ok"}}</tool_call>`,
+                    "FINAL: creado",
+                }
+                var out, errOut bytes.Buffer
+                directive := prefix + "\"" + path + "\""
+                sep := "\n"
+                if inline { sep = " " }
+                input := directive + sep + "crea x.txt\ny\nfiles:off\n/bye\n"
+                if err := runChat([]string{"qwen2.5:0.5b"}, strings.NewReader(input), &out, &errOut, true, fakeAgentDeps(&replies)); err != nil { t.Fatal(err) }
+                if data, err := os.ReadFile(filepath.Join(path,"x.txt")); err != nil || string(data)!="ok" { t.Fatalf("file=%q err=%v; out=%s stderr=%s",data,err,out.String(),errOut.String()) }
+                if !strings.Contains(out.String(),"allow write_file") || !strings.Contains(out.String(),"Agent off:") { t.Fatalf("out=%s stderr=%s",out.String(),errOut.String()) }
+                if err := os.Remove(filepath.Join(path,"x.txt")); err != nil { t.Fatal(err) }
+            }
+        })
+    }
+    for _, line := range []string{"files are useful", "please files:/tmp/x", "files_extra:/tmp/x"} {
+        if _, _, ok := parseFilesDirective(line); ok { t.Fatalf("ordinary prose parsed as grant: %q",line) }
+    }
+}
+
+func TestTerminalAgentFilesAliasOneShotAndInvalidPath(t *testing.T) {
+    root := t.TempDir()
+    replies := []string{
+        `<tool_call>{"name":"write_file","arguments":{"path":"x.txt","content":"ok"}}</tool_call>`,
+        "FINAL: creado",
+    }
+    var out, errOut bytes.Buffer
+    if err := runChat([]string{"--permission","auto","qwen2.5:0.5b","files:"+root+" crea x.txt"},strings.NewReader(""), &out,&errOut,false,fakeAgentDeps(&replies)); err != nil { t.Fatal(err) }
+    if data, err := os.ReadFile(filepath.Join(root,"x.txt")); err != nil || string(data)!="ok" { t.Fatalf("file=%q err=%v",data,err) }
+    native := &fakeChatEngine{chunks:[]string{"normal"}}
+    out.Reset(); errOut.Reset()
+    if err := runChat([]string{"qwen2.5:0.5b"}, strings.NewReader("files:"+filepath.Join(root,"missing")+" haz esto\n/bye\n"),&out,&errOut,true,chatDepsFor(native,nil,"native")); err != nil { t.Fatal(err) }
+    if native.calls != 0 || !strings.Contains(errOut.String(),"Error:") { t.Fatalf("calls=%d out=%s stderr=%s",native.calls,out.String(),errOut.String()) }
+}
