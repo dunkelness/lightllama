@@ -313,7 +313,7 @@ func agentSystemPrompt(ws *agentWorkspace, perm agentPermission, model Model) st
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s Granted directory: %s. Use tools to read/search/write/edit files there and run shell (cwd=that dir). "+
 		"File tools cannot leave it. Permission=%s. Inspect before editing; after any change, verify it (read/search back or run the relevant test/command) before finishing. "+
-		"Never output file contents as your answer and never repeat a tool call whose result you already have. A write_chunk or finish must be emitted alone, then wait for the receipt. For a large rewrite use write_chunk(mode=start, offset=0), then append small complete fragments (about 200-350 tokens) at the exact byte offset in each receipt, and commit only when all source is complete. Original unchanged until commit. For small changes use edit_file. Never send a large whole-file call. "+
+		"Never output file contents as your answer and never repeat a tool call whose result you already have. A write_chunk or finish must be emitted alone, then wait for the receipt. For a large rewrite use write_chunk(mode=start, offset=0), then append small complete fragments (about 200-350 tokens) at the exact byte offset in each receipt, and commit only when all source is complete. For read-only answers prefer plain FINAL: rather than a finish call. Original unchanged until commit. For small changes use edit_file. Never send a large whole-file call. "+
 		"When the task is complete or genuinely blocked, call the finish tool alone with summary+verification evidence (or reply starting with FINAL:). "+
 		"If denied/failed, adapt; never repeat a denied call.",
 		agentSystemMarker, ws.root, perm)
@@ -990,13 +990,27 @@ func (s *chatSession) agentTurn() error {
 	}
 	s.refreshAgentSystem()
 	state := s.beginAgentTask()
-	s.agentNewLimit = agentInitialOutputLimit(state.Task)
- if state.DraftPath!="" {s.agentNewLimit=1024}
+	s.agentNewLimit = min(16384,max(agentInitialOutputLimit(state.Task),state.ActionMaxNew))
+ if state.DraftPath!="" {s.agentNewLimit=max(2048,s.agentNewLimit)}
+ state.ActionMaxNew=s.agentNewLimit
+ // A direct directory-listing request needs no model inference, no
+ // prefill, no tool-call syntax and no shell permission. Only a narrow
+ // explicit intent is handled; compound requests still use the model.
+ if !state.resumed && speedEnvEnabled("LIGHTLLAMA_AGENT_DIRECT_LIST") && isAgentDirectList(state.Task) {
+  if listing,err:=s.agentWS.directRootListing();err==nil {
+   state.Step++;state.ToolCalls++;state.LastTool="list_files"
+   fmt.Fprintln(s.errOut,"[agent] direct local directory listing (no inference)")
+   s.history=append(s.history,ChatMessage{Role:"assistant",Content:listing})
+   s.completeAgentTask(state,listing,"Direct real directory listing")
+   s.agentNewLimit=0
+   return nil
+  }
+ }
 	// Changing Qwen reasoning effort changes the FIRST system token
 	// sequence and invalidates the entire KV/SSM prefix. Once an
 	// automatic-mode repair switches it off, keep it stable until
 	// the task ends instead of alternating low/off on every step.
-	stableRepairOff := s.thinkMode == "auto" && s.usesThinkingPrompt() && (state.resumed || (agentTaskHasVerb(state.Task,agentFileActionVerbs) && os.Getenv("LIGHTLLAMA_AGENT_ACTION_FIRST")=="1")) &&
+	stableRepairOff := s.thinkMode == "auto" && s.usesThinkingPrompt() && (state.resumed || (agentTaskHasVerb(state.Task,agentFileActionVerbs) && speedEnvEnabled("LIGHTLLAMA_AGENT_ACTION_FIRST"))) &&
 		!s.thinkBudgetSet && strings.TrimSpace(os.Getenv("LIGHTLLAMA_AGENT_THINK_TOKENS")) == "" &&
 		!strings.EqualFold(strings.TrimSpace(os.Getenv("LIGHTLLAMA_AGENT_RESUME_ACTION_FIRST")), "0")
 	if stableRepairOff {
@@ -1092,23 +1106,25 @@ func (s *chatSession) agentTurn() error {
 			var protocolErr *toolcall.Error
 			if errors.As(perr, &protocolErr) && protocolErr.Kind == toolcall.ErrUnterminated &&
 				strings.TrimSpace(os.Getenv("LIGHTLLAMA_MAX_NEW")) == "" {
-    // Never regenerate thousands of lost tokens. Recover only a
-    // well-formed path and complete source lines from a single
-    // truncated Hermes write into a private, uncommitted draft.
-    s.agentNewLimit=1024
-    if state.DraftPath=="" {
-     if path,content,ok:=recoverTruncatedAgentWrite(reply);ok {
-      if receipt,err:=state.startDraft(s.agentWS,path,content);err==nil {
-       s.history=s.history[:len(s.history)-1]
-       state.RepairStreak=0
-       fmt.Fprintf(s.errOut,"[agent] recovered %d bytes into a private draft; original unchanged\n",len(content))
-       s.history=append(s.history,ChatMessage{Role:"user",Content:receipt})
-       s.persistAgentTask(state)
-       continue
-      }
+    // Recover unambiguous complete source lines into the private draft,
+    // never execute partial calls. If we cannot salvage, grow rather
+    // than repeating the same inadequate budget.
+    if args,ok:=recoverTruncatedAgentFragment(reply);ok {
+     if receipt,err:=state.recoverDraft(s.agentWS,args);err==nil {
+      s.history=s.history[:len(s.history)-1]
+      state.RepairStreak=0
+      s.agentNewLimit=max(2048,s.agentNewLimit)
+      state.ActionMaxNew=s.agentNewLimit
+      fmt.Fprintf(s.errOut,"[agent] recovered %d bytes into a private draft; original unchanged\n",len(args.Content))
+      s.history=append(s.history,ChatMessage{Role:"user",Content:receipt})
+      s.persistAgentTask(state)
+      continue
      }
     }
-    fmt.Fprintln(s.errOut,"[agent] truncated tool reply; next action limited to 1024 tokens; use write_chunk with 200-350 token fragments or a small edit")
+    old:=s.agentNewLimit
+    s.agentNewLimit=nextAgentOutputLimit(max(old,s.agentLastMaxNew))
+    state.ActionMaxNew=s.agentNewLimit
+    fmt.Fprintf(s.errOut,"[agent] truncated tool reply; automatic max_new %d -> %d (context permitting); use complete write_chunk fragments or a small edit\n",old,s.agentNewLimit)
 			}
 			fmt.Fprintf(s.errOut, "[agent] invalid tool call: %v; asking model to repair\n", perr)
 			// No call executed: discard the invalid assistant attempt
@@ -1210,7 +1226,7 @@ func (s *chatSession) agentTurn() error {
     updateCurrentActivity(activityID,func(r *activityRecord){r.state="running"})
     out,terr=state.applyDraft(s.agentWS,args)
     if terr!=nil{finishCurrentActivity(activityID,"failed")}else{finishCurrentActivity(activityID,"done")}
-    if state.DraftPath!="" {s.agentNewLimit=1024}
+    if state.DraftPath!="" {s.agentNewLimit=max(2048,s.agentNewLimit);state.ActionMaxNew=s.agentNewLimit}
    }else{out,terr=s.agentWS.executeActivity(call,activityID)}
 			if live != nil {
 				live.Stop()
@@ -1529,6 +1545,38 @@ func cleanAgentReply(text string) string {
  // Mutations get space to emit complete code from the first attempt.
  // Talk/list/read tasks keep the ordinary 512-token default. An explicit
  // LIGHTLLAMA_MAX_NEW always wins in chat.turn.
+// Exact, read-only phrases: deliberately no fuzzy matching or command
+// generation. Compound requests must still be handled by the agent.
+func isAgentDirectList(prompt string)bool {
+ p:=strings.Trim(strings.ToLower(strings.TrimSpace(prompt))," .!¡¿?")
+ switch p {
+ case "que hay en esa carpeta","qué hay en esa carpeta","que hay en esta carpeta","qué hay en esta carpeta","listame el contenido","lístame el contenido","lista el contenido de la carpeta","lista los archivos de esta carpeta","list files","list the files in this directory":
+  return true
+ }
+ return false
+}
+func (w *agentWorkspace) directRootListing()(string,error){
+ entries,err:=os.ReadDir(w.root)
+ if err!=nil{return "",err}
+ var b strings.Builder
+ fmt.Fprintf(&b,"Contenido de %s:\n",w.root)
+ count:=0
+ for _,e:=range entries{
+  if e.Name()==".lightllama-agent"{continue}
+  if _,err:=w.resolve(e.Name());err!=nil{continue}
+  if count>=200 {b.WriteString("… (primeras 200 entradas)\n");break}
+  if e.IsDir(){fmt.Fprintf(&b,"- %s/\n",e.Name())}else if info,err:=e.Info();err==nil {fmt.Fprintf(&b,"- %s (%d bytes)\n",e.Name(),info.Size())}else{fmt.Fprintf(&b,"- %s\n",e.Name())}
+  count++
+ }
+ if count==0 {b.WriteString("(carpeta vacía)")}
+ return b.String(),nil
+}
+
+func nextAgentOutputLimit(current int) int {
+ // Keep the task itself unbounded, but one call must fit in context.
+ // A malformed short response can still need more room on retry.
+ return min(16384,max(1024,2*min(current,16384)))
+}
 func agentInitialOutputLimit(task string) int {
  if agentTaskHasVerb(task,agentFileActionVerbs) {return 2048}
  return 512

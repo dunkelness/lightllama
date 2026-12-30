@@ -68,3 +68,24 @@ func TestAgentFunctionalFinishGate(t *testing.T) {
  exit=1
  if _,ok,_:=st.assessFinal("FINAL: funciona.");ok{t.Fatal("failed test accepted")}
 }
+
+func TestAgentRecoverQwenAndAppendTruncation(t *testing.T) {
+ root:=t.TempDir()
+ w,err:=newAgentWorkspace(root);if err!=nil{t.Fatal(err)}
+ prefix:=strings.Repeat("<div>line</div>\n",14)
+ raw:="<tool_call>\n<function=write_file>\n<parameter=path>\nx.html\n</parameter>\n<parameter=content>\n"+prefix+"unfinished"
+ args,ok:=recoverTruncatedAgentFragment(raw)
+ if !ok||args.Path!="x.html"||args.Content!=prefix||args.Mode!="start"{t.Fatalf("bad Qwen salvage: %+v %v",args,ok)}
+ st:=&agentTaskState{}
+ if _,err:=st.recoverDraft(w,args);err!=nil{t.Fatal(err)}
+ more:=strings.Repeat("next line\n",20)
+ raw=fmt.Sprintf(`<tool_call>{"name":"write_chunk","arguments":{"path":"x.html","mode":"append","offset":%d,"content":"`,len(prefix))+strings.ReplaceAll(more,"\n",`\n`)+"partial"
+ args,ok=recoverTruncatedAgentFragment(raw)
+ if !ok||args.Mode!="append"||args.Content!=more{t.Fatalf("bad Hermes append salvage: %+v",args)}
+ wrong:=args;wrong.Offset++
+ if _,err:=st.recoverDraft(w,wrong);err==nil{t.Fatal("wrong offset accepted")}
+ if _,err:=st.recoverDraft(w,args);err!=nil{t.Fatal(err)}
+ if st.DraftContent!=prefix+more{t.Fatal("lost complete source")}
+ if _,err:=os.Stat(filepath.Join(root,"x.html"));!os.IsNotExist(err){t.Fatal("partial source committed")}
+ if _,ok:=recoverTruncatedAgentFragment(`<tool_call>{"name":"shell","arguments":{"command":"rm`);ok{t.Fatal("partial shell accepted")}
+}

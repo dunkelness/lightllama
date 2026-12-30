@@ -5,6 +5,7 @@ import (
  "encoding/json"
  "fmt"
  "os"
+ "strconv"
  "strings"
  "unicode/utf8"
 )
@@ -94,25 +95,88 @@ func (st *agentTaskState) applyDraft(w *agentWorkspace,args agentToolArgs)(strin
  }
 }
 
-// Salvage only an unambiguous single Hermes write_file prefix and only
-// completed source lines. Nothing from a truncated call is executed.
+// Salvage an unambiguous truncated write into private draft state only.
+// The path, mode and offset must be complete before content begins.
+// Never infer a missing path/offset or execute partial shell/edit/commit.
+func partialDraftArgs(name string, fields map[string]string, content string)(agentToolArgs,bool){
+ if len(content)<128 || len(content)>agentDraftChunkBytes || !utf8.ValidString(content) || strings.ContainsRune(content,'\uFFFD') {return agentToolArgs{},false}
+ args:=agentToolArgs{Path:fields["path"],Content:content}
+ if args.Path==""{return agentToolArgs{},false}
+ if name=="write_file" && len(fields)==1 {args.Mode="start";return args,true}
+ if name!="write_chunk" || len(fields)!=3{return agentToolArgs{},false}
+ args.Mode=fields["mode"]
+ off,err:=strconv.ParseInt(fields["offset"],10,64)
+ if err!=nil || off<0 || (args.Mode!="append" && (args.Mode!="start" || off!=0)){return agentToolArgs{},false}
+ args.Offset=off
+ return args,true
+}
+func (st *agentTaskState) recoverDraft(w *agentWorkspace,args agentToolArgs)(string,error){
+ if args.Mode=="start" && st.DraftPath!="" {return "",fmt.Errorf("existing draft requires exact append offset")}
+ return st.applyDraft(w,args)
+}
 func recoverTruncatedAgentWrite(reply string)(string,string,bool){
+ args,ok:=recoverTruncatedAgentFragment(reply)
+ if !ok || args.Mode!="start" {return "","",false}
+ return args.Path,args.Content,true
+}
+func recoverTruncatedAgentFragment(reply string)(agentToolArgs,bool){
+ bad:=func()(agentToolArgs,bool){return agentToolArgs{},false}
  reply=strings.TrimSpace(reply)
- if !strings.HasPrefix(reply,"<tool_call>") || strings.Count(reply,"<tool_call>")!=1 || strings.Contains(reply,"</tool_call>"){return "","",false}
- raw:=strings.TrimSpace(strings.TrimPrefix(reply,"<tool_call>"))
- d:=json.NewDecoder(strings.NewReader(raw))
+ if strings.HasPrefix(reply,"<tool_call>") {
+  if strings.Count(reply,"<tool_call>")!=1 || strings.Contains(reply,"</tool_call>"){return bad()}
+  reply=strings.TrimSpace(strings.TrimPrefix(reply,"<tool_call>"))
+ }
+ if strings.HasPrefix(reply,"<function=") {
+  raw:=reply
+  if strings.Contains(raw,"</function>") || strings.Count(raw,"<function=")!=1 {return bad()}
+  name,rest,ok:=strings.Cut(strings.TrimPrefix(raw,"<function="),">")
+  if !ok || (name!="write_file" && name!="write_chunk"){return bad()}
+  fields:=map[string]string{}
+  for {
+   rest=strings.TrimLeft(rest," \t\r\n")
+   if !strings.HasPrefix(rest,"<parameter="){return bad()}
+   key,body,ok:=strings.Cut(strings.TrimPrefix(rest,"<parameter="),">")
+   if !ok {return bad()}
+   if key=="content" {
+    if strings.Contains(body,"</parameter>"){return bad()} // complete argument is not partial source
+    body=strings.TrimPrefix(strings.TrimPrefix(body,"\r\n"),"\n")
+    cut:=strings.LastIndexByte(body,'\n')
+    if cut<0{return bad()}
+    return partialDraftArgs(name,fields,body[:cut+1])
+   }
+   if key!="path" && key!="mode" && key!="offset" {return bad()}
+   if _,exists:=fields[key];exists{return bad()}
+   value,remaining,ok:=strings.Cut(body,"</parameter>")
+   if !ok || strings.Contains(value,"<parameter="){return bad()}
+   fields[key]=strings.TrimSpace(value);rest=remaining
+  }
+ }
+ // Hermes: parse complete structural tokens, then decode only through
+ // the last complete escaped newline in the truncated content value.
+ raw:=reply
+ d:=json.NewDecoder(strings.NewReader(raw));d.UseNumber()
  expect:=func(want any)bool{v,e:=d.Token();return e==nil&&v==want}
- if !expect(json.Delim('{')) || !expect("name") || !expect("write_file") || !expect("arguments") || !expect(json.Delim('{')) || !expect("path"){return "","",false}
- p,e:=d.Token();path,ok:=p.(string)
- if e!=nil || !ok || path=="" || !expect("content"){return "","",false}
+ if !expect(json.Delim('{')) || !expect("name"){return bad()}
+ v,e:=d.Token();name,ok:=v.(string)
+ if e!=nil || !ok || (name!="write_file" && name!="write_chunk") || !expect("arguments") || !expect(json.Delim('{')){return bad()}
+ fields:=map[string]string{}
+ for {
+  v,e=d.Token();key,ok:=v.(string)
+  if e!=nil || !ok{return bad()}
+  if key=="content"{break}
+  if key!="path" && key!="mode" && key!="offset"{return bad()}
+  if _,exists:=fields[key];exists{return bad()}
+  v,e=d.Token();if e!=nil{return bad()}
+  switch val:=v.(type){case string:fields[key]=val;case json.Number:if key!="offset"{return bad()};fields[key]=string(val);default:return bad()}
+ }
  rest:=strings.TrimSpace(raw[d.InputOffset():])
- if !strings.HasPrefix(rest,":"){return "","",false}
+ if !strings.HasPrefix(rest,":"){return bad()}
  rest=strings.TrimSpace(rest[1:])
- if !strings.HasPrefix(rest,"\""){return "","",false}
+ if !strings.HasPrefix(rest,"\""){return bad()}
  cut:=0
  for i:=1;i<len(rest);i++ {
   c:=rest[i]
-  if c=='"' {return "","",false}
+  if c=='"' {return bad()}
   if c<' ' {break}
   if c!='\\' {continue}
   i++
@@ -126,8 +190,8 @@ func recoverTruncatedAgentWrite(reply string)(string,string,bool){
   default:i=len(rest)
   }
  }
- if cut==0{return "","",false}
+ if cut==0{return bad()}
  var content string
- if json.Unmarshal([]byte(rest[:cut]+"\""),&content)!=nil || len(content)<128 || !utf8.ValidString(content) || strings.ContainsRune(content,'\uFFFD'){return "","",false}
- return path,content,true
+ if json.Unmarshal([]byte(rest[:cut]+"\""),&content)!=nil{return bad()}
+ return partialDraftArgs(name,fields,content)
 }

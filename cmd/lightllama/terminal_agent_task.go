@@ -83,6 +83,7 @@ type agentTaskState struct {
 	WrittenPaths    []string `json:"written_paths,omitempty"`
 	LastTool        string   `json:"last_tool,omitempty"`
 	RepairStreak    int      `json:"repair_streak"`
+	ActionMaxNew int `json:"action_max_new,omitempty"` // learned output allowance survives resume
 
 	VerificationAsked bool   `json:"verification_asked,omitempty"`
 	FinalSummary      string `json:"final_summary,omitempty"`
@@ -345,6 +346,16 @@ func (s *chatSession) beginAgentTask() *agentTaskState {
 		}
 	}
 	resume := isAgentResumePrompt(prompt)
+ // A short explicit follow-up after changing the granted directory often
+ // refers to the previous user task. Carry that actual task into the new
+ // checkpoint instead of making the model re-interpret an isolated phrase.
+ if prev:=s.currentAgentTask();prev!=nil && prev.Root!=s.agentWS.root {
+  p:=strings.Trim(strings.ToLower(strings.TrimSpace(prompt))," .!¡¿?")
+  if p=="y en esta" || p=="y en este" || p=="and in this one" {
+   prompt += "\nFollow-up to previous user task, now in the newly granted directory: "+prev.Task
+   for i:=len(s.history)-1;i>=0;i-- {if s.history[i].Role=="user" {s.history[i].Content=prompt;break}}
+  }
+ }
 
 	// Same session, task already in memory.
 	if cur := s.currentAgentTask(); cur.unfinished() && cur.Root == s.agentWS.root {
@@ -703,7 +714,7 @@ func (st *agentTaskState) verificationReason(needsVerification, lastShellFailed 
 // non-progress reply. It restates the task and the exact next
 // moves, because small models lose the thread after a big read.
 func (st *agentTaskState) repairInstruction(reason string) string {
-	if strings.Contains(reason,"truncated") || strings.Contains(reason,"unterminated") {reason += "; DO NOT retry the same large output. Use write_chunk start/append/commit for large source, or edit ONE section using a unique anchor. Keep each tool payload under about 600 tokens. Never use a giant shell command to write source"}
+	if strings.Contains(reason,"truncated") || strings.Contains(reason,"unterminated") {reason += "; DO NOT retry the same large output. Use write_chunk start/append/commit for large source, or edit ONE section using a unique anchor. Use complete fragments sized to the current output allowance (typically 400-1000 tokens), ending at a source line boundary. Never use a giant shell command to write source"}
 	return fmt.Sprintf("[LightLlama agent repair %d/%d] %s.\nOriginal task: %s\n"+
 		"Progress so far: %d tool calls, %d mutations, verified=%v, last tool=%s. "+
 		"Do not repeat a tool call whose result you already have. "+

@@ -470,3 +470,36 @@ func TestAgentTaskWarmPrefixAvoidsPrematureCompaction(t *testing.T) {
  s.compactAgentHistory(task,true)
  if len(s.history)==1 && len(s.history[0].Content)==13000 {t.Fatal("cold resume failed to compact")}
 }
+
+func TestAgentTaskAdaptiveMaxNewSurvivesResume(t *testing.T) {
+ root:=t.TempDir()
+ t.Setenv("LIGHTLLAMA_MAX_NEW","")
+ t.Setenv("LIGHTLLAMA_CONTEXT","65536")
+ t.Setenv("LIGHTLLAMA_AGENT_MAX_STEPS","1")
+ replies:=[]string{`<tool_call>{"name":"write_file","arguments":{"path":"x.html","content":"short partial`}
+ var out,errOut bytes.Buffer
+ _=runChat([]string{"--files",root,"--permission","full","qwen2.5:0.5b","crea x.html"},strings.NewReader(""),&out,&errOut,false,fakeAgentDeps(&replies))
+ st:=loadAgentTask(t,root)
+ if st.ActionMaxNew!=4096 || st.Status!=agentTaskPaused {t.Fatalf("bad adaptive state: %+v\n%s",st,errOut.String())}
+ if !strings.Contains(errOut.String(),"2048 -> 4096"){t.Fatal(errOut.String())}
+ if nextAgentOutputLimit(4096)!=8192 || nextAgentOutputLimit(16384)!=16384 {t.Fatal("bad adaptive bounds")}
+ t.Setenv("LIGHTLLAMA_AGENT_MAX_STEPS","")
+ out.Reset();errOut.Reset()
+ replies=[]string{`<tool_call>{"name":"write_file","arguments":{"path":"x.html","content":"hello"}}</tool_call>`,
+ `<tool_call>{"name":"read_file","arguments":{"path":"x.html"}}</tool_call>`, "FINAL: creado y verificado."}
+ if err:=runChat([]string{"--files",root,"--permission","full","qwen2.5:0.5b","continúa"},strings.NewReader(""),&out,&errOut,false,fakeAgentDeps(&replies));err!=nil {t.Fatalf("%v\n%s",err,errOut.String())}
+ st=loadAgentTask(t,root)
+ if st.ActionMaxNew!=4096 || st.Status!=agentTaskCompleted {t.Fatalf("resume lost allowance: %+v",st)}
+ if b,_:=os.ReadFile(filepath.Join(root,"x.html"));string(b)!="hello"{t.Fatalf("file=%q",b)}
+}
+func TestAgentTaskDirectListNoInference(t *testing.T){
+ root:=t.TempDir()
+ t.Setenv("LIGHTLLAMA_AGENT_DIRECT_LIST","1")
+ if err:=os.WriteFile(filepath.Join(root,"hello.txt"),[]byte("hello"),0600);err!=nil{t.Fatal(err)}
+ if err:=os.Mkdir(filepath.Join(root,"sub"),0700);err!=nil{t.Fatal(err)}
+ var out,errOut bytes.Buffer
+ deps:=func(Model)(chatDeps,error){return chatDeps{mode:"native",native:func([]ChatMessage,int,ContextPlan,func(string)bool)(string,error){t.Fatal("unexpected inference");return "",nil}},nil}
+ if err:=runChat([]string{"--files",root,"--permission","ask","qwen2.5:0.5b","que hay en esa carpeta?"},strings.NewReader(""),&out,&errOut,false,deps);err!=nil{t.Fatal(err)}
+ if !strings.Contains(out.String(),"hello.txt (5 bytes)")||!strings.Contains(out.String(),"sub/")||!strings.Contains(errOut.String(),"no inference"){t.Fatalf("%s\n%s",out.String(),errOut.String())}
+ if isAgentDirectList("que hay en esa carpeta? borra todos los archivos"){t.Fatal("compound task bypassed")}
+}

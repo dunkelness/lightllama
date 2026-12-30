@@ -335,6 +335,7 @@ type chatSession struct {
 	agentPerm       agentPermission
 	agentFirstChunk atomic.Bool
 	agentNewLimit   int // temporary bounded output allowance for agent actions
+	agentLastMaxNew int // actual context-aware cap for diagnostics
 	agentInterrupted bool
 	// Live one-line progress (progress_ux.go): statusPrefix is set
 	// by agentTurn ("[agent] step 2/20"); live is the current
@@ -413,6 +414,13 @@ func (s *chatSession) turn() error {
 		maxNew = s.agentNewLimit
 	}
 	plan := s.plan()
+	if s.agentWS!=nil {
+		automatic:=strings.TrimSpace(os.Getenv("LIGHTLLAMA_MAX_NEW"))==""
+		if automatic && plan.ContextTokens>0 {maxNew=min(maxNew,max(128,plan.ContextTokens/2))}
+		s.agentLastMaxNew=maxNew
+		mode:="manual";if automatic {mode="auto"}
+		fmt.Fprintf(s.errOut,"[agent] max_new=%d (%s; context=%d)\n",maxNew,mode,plan.ContextTokens)
+	}
 	if budget := plan.ContextTokens - maxNew - 64; budget > 0 {
 		var dropped int
 		s.history, dropped = trimHistory(s.history, budget)
