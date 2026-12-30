@@ -37,6 +37,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -795,6 +796,11 @@ const chatHelp = `Available Commands:
                        search/write/edit/shell. files:<dir> also works; /files off revokes.
   /permission <mode>   Agent permissions: ask|auto|full
   /agent               Show agent status
+  /project [<dir> [task]]  Alias for /files; /project off revokes.
+  /projects            Show the active project (if any)
+  /models [--remote]   Show registered models (or all catalog aliases)
+  /pull <model>        Register model metadata/chunk map; keep current model
+  /top [--json]        One-shot telemetry for this process (no TUI)
   /clear               Clear session context (keeps the system message)
   /bye                 Exit
   /?, /help            Help for a command
@@ -854,6 +860,7 @@ func runChat(args []string, in io.Reader, out, errOut io.Writer, interactive boo
 				return fmt.Errorf("usage: %s", runUsage)
 			}
 		}
+		prompt = normalizeProjectDirective(prompt)
 		if path, task, ok := parseFilesDirective(prompt); ok {
 			if path == "" || path == "off" {
 				return fmt.Errorf("usage: /files:<dir> <task> (or --files <dir>)")
@@ -898,7 +905,7 @@ func runChat(args []string, in io.Reader, out, errOut io.Writer, interactive boo
 			fmt.Fprintln(out)
 			return nil
 		}
-		line := strings.TrimSpace(scanner.Text())
+		line := normalizeProjectDirective(strings.TrimSpace(scanner.Text()))
 		if line == "" {
 			continue
 		}
@@ -969,9 +976,47 @@ func runChat(args []string, in io.Reader, out, errOut io.Writer, interactive boo
 	}
 }
 
+// Keep project grants on the existing /files parser and permission path.
+// Alias only whole command names; normal prompts and filenames remain intact.
+func normalizeProjectDirective(line string) string {
+	if line == "/projects" || line == "/project" { return "/files" }
+	for _, suffix := range []string{":", " ", "\t", `\:`} {
+		if strings.HasPrefix(line, "/project"+suffix) {
+			return "/files"+line[len("/project"):]
+		}
+	}
+	return line
+}
+
+func (s *chatSession) commandModels(args []string) error {
+	if len(args)>1 || (len(args)==1 && args[0]!="--remote") {
+		return fmt.Errorf("usage: /models [--remote]")
+	}
+	entries,err:=storedModelEntriesErr()
+	if err!=nil{return err}
+	fmt.Fprintf(s.out,"%-28s %10s %-14s %s\n","NAME","SIZE","KIND","STATUS")
+	installed:=map[string]bool{}
+	for _,e:=range entries{
+		installed[e.Name]=true
+		fmt.Fprintf(s.out,"%-28s %7.3f GB %-14s %s\n",e.Name,float64(e.Size)/1e9,e.Model.Kind,"registered")
+	}
+	if len(args)==1{
+		names:=make([]string,0,len(aliases))
+		for n:=range aliases{if !installed[n]{names=append(names,n)}}
+		sort.Strings(names)
+		for _,n:=range names{m:=aliases[n];fmt.Fprintf(s.out,"%-28s %7.3f GB %-14s %s\n",n,m.SizeGB,m.Kind,"remote")}
+	} else if len(entries)==0 {
+		fmt.Fprintln(s.out,"No models registered yet. Use /models --remote or /pull <model>.")
+	}
+	fmt.Fprintf(s.out,"Current model: %s\n",s.opts.model.Name)
+	return nil
+}
+
 // command handles one /-command; done=true exits the REPL.
 func (s *chatSession) command(line string) (bool, error) {
+	line=normalizeProjectDirective(strings.TrimSpace(line))
 	fields := strings.Fields(line)
+	if len(fields)==0{return false,nil}
 	switch fields[0] {
 	case "/bye", "/exit", "exit", "quit":
 		return true, nil
@@ -1065,6 +1110,21 @@ func (s *chatSession) command(line string) (bool, error) {
 		} else {
 			return false, fmt.Errorf("unknown /show command (want: /show info | /show system)")
 		}
+	case "/models", "/list":
+		return false,s.commandModels(fields[1:])
+	case "/pull":
+		// Use the existing header-only model registration path. Do not
+		// switch or tear down the loaded inference session unexpectedly.
+		return false,runPullCommand(fields[1:],s.out,inspectShardModel)
+	case "/top":
+		if len(fields)>2 || (len(fields)==2 && fields[1]!="--json"){
+			return false,fmt.Errorf("usage: /top [--json]")
+		}
+		// REPL owns stdin (including buffered lines), so a full TUI
+		// here could consume messages. Render a one-shot PID snapshot.
+		args:=[]string{"--once","--pid",strconv.Itoa(os.Getpid())}
+		if len(fields)==2 {args=append(args,"--json")}
+		return false,runTopCommand(args,s.out,s.in)
 	case "/files", "/permission", "/agent":
 		return false, s.agentCommand(line, fields)
 	default:
