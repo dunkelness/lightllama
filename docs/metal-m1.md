@@ -140,3 +140,27 @@ Qwen4exp now learns midpoint sign-sketch votes during ordinary greedy generation
 Healthy long native GPU prefill can now tune its chunk size automatically from 64 up to 128, respecting explicit sizes and pressure guards. Set `LIGHTLLAMA_PREFILL_AUTOTUNE=0` to disable trials. The long-prompt checkpoint retains the exact end and logits when the existing two-snapshot budget permits; otherwise the prior checkpoint policy remains. Set `LIGHTLLAMA_PROMPT_END_CHECKPOINT=0` to disable end checkpoints. PLE row fetches overlap early speculative layer ranges without approximating data.
 
 Agent pre-read now covers one explicitly named source up to 8 KiB by default, configurable via `LIGHTLLAMA_AGENT_NAMED_READ_BYTES`. Valid standalone write_chunk/finish tool envelopes stop streaming immediately, before redundant generated prose, while all original permission/transaction checks remain. Disable early stop with `LIGHTLLAMA_AGENT_STOP_COMPLETE_TOOL=0`. Use `benchtest --profiles auto,spec-off,spec-early,spec-early-learned,prefill-tune-off` to compare; the perf line reports learning observations and skipped low-confidence proposals. No throughput guarantee on actual M1 hardware until measured.
+
+### Decode A/B: inexpensive learned drafts and grouped HC positions
+
+`decode-current` enables the previous split verifier and disables the new HC
+multi-position command and persistent token transitions. `decode-next` selects
+the new paths. This is a feature-toggle comparison, not a byte-for-byte older
+build; persistent caches can warm during the repetitions. Use equal prompts,
+greedy sampling and compare token hashes before accepting a speed improvement.
+
+The default midpoint learner remains active, but expensive split verification
+now requires `LIGHTLLAMA_SPEC_EARLY_SPLIT=1` or an explicit early-layer setting.
+The inexpensive token-only consensus requires unanimous observed successors and
+at least two confident signature bands; the full target always verifies them.
+Disable with `LIGHTLLAMA_SPEC_EARLY_CHEAP=0`. The new bounded transition store
+contains only emitted-token triples, is local and owner-readable, and is
+disabled by `LIGHTLLAMA_SPEC_LEARNED_PERSIST=0` or
+`LIGHTLLAMA_SPEC_LEARN_PERSIST=0`. It is not a replacement for target sampling.
+
+HC multi-position fusion reduces two to four independent positions to a single
+command containing ordered down, scaled-SiLU and up dispatches. A first-use
+bitwise comparison against singleton GPU outputs guards each shape; a failure
+disables this optional path and keeps the existing projection path.
+Disable with `LIGHTLLAMA_METAL_HC_MULTI=0`. Native Metal validation and speed
+measurements must be performed on the target Mac.

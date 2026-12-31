@@ -464,6 +464,12 @@ func cacheDirBytes() int64 {
 // Pipeline counters are generation-only deltas. IO and GPU times can
 // overlap; summed waits are not mutually exclusive wall-clock phases.
 type metricsPipeline struct {
+ HCMixMultiGroups int64 `json:"hc_mix_multi_groups"`
+ HCMixMultiPositions int64 `json:"hc_mix_multi_positions"`
+ CheapSpecTrials int64 `json:"cheap_spec_trials"`
+ CheapSpecExtraAccepted int64 `json:"cheap_spec_extra_accepted"`
+ LearnedSpecTrials int64 `json:"learned_spec_trials"`
+ LearnedSpecExtraAccepted int64 `json:"learned_spec_extra_accepted"`
  ModelEmbeddingHits int64 `json:"model_embedding_row_hits"`
  ModelPLEHits int64 `json:"model_ple_row_hits"`
  QuietWarmPlans int64 `json:"quiet_warm_plans"`
@@ -950,6 +956,7 @@ func runMetricsBenchOnce(s *nativeSession, ids []int, maxNew int, plan ContextPl
   StageDemandJoined:b.stageDemandJoined-a.stageDemandJoined,StageDemandJoinS:float64(b.stageDemandJoinNS-a.stageDemandJoinNS)/1e9,StageDemandJoinTimeout:b.stageDemandJoinTimeout-a.stageDemandJoinTimeout,
   EarlySpecTrials:b.earlyTrials-a.earlyTrials,EarlySpecDrafted:b.earlyDrafted-a.earlyDrafted,EarlySpecAccepted:b.earlyAccepted-a.earlyAccepted,EarlySpecReusedLayers:b.earlyLayers-a.earlyLayers,EarlySpecLearned:b.earlyLearned-a.earlyLearned,EarlySpecHead:b.earlyHead-a.earlyHead,
   EarlyCandidates:b.earlyCandidates-a.earlyCandidates,IntermediateHits:b.intermediateHits-a.intermediateHits,IntermediateProbes:b.intermediateProbes-a.intermediateProbes,IntermediateS:float64(b.intermediateNS-a.intermediateNS)/1e9,
+  HCMixMultiGroups:b.hcMixMultiGroups-a.hcMixMultiGroups,HCMixMultiPositions:b.hcMixMultiPositions-a.hcMixMultiPositions,CheapSpecTrials:b.cheapTrials-a.cheapTrials,CheapSpecExtraAccepted:b.cheapAccepted-a.cheapAccepted,LearnedSpecTrials:b.learnedTrials-a.learnedTrials,LearnedSpecExtraAccepted:b.learnedAccepted-a.learnedAccepted,
   SpecTrialS:float64(b.specTrialNS-a.specTrialNS)/1e9,SpecCooldownSkips:b.specCooldownSkips-a.specCooldownSkips,LookaheadCloserRetries:b.closerRetries-a.closerRetries,
   SpecRounds:specAfter.SpecRounds-specBefore.SpecRounds,SpecDrafted:specAfter.SpecDrafted-specBefore.SpecDrafted,SpecAccepted:specAfter.SpecAccepted-specBefore.SpecAccepted,
   PrefillTokens:b.prefillPositions-a.prefillPositions,PrefillChunks:b.prefillChunks-a.prefillChunks,PrefillS:float64(b.prefillNS-a.prefillNS)/1e9,

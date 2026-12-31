@@ -299,6 +299,22 @@ func (r *metalRunner) runResidentHC(ids [2]uint64,kernels [2]string,params [3]Pa
  if ok==0{return fmt.Errorf("gpu: HC mix: %s",cstrMetal(errBuf[:]))};return nil
 }
 
+func (r *metalRunner) runResidentHCMulti(ids [2]uint64,kernels [2]string,params [3]Params,x,gate,inject []float32,positions int)error{
+ if len(x)==0||len(gate)==0{return ErrUnsupported}
+ var names [128]byte
+ for i,k:=range kernels{if len(k)==0||len(k)>=64{return ErrUnsupported};copy(names[i*64:],k)}
+ var packed [3*ParamsBytes]byte
+ for i,p:=range params{raw:=p.MarshalBinary();copy(packed[i*ParamsBytes:],raw[:])}
+ var tail *C.float
+ if len(inject)>0{tail=(*C.float)(unsafe.Pointer(&inject[0]))}
+ var errBuf [512]byte
+ ok:=C.ll_metal_run_hc_multi(r.h,(*C.ulonglong)(unsafe.Pointer(&ids[0])),(*C.char)(unsafe.Pointer(&names[0])),
+ (*C.uchar)(unsafe.Pointer(&packed[0])),C.uint(params[0].Rows),C.uint(params[1].Rows),
+ (*C.float)(unsafe.Pointer(&x[0])),C.size_t(len(x)),(*C.float)(unsafe.Pointer(&gate[0])),C.size_t(len(gate)),tail,C.size_t(len(inject)),C.int(positions),
+ (*C.char)(unsafe.Pointer(&errBuf[0])),C.int(len(errBuf)))
+ if ok==0{return fmt.Errorf("gpu: HC mix: %s",cstrMetal(errBuf[:]))};return nil
+}
+
 func (r *metalRunner) runResidentMixedMoE(ids []uint64,kernels []string,params []Params,silus []Params,x,out []float32,distinct bool) error {
  n:=len(ids)/3
  if n<1||n>9||len(ids)!=3*n||len(kernels)!=len(ids)||len(params)!=len(ids)||len(silus)!=n||len(x)==0||len(out)==0{return ErrUnsupported}

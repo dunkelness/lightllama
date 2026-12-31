@@ -378,6 +378,9 @@ type ResidentMixedMoEBackend interface {
  type ResidentHCMixBackend interface {
  HCMixQ(ctx context.Context,down,up ResidentMatrix,x,gate,inject []float32,scale float32) error
  }
+type ResidentHCMixMultiBackend interface {
+ HCMixMultiQ(ctx context.Context,down,up ResidentMatrix,x,gate,inject []float32,scale float32,positions int) error
+}
 type ResidentMixedMoEInputsBackend interface {
  MixedMoEFFNInputsQ(ctx context.Context, matrices []ResidentMatrix, x,out []float32) error
 }
@@ -452,6 +455,9 @@ type mixedMoEResidentRunner interface {
 }
 type moeResidentRunner interface {
 	runResidentMoE(ids []uint64, kernels [3]string, params []Params, silu Params, x, out []float32) error
+}
+type hcMixMultiResidentRunner interface {
+ runResidentHCMulti(ids [2]uint64,kernels [2]string,params [3]Params,x,gate,inject []float32,positions int) error
 }
 type hcMixResidentRunner interface {
  runResidentHC(ids [2]uint64,kernels [2]string,params [3]Params,x,gate,inject []float32) error
@@ -905,6 +911,20 @@ func (b *nativeBackend) HCMixQ(_ context.Context,down,up ResidentMatrix,x,gate,i
  act:=Params{Rows:uint32(rank),Cols:uint32(rank),Scale:scale}
  defer b.recordGPUTimeLocked()
  return rr.runResidentHC([2]uint64{d.id,u.id},[2]string{d.kernel,u.kernel},[3]Params{d.params,act,u.params},x,gate,inject)
+}
+
+func (b *nativeBackend) HCMixMultiQ(_ context.Context,down,up ResidentMatrix,x,gate,inject []float32,scale float32,positions int) error {
+ if positions<2||positions>4||len(x)%positions!=0||len(gate)%positions!=0||len(inject)%positions!=0||b.kind!=KindMetal || !b.GroupedSupported() || scale<=0 || math.IsNaN(float64(scale)) || math.IsInf(float64(scale),0){return ErrUnsupported}
+ b.lockMeasured(true);defer b.mu.Unlock()
+ rr,ok:=b.runner.(hcMixMultiResidentRunner);if !ok{return ErrUnsupported}
+ d,err:=b.checkedResidentLocked(down);if err!=nil{return err}
+ u,err:=b.checkedResidentLocked(up);if err!=nil{return err}
+ rank:=u.cols
+ if rank<=0 || rank%4!=0 || d.rows!=rank+len(inject)/positions || d.cols!=len(x)/positions || u.rows!=len(gate)/positions || u.rows!=d.cols ||
+  d.rows<=0 || uint32(d.rows)>b.kind.Caps().MaxGridX || uint32(u.rows)>b.kind.Caps().MaxGridX{return ErrUnsupported}
+ act:=Params{Rows:uint32(rank),Cols:uint32(rank),Scale:scale}
+ defer b.recordGPUTimeLocked()
+ return rr.runResidentHCMulti([2]uint64{d.id,u.id},[2]string{d.kernel,u.kernel},[3]Params{d.params,act,u.params},x,gate,inject,positions)
 }
 
 func (b *nativeBackend) MixedMoESupported() bool {return b.MoESupported()}

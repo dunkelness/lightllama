@@ -6,8 +6,12 @@ import "sync"
 // emitted by the full target. A conflict decays confidence; two matching
 // observations are needed before proposing. No sampling is replaced.
 type specTransitionLearner struct {
-	mu      sync.Mutex
-	entries map[[2]int]specTransition
+	mu         sync.Mutex
+	entries    map[[2]int]specTransition
+	storeMu    sync.Mutex
+	storePath  string
+	storeVocab int
+	dirty      uint64
 }
 type specTransition struct{ next, confidence int }
 
@@ -19,6 +23,7 @@ func (l *specTransitionLearner) observe(a, b, c int) {
 	if l.entries == nil {
 		l.entries = make(map[[2]int]specTransition)
 	}
+	l.dirty++
 	key := [2]int{a, b}
 	e, ok := l.entries[key]
 	if !ok {

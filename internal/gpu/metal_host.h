@@ -21,6 +21,9 @@ int ll_metal_run_mixed_moe(void *vh,const unsigned long long *ids,int count,
 int ll_metal_run_hc(void *vh,const unsigned long long *ids,const char *kernels,
  const unsigned char *params,unsigned int down_rows,unsigned int rank,
  const float *x,size_t x_count,float *gate,size_t gate_count,float *inject,size_t inject_count,char *err,int cap);
+int ll_metal_run_hc_multi(void *vh,const unsigned long long *ids,const char *kernels,
+ const unsigned char *params,unsigned int down_rows,unsigned int rank,
+ const float *x,size_t x_count,float *gate,size_t gate_count,float *inject,size_t inject_count,int count,char *err,int cap);
 unsigned long long ll_metal_gpu_ns(void *vh);
 void ll_metal_free_buffer(void *vh, unsigned long long buf_id);
 

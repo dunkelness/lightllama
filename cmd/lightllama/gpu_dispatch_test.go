@@ -1143,3 +1143,38 @@ func TestGPUHCMixFusion(t *testing.T){
  if gate,tail,ok:=d.runHCMix(dw,uw,x,256,4,0.25);ok||gate!=nil||tail!=nil||!d.hcMixFailed.Load()||d.disabled.Load(){t.Fatal("optional HC failure exposed partial result")}
  for _,e:=range d.cache{if e.refs!=0{t.Fatal("leaked HC lease")}}
 }
+
+func(f *fakeHCMixBackend) HCMixMultiQ(ctx context.Context,down,up gpu.ResidentMatrix,x,gate,inject []float32,scale float32,n int)error{
+ for i:=0;i<n;i++{
+  w,t:=len(x)/n,len(inject)/n
+  if err:=f.HCMixQ(ctx,down,up,x[i*w:(i+1)*w],gate[i*w:(i+1)*w],inject[i*t:(i+1)*t],scale);err!=nil{return err}
+ }
+ return nil
+}
+func TestGPUHCMixMultiExactAndFallback(t *testing.T){
+ t.Setenv("LIGHTLLAMA_METAL_HC_MULTI","1")
+ t.Setenv("LIGHTLLAMA_METAL_HC_FUSED","1")
+ t.Setenv("LIGHTLLAMA_METAL_COLD_PROJECTION_GROUP","1")
+ f:=&fakeHCMixBackend{fakeGroupedBackend:&fakeGroupedBackend{fakeResidentBackend:&fakeResidentBackend{Reference:gpu.NewReference()},inter:256}}
+ d,_:=newGPUDispatcher(f,"hc-multi",1,16<<20)
+ d.verify=true
+ down,x:=testQ4KMatrix(t,260,512,123)
+ up,_:=testQ4KMatrix(t,512,256,345)
+ dw,uw:=weightMatrix{q:down,rows:260,cols:512},weightMatrix{q:up,rows:512,cols:256}
+ var xs,wants,tails [][]float32
+ for i:=0;i<4;i++{
+  xx:=append([]float32(nil),x...);xx[i]+=float32(i+1);xs=append(xs,xx)
+  g,tail,ok:=d.runHCMix(dw,uw,xx,256,4,.25)
+  if !ok{t.Fatal("warm HC failed")};wants=append(wants,g);tails=append(tails,tail)
+ }
+ for n:=2;n<=4;n++{
+  g,tail,ok:=d.runHCMixMulti(dw,uw,xs[:n],256,4,.25)
+  if !ok{t.Fatalf("batch %d refused",n)}
+  for i:=0;i<n;i++{if !sameFloatBits(g[i],wants[i])||!sameFloatBits(tail[i],tails[i]){t.Fatal("nonidentical HC output")}}
+  before:=d.commands.Load()
+  if _,_,ok:=d.runHCMixMulti(dw,uw,xs[:n],256,4,.25);!ok||d.commands.Load()!=before+1{t.Fatal("expected one warm command")}
+ }
+ f.fail=true
+ if g,tail,ok:=d.runHCMixMulti(dw,uw,xs[:2],256,4,.25);ok||g!=nil||tail!=nil||!d.hcMixMultiFailed.Load()||d.disabled.Load(){t.Fatal("unsafe fallback")}
+ for _,e:=range d.cache{if e.refs!=0{t.Fatal("leaked HC lease")}}
+}

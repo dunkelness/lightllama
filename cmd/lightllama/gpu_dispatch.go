@@ -127,6 +127,8 @@ type gpuDispatcher struct {
  mixedMoEFailed atomic.Bool
  mixedMoEInputsFailed atomic.Bool
  hcMixFailed atomic.Bool
+ hcMixMultiFailed atomic.Bool
+ hcMixMultiChecks sync.Map
  headMultiFailed atomic.Bool
  headMultiChecks sync.Map
  expertHeat map[gpuWeightIdentity]gpuExpertHeat
@@ -1002,24 +1004,67 @@ func (d *gpuDispatcher) runHCMix(down,up weightMatrix,x []float32,rank,tail int,
  elapsed:=time.Since(started);d.commandWallNS.Add(int64(elapsed))
  if err!=nil{d.hcMixFailed.Store(true);return nil,nil,false}
  key:=gpuVerificationKey{op:15,g:entries[0].key.typ,u:entries[1].key.typ,shape:down.rows}
- if !d.verifyOnce(key,func()bool{
+ if !d.verifyOnce(key,func()bool{return verifyHCMixCPU(ws,x,gate,inject,rank,scale)}){return nil,nil,false}
+ for i,e:=range entries{e.validated.Store(true);if ws[i].trunk!=nil{gpuTrunkHits.Add(1);gpuTrunkBytes.Add(int64(e.key.length))}}
+ d.commands.Add(1);d.dispatched.Add(2);gpuHCMixGroups.Add(1)
+ recordCompute(elapsed,int64(down.rows)*int64(down.cols)+int64(up.rows)*int64(up.cols))
+ return gate,inject,true
+}
+
+func verifyHCMixCPU(ws []weightMatrix,x,gate,inject []float32,rank int,scale float32)bool{
   qs:=make([]*quantMatrix,2)
   for i,w:=range ws {
    if w.trunk!=nil{var err error;w,err=w.trunk.load();if err!=nil{return false}}
    if w.q==nil{return false};qs[i]=w.q
   }
-  lo:=make([]float32,down.rows);qs[0].matvecCPUInto(x,lo,0)
+  lo:=make([]float32,ws[0].rows);qs[0].matvecCPUInto(x,lo,0)
   for j,v:=range inject{
    diff:=math.Abs(float64(v)-float64(lo[rank+j]))
    if math.IsNaN(diff)||math.IsInf(diff,0)||diff>1e-3*math.Max(1,math.Abs(float64(lo[rank+j]))){return false}
   }
   for j:=0;j<rank;j++{lo[j]=silu(lo[j]*scale)}
   return gpuCheckRows(qs[1],lo[:rank],gate)
- }){return nil,nil,false}
+}
+
+var gpuHCMixMultiGroups,gpuHCMixMultiPositions atomic.Int64
+func (d *gpuDispatcher) runHCMixMulti(down,up weightMatrix,xs [][]float32,rank,tail int,scale float32)([][]float32,[][]float32,bool){
+ b,ok:=d.backend.(gpu.ResidentHCMixMultiBackend)
+ serial,serialOK:=d.backend.(gpu.ResidentHCMixBackend)
+ n:=len(xs)
+ if !ok||!serialOK||d.backend.Kind()!=gpu.KindMetal||d.disabled.Load()||d.hcMixMultiFailed.Load()||
+  !speedEnvEnabled("LIGHTLLAMA_METAL_HC_MULTI")||!speedEnvEnabled("LIGHTLLAMA_METAL_HC_FUSED")||n<2||n>4||rank<=0||rank%4!=0||tail<0||
+  down.rows!=rank+tail||up.cols!=rank||up.rows!=down.cols{return nil,nil,false}
+ width:=down.cols
+ flat:=make([]float32,n*width)
+ for i,x:=range xs{if len(x)!=width{return nil,nil,false};copy(flat[i*width:],x)}
+ ws:=[]weightMatrix{down,up};entries,ok:=d.pinProjectionGroup(ws);if !ok{return nil,nil,false}
+ defer d.releaseEntries(entries)
+ for _,e:=range entries{if !e.validated.Load(){return nil,nil,false}}
+ gates,inject:=make([]float32,n*width),make([]float32,n*tail)
+ start:=time.Now()
+ err:=b.HCMixMultiQ(context.Background(),entries[0].mat,entries[1].mat,flat,gates,inject,scale,n)
+ d.commandWallNS.Add(int64(time.Since(start)));d.commands.Add(1)
+ if err!=nil{d.hcMixMultiFailed.Store(true);return nil,nil,false}
+ key:=[7]int{int(entries[0].key.typ),int(entries[1].key.typ),rank,tail,width,n,int(math.Float32bits(scale))}
+ if _,verified:=d.hcMixMultiChecks.Load(key);!verified{
+  cpuKey:=gpuVerificationKey{op:15,g:entries[0].key.typ,u:entries[1].key.typ,shape:down.rows}
+  if !d.verifyOnce(cpuKey,func()bool{return verifyHCMixCPU(ws,xs[0],gates[:width],inject[:tail],rank,scale)}){return nil,nil,false}
+  want,raw:=make([]float32,width),make([]float32,tail)
+  for i,x:=range xs{
+   start=time.Now()
+   err=serial.HCMixQ(context.Background(),entries[0].mat,entries[1].mat,x,want,raw,scale)
+   d.commandWallNS.Add(int64(time.Since(start)));d.commands.Add(1)
+   if err!=nil||!sameFloatBits(want,gates[i*width:(i+1)*width])||!sameFloatBits(raw,inject[i*tail:(i+1)*tail]){
+    d.hcMixMultiFailed.Store(true);return nil,nil,false
+   }
+  }
+  d.hcMixMultiChecks.Store(key,true)
+ }
+ result,tails:=make([][]float32,n),make([][]float32,n)
+ for i:=range xs{result[i]=gates[i*width:(i+1)*width:(i+1)*width];tails[i]=inject[i*tail:(i+1)*tail:(i+1)*tail]}
  for i,e:=range entries{e.validated.Store(true);if ws[i].trunk!=nil{gpuTrunkHits.Add(1);gpuTrunkBytes.Add(int64(e.key.length))}}
- d.commands.Add(1);d.dispatched.Add(2);gpuHCMixGroups.Add(1)
- recordCompute(elapsed,int64(down.rows)*int64(down.cols)+int64(up.rows)*int64(up.cols))
- return gate,inject,true
+ d.dispatched.Add(int64(n*2));gpuHCMixMultiGroups.Add(1);gpuHCMixMultiPositions.Add(int64(n))
+ return result,tails,true
 }
 
 func (d *gpuDispatcher) runTrunkBatch(ws []weightMatrix,x []float32)([][]float32,bool) {
@@ -2102,6 +2147,18 @@ func runGPUSelfTest(w io.Writer, requested string) error {
   if err:=hc.HCMixQ(ctx,down,up,x,got,inject,0.25);err!=nil{return fmt.Errorf("gpu-selftest HC fusion: %w",err)}
   if err:=check("HC dependent projection",got,want);err!=nil{return err}
   if err:=check("HC raw injection tail",inject,wantTail);err!=nil{return err}
+  if multi,ok:=b.(gpu.ResidentHCMixMultiBackend);ok{
+   for n:=2;n<=4;n++{
+    inputs:=randX(n*hidden);gates,raw:=make([]float32,n*hidden),make([]float32,n*tail)
+    if err:=multi.HCMixMultiQ(ctx,down,up,inputs,gates,raw,.25,n);err!=nil{return fmt.Errorf("gpu-selftest HC multi: %w",err)}
+    for i:=0;i<n;i++{
+     if err:=hc.HCMixQ(ctx,down,up,inputs[i*hidden:(i+1)*hidden],got,inject,.25);err!=nil{return err}
+     if !sameFloatBits(gates[i*hidden:(i+1)*hidden],got)||!sameFloatBits(raw[i*tail:(i+1)*tail],inject){return fmt.Errorf("gpu-selftest HC multi bitwise mismatch at %d/%d",i,n)}
+    }
+   }
+   fmt.Fprintln(w,"  HC multi-position 2..4: bitwise match to singleton")
+  }
+
  }
 
 	// Timing: resident Q4_K 2048x2048, backend vs CPU reference.

@@ -13,11 +13,17 @@ import (
 // may accept an emitted token. A proposal is never an answer.
 var earlySpecTrials,earlySpecDrafted,earlySpecAccepted,earlySpecReusedLayers,earlySpecLearned,earlySpecHead atomic.Int64
 var earlyDraftObservations,earlyDraftNoCandidate atomic.Int64
+var cheapSpecTrials,cheapSpecAccepted,learnedSpecTrials,learnedSpecAccepted atomic.Int64
 
 func qwen4EarlyExit(layers int)int{
  raw:=os.Getenv("LIGHTLLAMA_SPEC_EARLY_LAYER")
  if (raw=="" || raw=="auto") && layers>=2{return max(1,layers/2)}
  n,err:=strconv.Atoi(raw);if err!=nil||n<1||n>=layers{return 0};return n
+}
+
+func earlySplitEnabled()bool{
+ if raw:=os.Getenv("LIGHTLLAMA_SPEC_EARLY_SPLIT");raw!=""{return speedEnvEnabled("LIGHTLLAMA_SPEC_EARLY_SPLIT")}
+ return os.Getenv("LIGHTLLAMA_SPEC_EARLY_LAYER")!=""||os.Getenv("LIGHTLLAMA_SPEC_EARLY_HEAD")=="1"
 }
 
 // A small contextual sketch, not a cached activation or a replacement for
@@ -29,6 +35,7 @@ const earlyDraftLimit = 8192
 type earlyDraftLearner struct {
  mu sync.Mutex
  votes map[earlyDraftKey]earlyDraftVote
+ tokenKeys map[int][]earlyDraftKey
  eligible map[int]int // count of sufficiently confident signatures per token
  storeMu sync.Mutex
  storePath string
@@ -49,7 +56,8 @@ func earlyVoteEligible(v earlyDraftVote) bool {
 }
 func(l *earlyDraftLearner) rebuildEligibleLocked(){
  l.eligible=make(map[int]int)
- for k,v:=range l.votes{if earlyVoteEligible(v){l.eligible[k.token]++}}
+ l.tokenKeys=make(map[int][]earlyDraftKey)
+ for k,v:=range l.votes{l.tokenKeys[k.token]=append(l.tokenKeys[k.token],k);if earlyVoteEligible(v){l.eligible[k.token]++}}
 }
 func(l *earlyDraftLearner) mayPredict(token int)bool{
  l.mu.Lock();defer l.mu.Unlock()
@@ -73,7 +81,8 @@ func(l *earlyDraftLearner) observe(s earlyDraftSignature,next int){
  l.dirty++
  earlyDraftObservations.Add(1)
  for b,bits:=range s.bands{
-  key:=earlyDraftKey{s.token,b,bits};v:=l.votes[key]
+  key:=earlyDraftKey{s.token,b,bits};v,exists:=l.votes[key]
+  if !exists{l.tokenKeys[s.token]=append(l.tokenKeys[s.token],key)}
   wasEligible:=earlyVoteEligible(v)
   if v.total>=255{v.total/=2;v.margin/=2}
   v.total++
@@ -82,6 +91,29 @@ func(l *earlyDraftLearner) observe(s earlyDraftSignature,next int){
   if now:=earlyVoteEligible(v);now!=wasEligible{if now{l.eligible[s.token]++}else{l.eligible[s.token]--;if l.eligible[s.token]==0{delete(l.eligible,s.token)}}}
  }
 }
+// A cheap proposal needs agreement across two distinct signature bands.
+// No hidden-state evaluation is necessary; the full target verifies it.
+func(l *earlyDraftLearner) cheapDraft(next,k int)[]int{
+ if k<2{return nil}
+ l.mu.Lock();defer l.mu.Unlock()
+ out:=[4]int{next};n:=1
+ for n<min(k,len(out)){
+  candidate:=-1;var bands uint8
+  for _,key:=range l.tokenKeys[out[n-1]]{
+   v:=l.votes[key]
+   if v.margin==0{continue}
+   if candidate>=0&&v.candidate!=candidate{if n<2{return nil};return out[:n]}
+   candidate=v.candidate
+   if v.total>=3&&v.margin==v.total{bands|=1<<key.band}
+  }
+  if candidate<0||bands&(bands-1)==0{break}
+  repeated:=false;for _,id:=range out[:n]{if id==candidate{repeated=true;break}}
+  if repeated{break}
+  out[n]=candidate;n++
+ }
+ if n<2{return nil};return out[:n]
+}
+
 func(l *earlyDraftLearner) predict(s earlyDraftSignature)(int,bool){
  if !s.valid{return 0,false}
  l.mu.Lock();defer l.mu.Unlock()
