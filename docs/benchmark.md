@@ -414,3 +414,8 @@ the M1 token-identity and repeatability gates pass.
 ## Long agent-like prefill diagnosis
 
 `--prefill-long --prefill-rows 128` increases the synthetic HTML test size (default 32). Use `--profiles auto --max-new 8 --timeout 3600` first; this is a stress test, not a quick chat test. Cost lines separately report actual prefill tokens/s and decode milliseconds/token; 5 generated tokens/s requires 200 ms/token. Use `--profiles auto,cache-coord-off,time-budget-off,stage-probe-off` to isolate cache policy changes after the coordinated cache implementation is installed. A token hash mismatch excludes the run from medians. Agent protocol tests remain separate; this bench intentionally never writes user files.
+
+
+### Isolated decode experiments (2026-12-31)
+
+Run `lightllama benchtest qwen4:35b-a3b --backend metal --profiles diagnose-base,diagnose-wide,diagnose-no-res --repeat 2 --max-new 130`. These profiles pair shared weights, persistent token routing, CDN hints and the residency planner; one variable differs from the baseline. Additional profiles: `diagnose-no-spec`, `diagnose-context-off`, `diagnose-short` (two-token context drafts), `diagnose-no-hints`, `diagnose-memory`. Keep token hashes matching and compare medians. JSON pipeline exposes exclusive native command/maintenance hold times and phase-level speculative/normal forward cost. The wide path requires real Metal validation (`LIGHTLLAMA_METAL_SPEC_GROUP_JOBS=16 lightllama gpu-selftest metal`); the host/reference fake is not Apple GPU execution.

@@ -16,6 +16,7 @@ type speculativeCostPolicy struct {
 }
 type specLengthStats struct{ samples int; elapsed,accepted float64 }
 var specTrialNS,specCooldownSkips,specCalibrationSkips atomic.Int64
+var qwenSpecPrepNS,qwenSpecForwardNS,qwenSpecSampleNS,qwenSpecRollbackNS,qwenSpecPostNS,qwenSpecTimedTrials,qwenSpecCommitted,qwenNormalNS,qwenNormalCount atomic.Int64
 func (p *speculativeCostPolicy) observeNormal(d time.Duration) {
  if d<=0{return}
  if p.samples==0{p.normalNS=float64(d)}else{p.normalNS=.8*p.normalNS+.2*float64(d)}

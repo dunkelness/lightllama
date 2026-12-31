@@ -29,10 +29,13 @@ the virtualization mechanism; exact target verification remains authoritative.
 | Recent single warm prompt (before residency experiment) | 1.77 decode tok/s; 9.50 GiB process unified footprint |
 | Earlier best reported single warm prompt | 2.48 decode tok/s (not sustained benchmark median) |
 | Initial residency experiment | 1.56 decode tok/s; 9.49 GiB estimated unified footprint |
-| Near-term engineering goal | 3 sustained decode tok/s, then 5; not achieved |
+| Latest reported warm run (after scheduler backoff) | 1.47 decode tok/s; 9.51 GiB estimated unified footprint |
+| Near-term engineering goal | Recover sustained 2 decode tok/s, then 3 and 5; not validated |
 
-The recent residency experiment regressed in speed despite similar device
-work; its admission policy has been throttled and awaits M1 remeasurement.
+The residency experiment regressed despite similar GPU device work; its
+throttled follow-up was 1.47 tok/s with zero speculative uploads. The next
+experiment batches up to 16 independent expert/position jobs and instruments
+exclusive backend time and speculative phases, awaiting M1 remeasurement.
 Repeated warm prompts are not representative of novel prompts or long coding
 tasks. See [measurements and limitations](docs/current-status.md) and
 [virtual memory research](docs/streaming-inference-research.md).

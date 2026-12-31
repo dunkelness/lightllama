@@ -464,6 +464,18 @@ func cacheDirBytes() int64 {
 // Pipeline counters are generation-only deltas. IO and GPU times can
 // overlap; summed waits are not mutually exclusive wall-clock phases.
 type metricsPipeline struct {
+ GPUCommandExclusiveS float64 `json:"gpu_command_exclusive_s"`
+ GPUMaintenanceExclusiveS float64 `json:"gpu_maintenance_exclusive_s"`
+ SpecTimedTrials int64 `json:"spec_timed_trials"`
+ SpecCommitted int64 `json:"spec_committed"`
+ SpecPrepareS float64 `json:"spec_prepare_s"`
+ SpecForwardS float64 `json:"spec_forward_s"`
+ SpecSampleS float64 `json:"spec_sample_s"`
+ SpecRollbackS float64 `json:"spec_rollback_s"`
+ SpecPostS float64 `json:"spec_post_s"`
+ NormalForwards int64 `json:"normal_forwards"`
+ NormalForwardS float64 `json:"normal_forward_s"`
+
  ResidencyThrottled int64 `json:"residency_throttled"`
  ResidencyAlreadyReady int64 `json:"residency_already_ready"`
  ResidencyQueued int64 `json:"residency_queued"`
@@ -977,7 +989,9 @@ func runMetricsBenchOnce(s *nativeSession, ids []int, maxNew int, plan ContextPl
 	cacheAfter := expertFetchCacheMetrics()
 	a,b:=perfBefore,perfAfter
 	run.Pipeline=&metricsPipeline{
+  GPUCommandExclusiveS:float64(b.commandHoldNS-a.commandHoldNS)/1e9,GPUMaintenanceExclusiveS:float64(b.maintenanceHoldNS-a.maintenanceHoldNS)/1e9,
   GPUQueueCommandS:float64(b.queueCommandNS-a.queueCommandNS)/1e9,GPUQueueMaintenanceS:float64(b.queueMaintenanceNS-a.queueMaintenanceNS)/1e9,
+  SpecTimedTrials:b.specTimedTrials-a.specTimedTrials,SpecCommitted:b.specCommitted-a.specCommitted,SpecPrepareS:float64(b.specPrepNS-a.specPrepNS)/1e9,SpecForwardS:float64(b.specForwardNS-a.specForwardNS)/1e9,SpecSampleS:float64(b.specSampleNS-a.specSampleNS)/1e9,SpecRollbackS:float64(b.specRollbackNS-a.specRollbackNS)/1e9,SpecPostS:float64(b.specPostNS-a.specPostNS)/1e9,NormalForwards:b.normalForwardCount-a.normalForwardCount,NormalForwardS:float64(b.normalForwardNS-a.normalForwardNS)/1e9,
   ResidencyThrottled:b.residencyThrottled-a.residencyThrottled,ResidencyAlreadyReady:b.residencyAlreadyReady-a.residencyAlreadyReady,
   ResidencyQueued:b.residencyQueued-a.residencyQueued,ResidencyUploaded:b.residencyUploaded-a.residencyUploaded,ResidencyUsed:b.residencyUsed-a.residencyUsed,ResidencyWasted:b.residencyWasted-a.residencyWasted,ResidencyBytes:b.residencyBytes-a.residencyBytes,ResidencyBusy:b.residencyBusy-a.residencyBusy,ResidencyExpired:b.residencyExpired-a.residencyExpired,ResidencyBudgetSkipped:b.residencyBudgetSkipped-a.residencyBudgetSkipped,ResidencyDraftHints:b.residencyDraftHints-a.residencyDraftHints,
   TokenRouteQueries:b.tokenRouteQueries-a.tokenRouteQueries,TokenRoutePredicted:b.tokenRoutePredictions-a.tokenRoutePredictions,TokenRouteHits:b.tokenRouteHits-a.tokenRouteHits,TokenRouteStoreLoaded:b.tokenRouteStoreLoaded,TokenRouteStoreSaved:b.tokenRouteStoreSaved-a.tokenRouteStoreSaved,SpecCalibrationSkips:b.specCalibrationSkips-a.specCalibrationSkips,

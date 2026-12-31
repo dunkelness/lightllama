@@ -135,6 +135,7 @@ type gpuDispatcher struct {
  projectionMultiFailed atomic.Bool
  mixedMoEFailed atomic.Bool
  mixedMoEInputsFailed atomic.Bool
+ mixedMoEWideFailed atomic.Bool
  hcMixFailed atomic.Bool
  hcMixMultiFailed atomic.Bool
  hcMixMultiChecks sync.Map
@@ -1313,14 +1314,32 @@ func (d *gpuDispatcher) mixedMoEInputsSupported() bool {
 func (d *gpuDispatcher) residentMixedInputReady(ns uint64,layer,id,hidden int) bool {
  if ns==0 || !d.mixedMoEInputsSupported() || !speedEnvEnabled("LIGHTLLAMA_METAL_STABLE_WEIGHTS"){return false}
  d.mu.Lock();defer d.mu.Unlock()
+ return d.residentMixedInputReadyLocked(ns,layer,id,hidden)
+}
+// Advisory snapshot: actual command leases recheck under the cache lock.
+func (d *gpuDispatcher) residentMixedInputReadyBatch(ns uint64,layer int,ids []int,hidden int) []bool {
+ ready:=make([]bool,len(ids))
+ if ns==0 || !d.mixedMoEInputsSupported() || !speedEnvEnabled("LIGHTLLAMA_METAL_STABLE_WEIGHTS"){return ready}
+ d.mu.Lock();defer d.mu.Unlock()
+ for i,id:=range ids{ready[i]=d.residentMixedInputReadyLocked(ns,layer,id,hidden)}
+ return ready
+}
+func (d *gpuDispatcher) residentMixedInputReadyLocked(ns uint64,layer,id,hidden int) bool {
  var es [3]*gpuCacheEntry
  for part:=range es {es[part]=d.byIdentity[gpuWeightIdentity{ns,layer,id,part}];if es[part]==nil || !es[part].moeChecked.Load(){return false}}
  g,u,down:=es[0],es[1],es[2]
  return g.key.cols==hidden && u.key.cols==hidden && g.key.rows==u.key.rows && down.key.cols==g.key.rows && down.key.rows==hidden
 }
+// Wider independent-position groups are experimental. A failed wide
+// submission disables only that width, not the established narrow path.
+func (d *gpuDispatcher) specMixedGroupLimit() int {
+ if d.mixedMoEWideFailed.Load(){return 9}
+ return max(9,min(16,int(gpuEnvInt64("LIGHTLLAMA_METAL_SPEC_GROUP_JOBS",9))))
+}
 func (d *gpuDispatcher) runMixedEntriesLayout(entries []*gpuCacheEntry,raw []*quantMatrix,x []float32,hidden int,separate bool)([][]float32,bool) {
  defer d.releaseEntries(entries)
- if !d.mixedMoESupported() || len(entries)%3!=0 || len(entries)<3 || len(entries)>27{return nil,false}
+ limit:=9;if separate{limit=d.specMixedGroupLimit()}
+ if !d.mixedMoESupported() || len(entries)%3!=0 || len(entries)<3 || len(entries)>3*limit{return nil,false}
  b:=d.backend.(gpu.ResidentMixedMoEBackend)
  mats:=make([]gpu.ResidentMatrix,len(entries))
  for i,e:=range entries{mats[i]=e.mat}
@@ -1331,10 +1350,10 @@ func (d *gpuDispatcher) runMixedEntriesLayout(entries []*gpuCacheEntry,raw []*qu
  var err error
  if separate {err=d.backend.(gpu.ResidentMixedMoEInputsBackend).MixedMoEFFNInputsQ(context.Background(),mats,x,flat)} else {err=b.MixedMoEFFNQ(context.Background(),mats,x,flat)}
  d.commandWallNS.Add(int64(time.Since(start)))
- if err!=nil{if separate{d.mixedMoEInputsFailed.Store(true)}else{d.mixedMoEFailed.Store(true)};return nil,false}
+ if err!=nil{if separate&&n>9{d.mixedMoEWideFailed.Store(true)}else if separate{d.mixedMoEInputsFailed.Store(true)}else{d.mixedMoEFailed.Store(true)};return nil,false}
  keyFor:=func(i int)gpuVerificationKey{
   g,u,down:=entries[i*3],entries[i*3+1],entries[i*3+2]
-  op:=byte(13);if separate{op=14};return gpuVerificationKey{op:op,g:g.key.typ,u:u.key.typ,down:down.key.typ,shape:g.key.rows}
+  op:=byte(13);if separate{op=14};if separate&&n>9{op=16};return gpuVerificationKey{op:op,g:g.key.typ,u:u.key.typ,down:down.key.typ,shape:g.key.rows}
  }
  seen:=map[gpuVerificationKey]bool{}
  for i:=0;i<n;i++{
@@ -2168,6 +2187,18 @@ func runGPUSelfTest(w io.Writer, requested string) error {
    inputs:=append(append([]float32(nil),input...),second...)
    if err:=independent.MixedMoEFFNInputsQ(ctx,mats,inputs,got);err!=nil{return fmt.Errorf("gpu-selftest independent MoE inputs: %w",err)}
    if err:=check("mixed expert independent input offsets",got,wantSeparate);err!=nil{return err}
+   if b.Kind()==gpu.KindMetal && gpuEnvInt64("LIGHTLLAMA_METAL_SPEC_GROUP_JOBS",9)>9{
+    const jobs=16
+    var wm []gpu.ResidentMatrix
+    wideInput,wideWant,wideGot:=make([]float32,0,jobs*hidden),make([]float32,0,jobs*hidden),make([]float32,jobs*hidden)
+    for i:=0;i<jobs;i++{
+     j:=i%2;wm=append(wm,mats[j*3:j*3+3]...)
+     wideInput=append(wideInput,inputs[j*hidden:(j+1)*hidden]...)
+     wideWant=append(wideWant,wantSeparate[j*hidden:(j+1)*hidden]...)
+    }
+    if err:=independent.MixedMoEFFNInputsQ(ctx,wm,wideInput,wideGot);err!=nil{return fmt.Errorf("gpu-selftest wide independent MoE: %w",err)}
+    if err:=check("wide MoE 16 independent jobs",wideGot,wideWant);err!=nil{return err}
+   }
   }
  }
 

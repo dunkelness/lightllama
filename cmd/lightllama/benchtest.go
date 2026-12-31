@@ -58,7 +58,7 @@ func parseBenchtest(args []string, out io.Writer) (benchtestOptions,error) {
  if len(args)>0 && !strings.HasPrefix(args[0],"-"){o.model=args[0];args=args[1:]}
  f:=flag.NewFlagSet("benchtest",flag.ContinueOnError);f.SetOutput(out)
  f.StringVar(&o.backend,"backend",o.backend,"auto, metal or cpu")
- f.StringVar(&o.profiles,"profiles","","comma-separated: auto,spec-off,prefill-tune-off,ml-alt,prefetch-off,ram-only-off,deadline-off,adaptive-off,prefill-64,prefill-128,prefill-tune,rows-off,lookahead-static,cache-coord-off,time-budget-off,stage-probe-off,spec-auto,spec-ngram,spec-head,spec-partial-off,ple-pipeline-off,spec-early,spec-early-learned,resident-prefill-off,heat-off,stage-join-off,coalesce-static,layer-probe-20,model-rows-off,early-stage-off,decode-prev,decode-fast,decode-next,decode-current,decode-172,decode-3ts,decode-memory,decode-ssm-interleave,route-persist,residency-plan,residency-drafts,route-memory,route-cdn,queue-wide,queue-one,spec-calibrate-off")
+ f.StringVar(&o.profiles,"profiles","","comma-separated: auto,spec-off,prefill-tune-off,ml-alt,prefetch-off,ram-only-off,deadline-off,adaptive-off,prefill-64,prefill-128,prefill-tune,rows-off,lookahead-static,cache-coord-off,time-budget-off,stage-probe-off,spec-auto,spec-ngram,spec-head,spec-partial-off,ple-pipeline-off,spec-early,spec-early-learned,resident-prefill-off,heat-off,stage-join-off,coalesce-static,layer-probe-20,model-rows-off,early-stage-off,decode-prev,decode-fast,decode-next,decode-current,decode-172,decode-3ts,decode-memory,decode-ssm-interleave,route-persist,residency-plan,residency-drafts,route-memory,route-cdn,queue-wide,queue-one,spec-calibrate-off,diagnose-base,diagnose-wide,diagnose-no-res,diagnose-no-spec,diagnose-context-off,diagnose-no-hints,diagnose-memory,diagnose-short")
  f.IntVar(&o.repeat,"repeat",1,"repetitions per profile (3+ recommended)")
  f.IntVar(&o.maxNew,"max-new",64,"max generated tokens per run")
  f.IntVar(&o.timeout,"timeout",600,"timeout seconds per child")
@@ -127,6 +127,21 @@ func benchtestProfiles(o benchtestOptions)([]benchtestProfile,error){
   "ssd-2g":{"LIGHTLLAMA_CACHE_BUDGET_MB":"2048"},
   "ssd-5g":{"LIGHTLLAMA_CACHE_BUDGET_MB":"5120"},
   "ssd-10g":{"LIGHTLLAMA_CACHE_BUDGET_MB":"10240"},
+ }
+ // All diagnostic profiles start from the exact same Metal flags; each
+ // changes one experimental dimension instead of comparing bundles.
+ for name,change:=range map[string]map[string]string{
+  "diagnose-base":{},
+  "diagnose-wide":{"LIGHTLLAMA_METAL_SPEC_GROUP_JOBS":"16"},
+  "diagnose-no-res":{"LIGHTLLAMA_METAL_RESIDENCY_PLAN":"0"},
+  "diagnose-no-spec":{"LIGHTLLAMA_SPECULATIVE":"off"},
+  "diagnose-context-off":{"LIGHTLLAMA_SPEC_CONTEXT":"0"},
+  "diagnose-no-hints":{"LIGHTLLAMA_TOKEN_ROUTE_HINT":"0"},
+  "diagnose-memory":{"LIGHTLLAMA_METAL_SHARED_BUDGET_EXTENDED":"1"},
+  "diagnose-short":{"LIGHTLLAMA_SPEC_CONTEXT_MAX":"2"},
+ }{
+  env:=map[string]string{"LIGHTLLAMA_METAL_SHARED_WEIGHTS":"1","LIGHTLLAMA_TOKEN_ROUTE_HINT":"1","LIGHTLLAMA_TOKEN_ROUTE_PERSIST":"1","LIGHTLLAMA_TOKEN_ROUTE_CDN":"1","LIGHTLLAMA_METAL_RESIDENCY_PLAN":"1","LIGHTLLAMA_METAL_SPEC_GROUP_JOBS":"9"}
+  for k,v:=range change{env[k]=v};knobs[name]=env
  }
  names:="auto,ml-alt,prefetch-off"
  if o.full {names+=",ram-only-off,deadline-off,adaptive-off"}

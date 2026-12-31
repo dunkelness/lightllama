@@ -197,3 +197,52 @@ When local staging utility falls below 20% after at least 32 resolved
 observations, speculative host-cache reclaim also stops scanning confirmed
 entries except on sparse recovery probes (every 128 gate calls). Actual
 demand and ordinary free-space staging are unchanged.
+
+
+### Decode budget: isolate the remaining critical path
+
+Third matched prompt: 1.47 tok/s, 9.504 s TTFT, 100.188 s total.
+30.956 s GPU device time (whole request), 28,229 commands, 94.187 s
+summed GPU calls, 11.710 s summed command-queue waits. 31 speculative
+trials still accepted 90 context extras and one learned extra without
+replays. Trial elapsed sum increased to 81.466 s. Residency admitted
+24 jobs, throttled 1,758, had 16 busy and eight already-ready cases:
+zero uploads. Therefore speculative residency upload work cannot explain
+this particular regression. I/O wall fell to 4.974 s. 173/183 token-route
+hints hit. These are as-found conditions, not controlled causality.
+
+From the rounded reported rate, 130 tokens require about 88.44 s decode;
+2 tok/s needs 65 s (23.44 s removed), 3 needs 43.33 s, 5 needs 26 s.
+Device time includes prefill and sum counters overlap: no direct
+subtraction of summed waits or calls from wall time.
+
+The short verification MoE path now snapshots all resident candidates in
+one lock and acquires all actual resident assignments and cold matrices
+in bulk, preserving output slot order and reference counts. An opt-in
+`LIGHTLLAMA_METAL_SPEC_GROUP_JOBS=16` allows 10–16 independent expert/position
+jobs per command (normal single-input groups retain nine). Wide failure
+disables only wide submission; numeric mismatches retain the established
+verification failure policy. The fake/reference backend test checks
+four positions x four experts: two commands at nine vs one at sixteen,
+no host reads and bitwise-identical results. This is not a GPU benchmark.
+A real Metal selftest for 16 jobs is gated by the same flag.
+
+The latest 25,594 speculative jobs in 2,905 groups average 8.81 jobs/group.
+The optimistic aggregate packing bound for 16 jobs is 1,600 groups,
+at most 1,305 removed (4.62% of total commands), ignoring layer boundaries
+and readiness. Even if each removed command saved 2 ms of non-overlapping
+wall time, the sensitivity model only reaches about 1.515 tok/s.
+This shows grouping alone is not enough; exclusive host/driver and
+device time must be measured to locate additional savings.
+Run `python3 scripts/decode-budget.py --log perf.txt` or without args
+for the recorded example.
+
+New metrics: exclusive native queue lock hold time by command/maintenance
+(not summed overlapping waits); speculative prepare/snapshot, forward,
+sampling, rollback, post and committed counts; normal forward time/count.
+Use one-variable diagnostics:
+`lightllama benchtest qwen4:35b-a3b --backend metal --profiles diagnose-base,diagnose-wide,diagnose-no-res --repeat 2 --max-new 130`.
+Additional profiles isolate speculation off, context off, context maximum
+two positions, route hints off and extended shared budget. Repeat and
+compare matching target token hashes. No throughput improvement is
+claimed until measured on M1.

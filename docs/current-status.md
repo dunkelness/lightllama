@@ -42,6 +42,7 @@ The initial pre-Metal 0.1 tok/s was an informal report.
 | Trunk resident + grouped FFN + SSM pair | 2.48 | 8.881 | 62.835 | 130 |
 | Persistent route / previous Metal run | 1.77 | 9.622 | 85.134 | 130 |
 | Initial GPU residency experiment | 1.56 | 9.585 | 95.644 | 130 |
+| Residency backoff, no speculative uploads | 1.47 | 9.504 | 100.188 | 130 |
 | Follow-up turn, same conversation (different context/output) | 1.21 | 8.330 | 55.384 | 54 |
 | Long coding conversation (agent not enabled; thinking cutoff) | 1.30 | 22.718 | 418.135 | 512 |
 | Retry of long conversation | 1.57 | 66.644 | 395.755 | 512 |

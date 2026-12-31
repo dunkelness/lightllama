@@ -1084,6 +1084,31 @@ func TestGPUSpecMoEIndependentInputs(t *testing.T){
  got,_,_,err=moeForwardLogitsBatchShared(xs,logits,2,2,routerConfig{},src,nil,batch,8)
  if err!=nil||d.commands.Load()!=before+1{t.Fatalf("shared spec command count %d %v",d.commands.Load()-before,err)}
  for i:=range got{closeEnough(t,got[i],want[i]);if !sameFloatBits(batch.results[i],sharedWant[i]){t.Fatal("shared spec changed output")}}
+ // 16 independent jobs with duplicate weight handles but different
+ // position inputs. Wide results must match two narrow submissions.
+ t.Setenv("LIGHTLLAMA_METAL_SPEC_GROUP_JOBS","16")
+ var ids []int
+ var flatIn []float32
+ for i:=0;i<16;i++{ids=append(ids,i%2);flatIn=append(flatIn,xs[i%2]...)}
+ pinAll:=func(ids []int)[]*gpuCacheEntry{
+  var es []*gpuCacheEntry
+  for _,p:=range d.reserveResidentExperts(8,2,ids,512){es=append(es,p.entries[:]...)}
+  return es
+ }
+ before=d.commands.Load()
+ wide,ok:=d.runMixedEntriesLayout(pinAll(ids),nil,flatIn,512,true)
+ if !ok||len(wide)!=16||d.commands.Load()!=before+1{t.Fatal("wide batch failed")}
+ for from:=0;from<16;from+=8{
+  narrow,ok:=d.runMixedEntriesLayout(pinAll(ids[from:from+8]),nil,flatIn[from*512:(from+8)*512],512,true)
+  if !ok{t.Fatal("narrow baseline failed")}
+  for j:=range narrow{if !sameFloatBits(narrow[j],wide[from+j]){t.Fatal("wide results differ")}}
+ }
+ // Wide failure has no effect on the existing nine-job route.
+ f.failDistinct=true
+ if got,ok:=d.runMixedEntriesLayout(pinAll(ids),nil,flatIn,512,true);ok||got!=nil||!d.mixedMoEWideFailed.Load()||d.mixedMoEInputsFailed.Load(){t.Fatal("wide failure must be isolated")}
+ f.failDistinct=false
+ if d.specMixedGroupLimit()!=9{t.Fatal("wide path not capped after failure")}
+ if _,ok:=d.runMixedEntriesLayout(pinAll(ids[:8]),nil,flatIn[:8*512],512,true);!ok{t.Fatal("narrow fallback refused")}
  f.failDistinct=true
  var entries []*gpuCacheEntry
  for _,p:=range d.reserveResidentExperts(8,2,[]int{0,1},512){entries=append(entries,p.entries[:]...)}
@@ -1191,4 +1216,37 @@ func TestGPUHCMixMultiExactAndFallback(t *testing.T){
  f.fail=true
  if g,tail,ok:=d.runHCMixMulti(dw,uw,xs[:2],256,4,.25);ok||g!=nil||tail!=nil||!d.hcMixMultiFailed.Load()||d.disabled.Load(){t.Fatal("unsafe fallback")}
  for _,e:=range d.cache{if e.refs!=0{t.Fatal("leaked HC lease")}}
+}
+
+func TestGPUSpecWideRouterCommandSavings(t *testing.T){
+ for _,key:=range []string{"LIGHTLLAMA_METAL_MOE_SPEC_BATCH","LIGHTLLAMA_METAL_MOE_MIXED","LIGHTLLAMA_METAL_MOE_BATCH","LIGHTLLAMA_METAL_FUSION","LIGHTLLAMA_METAL_STABLE_WEIGHTS"}{t.Setenv(key,"1")}
+ f:=&fakeMixedMoEBackend{fakeGroupedBackend:&fakeGroupedBackend{fakeResidentBackend:&fakeResidentBackend{Reference:gpu.NewReference()},inter:256}}
+ d,_:=newGPUDispatcher(f,"wide-router",1,16<<20)
+ d.verify=true
+ prev:=activeGPUDispatcher.Swap(nil);defer activeGPUDispatcher.Store(prev)
+ var ws []expertFFNWeights
+ for i:=0;i<4;i++{
+  g,_:=testQ4KMatrix(t,256,256,uint32(i+11));u,_:=testQ4KMatrix(t,256,256,uint32(i+21));down,_:=testQ4KMatrix(t,256,256,uint32(i+31))
+  for j,q:=range []*quantMatrix{g,u,down}{q.gpuTransient=true;q.gpuIdentity=gpuWeightIdentity{8,2,i,j}}
+  ws=append(ws,expertFFNWeights{Hidden:256,Inter:256,QGate:&weightMatrix{q:g,rows:256,cols:256},QUp:&weightMatrix{q:u,rows:256,cols:256},QDown:&weightMatrix{q:down,rows:256,cols:256}})
+ }
+ xs:=[][]float32{quantTestX(256,1),quantTestX(256,2),quantTestX(256,3),quantTestX(256,4)}
+ logits:=[][]float32{{4,3,2,1},{1,4,3,2},{2,1,4,3},{3,2,1,4}}
+ var loads atomic.Int64
+ src:=func(layer,id int)(expertFFNWeights,fetchStats,error){loads.Add(1);return ws[id],fetchStats{},nil}
+ if _,ok:=d.tryMoE(ws,xs[0]);!ok{t.Fatal("warm routed weights")}
+ activeGPUDispatcher.Store(d)
+ run:=func(width string)([][]float32,int64){
+  t.Setenv("LIGHTLLAMA_METAL_SPEC_GROUP_JOBS",width)
+  before:=d.commands.Load();loads.Store(0)
+  out,_,_,err:=moeForwardLogitsBatchOnRoute(xs,logits,4,2,routerConfig{},src,nil,8)
+  if err!=nil||loads.Load()!=0{t.Fatalf("wide=%s host loads=%d err=%v",width,loads.Load(),err)}
+  return out,d.commands.Load()-before
+ }
+ narrow,n:=run("9")
+ wide,w:=run("16")
+ if n!=2||w!=1{t.Fatalf("expected 2 -> 1 commands, %d -> %d",n,w)}
+ for i:=range narrow{if !sameFloatBits(narrow[i],wide[i]){t.Fatal("wide router results changed")}}
+ for _,e:=range d.cache{if e.refs!=0{t.Fatal("leaked lease")}}
+ t.Logf("synthetic 4-token/4-expert verified batch: %d -> %d commands, no host fetch and bitwise-identical fake backend output",n,w)
 }

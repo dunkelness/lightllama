@@ -3170,7 +3170,7 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
             }
             draft,source:=adaptiveNgramDraftSource(history,min(draftLimit,maxNew-len(generated)),next,specMode=="auto")
             if contextOn&&contextCost.cooldown==0{
-             if proposal:=m.specContext.draft(generated,next,min(contextCost.draftLimit(),maxNew-len(generated)));len(proposal)>len(draft){draft,source=proposal,5}
+             if proposal:=m.specContext.draft(generated,next,min(contextCost.draftLimit(),maxNew-len(generated),max(2,min(4,int(gpuEnvInt64("LIGHTLLAMA_SPEC_CONTEXT_MAX",4))))));len(proposal)>len(draft){draft,source=proposal,5}
             }
             if learnDraft && len(draft)<2 && learnedCost.cooldown==0 {
              draft=m.specLearned.draft(history,next,min(learnedCost.draftLimit(),maxNew-len(generated)));if len(draft)>=2{source=3}
@@ -3198,13 +3198,18 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 				if len(draft) >= 2 {
 					triedNgram=true
 					trialStart:=time.Now()
+                    qwenSpecTimedTrials.Add(1)
 					snap = m.snapshotState(st, snap)
 					var journal *qwen4SpecJournal
 					if speedEnvEnabled("LIGHTLLAMA_SPEC_PARTIAL") {
 						journal=newQwen4SpecJournal(st,snap,len(draft),speedEnvMB("LIGHTLLAMA_SPEC_CHECKPOINT_MB",64),journalReuse)
       journalReuse=journal
 					}
-					vStep, collected, vErr := m.prefillBatchJournal(draft, st, false, genStart, true,journal)
+					verifyStart:=time.Now()
+                    qwenSpecPrepNS.Add(int64(verifyStart.Sub(trialStart)))
+                    vStep, collected, vErr := m.prefillBatchJournal(draft, st, false, genStart, true,journal)
+                    qwenSpecForwardNS.Add(int64(time.Since(verifyStart)))
+                    sampleStart:=time.Now()
 					stats.add(vStep.Stats)
 					verified:=0
      var sampled []int
@@ -3223,13 +3228,18 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 							hist=append(hist,draft[i+1])
 						}
 					}
-					accepted:=verified
+					qwenSpecSampleNS.Add(int64(time.Since(sampleStart)))
+                    accepted:=verified
+                    rollbackStart:=time.Now()
 					if accepted!=len(draft){
 						var partial *qwen4StateSnapshot
 						accepted,partial=journal.checkpoint(verified)
 						if partial!=nil{m.restoreState(st,partial)}else{m.restoreState(st,snap)}
 					}
-					if stochastic && len(sampled)>0{
+					qwenSpecRollbackNS.Add(int64(time.Since(rollbackStart)))
+                    postStart:=time.Now()
+                    qwenSpecCommitted.Add(int64(accepted))
+                    if stochastic && len(sampled)>0{
       // accepted includes the first (previously sampled) token.
       // All subsequent draws, including the first mismatch or EOS,
       // are genuine target draws for precisely this causal prefix.
@@ -3253,12 +3263,14 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 						fedIDs=append(fedIDs,draft[:accepted]...)
       checkpointDecode()
       if specMode=="auto"{cost.observeVerified(len(draft),accepted,time.Since(trialStart))}
+                        qwenSpecPostNS.Add(int64(time.Since(postStart)))
 						for _,d:=range draft[:accepted]{
 							if err:=emit(d);err!=nil{saveCache();return generated,stats,hitEOS,err}
 						}
 						continue
 					}
-					// No exact prefix checkpoint: normal single-token fallback.
+					qwenSpecPostNS.Add(int64(time.Since(postStart)))
+                    // No exact prefix checkpoint: normal single-token fallback.
 				}
 			}
 		}
@@ -3307,6 +3319,7 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 		fedIDs = append(fedIDs, next)
   checkpointDecode()
   elapsed:=time.Since(normalStart)
+  qwenNormalNS.Add(int64(elapsed));qwenNormalCount.Add(1)
   normalCalibration++;lastNormalAt=len(generated)
   if specMode=="auto"{specCost.observeNormal(elapsed);consensusCost.observeNormal(elapsed);successorCost.observeNormal(elapsed);learnedCost.observeNormal(elapsed);cheapCost.observeNormal(elapsed);contextCost.observeNormal(elapsed)}
   if earlyOn{earlyCost.observeNormal(elapsed)}

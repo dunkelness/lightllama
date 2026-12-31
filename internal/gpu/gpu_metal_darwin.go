@@ -317,10 +317,11 @@ func (r *metalRunner) runResidentHCMulti(ids [2]uint64,kernels [2]string,params 
 
 func (r *metalRunner) runResidentMixedMoE(ids []uint64,kernels []string,params []Params,silus []Params,x,out []float32,distinct bool) error {
  n:=len(ids)/3
- if n<1||n>9||len(ids)!=3*n||len(kernels)!=len(ids)||len(params)!=len(ids)||len(silus)!=n||len(x)==0||len(out)==0{return ErrUnsupported}
- var names [27*64]byte
- var packed [9*4*ParamsBytes]byte
- var widths [9]uint32
+ limit:=9;if distinct{limit=16}
+ if n<1||n>limit||len(ids)!=3*n||len(kernels)!=len(ids)||len(params)!=len(ids)||len(silus)!=n||len(x)==0||len(out)==0{return ErrUnsupported}
+ var names [48*64]byte
+ var packed [16*4*ParamsBytes]byte
+ var widths [16]uint32
  for i:=0;i<n;i++{
   widths[i]=params[3*i].Rows
   for j:=0;j<3;j++{k:=kernels[3*i+j];if len(k)==0||len(k)>=64{return ErrUnsupported};copy(names[(3*i+j)*64:],k)}

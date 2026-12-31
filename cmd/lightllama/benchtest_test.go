@@ -70,3 +70,13 @@ func TestBenchtestDecodeABProfiles(t *testing.T){
  }
  for _,p:=range ps{if p.Env["LIGHTLLAMA_METAL_SHARED_WEIGHTS"]!="1"||p.Env["LIGHTLLAMA_METAL_VERIFY"]!="1"{t.Fatal(p)}}
 }
+
+func TestBenchtestIsolatedDecodeDiagnostics(t *testing.T){
+ ps,err:=benchtestProfiles(benchtestOptions{backend:"metal",profiles:"diagnose-base,diagnose-wide,diagnose-no-res,diagnose-no-spec,diagnose-context-off,diagnose-no-hints,diagnose-memory,diagnose-short"})
+ if err!=nil||len(ps)!=8{t.Fatal(ps,err)}
+ for _,p:=range ps[1:]{
+  diffs:=0
+  for k,v:=range p.Env{if ps[0].Env[k]!=v{diffs++}}
+  if diffs!=1||p.Env["LIGHTLLAMA_METAL_VERIFY"]!="1"{t.Fatal(p,diffs)}
+ }
+}

@@ -20,6 +20,7 @@ typedef struct {
     int mixed_moe_concurrent_failed;
     int mixed_moe_inputs_concurrent_failed;
     int mixed_moe_single_failed, mixed_moe_inputs_single_failed;
+    int mixed_moe_wide_concurrent_failed, mixed_moe_wide_single_failed;
     int batch_concurrent_failed;
     int ffn_concurrent_failed;
     int multi_concurrent_failed;
@@ -700,10 +701,10 @@ int ll_metal_run_mixed_moe(void *vh,const unsigned long long *ids,int count,
     @autoreleasepool {
         size_t hidden=separate && count>0 ? x_count/(size_t)count : x_count;
         if(separate && (count<1 || x_count%(size_t)count))return 0;
-        if(!h || !ids || !kernels || !params || !inters || !x || !out || count<1 || count>9 ||
+        if(!h || !ids || !kernels || !params || !inters || !x || !out || count<1 || count>(separate?16:9) ||
             !hidden || hidden%4 || hidden>65535 || out_count!=hidden*(size_t)count) return 0;
-        size_t offsets[9],total=0;
-        id<MTLBuffer> weights[27];
+        size_t offsets[16],total=0;
+        id<MTLBuffer> weights[48];
         for(int i=0;i<count;i++){
             if(!inters[i] || inters[i]%4 || inters[i]>65535) return 0;
             offsets[i]=total*sizeof(float);total+=inters[i];
@@ -719,6 +720,7 @@ int ll_metal_run_mixed_moe(void *vh,const unsigned long long *ids,int count,
         const char *mode=getenv("LIGHTLLAMA_METAL_MOE_PARALLEL");
         int *failed=separate?&h->mixed_moe_inputs_concurrent_failed:&h->mixed_moe_concurrent_failed;
         int *single_failed=separate?&h->mixed_moe_inputs_single_failed:&h->mixed_moe_single_failed;
+        if(separate && count>9){failed=&h->mixed_moe_wide_concurrent_failed;single_failed=&h->mixed_moe_wide_single_failed;}
         const char *single_mode=getenv("LIGHTLLAMA_METAL_MIXED_SINGLE_ENCODER");
         const char *activation_mode=getenv("LIGHTLLAMA_METAL_MOE_ACTIVATION_BATCH");
         int batch_activation=!activation_mode || strcmp(activation_mode,"0")!=0;

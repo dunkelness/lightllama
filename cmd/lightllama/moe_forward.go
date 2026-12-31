@@ -364,8 +364,9 @@ func moeForwardLogitsBatchShared(xs, logitsAll [][]float32, topK, layer int, cfg
   ready:=make(chan fetchedExpert,len(distinct))
   // Enqueue verified residents synchronously. Cold fetches can start
   // immediately without stealing slots from work already on Metal.
-  for di,id:=range distinct {
-   if d.residentMixedInputReady(ns,layer,id,hidden){ready<-fetchedExpert{di:di,resident:true}}else{jobs<-di}
+  snapshot:=d.residentMixedInputReadyBatch(ns,layer,distinct,hidden)
+  for di,resident:=range snapshot {
+   if resident{ready<-fetchedExpert{di:di,resident:true}}else{jobs<-di}
   }
   misses:=len(jobs);close(jobs)
   var wg sync.WaitGroup
@@ -373,31 +374,44 @@ func moeForwardLogitsBatchShared(xs, logitsAll [][]float32, topK, layer int, cfg
   if misses==0{close(ready)}else{go func(){wg.Wait();close(ready)}()}
   computeGroup:=func(batch []fetchedExpert)bool{
    if len(batch)==0 || !d.mixedMoEInputsSupported(){return false}
-   var entries []*gpuCacheEntry
-   var raw []*quantMatrix
-   var inputs []float32
-   var slots []assignment
-   residentJobs:=0
+   limit:=d.specMixedGroupLimit()
+   // Acquire all actual routed jobs in two bulk operations, rather
+   // than locking the dispatcher for every expert and every position.
+   // Outputs remain indexed by the original router assignment.
+   var residentIDs []int
+   var residentSlots,coldSlots []assignment
+   var coldQs []*quantMatrix
    for _,e:=range batch {
     for _,a:=range groups[distinct[e.di]]{
-     if e.resident {
-      pins:=d.reserveResidentExperts(ns,layer,[]int{distinct[e.di]},hidden)
-      if len(pins)!=1{d.releaseEntries(entries);return false}
-      entries=append(entries,pins[0].entries[:]...);raw=append(raw,nil,nil,nil);residentJobs++
-     }else{
+     if e.resident{residentIDs=append(residentIDs,distinct[e.di]);residentSlots=append(residentSlots,a)}else{
       w:=e.w
-      if !w.quantized(){d.releaseEntries(entries);return false}
-      qs:=[]*quantMatrix{w.QGate.q,w.QUp.q,w.QDown.q}
-      pinned,ok:=d.acquireGroup(qs);if !ok{d.releaseEntries(entries);return false}
-      entries=append(entries,pinned...);raw=append(raw,qs...)
+      if !w.quantized(){return false}
+      coldQs=append(coldQs,w.QGate.q,w.QUp.q,w.QDown.q)
+      coldSlots=append(coldSlots,a)
      }
-     slots=append(slots,a);inputs=append(inputs,xs[a.pos]...)
     }
+   }
+   entries:=make([]*gpuCacheEntry,0,3*limit)
+   raw:=make([]*quantMatrix,0,3*limit)
+   inputs:=make([]float32,0,hidden*limit)
+   slots:=make([]assignment,0,limit)
+   if len(residentIDs)>0{
+    pinned:=d.reserveResidentExperts(ns,layer,residentIDs,hidden)
+    for _,pin:=range pinned{entries=append(entries,pin.entries[:]...)}
+    if len(pinned)!=len(residentIDs){d.releaseEntries(entries);return false}
+    raw=append(raw,make([]*quantMatrix,len(entries))...)
+    for _,a:=range residentSlots{slots=append(slots,a);inputs=append(inputs,xs[a.pos]...)}
+   }
+   residentJobs:=len(residentIDs)
+   if len(coldQs)>0{
+    pinned,ok:=d.acquireGroup(coldQs);if !ok{d.releaseEntries(entries);return false}
+    entries=append(entries,pinned...);raw=append(raw,coldQs...)
+    for _,a:=range coldSlots{slots=append(slots,a);inputs=append(inputs,xs[a.pos]...)}
    }
    var sharedPositions []int
    if shared!=nil{
     for p,x:=range xs{
-     if len(entries)/3>=9{break}
+     if len(entries)/3>=limit{break}
      if shared.results[p]!=nil{continue}
      pin,ok:=d.pinTrunk(shared.weights,true);if !ok{break}
      entries=append(entries,pin...);raw=append(raw,nil,nil,nil);inputs=append(inputs,x...);sharedPositions=append(sharedPositions,p)
@@ -424,13 +438,13 @@ func moeForwardLogitsBatchShared(xs, logitsAll [][]float32, topK, layer int, cfg
   count:=0
   enqueue:=func(e fetchedExpert){
    n:=len(groups[distinct[e.di]])
-   if count+n>9{flush(batch);batch=nil;count=0}
+   if count+n>d.specMixedGroupLimit(){flush(batch);batch=nil;count=0}
    batch=append(batch,e);count+=n
   }
   for e:=range ready {
    enqueue(e)
   drain:
-   for count<9 {
+   for count<d.specMixedGroupLimit() {
     select {case next,ok:=<-ready:if !ok{break drain};enqueue(next);default:break drain}
    }
    flush(batch);batch=nil;count=0
