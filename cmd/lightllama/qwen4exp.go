@@ -159,6 +159,7 @@ type qwen4Model struct {
 	prefillTune prefillChunkTuner
  specTuneMu sync.Mutex
  specTune speculativeCostPolicy
+ specConsensusTune,specSuccessorTune speculativeCostPolicy
  earlySpecTuneMu sync.Mutex
  earlySpecTune speculativeCostPolicy
  earlyLearner earlyDraftLearner
@@ -1879,10 +1880,7 @@ func (m *qwen4Model) moeBatchMode(layer int,xs [][]float32,w qwen4MoEWeights,lea
 	if len(xs) == 1 {
 		sharedWorkers = 1
 	}
-	go func() {
-		outs, err := ffnWeightMatricesBatchW(xs, w.gate, w.up, w.down, cfg.Hidden, cfg.SharedInter, sharedWorkers)
-		sharedCh <- sharedResult{outs, err}
-	}()
+
 	// Fire next-layer expert prediction at route time (last
 	// position's choices, the same input afterMoE used after the
 	// whole MoE block) so predicted fetches overlap this layer's
@@ -1890,7 +1888,9 @@ func (m *qwen4Model) moeBatchMode(layer int,xs [][]float32,w qwen4MoEWeights,lea
 	var routeWG sync.WaitGroup
     var asyncFrame *expertLookaheadFrame
     if len(frames)>0 && frames[0]!=nil && speedEnvEnabled("LIGHTLLAMA_ROUTE_PLAN_OVERLAP") {asyncFrame=frames[0]}
-	onRoute := func(choicesAll [][]ExpertChoice) {
+	routeStarted:=false
+ onRoute := func(choicesAll [][]ExpertChoice) {
+  if routeStarted{return};routeStarted=true
 		if !learn {
 			// speculative candidates are not actual generated routes yet.
 			if m.expCache!=nil {m.expCache.finishSpeculation(layer,choicesAll)}
@@ -1923,9 +1923,40 @@ func (m *qwen4Model) moeBatchMode(layer int,xs [][]float32,w qwen4MoEWeights,lea
             }
 		}
 	}
-	outs, choicesAll, stats, err := moeForwardLogitsBatchOnRoute(xs, logitsAll, cfg.ExpertTopK, layer, cfg.Router, m.src.experts, onRoute,m.gpuExpertNamespace)
-	shared := <-sharedCh
-	routeWG.Wait()
+	var outs [][]float32
+ var choicesAll [][]ExpertChoice
+ var shared sharedResult
+ // Warm decode: one completion for the entire MoE and shared FFN.
+ // Router order, weighting and the shared-gate sum stay unchanged.
+ if len(xs)==1 && speedEnvEnabled("LIGHTLLAMA_METAL_MOE_SHARED") {
+  if d:=gpuDispatcherFor();d!=nil && d.mixedMoESupported() && w.gate.trunk!=nil && w.up.trunk!=nil && w.down.trunk!=nil {
+   choices:=moeRoute(logitsAll[0],cfg.Router,cfg.ExpertTopK)
+   ids:=make([]int,len(choices));unique:=true
+   for i,c:=range choices{
+    ids[i]=c.Expert
+    if c.Expert<0{unique=false}
+    for _,id:=range ids[:i]{if id==c.Expert{unique=false}}
+   }
+   if unique && len(ids)>0 {
+    ca:=[][]ExpertChoice{choices}
+    if result,ok:=d.tryResidentSharedMoE(m.gpuExpertNamespace,layer,ids,[]weightMatrix{w.gate,w.up,w.down},xs[0],func(){onRoute(ca)});ok{
+     choicesAll=ca;d.observeExpertHeat(m.gpuExpertNamespace,layer,ca)
+     out:=make([]float32,cfg.Hidden)
+     for i,c:=range choices{axpyF32(out,c.Weight,result[i])}
+     outs=[][]float32{out};shared.outs=[][]float32{result[len(ids)]}
+    }
+   }
+  }
+ }
+ if outs==nil {
+  go func(){
+   o,e:=ffnWeightMatricesBatchW(xs,w.gate,w.up,w.down,cfg.Hidden,cfg.SharedInter,sharedWorkers)
+   sharedCh<-sharedResult{o,e}
+  }()
+  outs,choicesAll,stats,err=moeForwardLogitsBatchOnRoute(xs,logitsAll,cfg.ExpertTopK,layer,cfg.Router,m.src.experts,onRoute,m.gpuExpertNamespace)
+  shared=<-sharedCh
+ }
+ routeWG.Wait()
 	if err != nil {
 		return nil, choicesAll, stats, err
 	}
@@ -2872,10 +2903,10 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
   if d:=activeGPUDispatcher.Load();d!=nil&&d.moeSupported(){specMode="auto"}
  }
 	specOn := specMode != "" && cfg.sanitized().Temperature <= 0
-	var specCost speculativeCostPolicy
+	var specCost,consensusCost,successorCost speculativeCostPolicy
  if specMode=="auto" {
-  m.specTuneMu.Lock();specCost=m.specTune;m.specTuneMu.Unlock()
-  defer func(){m.specTuneMu.Lock();m.specTune=specCost;m.specTuneMu.Unlock()}()
+  m.specTuneMu.Lock();specCost,consensusCost,successorCost=m.specTune,m.specConsensusTune,m.specSuccessorTune;m.specTuneMu.Unlock()
+  defer func(){m.specTuneMu.Lock();m.specTune,m.specConsensusTune,m.specSuccessorTune=specCost,consensusCost,successorCost;m.specTuneMu.Unlock()}()
  }
 	earlyExit:=qwen4EarlyExit(m.Cfg.Layers)
  earlyLearnOn:=earlyExit>0&&cfg.sanitized().Temperature<=0
@@ -2914,9 +2945,26 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 		// greedy sampling already chose, then every following draft
 		// token must equal greedy sampling at its verified position.
 		if nativeResources.level.Load()!=0 {journalReuse=nil}
-  if specOn && nativeResources.level.Load()==0 && len(generated)+1 < maxNew && (specMode!="auto" || specCost.allow()) {
-			if specMode=="auto" {draftLimit=specCost.draftLimit()}
-			if draft := adaptiveNgramDraft(history, min(draftLimit, maxNew-len(generated)),next,specMode=="auto"); len(draft) >= 2 {
+  if specOn && nativeResources.level.Load()==0 && len(generated)+1 < maxNew {
+            // A costly weak proposal must not suppress a profitable exact
+            // context match. Tick cooldowns per generated step, then use
+            // the cost and length policy belonging to the actual draft.
+            cost:=&specCost
+            sourceLearning:=speedEnvEnabled("LIGHTLLAMA_SPEC_SOURCE_LEARNING")
+            if specMode=="auto"{
+             draftLimit=specCost.draftLimit()
+             if sourceLearning{draftLimit=max(draftLimit,consensusCost.draftLimit())}
+            }
+            draft,source:=adaptiveNgramDraftSource(history,min(draftLimit,maxNew-len(generated)),next,specMode=="auto")
+            if sourceLearning{if source==1{cost=&consensusCost}else if source==2{cost=&successorCost}}
+            allowed:=true
+            if specMode=="auto"{
+             for _,p:=range []*speculativeCostPolicy{&specCost,&consensusCost,&successorCost}{
+              if p==cost && len(draft)>=2{allowed=p.allow()}else if p.cooldown>0{p.cooldown--;specCooldownSkips.Add(1)}
+             }
+             if len(draft)>cost.draftLimit(){draft=draft[:cost.draftLimit()]}
+            }
+            if len(draft)>=2 && allowed {
 				// Truncate at an EOS draft token: generation would
 				// stop there, never emit or feed it.
 				for i, d := range draft {
@@ -2957,7 +3005,7 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 						accepted,partial=journal.checkpoint(verified)
 						if partial!=nil{m.restoreState(st,partial)}else{m.restoreState(st,snap)}
 					}
-					if specMode=="auto"{specCost.observeVerified(len(draft),accepted,time.Since(trialStart))}
+					if specMode=="auto"{cost.observeVerified(len(draft),accepted,time.Since(trialStart))}
 					recordSpeculative(len(draft),accepted)
 					if accepted>0{
 						step=collected[accepted-1]
@@ -3004,7 +3052,7 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 		}
 		normalStart:=time.Now()
 		step, err = m.Forward(next, st)
-		if specMode=="auto" && err==nil {specCost.observeNormal(time.Since(normalStart))}
+		if specMode=="auto" && err==nil {elapsed:=time.Since(normalStart);specCost.observeNormal(elapsed);consensusCost.observeNormal(elapsed);successorCost.observeNormal(elapsed)}
 		if earlyOn&&err==nil{earlyCost.observeNormal(time.Since(normalStart))}
 		stats.add(step.Stats)
 		if err != nil {

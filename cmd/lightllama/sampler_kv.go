@@ -163,19 +163,7 @@ func sampleLogits(logits []float32, cfg SamplerConfig, history []int, rng *rand.
 		scaled[i] = float32(float64(v) / cfg.Temperature)
 	}
 	probs := softmax(scaled)
-	idx := make([]int, len(probs))
-	for i := range idx {
-		idx[i] = i
-	}
-	sort.Slice(idx, func(a, b int) bool {
-		if probs[idx[a]] == probs[idx[b]] {
-			return idx[a] < idx[b]
-		}
-		return probs[idx[a]] > probs[idx[b]]
-	})
-	if cfg.TopK > 0 && cfg.TopK < len(idx) {
-		idx = idx[:cfg.TopK]
-	}
+	idx := rankSamplerProbs(probs,cfg.TopK)
 	if cfg.MinP > 0 && len(idx) > 1 {
 		floor := float64(probs[idx[0]]) * cfg.MinP
 		cut := 1
@@ -217,6 +205,37 @@ func sampleLogits(logits []float32, cfg SamplerConfig, history []int, rng *rand.
 		}
 	}
 	return idx[len(idx)-1]
+}
+
+// Keep the same float32 probabilities, tie-breaking by token ID, and
+// final order as the full vocabulary sort. With top-k=40 a bounded
+// worst-first heap avoids sorting ~150k entries on every generated token.
+// NaNs retain the legacy sort semantics rather than assuming total order.
+func rankSamplerProbs(probs []float32,k int)[]int {
+ better:=func(a,b int)bool{if probs[a]==probs[b]{return a<b};return probs[a]>probs[b]}
+ full:=func()[]int{
+  ids:=make([]int,len(probs));for i:=range ids{ids[i]=i}
+  sort.Slice(ids,func(a,b int)bool{return better(ids[a],ids[b])})
+  if k>0&&k<len(ids){ids=ids[:k]};return ids
+ }
+ if k<=0||k>=len(probs)/4||!speedEnvEnabled("LIGHTLLAMA_SAMPLER_HEAP"){return full()}
+ ids:=make([]int,k)
+ for i:=range ids{ids[i]=i;if math.IsNaN(float64(probs[i])){return full()}}
+ down:=func(i int){
+  for{
+   child:=2*i+1;if child>=len(ids){return}
+   if child+1<len(ids)&&better(ids[child],ids[child+1]){child++}
+   if !better(ids[i],ids[child]){return}
+   ids[i],ids[child]=ids[child],ids[i];i=child
+  }
+ }
+ for i:=len(ids)/2-1;i>=0;i--{down(i)}
+ for i:=k;i<len(probs);i++{
+  if math.IsNaN(float64(probs[i])){return full()}
+  if better(i,ids[0]){ids[0]=i;down(0)}
+ }
+ sort.Slice(ids,func(a,b int)bool{return better(ids[a],ids[b])})
+ return ids
 }
 
 // --- Quantized KV cache -------------------------------------------------

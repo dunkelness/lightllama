@@ -53,3 +53,13 @@ func TestQwen4SpeculativeSuccessor(t *testing.T){
  history[14]=3
  if draft:=adaptiveNgramDraft(history,4,2,true);len(draft)!=0{t.Fatal("disabled successor",draft)}
 }
+
+func TestQwen4SpeculativeDraftSources(t *testing.T){
+ t.Setenv("LIGHTLLAMA_SPEC_CONSENSUS","1");t.Setenv("LIGHTLLAMA_SPEC_SUCCESSOR","1")
+ context:=[]int{1,2,3,4,9,1,2}
+ if d,s:=adaptiveNgramDraftSource(context,2,3,true);len(d)!=2||s!=0{t.Fatal("context",d,s)}
+ consensus:=[]int{1,2,3,7,1,2,3,8,1,2,3,9,1}
+ if d,s:=adaptiveNgramDraftSource(consensus,2,2,true);len(d)!=2||s!=1{t.Fatal("consensus",d,s)}
+ successor:=[]int{9,2,3,7,8,2,3,7,6,2,3,7,5,2,3,7,1}
+ if d,s:=adaptiveNgramDraftSource(successor,2,2,true);len(d)!=2||s!=2{t.Fatal("successor",d,s)}
+}

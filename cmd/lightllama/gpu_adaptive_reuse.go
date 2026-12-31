@@ -151,7 +151,8 @@ func (d *gpuDispatcher) observeExpertHeat(ns uint64,layer int,choices [][]Expert
 // This reduces per-layer idle gaps while preserving every actual route.
 func adaptiveMoECoalesceUS(d *gpuDispatcher)int64{
  capUS:=max(int64(0),min(int64(5000),gpuEnvInt64("LIGHTLLAMA_METAL_MOE_COALESCE_US",1800)))
- if os.Getenv("LIGHTLLAMA_METAL_MOE_COALESCE_US")!="" || !speedEnvEnabled("LIGHTLLAMA_METAL_ADAPTIVE_COALESCE") || d.commands.Load()<128{return capUS}
+ if os.Getenv("LIGHTLLAMA_METAL_MOE_COALESCE_US")!="" || !speedEnvEnabled("LIGHTLLAMA_METAL_ADAPTIVE_COALESCE"){return capUS}
+ if d.commands.Load()<128{return min(capUS,250)}
  avgUS:=d.commandWallNS.Load()/max(int64(1),d.commands.Load())/1000
  return min(capUS,max(int64(50),min(int64(500),avgUS/2)))
 }

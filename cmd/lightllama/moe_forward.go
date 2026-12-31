@@ -436,7 +436,7 @@ func moeReadyExpertBatches(d *gpuDispatcher, x []float32, layer int, experts []i
 	for _,p:=range pinned {reserved[p.index]=true}
 	for i := range experts { if !reserved[i] {jobs <- i} }
 	var fetchWG sync.WaitGroup
-	for i := 0; i < min(n, fetchParallelWorkers()); i++ {
+	for i := 0; i < min(max(1,n-len(pinned)), fetchParallelWorkers()); i++ {
 		fetchWG.Add(1)
 		go func() {
 			defer fetchWG.Done()
@@ -538,19 +538,22 @@ func moeReadyExpertBatches(d *gpuDispatcher, x []float32, layer int, experts []i
   for len(early)>0 && len(batch)<maxBatch{batch=append(batch,early[0]);early=early[1:]}
 		// A short configurable coalescing interval helps slow SSD reads
 		// arrive in one GPU command instead of many singletons.
-		coalesce:=adaptiveMoECoalesceUS(d)
-		timer := time.NewTimer(time.Duration(coalesce)*time.Microsecond)
-	collect:
-		for len(batch) < maxBatch {
-			select {
-			case e, ok := <-ready:
-				if !ok { break collect }
-				batch = append(batch, e)
-			case <-timer.C:
-				break collect
-			}
-		}
-		timer.Stop()
+		// Drain already ready experts before creating any timer. In
+        // particular a full batch or a closed channel never waits.
+        closed:=false
+ drain:
+  for len(batch)<maxBatch {
+   select{case e,ok:=<-ready:if !ok{closed=true;break drain};batch=append(batch,e);default:break drain}
+  }
+  coalesce:=adaptiveMoECoalesceUS(d)
+  if !closed && len(batch)<maxBatch && coalesce>0 {
+   timer:=time.NewTimer(time.Duration(coalesce)*time.Microsecond)
+  collect:
+   for len(batch)<maxBatch{
+    select{case e,ok:=<-ready:if !ok{break collect};batch=append(batch,e);case <-timer.C:break collect}
+   }
+   timer.Stop()
+  }
 		flush(batch)
 	}
 	return stats, results, errs

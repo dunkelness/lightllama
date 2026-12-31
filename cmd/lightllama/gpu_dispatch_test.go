@@ -935,3 +935,81 @@ func TestGPUProjectionMultiResident(t *testing.T) {
  if !d.projectionMultiFailed.Load(){t.Fatal("failing optional path still enabled")}
  for _,e:=range d.cache{if e.refs!=0{t.Fatal("resident lease leaked")}}
 }
+
+type fakeMixedMoEBackend struct {
+ *fakeGroupedBackend
+ widths []int
+ mixedCalls int
+ failMixed bool
+}
+func (f *fakeMixedMoEBackend) MixedMoESupported()bool{return true}
+func (f *fakeMixedMoEBackend) MixedMoEFFNQ(ctx context.Context,mats []gpu.ResidentMatrix,x,out []float32)error{
+ f.mixedCalls++
+ if f.failMixed{out[0]=999;return errors.New("injected mixed failure")}
+ for i:=0;i<len(mats)/3;i++{
+  f.inter=f.widths[i]
+  if err:=f.FusedFFNQ(ctx,mats[3*i],mats[3*i+1],mats[3*i+2],x,out[i*len(x):(i+1)*len(x)]);err!=nil{return err}
+ }
+ return nil
+}
+func TestGPUMixedMoEWidthsAndFallback(t *testing.T){
+ t.Setenv("LIGHTLLAMA_METAL_MOE_MIXED","1")
+ t.Setenv("LIGHTLLAMA_METAL_MOE_BATCH","1")
+ t.Setenv("LIGHTLLAMA_METAL_FUSION","1")
+ f:=&fakeMixedMoEBackend{fakeGroupedBackend:&fakeGroupedBackend{fakeResidentBackend:&fakeResidentBackend{Reference:gpu.NewReference()}},widths:[]int{256,512}}
+ d,_:=newGPUDispatcher(f,"mixed",1,16<<20)
+ d.verify=true
+ x:=quantTestX(512,1)
+ ws:=make([]expertFFNWeights,2)
+ for i,inter:=range f.widths{
+  g,_:=testQ4KMatrix(t,inter,512,uint32(11+i))
+  u,_:=testQ4KMatrix(t,inter,512,uint32(21+i))
+  down,_:=testQ4KMatrix(t,512,inter,uint32(31+i))
+  ws[i]=expertFFNWeights{Hidden:512,Inter:inter,QGate:&weightMatrix{q:g,rows:inter,cols:512},QUp:&weightMatrix{q:u,rows:inter,cols:512},QDown:&weightMatrix{q:down,rows:512,cols:inter}}
+ }
+ got,ok:=d.tryMoE(ws,x)
+ if !ok||f.mixedCalls!=1||d.commands.Load()!=1{t.Fatal("mixed group refused")}
+ for i,w:=range ws {
+  gate,up:=make([]float32,w.Inter),make([]float32,w.Inter)
+  w.QGate.q.matvecCPUInto(x,gate,0);w.QUp.q.matvecCPUInto(x,up,0)
+  for j:=range gate{gate[j]=silu(gate[j])*up[j]}
+  want:=make([]float32,512);w.QDown.q.matvecCPUInto(gate,want,0);closeEnough(t,got[i],want)
+ }
+ f.failMixed=true
+ if got,ok:=d.tryMoE(ws,x);ok||got!=nil||!d.mixedMoEFailed.Load()||d.disabled.Load(){t.Fatal("optional failure should discard only mixed group")}
+ for _,e:=range d.cache{if e.refs!=0{t.Fatal("leaked lease")}}
+}
+
+func TestGPUSharedMoEAllResident(t *testing.T){
+ t.Setenv("LIGHTLLAMA_METAL_MOE_MIXED","1");t.Setenv("LIGHTLLAMA_METAL_MOE_SHARED","1")
+ t.Setenv("LIGHTLLAMA_METAL_STABLE_WEIGHTS","1");t.Setenv("LIGHTLLAMA_METAL_TRUNK_DIRECT","1")
+ t.Setenv("LIGHTLLAMA_METAL_FUSION","1");t.Setenv("LIGHTLLAMA_METAL_MOE_BATCH","1")
+ f:=&fakeMixedMoEBackend{fakeGroupedBackend:&fakeGroupedBackend{fakeResidentBackend:&fakeResidentBackend{Reference:gpu.NewReference()},inter:256},widths:[]int{256,256,256}}
+ d,_:=newGPUDispatcher(f,"shared",1,16<<20)
+ prev:=activeGPUDispatcher.Swap(d);defer activeGPUDispatcher.Store(prev)
+ x:=quantTestX(512,1)
+ var ws []expertFFNWeights
+ var shared []weightMatrix
+ var sharedQs []*quantMatrix
+ for i:=0;i<3;i++ {
+  g,_:=testQ4KMatrix(t,256,512,uint32(11+i));u,_:=testQ4KMatrix(t,256,512,uint32(21+i));down,_:=testQ4KMatrix(t,512,256,uint32(31+i))
+  for j,q:=range []*quantMatrix{g,u,down}{
+   if i<2{q.gpuTransient=true;q.gpuIdentity=gpuWeightIdentity{8,2,i,j}}else{q.gpuIdentity=gpuWeightIdentity{9,-2,j+1,0}}
+  }
+  if i<2{ws=append(ws,expertFFNWeights{Hidden:512,Inter:256,QGate:&weightMatrix{q:g,rows:256,cols:512},QUp:&weightMatrix{q:u,rows:256,cols:512},QDown:&weightMatrix{q:down,rows:512,cols:256}})}else{sharedQs=[]*quantMatrix{g,u,down}}
+ }
+ want,ok:=d.tryMoE(ws,x);if !ok{t.Fatal("warm routed")}
+ sharedWant:=make([]float32,512);if !d.tryFFN(sharedQs[0],sharedQs[1],sharedQs[2],x,sharedWant){t.Fatal("warm shared")}
+ for _,q:=range sharedQs{
+  qq:=q
+  w,ok:=residentTrunkMatrix(q.gpuIdentity,q.rows,q.cols,func()(weightMatrix,error){return weightMatrix{q:qq,rows:qq.rows,cols:qq.cols},nil})
+  if !ok{t.Fatal("shared proxy")};shared=append(shared,w)
+ }
+ d.verify=true
+ before:=d.commands.Load();callbacks:=0
+ got,ok:=d.tryResidentSharedMoE(8,2,[]int{0,1},shared,x,func(){callbacks++})
+ if !ok||len(got)!=3||callbacks!=1||d.commands.Load()!=before+1{t.Fatal("shared group did not use one command")}
+ for i:=range want{closeEnough(t,got[i],want[i])};closeEnough(t,got[2],sharedWant)
+ if got,ok:=d.tryResidentSharedMoE(8,2,[]int{0,99},shared,x,func(){callbacks++});ok||got!=nil||callbacks!=1{t.Fatal("partial resident path should refuse")}
+ for _,e:=range d.cache{if e.refs!=0{t.Fatal("leaked lease")}}
+}

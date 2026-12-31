@@ -366,6 +366,12 @@ type ResidentMultiVecBackend interface {
     MatVecMultiQ(ctx context.Context, mat ResidentMatrix, x,out []float32, positions int) error
 }
 
+// Mixed resident experts may use different quantization kernels and
+// intermediate widths, but must share the same hidden input and output.
+type ResidentMixedMoEBackend interface {
+ MixedMoESupported() bool
+ MixedMoEFFNQ(ctx context.Context, matrices []ResidentMatrix, x,out []float32) error
+}
 type ResidentMoEBackend interface {
 	MoESupported() bool
 	MoEFFNQ(ctx context.Context, matrices []ResidentMatrix, x, out []float32) error
@@ -431,6 +437,9 @@ type multiFFNResidentRunner interface {
 }
 type multiResidentRunner interface {
     runResidentMulti(id uint64,kernel string,p Params,x,out []float32,positions int) error
+}
+type mixedMoEResidentRunner interface {
+ runResidentMixedMoE(ids []uint64,kernels []string,params []Params,silus []Params,x,out []float32) error
 }
 type moeResidentRunner interface {
 	runResidentMoE(ids []uint64, kernels [3]string, params []Params, silu Params, x, out []float32) error
@@ -870,6 +879,27 @@ func (b *nativeBackend) FusedFFNQ(_ context.Context, gate, up, down ResidentMatr
 // triplet, retaining every expert weight until completion.
 func (b *nativeBackend) MoESupported() bool {
 	return b.kind == KindMetal && b.GroupedSupported()
+}
+
+func (b *nativeBackend) MixedMoESupported() bool {return b.MoESupported()}
+
+func (b *nativeBackend) MixedMoEFFNQ(_ context.Context, matrices []ResidentMatrix,x,out []float32) error {
+ n:=len(matrices)/3;hidden:=len(x)
+ if !b.MixedMoESupported() || n<1 || n>9 || len(matrices)!=3*n || hidden<=0 || hidden%4!=0 || len(out)!=n*hidden{return ErrUnsupported}
+ b.lockMeasured(true);defer b.mu.Unlock()
+ rr,ok:=b.runner.(mixedMoEResidentRunner);if !ok{return ErrUnsupported}
+ ids:=make([]uint64,len(matrices));kernels:=make([]string,len(matrices));params:=make([]Params,len(matrices));silus:=make([]Params,n)
+ for i:=0;i<n;i++{
+  var ms [3]*nativeResident
+  for j:=0;j<3;j++{m,err:=b.checkedResidentLocked(matrices[3*i+j]);if err!=nil{return err};ms[j]=m}
+  g,u,d:=ms[0],ms[1],ms[2];inter:=g.rows
+  if inter<=0 || inter%4!=0 || inter>65535 || hidden>65535 || g.cols!=hidden || u.cols!=hidden || u.rows!=inter || d.cols!=inter || d.rows!=hidden ||
+   uint32(inter)>b.kind.Caps().MaxGridX || uint32(hidden)>b.kind.Caps().MaxGridX{return ErrUnsupported}
+  silu,err:=elementwiseShape(OpSiLUMul,inter,0,0);if err!=nil{return err};silus[i]=silu
+  for j,m:=range ms {at:=3*i+j;ids[at],kernels[at],params[at]=m.id,m.kernel,m.params}
+ }
+ defer b.recordGPUTimeLocked()
+ return rr.runResidentMixedMoE(ids,kernels,params,silus,x,out)
 }
 
 func (b *nativeBackend) MoEFFNQ(_ context.Context, matrices []ResidentMatrix, x, out []float32) error {

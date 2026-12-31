@@ -2,6 +2,7 @@ package main
 import (
  "reflect"
  "testing"
+ "time"
 )
 func TestMoELookaheadLearnsDirectRoutes(t *testing.T) {
  p:=newExpertLookahead(8,32,4)
@@ -163,4 +164,19 @@ func TestMoELookaheadSkipsAlreadyRoutedTarget(t *testing.T){
  if len(plans)==0{t.Fatal("lost all useful distant plans")}
  for _,plan:=range plans{if plan.target<=2{t.Fatalf("stale plan %+v",plan)}}
  if len(f.pending[2])==0{t.Fatal("lost shadow feedback")}
+}
+
+func TestMoELookaheadExpiredDeadlineSkipsQuota(t *testing.T){
+ t.Setenv("LIGHTLLAMA_ROUTE_PLAN_DEADLINE","1")
+ p:=newExpertLookahead(8,32,4)
+ for i:=0;i<100;i++{
+  f:=&expertLookaheadFrame{}
+  for layer:=0;layer<8;layer++{p.observe(f,layer,[][]ExpertChoice{{{Expert:layer+1}}},true)}
+ }
+ p.layerNSDecode=float64(time.Millisecond)
+ f:=&expertLookaheadFrame{}
+ f.routeTime[0].Store(time.Now().Add(-time.Second).UnixNano())
+ f.latestRouted.Store(1)
+ if plans:=p.observe(f,0,[][]ExpertChoice{{{Expert:1}}},true);len(plans)!=0{t.Fatalf("expired plans: %+v",plans)}
+ if len(f.scheduled)!=0||len(f.pending)==0{t.Fatal("expired plan consumed quota or lost shadow feedback")}
 }

@@ -17,6 +17,7 @@ typedef struct {
     unsigned long long next_id;
     unsigned long long gpu_ns;
     int moe_concurrent_failed;
+    int mixed_moe_concurrent_failed;
     int batch_concurrent_failed;
     int ffn_concurrent_failed;
     int multi_concurrent_failed;
@@ -684,6 +685,68 @@ int ll_metal_run_moe(void *vh, const unsigned long long *ids, int count,
                 return 0;
         }
         return ll_metal_group_finish(h, cmd, bo, out, out_count, err, cap);
+    }
+}
+
+// The shared FFN and routed experts can have different intermediate widths
+// and quantization kernels. Encode their independent SwiGLU phases over
+// disjoint aligned ranges; the existing shaders and activation are unchanged.
+int ll_metal_run_mixed_moe(void *vh,const unsigned long long *ids,int count,
+    const char *kernels,const unsigned char *params,const unsigned int *inters,
+    const float *x,size_t hidden,float *out,size_t out_count,char *err,int cap) {
+    ll_metal_handle *h=vh;
+    @autoreleasepool {
+        if(!h || !ids || !kernels || !params || !inters || !x || !out || count<1 || count>9 ||
+            !hidden || hidden%4 || hidden>65535 || out_count!=hidden*(size_t)count) return 0;
+        size_t offsets[9],total=0;
+        id<MTLBuffer> weights[27];
+        for(int i=0;i<count;i++){
+            if(!inters[i] || inters[i]%4 || inters[i]>65535) return 0;
+            offsets[i]=total*sizeof(float);total+=inters[i];
+            for(int j=0;j<3;j++){weights[3*i+j]=ll_metal_resident(h,ids[3*i+j]);if(!weights[3*i+j])return 0;}
+        }
+        id<MTLBuffer> bx=ll_metal_scratch(h,&h->scratch_b,&h->scratch_b_cap,hidden*sizeof(float));
+        id<MTLBuffer> bg=ll_metal_scratch(h,&h->scratch_gate,&h->scratch_gate_cap,total*sizeof(float));
+        id<MTLBuffer> bu=ll_metal_scratch(h,&h->scratch_up,&h->scratch_up_cap,total*sizeof(float));
+        id<MTLBuffer> bm=ll_metal_scratch(h,&h->scratch_mid,&h->scratch_mid_cap,total*sizeof(float));
+        id<MTLBuffer> bo=ll_metal_scratch(h,&h->scratch_out,&h->scratch_out_cap,out_count*sizeof(float));
+        if(!bx||!bg||!bu||!bm||!bo)return 0;
+        memcpy([bx contents],x,hidden*sizeof(float));
+        const char *mode=getenv("LIGHTLLAMA_METAL_MOE_PARALLEL");
+        for(int pass=0;pass<2;pass++){
+            int concurrent=(pass==0 && !h->mixed_moe_concurrent_failed && (!mode||strcmp(mode,"0")!=0));
+            id<MTLCommandBuffer> cmd=[h->queue commandBuffer];
+            int ok=cmd!=nil;
+            // Each phase has its own encoder; tracked buffers enforce
+            // ordering even in the ordered fallback. No host waits between phases.
+            for(int phase=0;phase<3 && ok;phase++){
+                id<MTLComputeCommandEncoder> enc=nil;
+                if(concurrent){
+                    if(@available(macOS 10.14,*))enc=[cmd computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                    else concurrent=0;
+                }
+                if(!concurrent)enc=[cmd computeCommandEncoder];
+                ok=enc!=nil;
+                for(int i=0;i<count && ok;i++){
+                    const unsigned char *p=params+i*192;
+                    const char *k=kernels+i*3*64;
+                    size_t off=offsets[i];
+                    if(phase==0)
+                        ok=ll_metal_encode_parallel(h,enc,k,weights[3*i],0,bx,0,bg,off,p,inters[i]) &&
+                           ll_metal_encode_parallel(h,enc,k+64,weights[3*i+1],0,bx,0,bu,off,p+48,inters[i]);
+                    else if(phase==1)
+                        ok=ll_metal_encode_parallel(h,enc,"ll_silu_mul",bg,off,bu,off,bm,off,p+96,(inters[i]+255)/256);
+                    else
+                        ok=ll_metal_encode_parallel(h,enc,k+128,weights[3*i+2],0,bm,off,bo,(size_t)i*hidden*sizeof(float),p+144,(unsigned int)hidden);
+                }
+                if(enc)[enc endEncoding];
+            }
+            if(ok && ll_metal_group_finish(h,cmd,bo,out,out_count,err,cap))return 1;
+            if(!concurrent)return 0;
+            h->mixed_moe_concurrent_failed=1;
+            if(mode && strcmp(mode,"force")==0)return 0;
+        }
+        return 0;
     }
 }
 

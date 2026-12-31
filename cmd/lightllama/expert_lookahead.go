@@ -206,6 +206,16 @@ func (p *expertLookahead) observe(frame *expertLookaheadFrame, layer int, choice
   // useful; distance two can start early on sufficiently strong rows.
   minPrecision:=0.25+0.05*float64(d-2)
   if !allow || (d>2 && q.total<24) || (q.total>=24 && float64(q.hits)/float64(q.total)<minPrecision) {continue}
+  // Use the newest observed router timestamp when planning was queued
+  // behind compute. Do not spend the candidate quota on already expired
+  // plans; their shadow observations still train the model.
+  deadline:=int64(0)
+  if p.layerNS>0 {
+   anchor:=layer
+   if latest:=int(frame.latestRouted.Load())-1;latest>anchor && latest<target && latest<len(frame.routeTime){anchor=latest}
+   if routedAt:=frame.routeTime[anchor].Load();routedAt>0 {deadline=routedAt+int64(float64(target-anchor)*p.layerNS)}
+  }
+  if speedEnvEnabled("LIGHTLLAMA_ROUTE_PLAN_DEADLINE") && deadline>0 && deadline<=time.Now().UnixNano(){continue}
   selected:=make([]int,0,len(ids))
   for _,id:=range ids {
    k:=[2]int{target,id}
@@ -217,8 +227,6 @@ func (p *expertLookahead) observe(frame *expertLookaheadFrame, layer int, choice
    frame.scheduled[k]=d;selected=append(selected,id);remaining--
   }
   if len(selected)>0 {
-   deadline:=int64(0)
-   if routedAt:=frame.routeTime[layer].Load();routedAt>0 && p.layerNS>0 {deadline=routedAt+int64(float64(d)*p.layerNS)}
    plans=append(plans,lookaheadForecast{target:target,distance:d,ids:selected,deadlineNS:deadline})
   }
  }

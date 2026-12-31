@@ -75,8 +75,13 @@ func (p *speculativeCostPolicy) observeVerified(n,verified int,d time.Duration){
 // next token had a consistent successor in at least three prior examples.
 // The proposal is still verified by the full target, never trusted directly.
 func adaptiveNgramDraft(history []int,k,next int,auto bool)[]int {
- if draft:=ngramDraftKnown(history,k,next);len(draft)>=2{return draft}
- if !auto || k<2 || len(history)<9 || !speedEnvEnabled("LIGHTLLAMA_SPEC_CONSENSUS"){return nil}
+ draft,_:=adaptiveNgramDraftSource(history,k,next,auto);return draft
+}
+// Source 0: exact context match; 1: repeated context consensus;
+// 2: weaker successor-only consensus. Keep their feedback independent.
+func adaptiveNgramDraftSource(history []int,k,next int,auto bool)([]int,int) {
+ if draft:=ngramDraftKnown(history,k,next);len(draft)>=2{return draft,0}
+ if !auto || k<2 || len(history)<9 || !speedEnvEnabled("LIGHTLLAMA_SPEC_CONSENSUS"){return nil,0}
  prev:=history[len(history)-1]
  from:=max(0,len(history)-4096)
  count:=map[int]int{}
@@ -90,15 +95,15 @@ func adaptiveNgramDraft(history []int,k,next int,auto bool)[]int {
   // Cold history may not contain the previous-token context. Try a
   // very conservative unigram successor only after four observations
   // and >=90% agreement. The full model must still verify it.
-  if !speedEnvEnabled("LIGHTLLAMA_SPEC_SUCCESSOR"){return nil}
+  if !speedEnvEnabled("LIGHTLLAMA_SPEC_SUCCESSOR"){return nil,2}
   clear(count);total,best,bestCount=0,0,0
   for i:=from;i+1<len(history)-1;i++ {
    if history[i]!=next{continue}
    v:=history[i+1];count[v]++;total++
    if count[v]>bestCount{best,bestCount=v,count[v]}
   }
-  if bestCount<4 || bestCount*10<total*9{return nil}
-  return []int{next,best}
+  if bestCount<4 || bestCount*10<total*9{return nil,2}
+  return []int{next,best},2
  }
  draft:=[]int{next,best}
  // Extend only from the same exact historical prefix, with at least
@@ -116,5 +121,5 @@ func adaptiveNgramDraft(history []int,k,next int,auto bool)[]int {
   if bestCount<3 || bestCount*4<total*3{break}
   draft=append(draft,best)
  }
- return draft
+ return draft,1
 }

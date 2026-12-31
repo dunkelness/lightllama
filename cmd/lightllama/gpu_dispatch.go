@@ -124,6 +124,7 @@ type gpuDispatcher struct {
 	moeMismatch atomic.Int64
 	multiFailed atomic.Bool
  projectionMultiFailed atomic.Bool
+ mixedMoEFailed atomic.Bool
  headMultiFailed atomic.Bool
  headMultiChecks sync.Map
  expertHeat map[gpuWeightIdentity]gpuExpertHeat
@@ -538,6 +539,7 @@ func (d *gpuDispatcher) tryMultiFFN(g,u,down *quantMatrix,xs [][]float32)([][]fl
 type gpuVerificationKey struct {
 	op         byte
 	g, u, down uint32
+ shape int
 }
 
 type gpuVerification struct {
@@ -1122,6 +1124,89 @@ func (d *gpuDispatcher) runTrunkFFN(g,u,down weightMatrix,x []float32)([]float32
  return out,true
 }
 
+var gpuMixedMoEGroups,gpuMixedMoEExperts,gpuSharedMoEGroups atomic.Int64
+
+func (d *gpuDispatcher) mixedMoESupported() bool {
+ b,ok:=d.backend.(gpu.ResidentMixedMoEBackend)
+ return ok && b.MixedMoESupported() && d.moeSupported() && !d.mixedMoEFailed.Load() && speedEnvEnabled("LIGHTLLAMA_METAL_MOE_MIXED")
+}
+
+func heterogeneousExperts(entries []*gpuCacheEntry) bool {
+ for i:=3;i<len(entries);i++{a,b:=entries[i],entries[i%3];if a.key.typ!=b.key.typ||a.key.rows!=b.key.rows||a.key.cols!=b.key.cols{return true}}
+ return false
+}
+
+// Takes ownership of every lease. The mixed-layout gate is independent
+// of the earlier homogeneous MoE gate. Raw experts check against the
+// CPU; already verified resident-only experts check the old fused path.
+func (d *gpuDispatcher) runMixedEntries(entries []*gpuCacheEntry,raw []*quantMatrix,x []float32)([][]float32,bool) {
+ defer d.releaseEntries(entries)
+ if !d.mixedMoESupported() || len(entries)%3!=0 || len(entries)<3 || len(entries)>27{return nil,false}
+ b:=d.backend.(gpu.ResidentMixedMoEBackend)
+ mats:=make([]gpu.ResidentMatrix,len(entries))
+ for i,e:=range entries{mats[i]=e.mat}
+ n:=len(entries)/3;flat:=make([]float32,n*len(x))
+ start:=time.Now();err:=b.MixedMoEFFNQ(context.Background(),mats,x,flat)
+ d.commandWallNS.Add(int64(time.Since(start)))
+ if err!=nil{d.mixedMoEFailed.Store(true);return nil,false}
+ keyFor:=func(i int)gpuVerificationKey{
+  g,u,down:=entries[i*3],entries[i*3+1],entries[i*3+2]
+  return gpuVerificationKey{op:13,g:g.key.typ,u:u.key.typ,down:down.key.typ,shape:g.key.rows}
+ }
+ seen:=map[gpuVerificationKey]bool{}
+ for i:=0;i<n;i++{
+  key:=keyFor(i);if seen[key]{continue};seen[key]=true
+  if !d.verifyOnce(key,func()bool{
+   for j:=0;j<n;j++{
+    if keyFor(j)!=key{continue}
+    out:=flat[j*len(x):(j+1)*len(x)]
+    if len(raw)==len(entries)&&raw[3*j]!=nil&&raw[3*j+1]!=nil&&raw[3*j+2]!=nil{
+     gate,up,down:=raw[3*j],raw[3*j+1],raw[3*j+2]
+     g,u:=make([]float32,gate.rows),make([]float32,up.rows)
+     gate.matvecCPUInto(x,g,0);up.matvecCPUInto(x,u,0)
+     for k:=range g{g[k]=silu(g[k])*u[k]}
+     if !gpuCheckRows(down,g,out){return false}
+    }else{
+     grouped,ok:=d.grouped();if !ok{return false}
+     want:=make([]float32,len(x));at:=3*j
+     if err:=grouped.FusedFFNQ(context.Background(),mats[at],mats[at+1],mats[at+2],x,want);err!=nil{return false}
+     var diff,scale float64
+     for k,v:=range want{
+      a,b:=float64(v),float64(out[k])
+      if math.IsNaN(a)||math.IsNaN(b)||math.IsInf(a,0)||math.IsInf(b,0){return false}
+      diff=max(diff,math.Abs(a-b));scale=max(scale,math.Abs(a))
+     }
+     if diff>1e-3*max(1,scale){return false}
+    }
+   }
+   return true
+  }){return nil,false}
+ }
+ for _,e:=range entries{e.validated.Store(true);e.moeChecked.Store(true)}
+ d.dispatched.Add(int64(len(entries)));d.fusedFFN.Add(int64(n));d.commands.Add(1)
+ d.moeGroups.Add(1);d.moeExperts.Add(int64(n));gpuMixedMoEGroups.Add(1);gpuMixedMoEExperts.Add(int64(n))
+ result:=make([][]float32,n)
+ for i:=range result{result[i]=flat[i*len(x):(i+1)*len(x):(i+1)*len(x)]}
+ return result,true
+}
+
+// Fast path only if every actually routed expert and the shared FFN
+// are verified and resident. In particular it never fetches predicted
+// weights, and never holds any lease when falling back.
+func (d *gpuDispatcher) tryResidentSharedMoE(ns uint64,layer int,ids []int,shared []weightMatrix,x []float32,onReady func()) ([][]float32,bool) {
+ if !d.mixedMoESupported() || !speedEnvEnabled("LIGHTLLAMA_METAL_MOE_SHARED") || len(ids)==0||len(ids)>8||len(shared)!=3{return nil,false}
+ pinned:=d.reserveResidentExperts(ns,layer,ids,len(x))
+ entries:=make([]*gpuCacheEntry,0,3*(len(ids)+1))
+ for _,p:=range pinned{entries=append(entries,p.entries[:]...)}
+ if len(pinned)!=len(ids){d.releaseEntries(entries);return nil,false}
+ ws,ok:=d.pinTrunk(shared,true);if !ok{d.releaseEntries(entries);return nil,false}
+ entries=append(entries,ws...)
+ if onReady!=nil{onReady()}
+ out,ok:=d.runMixedEntries(entries,nil,x)
+ if ok{gpuSharedMoEGroups.Add(1);d.residentExpertHits.Add(int64(len(ids)))}
+ return out,ok
+}
+
 type pinnedGPUExpert struct {index int;entries [3]*gpuCacheEntry}
 
 // Only real router choices may acquire GPU-only expert handles. Pin all
@@ -1157,7 +1242,10 @@ func (d *gpuDispatcher) runPinnedExperts(batch []pinnedGPUExpert,x []float32)([]
 	mats:=make([]gpu.ResidentMatrix,0,3*len(batch))
 	for _,p:=range batch {for _,e:=range p.entries {entries=append(entries,e);mats=append(mats,e.mat)}}
 	if d.disabled.Load(){d.releaseEntries(entries);return nil,false}
-	out:=make([]float32,len(x)*len(batch))
+ if heterogeneousExperts(entries) {
+  out,ok:=d.runMixedEntries(entries,nil,x);if ok{d.residentExpertHits.Add(int64(len(batch)))};return out,ok
+ }
+ out:=make([]float32,len(x)*len(batch))
 	start:=time.Now()
 	// A singleton can use the same verified MoE kernel as a larger group.
 	// Do not reload its immutable weights merely to get a fused-FFN check.
@@ -1182,13 +1270,13 @@ func (d *gpuDispatcher) tryJoinedMoE(pinned []pinnedGPUExpert,ws []expertFFNWeig
  if len(pinned)==0 || len(ws)==0 || len(pinned)+len(ws)>8 || !d.moeSupported(){return nil,false,false}
  first:=pinned[0].entries
  for _,p:=range pinned {for j,e:=range p.entries {
-  if e==nil || first[j]==nil || e.key.typ!=first[j].key.typ || e.key.rows!=first[j].key.rows || e.key.cols!=first[j].key.cols{return nil,false,false}
+  if e==nil || first[j]==nil{return nil,false,false};if !d.mixedMoESupported() && (e.key.typ!=first[j].key.typ || e.key.rows!=first[j].key.rows || e.key.cols!=first[j].key.cols){return nil,false,false}
  }}
  qs:=make([]*quantMatrix,0,3*len(ws))
  for _,w:=range ws {
   if !w.quantized() || w.Hidden!=len(x) || !w.shapesOK(){return nil,false,false}
   for j,q:=range []*quantMatrix{w.QGate.q,w.QUp.q,w.QDown.q}{
-   if q==nil || q.typ!=first[j].key.typ || q.rows!=first[j].key.rows || q.cols!=first[j].key.cols{return nil,false,false}
+   if q==nil{return nil,false,false};if !d.mixedMoESupported() && (q.typ!=first[j].key.typ || q.rows!=first[j].key.rows || q.cols!=first[j].key.cols){return nil,false,false}
    qs=append(qs,q)
   }
  }
@@ -1196,6 +1284,11 @@ func (d *gpuDispatcher) tryJoinedMoE(pinned []pinnedGPUExpert,ws []expertFFNWeig
  entries:=make([]*gpuCacheEntry,0,3*len(pinned)+len(fresh))
  for _,p:=range pinned {entries=append(entries,p.entries[:]...)}
  entries=append(entries,fresh...)
+ if heterogeneousExperts(entries){
+  raw:=make([]*quantMatrix,len(entries));copy(raw[3*len(pinned):],qs)
+  out,ok:=d.runMixedEntries(entries,raw,x);if ok{d.residentExpertHits.Add(int64(len(pinned)))}
+  return out,true,ok
+ }
  mats:=make([]gpu.ResidentMatrix,len(entries))
  for i,e:=range entries{mats[i]=e.mat}
  n:=len(pinned)+len(ws)
@@ -1242,14 +1335,15 @@ func (d *gpuDispatcher) tryMoE(ws []expertFFNWeights, x []float32) ([][]float32,
 		for i, q := range []*quantMatrix{w.QGate.q, w.QUp.q, w.QDown.q} {
 			if !gpu.MatVecSupportedTypeFor(d.backend.Kind(),q.typ) {d.moeRejectType.Add(1);return nil,false}
 			if int64(q.rows)*int64(q.cols)<d.minElems {d.moeRejectSize.Add(1);return nil,false}
-			if len(qs)>=3 && q.typ!=qs[i].typ {d.moeRejectType.Add(1);d.moeMismatch.Add(1);return nil,false}
-			if len(qs)>=3 && (q.rows!=qs[i].rows || q.cols!=qs[i].cols) {d.moeRejectShape.Add(1);return nil,false}
+			if len(qs)>=3 && q.typ!=qs[i].typ && !d.mixedMoESupported() {d.moeRejectType.Add(1);d.moeMismatch.Add(1);return nil,false}
+			if len(qs)>=3 && (q.rows!=qs[i].rows || q.cols!=qs[i].cols) && !d.mixedMoESupported() {d.moeRejectShape.Add(1);return nil,false}
 			qs = append(qs, q)
 		}
 	}
 	entries, ok := d.acquireGroup(qs)
 	if !ok {d.moeRejectCache.Add(1);return nil,false}
-	mats := make([]gpu.ResidentMatrix, len(entries))
+ if heterogeneousExperts(entries){return d.runMixedEntries(entries,qs,x)}
+ mats := make([]gpu.ResidentMatrix, len(entries))
 	for i, e := range entries { mats[i] = e.mat }
 	flat := make([]float32, len(x)*len(ws))
 	startedGPU := time.Now()
@@ -1825,6 +1919,28 @@ func runGPUSelfTest(w io.Writer, requested string) error {
         }
         if err:=check("multi-position mixed projection offsets",got,want);err!=nil{return err}
     }
+
+ if mixed,ok:=b.(gpu.ResidentMixedMoEBackend);ok && mixed.MixedMoESupported(){
+  rb:=b.(gpu.ResidentBackend);const hidden=512
+  input:=randX(hidden);var mats []gpu.ResidentMatrix
+  want:=make([]float32,2*hidden)
+  for i,inter:=range []int{256,512}{
+   typ:=uint32(gpu.TypeQ4_K);if i==1{typ=gpu.TypeIQ2_XS}
+   gw,uw,dw:=randWeights(typ,inter,hidden),randWeights(typ,inter,hidden),randWeights(typ,hidden,inter)
+   for j,w:=range [][]byte{gw,uw,dw}{
+    rows,cols:=inter,hidden;if j==2{rows,cols=hidden,inter}
+    mat,err:=rb.UploadMatVecQ(typ,w,rows,cols);if err!=nil{return err};defer mat.Close();mats=append(mats,mat)
+   }
+   g,u,mid:=make([]float32,inter),make([]float32,inter),make([]float32,inter)
+   if err:=ref.MatVecQ(ctx,typ,gw,inter,hidden,input,g);err!=nil{return err}
+   if err:=ref.MatVecQ(ctx,typ,uw,inter,hidden,input,u);err!=nil{return err}
+   if err:=ref.SiLUMul(ctx,g,u,mid);err!=nil{return err}
+   if err:=ref.MatVecQ(ctx,typ,dw,hidden,inter,mid,want[i*hidden:(i+1)*hidden]);err!=nil{return err}
+  }
+  got:=make([]float32,len(want))
+  if err:=mixed.MixedMoEFFNQ(ctx,mats,input,got);err!=nil{return fmt.Errorf("gpu-selftest mixed expert widths: %w",err)}
+  if err:=check("mixed expert widths and kernels",got,want);err!=nil{return err}
+ }
 
 	// Timing: resident Q4_K 2048x2048, backend vs CPU reference.
 	// Meaningful only when backend is a real GPU; on CPU both sides
