@@ -667,8 +667,9 @@ func (c *expertFetchCache) markGPUBacked(key string,want int64) {
 	defer c.mu.Unlock()
 	me:=c.memIndex[key]
 	if me==nil || me.prefetched || me.gpuShadowElem!=nil || int64(len(me.data))!=want {return}
+ // A no-copy resident has no redundant physical host allocation to evict.
  if gpu.SharedWeightsEnabled() {
-  if data:=sharedExpertPages.lookup(c,key,want);data!=nil {c.mu.Unlock();sharedExpertHits.Add(1);sharedExpertHitBytes.Add(int64(len(data)));return data,true}
+  if data:=sharedExpertPages.lookup(c,key,want);len(data)>0 && &data[0]==&me.data[0] {return}
  }
 	e:=c.lookupLocked(key)
 	if e==nil || !e.ready || e.size!=want {return}
@@ -938,6 +939,9 @@ func (c *expertFetchCache) readResidentOnly(key string, want int64) ([]byte,bool
 		c.mu.Unlock()
 		return data,true
 	}
+ if gpu.SharedWeightsEnabled() {
+  if data:=sharedExpertPages.lookup(c,key,want);data!=nil {c.mu.Unlock();sharedExpertHits.Add(1);sharedExpertHitBytes.Add(int64(len(data)));return data,true}
+ }
 	e:=c.lookupLocked(key)
 	if e==nil || !e.ready || (want>0 && e.size!=want) {
 		c.mu.Unlock()
