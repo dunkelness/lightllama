@@ -14,7 +14,7 @@ import (
 const gpuResidencyQueueLimit = 16
 const gpuResidencyByteLimit = 8 << 20
 
-var gpuResidencyQueued, gpuResidencyUploaded, gpuResidencyBytes, gpuResidencyUsed, gpuResidencyWasted, gpuResidencyBusy, gpuResidencyExpired, gpuResidencyBudgetSkipped, gpuResidencyDraftHints atomic.Int64
+var gpuResidencyQueued, gpuResidencyUploaded, gpuResidencyBytes, gpuResidencyUsed, gpuResidencyWasted, gpuResidencyBusy, gpuResidencyExpired, gpuResidencyBudgetSkipped, gpuResidencyDraftHints, gpuResidencyThrottled, gpuResidencyAlreadyReady atomic.Int64
 
 type gpuResidencyJob struct {
 	key      gpuWeightIdentity
@@ -25,6 +25,40 @@ type gpuResidencyJob struct {
 
 func gpuResidencyEnabled() bool {
 	return os.Getenv("LIGHTLLAMA_METAL_RESIDENCY_PLAN") == "1" && prefetchEnabled()
+}
+
+// Separate the draft-source experiment from the residency worker. Draft
+// route unions cost CPU even on a fully resident/warm cache.
+func gpuResidencyDraftEnabled() bool {
+	return gpuResidencyEnabled() && os.Getenv("LIGHTLLAMA_METAL_RESIDENCY_DRAFTS") == "1"
+}
+
+// One cheap atomic admission per interval, never spin or launch workers
+// for every prediction. Consecutive no-op/busy/budget skips cause a
+// bounded cooldown. A successful upload restores the low-rate probe.
+func (d *gpuDispatcher) residencyPermit(now time.Time) bool {
+	ns := now.UnixNano()
+	next := d.residencyNextNS.Load()
+	if ns < next {
+		return false
+	}
+	delay := 50 * time.Millisecond
+	streak := d.residencyMissStreak.Load()
+	if streak >= 12 {
+		delay = time.Second
+	} else if streak >= 4 {
+		delay = 250 * time.Millisecond
+	}
+	return d.residencyNextNS.CompareAndSwap(next, ns+int64(delay))
+}
+func (d *gpuDispatcher) residencyFeedback(uploaded bool) {
+	if uploaded {
+		d.residencyMissStreak.Store(0)
+		return
+	}
+	if d.residencyMissStreak.Load() < 12 {
+		d.residencyMissStreak.Add(1)
+	}
 }
 
 // Clock is an advisory per-model estimate. A concurrent request or a
@@ -83,7 +117,12 @@ func (d *gpuDispatcher) queueResidency(w expertFFNWeights, deadline time.Time) {
 		}
 		j.bytes += int64(len(q.data))
 	}
+	if !d.residencyPermit(time.Now()) {
+		gpuResidencyThrottled.Add(1)
+		return
+	}
 	if !d.residencyMu.TryLock() {
+		d.residencyFeedback(false)
 		gpuResidencyBusy.Add(1)
 		return
 	}
@@ -109,6 +148,7 @@ func (d *gpuDispatcher) queueResidency(w expertFFNWeights, deadline time.Time) {
 	if len(keep) >= gpuResidencyQueueLimit || d.residencyQueuedBytes+j.bytes > gpuResidencyByteLimit {
 		d.residencyMu.Unlock()
 		gpuResidencyBudgetSkipped.Add(1)
+		d.residencyFeedback(false)
 		return
 	}
 	d.residencyQueue = append(d.residencyQueue, j)
@@ -142,10 +182,10 @@ func (d *gpuDispatcher) runResidencyQueue() {
 		d.residencyQueue = d.residencyQueue[:last]
 		d.residencyQueuedBytes -= j.bytes
 		d.residencyMu.Unlock()
-		d.tryResidencyJob(j)
+		d.residencyFeedback(d.tryResidencyJob(j))
 	}
 }
-func (d *gpuDispatcher) tryResidencyJob(j gpuResidencyJob) {
+func (d *gpuDispatcher) tryResidencyJob(j gpuResidencyJob) (uploaded bool) {
 	if !time.Now().Before(j.deadline) {
 		gpuResidencyExpired.Add(1)
 		return
@@ -175,6 +215,7 @@ func (d *gpuDispatcher) tryResidencyJob(j gpuResidencyJob) {
 		}
 	}
 	if missing == 0 {
+		gpuResidencyAlreadyReady.Add(1)
 		return
 	}
 	// Keep the protected and demand LRU untouched. Adapt the speculative
@@ -214,6 +255,8 @@ func (d *gpuDispatcher) tryResidencyJob(j gpuResidencyJob) {
 		e.lru = d.speculativeLRU.PushFront(e)
 		d.uploads.Add(1)
 		gpuResidencyUploaded.Add(1)
+		uploaded = true
 		gpuResidencyBytes.Add(e.bytes)
 	}
+	return
 }

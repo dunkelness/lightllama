@@ -108,6 +108,8 @@ type gpuDispatcher struct {
  residencyQueue []gpuResidencyJob
  residencyQueuedBytes int64
  residencyRunning bool
+ residencyNextNS atomic.Int64
+ residencyMissStreak atomic.Int32
 	verify   bool
 	checks   sync.Map // string -> *gpuVerification, per-op/type first use
 	disabled atomic.Bool

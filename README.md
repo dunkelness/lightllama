@@ -1,6 +1,43 @@
 # 🪶 LightLlama
 
-## Development status · 2026-12-30
+**Run models bigger than your memory. Keep the model, virtualize its weights.**
+
+LightLlama is an open-source local inference engine exploring virtual model
+memory: instead of requiring an entire supported model to fit in RAM or GPU
+memory, it maps exact weight ranges, caches them across storage tiers and
+brings them into device-ready buffers as computation needs them.
+
+```text
+Remote GGUF / CDN  →  SSD cache  →  RAM  →  device-ready Metal buffers
+                              ↑            ↑
+                persistent route learning · deadline-based prefetch
+```
+
+The ambition is to approach the speed of fully resident inference on the
+same hardware and model, while using much less resident memory. **Not every
+architecture is supported today**, and dense models must still read all
+weights for each forward pass. MoE models can exploit exact sparse routing.
+No extra quantization, expert pruning or substitute model is required by
+the virtualization mechanism; exact target verification remains authoritative.
+
+### What works today
+
+| Demonstration | Measured result |
+|---|---:|
+| Model | Qwen4 35B-A3B, reported 19.81 GiB GGUF |
+| Machine | Mac mini M1, 16 GiB unified memory |
+| Recent single warm prompt (before residency experiment) | 1.77 decode tok/s; 9.50 GiB process unified footprint |
+| Earlier best reported single warm prompt | 2.48 decode tok/s (not sustained benchmark median) |
+| Initial residency experiment | 1.56 decode tok/s; 9.49 GiB estimated unified footprint |
+| Near-term engineering goal | 3 sustained decode tok/s, then 5; not achieved |
+
+The recent residency experiment regressed in speed despite similar device
+work; its admission policy has been throttled and awaits M1 remeasurement.
+Repeated warm prompts are not representative of novel prompts or long coding
+tasks. See [measurements and limitations](docs/current-status.md) and
+[virtual memory research](docs/streaming-inference-research.md).
+
+## Development status · 2026-12-31
 
 - **Local Web Workspace:** `lightllama --web` or `lightllama chat MODEL --web` opens an original browser harness with streaming chat, projects, model catalogue, generation controls and a live graphical monitor. [Usage and security](docs/web-workspace.md).
 
@@ -19,10 +56,10 @@
 - **[Native correctness CI](.github/workflows/native-ci.yml)** — protocol, agent,
   CPU regressions, Metal host syntax and Apple Silicon build gates.
 
-Latest user-provided Mac mini M1 16 GB result: Qwen4 35B-A3B, 130 generated tokens,
-2.48 decode tokens/s, TTFT 8.881 s, Metal, zero matrix fallback attempts. This is
-a single warm chat measurement, not a published median; long agent/coding
-prompts are still slower. The next target is stable 5 tok/s, not a claim.
+Latest experimental work: adaptive residency admission, persistent
+model-specific expert hints, exact speculative target verification and
+a live local monitor. Current focus: fewer CPU/GPU waits, lower prefill
+latency, and reproducible sustained throughput on warm and novel prompts.
 
 Inside the REPL, both `/files:<dir> [task]` and `files:<dir> [task]` grant
 the terminal agent a workspace; quote paths with spaces. Default permission
@@ -77,7 +114,7 @@ See `docs/dsh.md`.
 
 LightLlama keeps the familiar Ollama command surface, but changes the storage model:
 
-- **No wholesale downloads of huge models.** MoE weights are mapped remotely
+- **No required wholesale download for supported native streaming MoE models.** Weights are mapped remotely
   from Hugging Face/CDN by HTTP Range; only needed chunks are cached on SSD.
 - RAM is reserved for context, KV cache, operations and tools.
 - **LightLlama itself is the engine** (`run` chat, `native-run`): GGUF

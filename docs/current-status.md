@@ -1,11 +1,19 @@
 # Current status and engineering roadmap
 
-Updated: 2026-12-30. Hardware reference: Mac mini M1, 16 GiB unified memory,
+Updated: 2026-12-31. Hardware reference: Mac mini M1, 16 GiB unified memory,
 native Metal, GGUF, Qwen4 35B-A3B (19.81 GiB reported). This document is a
 living engineering status, not a release announcement. Older documents and
 their measurements are preserved as historical records. See [source map](source-map.md).
 
 ## Design
+
+The long-term goal is model virtual memory for any architecture that can
+be implemented correctly: make weights larger than local RAM usable on
+ordinary machines, with minimal critical-path transfer cost. This is a
+goal, not current universal model support. Preserve the chosen GGUF
+weights and authoritative computation; do not trade away experts or
+precision just to improve benchmarks. The hardware bandwidth and actual
+working set still impose physical limits.
 
 LightLlama presents an Ollama-compatible CLI and OpenAI-compatible server.
 The native engine parses GGUF metadata, resolves exact tensor byte ranges,
@@ -32,10 +40,24 @@ The initial pre-Metal 0.1 tok/s was an informal report.
 | Previous SIMD run | 1.66 | 9.509 | 89.087 | 130 |
 | Fast route planner + merged head | 2.30 | 10.447 | 68.591 | 130 |
 | Trunk resident + grouped FFN + SSM pair | 2.48 | 8.881 | 62.835 | 130 |
+| Persistent route / previous Metal run | 1.77 | 9.622 | 85.134 | 130 |
+| Initial GPU residency experiment | 1.56 | 9.585 | 95.644 | 130 |
+| Follow-up turn, same conversation (different context/output) | 1.21 | 8.330 | 55.384 | 54 |
 | Long coding conversation (agent not enabled; thinking cutoff) | 1.30 | 22.718 | 418.135 | 512 |
 | Retry of long conversation | 1.57 | 66.644 | 395.755 | 512 |
 
-Short prompt: "dime los dias de la semana". User log reported Metal, 55,581
+December 31 regression: the initial residency experiment was 11.9% slower
+on the repeated 130-token prompt; 30.928 vs 30.750 s device time, 28,444 vs
+28,426 commands, 12.186 vs 10.497 s summed command-queue waits, 940 vs 454
+evictions. 1,865 residency jobs produced 76 uploaded matrices, of which
+58 were acquired and 18 evicted unused. 468 busy skips; persistent hints
+74/94 hits, loaded 371 records. Next turn: 943 jobs, 3 uploads, all used;
+only 0.78 MiB CDN traffic, but different context and output and 4 sampled
+speculation replays. The new policy rate-limits residency probes and backs
+off on busy/no-op/budget outcomes; draft-route unions now require a separate
+opt-in. This is a hypothesis-driven response, not a measured speed recovery.
+
+Earlier short prompt: "dime los dias de la semana". User log reported Metal, 55,581
 commands, 227,735 projections, 6,221 MoE groups, 40,192 expert computations,
 0 matrix fallback attempts, 29.186 s GPU command-device time, 50.595 s
 sum of GPU calls, 5.401 s IO wall time, 2.95 MiB CDN, 23.225 s predictor

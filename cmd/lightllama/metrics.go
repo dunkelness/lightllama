@@ -464,6 +464,8 @@ func cacheDirBytes() int64 {
 // Pipeline counters are generation-only deltas. IO and GPU times can
 // overlap; summed waits are not mutually exclusive wall-clock phases.
 type metricsPipeline struct {
+ ResidencyThrottled int64 `json:"residency_throttled"`
+ ResidencyAlreadyReady int64 `json:"residency_already_ready"`
  ResidencyQueued int64 `json:"residency_queued"`
  ResidencyUploaded int64 `json:"residency_uploaded_matrices"`
  ResidencyUsed int64 `json:"residency_used_matrices"`
@@ -976,6 +978,7 @@ func runMetricsBenchOnce(s *nativeSession, ids []int, maxNew int, plan ContextPl
 	a,b:=perfBefore,perfAfter
 	run.Pipeline=&metricsPipeline{
   GPUQueueCommandS:float64(b.queueCommandNS-a.queueCommandNS)/1e9,GPUQueueMaintenanceS:float64(b.queueMaintenanceNS-a.queueMaintenanceNS)/1e9,
+  ResidencyThrottled:b.residencyThrottled-a.residencyThrottled,ResidencyAlreadyReady:b.residencyAlreadyReady-a.residencyAlreadyReady,
   ResidencyQueued:b.residencyQueued-a.residencyQueued,ResidencyUploaded:b.residencyUploaded-a.residencyUploaded,ResidencyUsed:b.residencyUsed-a.residencyUsed,ResidencyWasted:b.residencyWasted-a.residencyWasted,ResidencyBytes:b.residencyBytes-a.residencyBytes,ResidencyBusy:b.residencyBusy-a.residencyBusy,ResidencyExpired:b.residencyExpired-a.residencyExpired,ResidencyBudgetSkipped:b.residencyBudgetSkipped-a.residencyBudgetSkipped,ResidencyDraftHints:b.residencyDraftHints-a.residencyDraftHints,
   TokenRouteQueries:b.tokenRouteQueries-a.tokenRouteQueries,TokenRoutePredicted:b.tokenRoutePredictions-a.tokenRoutePredictions,TokenRouteHits:b.tokenRouteHits-a.tokenRouteHits,TokenRouteStoreLoaded:b.tokenRouteStoreLoaded,TokenRouteStoreSaved:b.tokenRouteStoreSaved-a.tokenRouteStoreSaved,SpecCalibrationSkips:b.specCalibrationSkips-a.specCalibrationSkips,
   ModelEmbeddingHits:b.modelEmbeddingHits-a.modelEmbeddingHits,ModelPLEHits:b.modelPLEHits-a.modelPLEHits,

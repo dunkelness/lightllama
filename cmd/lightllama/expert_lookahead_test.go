@@ -48,6 +48,11 @@ func TestMoEStageDiscardAndColdVictim(t *testing.T) {
  if c.entries[[2]int{1,2}]!=nil || c.entries[[2]int{1,1}]==nil || c.stagedBytes!=16 {t.Fatal("incorrect speculative eviction")}
  key,victim:=c.stageVictimLocked(16)
  if victim==nil || key!=([2]int{2,2}) {t.Fatal("cold expert not selected")}
+ t.Setenv("LIGHTLLAMA_STAGE_PROBE","1")
+ c.stageUsed,c.stageLost,c.stageGateCalls=5,95,16
+ if _,victim:=c.stageVictimLocked(16);victim!=nil {t.Fatal("low-utility prefetch must preserve confirmed weights")}
+ c.stageGateCalls=128
+ if _,victim:=c.stageVictimLocked(16);victim==nil {t.Fatal("periodic recovery probe must remain possible")}
 }
 func TestMoEPrefillPipelineSameOutput(t *testing.T) {
  xs:=[][]float32{{1,2},{2,3},{3,4},{4,5},{5,6}}

@@ -1974,6 +1974,11 @@ func (c *ds41ExpertCache) stageVictimLocked(need int64) ([2]int,*ds41ExpertEntry
 	var key [2]int
 	var victim *ds41ExpertEntry
 	if !speedEnvEnabled("LIGHTLLAMA_ADAPTIVE_EXPERT_RESIDENCY") {return key,nil}
+ // When local staging is not paying off, avoid scanning the whole
+ // cache or reclaiming confirmed weights on behalf of predictions.
+ // A sparse probe allows the policy to recover as workload changes.
+ total:=c.stageUsed+c.stageLost
+ if speedEnvEnabled("LIGHTLLAMA_STAGE_PROBE") && total>=32 && c.stageUsed*5<total && c.stageGateCalls%128!=0 {return key,nil}
 	for k,e:=range c.entries {
 		if e.staged || e.bytes<need || c.clock-e.lastUse<384 {continue}
 		if e.demands>2 && c.clock-e.lastUse<1536 {continue}

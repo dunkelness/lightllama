@@ -2366,7 +2366,7 @@ func (m *qwen4Model) prefillBatchJournal(prompt []int, st *qwen4State, progress 
   var tokenBatch *tokenRouteBatch
   if !collect && tokenRouteHintEnabled() {
    tokenBatch=m.startTokenRouteBatch(chunk,prevBefore)
-  }else if collect&&tokenRouteHintEnabled()&&gpuResidencyEnabled(){
+  }else if collect&&tokenRouteHintEnabled()&&gpuResidencyDraftEnabled(){
    m.stageDraftTokenRoutes(chunk,prevBefore)
   }
 		// All prompt IDs and their predecessor windows are exact. Overlap

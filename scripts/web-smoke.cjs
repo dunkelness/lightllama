@@ -22,6 +22,7 @@ const assets = path.resolve(__dirname,"../cmd/lightllama/webui");
   await page.waitForFunction(()=>document.querySelector("#model").value==="qwen4:35b-a3b");
   await page.locator("#prompt").fill("Hola");await page.locator("#send").click();await page.getByText("Hola Santos").waitFor();
   await page.locator("[data-tab=monitor]").click();await page.getByText("GPU Metal").waitFor();
+  await page.locator("nav [data-tab=about]").click();await page.getByText("Modelos más grandes que tu memoria.").waitFor();await page.getByText("Velocidad media sostenida; aún no validada").waitFor();
   await page.locator("#addProject").click();await page.locator("#projectName").fill("Calc");await page.locator("#projectRoot").fill("/tmp/calc");await page.getByRole("button",{name:"Crear proyecto"}).click();
   await page.locator("#agentMode").check();await page.locator("#prompt").fill("Lista archivos");await page.locator("#send").click();await page.getByText("list/read",{exact:true}).waitFor();
   assert.equal(received[1][1].root,"/tmp/calc");assert.equal(received[1][1].allow_writes,false);assert.deepEqual(errors,[]);

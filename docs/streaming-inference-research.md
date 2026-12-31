@@ -167,3 +167,33 @@ Latest supplied M1 log: 1.77 average tokens/s, 3.01 recent tokens/s,
 queue waits, 30.750 s device time. 56 demand misses fetched 14.68 MiB
 of expert weights; total CDN traffic was 28.47 MiB. The end-of-run
 idle snapshot cannot establish GPU saturation during inference.
+
+
+### Residency experiment: measured regression and contention guard
+
+The December 31 matched short prompt dropped from 1.77 to 1.56 decode
+tok/s (130 tokens; total 85.134 to 95.644 s). Device work stayed almost
+constant (30.750 to 30.928 s); summed GPU calls rose from 77.078 to 88.896 s,
+and queue waits from 10.497 to 12.186 s. Speculative target trials accounted
+for 77.977 s versus 67.305 s previously, with the same 90 context extras
+and no sampled replays. Times overlap, so they cannot be added or used to
+assign the entire regression to one cause. The new residency work had a
+poor admission yield: 1,865 queued jobs, 76 matrices uploaded, 58 acquired,
+18 evicted unused, 468 busy skips. Next conversational turn was 1.21 tok/s
+with very different context and output length; 943 queued jobs and only
+3 matrices uploaded, 4 sampled replays, 0.78 MiB total CDN.
+
+The experiment now uses atomic probe admission (50 ms minimum spacing);
+after four or twelve consecutive unproductive jobs the interval increases
+to 250 ms or 1 s. Successful upload restores normal probe frequency.
+This bounds background worker creation without changing actual router
+decisions. A draft-related union of route hints costs extra CPU and now
+requires `LIGHTLLAMA_METAL_RESIDENCY_DRAFTS=1`; accepted-token learning
+continues normally. New metrics: `throttled`, `already_ready`. Compare
+`--profiles route-persist,residency-plan,residency-drafts` with repeated
+fresh sessions and independent novel prompts; not yet measured on M1.
+
+When local staging utility falls below 20% after at least 32 resolved
+observations, speculative host-cache reclaim also stops scanning confirmed
+entries except on sparse recovery probes (every 128 gate calls). Actual
+demand and ordinary free-space staging are unchanged.

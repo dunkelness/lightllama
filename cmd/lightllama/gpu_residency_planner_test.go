@@ -88,3 +88,30 @@ func TestResidencyClockBoundedLead(t *testing.T) {
 		t.Fatal("next token lead should wrap")
 	}
 }
+
+func TestResidencyAdmissionBackoff(t *testing.T) {
+	d := &gpuDispatcher{}
+	start := time.Unix(100, 0)
+	if !d.residencyPermit(start) || d.residencyPermit(start.Add(time.Millisecond)) {
+		t.Fatal("admission burst")
+	}
+	for i := 0; i < 4; i++ {
+		d.residencyFeedback(false)
+	}
+	next := start.Add(50 * time.Millisecond)
+	if !d.residencyPermit(next) || d.residencyPermit(next.Add(100*time.Millisecond)) {
+		t.Fatal("failed work must back off")
+	}
+	for i := 0; i < 20; i++ {
+		d.residencyFeedback(false)
+	}
+	next = next.Add(250 * time.Millisecond)
+	if !d.residencyPermit(next) || d.residencyPermit(next.Add(500*time.Millisecond)) {
+		t.Fatal("sustained failures should throttle")
+	}
+	d.residencyFeedback(true)
+	next = next.Add(time.Second)
+	if !d.residencyPermit(next) || !d.residencyPermit(next.Add(50*time.Millisecond)) {
+		t.Fatal("successful upload must recover")
+	}
+}
