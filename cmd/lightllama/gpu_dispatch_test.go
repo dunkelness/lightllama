@@ -940,7 +940,9 @@ type fakeMixedMoEBackend struct {
  *fakeGroupedBackend
  widths []int
  mixedCalls int
+ distinctCalls int
  failMixed bool
+ failDistinct bool
 }
 func (f *fakeMixedMoEBackend) MixedMoESupported()bool{return true}
 func (f *fakeMixedMoEBackend) MixedMoEFFNQ(ctx context.Context,mats []gpu.ResidentMatrix,x,out []float32)error{
@@ -1011,5 +1013,78 @@ func TestGPUSharedMoEAllResident(t *testing.T){
  if !ok||len(got)!=3||callbacks!=1||d.commands.Load()!=before+1{t.Fatal("shared group did not use one command")}
  for i:=range want{closeEnough(t,got[i],want[i])};closeEnough(t,got[2],sharedWant)
  if got,ok:=d.tryResidentSharedMoE(8,2,[]int{0,99},shared,x,func(){callbacks++});ok||got!=nil||callbacks!=1{t.Fatal("partial resident path should refuse")}
+ for _,e:=range d.cache{if e.refs!=0{t.Fatal("leaked lease")}}
+}
+
+
+func (f *fakeMixedMoEBackend) MixedMoEFFNInputsQ(ctx context.Context,mats []gpu.ResidentMatrix,x,out []float32)error{
+ f.distinctCalls++
+ if f.failDistinct{out[0]=999;return errors.New("injected distinct failure")}
+ n:=len(mats)/3;hidden:=len(x)/n
+ for i:=0;i<n;i++{
+  if err:=f.FusedFFNQ(ctx,mats[3*i],mats[3*i+1],mats[3*i+2],x[i*hidden:(i+1)*hidden],out[i*hidden:(i+1)*hidden]);err!=nil{return err}
+ }
+ return nil
+}
+
+func TestGPUSpecMoEIndependentInputs(t *testing.T){
+ for _,key:=range []string{"LIGHTLLAMA_METAL_MOE_SPEC_BATCH","LIGHTLLAMA_METAL_MOE_MIXED","LIGHTLLAMA_METAL_MOE_BATCH","LIGHTLLAMA_METAL_FUSION","LIGHTLLAMA_METAL_STABLE_WEIGHTS"}{t.Setenv(key,"1")}
+ f:=&fakeMixedMoEBackend{fakeGroupedBackend:&fakeGroupedBackend{fakeResidentBackend:&fakeResidentBackend{Reference:gpu.NewReference()},inter:256}}
+ d,_:=newGPUDispatcher(f,"spec",1,16<<20)
+ d.verify=true
+ prev:=activeGPUDispatcher.Swap(nil);defer activeGPUDispatcher.Store(prev)
+ xs:=[][]float32{quantTestX(512,1),quantTestX(512,29)}
+ ws:=make([]expertFFNWeights,2)
+ for i:=range ws {
+  g,_:=testQ4KMatrix(t,256,512,uint32(11+i));u,_:=testQ4KMatrix(t,256,512,uint32(21+i));down,_:=testQ4KMatrix(t,512,256,uint32(31+i))
+  for j,q:=range []*quantMatrix{g,u,down}{q.gpuTransient=true;q.gpuIdentity=gpuWeightIdentity{8,2,i,j}}
+  ws[i]=expertFFNWeights{Hidden:512,Inter:256,QGate:&weightMatrix{q:g,rows:256,cols:512},QUp:&weightMatrix{q:u,rows:256,cols:512},QDown:&weightMatrix{q:down,rows:512,cols:256}}
+ }
+ var loads atomic.Int64
+ src:=func(layer,id int)(expertFFNWeights,fetchStats,error){loads.Add(1);return ws[id],fetchStats{},nil}
+ logits:=[][]float32{{2,1},{1,2}}
+ want,_,_,err:=moeForwardLogitsBatchOnRoute(xs,logits,2,2,routerConfig{},src,nil,8);if err!=nil{t.Fatal(err)}
+ activeGPUDispatcher.Store(d)
+ if _,ok:=d.tryMoE(ws,xs[0]);!ok{t.Fatal("warm routed weights")}
+ before:=d.commands.Load();loads.Store(0)
+ got,_,_,err:=moeForwardLogitsBatchOnRoute(xs,logits,2,2,routerConfig{},src,nil,8)
+ if err!=nil||f.distinctCalls!=1||d.commands.Load()!=before+1||loads.Load()!=0{t.Fatalf("expected one command, no fetch: calls=%d commands=%d loads=%d err=%v",f.distinctCalls,d.commands.Load()-before,loads.Load(),err)}
+ for i:=range got{closeEnough(t,got[i],want[i])}
+ f.failDistinct=true
+ var entries []*gpuCacheEntry
+ for _,p:=range d.reserveResidentExperts(8,2,[]int{0,1},512){entries=append(entries,p.entries[:]...)}
+ if got,ok:=d.runMixedEntriesLayout(entries,nil,append(append([]float32{},xs[0]...),xs[1]...),512,true);ok||got!=nil||!d.mixedMoEInputsFailed.Load()||d.mixedMoEFailed.Load()||d.disabled.Load(){t.Fatal("distinct path returned partial output or disabled decode")}
+ for _,e:=range d.cache{if e.refs!=0{t.Fatal("leaked lease")}}
+}
+
+
+func TestGPUColdProjectionGroup(t *testing.T){
+ t.Setenv("LIGHTLLAMA_METAL_COLD_PROJECTION_GROUP","1")
+ t.Setenv("LIGHTLLAMA_METAL_FUSION","1")
+ t.Setenv("LIGHTLLAMA_METAL_TRUNK_DIRECT","1")
+ t.Setenv("LIGHTLLAMA_METAL_STABLE_WEIGHTS","1")
+ f:=&fakeGroupedBackend{fakeResidentBackend:&fakeResidentBackend{Reference:gpu.NewReference()}}
+ d,_:=newGPUDispatcher(f,"cold-projections",1,16<<20)
+ d.verify=true
+ prev:=activeGPUDispatcher.Swap(d);defer activeGPUDispatcher.Store(prev)
+ a,x:=testQ4KMatrix(t,256,512,41)
+ b,_:=testQ4KMatrix(t,256,512,42)
+ a.gpuIdentity=gpuWeightIdentity{8,-2,1,0}
+ b.gpuIdentity=gpuWeightIdentity{8,-2,2,0}
+ wa,wb:=weightMatrix{q:a,rows:256,cols:512},weightMatrix{q:b,rows:256,cols:512}
+ before:=d.commands.Load()
+ got,ok:=runTrunkSmallBatch([]weightMatrix{wa,wb},[][]float32{x},1)
+ if !ok||d.commands.Load()!=before+1{t.Fatal("cold projections not grouped")}
+ wantA,wantB:=make([]float32,256),make([]float32,256)
+ a.matvecCPUInto(x,wantA,0);b.matvecCPUInto(x,wantB,0)
+ closeEnough(t,got[0][0],wantA);closeEnough(t,got[1][0],wantB)
+ proxy,ok:=residentTrunkMatrix(a.gpuIdentity,a.rows,a.cols,func()(weightMatrix,error){return wa,nil})
+ if !ok{t.Fatal("missing proxy")}
+ uploads:=f.uploads
+ got,ok=runTrunkSmallBatch([]weightMatrix{proxy,wb},[][]float32{x},1)
+ if !ok||f.uploads!=uploads{t.Fatal("mixed group reuploaded")}
+ closeEnough(t,got[0][0],wantA);closeEnough(t,got[1][0],wantB)
+ f.failGroup=true
+ if got,ok:=runTrunkSmallBatch([]weightMatrix{proxy,wb},[][]float32{x},1);ok||got!=nil{t.Fatal("partial output escaped")}
  for _,e:=range d.cache{if e.refs!=0{t.Fatal("leaked lease")}}
 }

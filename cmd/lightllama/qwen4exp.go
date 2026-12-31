@@ -1026,9 +1026,9 @@ func (m *qwen4Model) qsaBatch(layer int, xs [][]float32, poss []int, st *qsaStat
 	// Keep the original single-projection path on any shape/type/cache miss.
 	if cfg.Compress[layer] > 0 && idxRawAll==nil {
 		group:=[]weightMatrix{w.IdxK,w.IdxQ}
-		if len(xs)==1 && group[0].trunk!=nil {
-			if out,ok:=group[0].trunk.d.runTrunkBatch(group,xs[0]);ok {
-				idxRawAll,qIdxAll=[][]float32{out[0]},[][]float32{out[1]}
+		if len(xs)==1 {
+			if out,ok:=runTrunkSmallBatch(group,xs,1);ok {
+				idxRawAll,qIdxAll=out[0],out[1]
 			}
 		}
 		if idxRawAll==nil {
@@ -1036,7 +1036,7 @@ func (m *qwen4Model) qsaBatch(layer int, xs [][]float32, poss []int, st *qsaStat
 			if qIdxAll, err = w.IdxQ.matmat(xs, cfg.IndexerHeads*cfg.IndexerDim, cfg.Hidden); err != nil {return nil,err}
 		}
 	}
-	if qFullAll==nil && w.Wq.trunk!=nil {
+	if qFullAll==nil {
   if out,ok:=runTrunkProjectionBatch([]weightMatrix{w.Wq,w.Wk,w.Wv},xs);ok {
    qFullAll,kAll,vAll=out[0],out[1],out[2]
   }

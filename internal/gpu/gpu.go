@@ -372,6 +372,10 @@ type ResidentMixedMoEBackend interface {
  MixedMoESupported() bool
  MixedMoEFFNQ(ctx context.Context, matrices []ResidentMatrix, x,out []float32) error
 }
+// Independent inputs, one per FFN triplet, for exact speculative verification.
+type ResidentMixedMoEInputsBackend interface {
+ MixedMoEFFNInputsQ(ctx context.Context, matrices []ResidentMatrix, x,out []float32) error
+}
 type ResidentMoEBackend interface {
 	MoESupported() bool
 	MoEFFNQ(ctx context.Context, matrices []ResidentMatrix, x, out []float32) error
@@ -439,7 +443,7 @@ type multiResidentRunner interface {
     runResidentMulti(id uint64,kernel string,p Params,x,out []float32,positions int) error
 }
 type mixedMoEResidentRunner interface {
- runResidentMixedMoE(ids []uint64,kernels []string,params []Params,silus []Params,x,out []float32) error
+ runResidentMixedMoE(ids []uint64,kernels []string,params []Params,silus []Params,x,out []float32,distinct bool) error
 }
 type moeResidentRunner interface {
 	runResidentMoE(ids []uint64, kernels [3]string, params []Params, silu Params, x, out []float32) error
@@ -884,7 +888,16 @@ func (b *nativeBackend) MoESupported() bool {
 func (b *nativeBackend) MixedMoESupported() bool {return b.MoESupported()}
 
 func (b *nativeBackend) MixedMoEFFNQ(_ context.Context, matrices []ResidentMatrix,x,out []float32) error {
+ return b.mixedMoEFFN(matrices,x,out,false)
+}
+
+func (b *nativeBackend) MixedMoEFFNInputsQ(_ context.Context, matrices []ResidentMatrix,x,out []float32) error {
+ return b.mixedMoEFFN(matrices,x,out,true)
+}
+
+func (b *nativeBackend) mixedMoEFFN(matrices []ResidentMatrix,x,out []float32,distinct bool) error {
  n:=len(matrices)/3;hidden:=len(x)
+ if distinct {if n<1 || len(x)%n!=0{return ErrUnsupported};hidden/=n}
  if !b.MixedMoESupported() || n<1 || n>9 || len(matrices)!=3*n || hidden<=0 || hidden%4!=0 || len(out)!=n*hidden{return ErrUnsupported}
  b.lockMeasured(true);defer b.mu.Unlock()
  rr,ok:=b.runner.(mixedMoEResidentRunner);if !ok{return ErrUnsupported}
@@ -899,7 +912,7 @@ func (b *nativeBackend) MixedMoEFFNQ(_ context.Context, matrices []ResidentMatri
   for j,m:=range ms {at:=3*i+j;ids[at],kernels[at],params[at]=m.id,m.kernel,m.params}
  }
  defer b.recordGPUTimeLocked()
- return rr.runResidentMixedMoE(ids,kernels,params,silus,x,out)
+ return rr.runResidentMixedMoE(ids,kernels,params,silus,x,out,distinct)
 }
 
 func (b *nativeBackend) MoEFFNQ(_ context.Context, matrices []ResidentMatrix, x, out []float32) error {

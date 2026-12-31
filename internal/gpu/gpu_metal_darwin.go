@@ -283,7 +283,7 @@ func (r *metalRunner) gpuCommandNanoseconds() uint64 {
 	return uint64(C.ll_metal_gpu_ns(r.h))
 }
 
-func (r *metalRunner) runResidentMixedMoE(ids []uint64,kernels []string,params []Params,silus []Params,x,out []float32) error {
+func (r *metalRunner) runResidentMixedMoE(ids []uint64,kernels []string,params []Params,silus []Params,x,out []float32,distinct bool) error {
  n:=len(ids)/3
  if n<1||n>9||len(ids)!=3*n||len(kernels)!=len(ids)||len(params)!=len(ids)||len(silus)!=n||len(x)==0||len(out)==0{return ErrUnsupported}
  var names [27*64]byte
@@ -295,8 +295,9 @@ func (r *metalRunner) runResidentMixedMoE(ids []uint64,kernels []string,params [
   for j,p:=range []Params{params[3*i],params[3*i+1],silus[i],params[3*i+2]}{raw:=p.MarshalBinary();copy(packed[(4*i+j)*ParamsBytes:],raw[:])}
  }
  var errBuf [512]byte
+ var separate C.int; if distinct {separate=1}
  ok:=C.ll_metal_run_mixed_moe(r.h,(*C.ulonglong)(unsafe.Pointer(&ids[0])),C.int(n),(*C.char)(unsafe.Pointer(&names[0])),
-  (*C.uchar)(unsafe.Pointer(&packed[0])),(*C.uint)(unsafe.Pointer(&widths[0])),(*C.float)(unsafe.Pointer(&x[0])),C.size_t(len(x)),
+  (*C.uchar)(unsafe.Pointer(&packed[0])),(*C.uint)(unsafe.Pointer(&widths[0])),separate,(*C.float)(unsafe.Pointer(&x[0])),C.size_t(len(x)),
   (*C.float)(unsafe.Pointer(&out[0])),C.size_t(len(out)),(*C.char)(unsafe.Pointer(&errBuf[0])),C.int(len(errBuf)))
  if ok==0{return fmt.Errorf("gpu: mixed MoE: %s",cstrMetal(errBuf[:]))}
  return nil

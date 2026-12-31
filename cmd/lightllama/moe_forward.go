@@ -324,7 +324,9 @@ func moeForwardLogitsBatchOnRoute(xs, logitsAll [][]float32, topK, layer int, cf
 		if w.Hidden!=hidden || !w.shapesOK() {perErr[di]=fmt.Errorf("layer %d expert %d: weight shapes gate=%d up=%d down=%d quantized=%v for hidden=%d inter=%d",layer,expert,len(w.Gate),len(w.Up),len(w.Down),w.quantized(),hidden,w.Inter);return fetchedExpert{},false}
 		return fetchedExpert{di:di,w:w},true
 	}
-	fetchOne:=func(di int)(fetchedExpert,bool){
+	shortMixed:=len(xs)>1 && len(xs)<=4 && len(distinct)>=2 && len(distinct)<=32 && nativeResources.level.Load()==0 && d!=nil && d.mixedMoEInputsSupported()
+ fetchOne:=func(di int)(fetchedExpert,bool){
+  if shortMixed && d.residentMixedInputReady(ns,layer,distinct[di],hidden){return fetchedExpert{di:di,resident:true},true}
   if len(xs)>1 && d!=nil && (len(groups[distinct[di]])>1 || speedEnvEnabled("LIGHTLLAMA_METAL_RESIDENT_PREFILL_SINGLE")) && d.residentPrefillReady(ns,layer,distinct[di],hidden){return fetchedExpert{di:di,resident:true},true}
   return fetchHost(di)
  }
@@ -340,7 +342,73 @@ func moeForwardLogitsBatchOnRoute(xs, logitsAll [][]float32, topK, layer int, cf
 		if err!=nil {perErr[e.di]=err;return}
 		for j,a:=range assign {outs[a.pos][a.choice]=res[j]}
 	}
-	if len(xs)>1 && len(distinct)>=4 && nativeResources.level.Load()==0 && speedEnvEnabled("LIGHTLLAMA_PREFILL_PIPELINE") {
+ // Short verification batches can combine independent expert/position
+ // jobs into one Metal command. Never wait for a cold fetch just to fill
+ // a group. If any lease or kernel is refused, recompute the whole group.
+ if shortMixed {
+  jobs:=make(chan int,len(distinct))
+  ready:=make(chan fetchedExpert,len(distinct))
+  // Enqueue verified residents synchronously. Cold fetches can start
+  // immediately without stealing slots from work already on Metal.
+  for di,id:=range distinct {
+   if d.residentMixedInputReady(ns,layer,id,hidden){ready<-fetchedExpert{di:di,resident:true}}else{jobs<-di}
+  }
+  misses:=len(jobs);close(jobs)
+  var wg sync.WaitGroup
+  for i:=0;i<min(workers,misses);i++ {wg.Add(1);go func(){defer wg.Done();for di:=range jobs{if e,ok:=fetchOne(di);ok{ready<-e}}}()}
+  go func(){wg.Wait();close(ready)}()
+  computeGroup:=func(batch []fetchedExpert)bool{
+   if len(batch)<2 || !d.mixedMoEInputsSupported(){return false}
+   var entries []*gpuCacheEntry
+   var raw []*quantMatrix
+   var inputs []float32
+   var slots []assignment
+   residentJobs:=0
+   for _,e:=range batch {
+    for _,a:=range groups[distinct[e.di]]{
+     if e.resident {
+      pins:=d.reserveResidentExperts(ns,layer,[]int{distinct[e.di]},hidden)
+      if len(pins)!=1{d.releaseEntries(entries);return false}
+      entries=append(entries,pins[0].entries[:]...);raw=append(raw,nil,nil,nil);residentJobs++
+     }else{
+      w:=e.w
+      if !w.quantized(){d.releaseEntries(entries);return false}
+      qs:=[]*quantMatrix{w.QGate.q,w.QUp.q,w.QDown.q}
+      pinned,ok:=d.acquireGroup(qs);if !ok{d.releaseEntries(entries);return false}
+      entries=append(entries,pinned...);raw=append(raw,qs...)
+     }
+     slots=append(slots,a);inputs=append(inputs,xs[a.pos]...)
+    }
+   }
+   result,ok:=d.runMixedEntriesLayout(entries,raw,inputs,hidden,true)
+   if !ok{return false}
+   d.residentExpertHits.Add(int64(residentJobs))
+   for j,a:=range slots{outs[a.pos][a.choice]=result[j]}
+   return true
+  }
+  fallbackGate:=make(chan struct{},computeSlots)
+  var fallbackWG sync.WaitGroup
+  flush:=func(batch []fetchedExpert){
+   if computeGroup(batch){return}
+   for _,e:=range batch{fallbackGate<-struct{}{};fallbackWG.Add(1);go func(e fetchedExpert){defer fallbackWG.Done();defer func(){<-fallbackGate}();computeOne(e)}(e)}
+  }
+  var batch []fetchedExpert
+  count:=0
+  enqueue:=func(e fetchedExpert){
+   n:=len(groups[distinct[e.di]])
+   if count+n>9{flush(batch);batch=nil;count=0}
+   batch=append(batch,e);count+=n
+  }
+  for e:=range ready {
+   enqueue(e)
+  drain:
+   for count<9 {
+    select {case next,ok:=<-ready:if !ok{break drain};enqueue(next);default:break drain}
+   }
+   flush(batch);batch=nil;count=0
+  }
+  fallbackWG.Wait()
+ } else if len(xs)>1 && len(distinct)>=4 && nativeResources.level.Load()==0 && speedEnvEnabled("LIGHTLLAMA_PREFILL_PIPELINE") {
 		// Layer-major prefill: separate the IO workers from compute.
 		// Load the largest expert batches first; each result still lands
 		// in the original (position, choice) slot. Bounded queue limits

@@ -17,7 +17,7 @@ int ll_metal_run_moe(void *vh, const unsigned long long *ids, int count,
     char *err, int cap);
 int ll_metal_run_mixed_moe(void *vh,const unsigned long long *ids,int count,
     const char *kernels,const unsigned char *params,const unsigned int *inters,
-    const float *x,size_t hidden,float *out,size_t out_count,char *err,int cap);
+    int separate,const float *x,size_t x_count,float *out,size_t out_count,char *err,int cap);
 unsigned long long ll_metal_gpu_ns(void *vh);
 void ll_metal_free_buffer(void *vh, unsigned long long buf_id);
 

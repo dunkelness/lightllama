@@ -125,6 +125,7 @@ type gpuDispatcher struct {
 	multiFailed atomic.Bool
  projectionMultiFailed atomic.Bool
  mixedMoEFailed atomic.Bool
+ mixedMoEInputsFailed atomic.Bool
  headMultiFailed atomic.Bool
  headMultiChecks sync.Map
  expertHeat map[gpuWeightIdentity]gpuExpertHeat
@@ -929,9 +930,39 @@ func (d *gpuDispatcher) runTrunkMultiFFN(g,u,down weightMatrix,xs [][]float32)([
  return results,true
 }
 
+// Permit a group of already loaded quantized projections and protected
+// GPU proxies. Decode need not break the group when one member is cold.
+func (d *gpuDispatcher) pinProjectionGroup(ws []weightMatrix) ([]*gpuCacheEntry,bool) {
+ allProxy:=true
+ for _,w:=range ws {if w.trunk==nil{allProxy=false;break}}
+ if allProxy{return d.pinTrunk(ws,false)}
+ if d.backend.Kind()!=gpu.KindMetal || !speedEnvEnabled("LIGHTLLAMA_METAL_COLD_PROJECTION_GROUP"){return nil,false}
+ useful:=false
+ for _,w:=range ws {
+  if w.trunk!=nil {if w.trunk.d!=d{return nil,false};useful=true;continue}
+  if w.q==nil || w.q.rows!=w.rows || w.q.cols!=w.cols || !gpu.MatVecSupportedTypeFor(d.backend.Kind(),w.q.typ){return nil,false}
+  if int64(w.rows)*int64(w.cols)>=d.minElems{useful=true}
+ }
+ if !useful{return nil,false}
+ entries:=make([]*gpuCacheEntry,0,len(ws))
+ for _,w:=range ws{
+  if w.trunk!=nil{pinned,ok:=d.pinTrunk([]weightMatrix{w},false);if !ok{d.releaseEntries(entries);return nil,false};entries=append(entries,pinned[0])}else{
+   e,ok:=d.acquire(w.q);if !ok{d.releaseEntries(entries);return nil,false};entries=append(entries,e)
+  }
+ }
+ return entries,true
+}
+
+func projectionDispatcher(ws []weightMatrix)*gpuDispatcher{
+ for _,w:=range ws{if w.trunk!=nil{return w.trunk.d}}
+ if speedEnvEnabled("LIGHTLLAMA_METAL_COLD_PROJECTION_GROUP"){return activeGPUDispatcher.Load()}
+ return nil
+}
+
 func (d *gpuDispatcher) runTrunkBatch(ws []weightMatrix,x []float32)([][]float32,bool) {
  b,ok:=d.grouped();if !ok || len(ws)<2 || len(ws)>8{return nil,false}
- entries,ok:=d.pinTrunk(ws,false);if !ok{return nil,false}
+ for _,w:=range ws{if w.cols!=len(x)||w.rows<=0||w.rows%4!=0{return nil,false}}
+ entries,ok:=d.pinProjectionGroup(ws);if !ok{return nil,false}
  total:=0
  mats:=make([]gpu.ResidentMatrix,len(ws))
  for i,e:=range entries {
@@ -942,7 +973,7 @@ func (d *gpuDispatcher) runTrunkBatch(ws []weightMatrix,x []float32)([][]float32
  start:=time.Now()
  err:=b.MatVecBatchQ(context.Background(),mats,x,flat)
  elapsed:=time.Since(start);d.commandWallNS.Add(int64(elapsed))
- if !d.finishTrunk(entries,err){return nil,false}
+ if !d.releaseGroup(entries,err){return nil,false}
  // A grouped projection is a different command path from individual
  // projections; first use checks every member, not only the endpoints.
  seen:=map[uint32]bool{}
@@ -953,14 +984,17 @@ func (d *gpuDispatcher) runTrunkBatch(ws []weightMatrix,x []float32)([][]float32
    off:=0
    for i,w:=range ws {
     if entries[i].key.typ==typ {
-     host,err:=w.trunk.load()
-     if err!=nil || host.q==nil || !gpuCheckRows(host.q,x,flat[off:off+w.rows]){return false}
+     host:=w
+     if w.trunk!=nil{var err error;host,err=w.trunk.load();if err!=nil{return false}}
+     if host.q==nil || !gpuCheckRows(host.q,x,flat[off:off+w.rows]){return false}
     }
     off+=w.rows
    }
    return true
   }) {return nil,false}
  }
+ d.dispatched.Add(int64(len(entries)));d.commands.Add(1)
+ for i,e:=range entries{e.validated.Store(true);if ws[i].trunk!=nil{gpuTrunkHits.Add(1);gpuTrunkBytes.Add(int64(e.key.length))}}
  d.batchedMatVec.Add(1)
  out:=make([][]float32,len(ws));offset:=0
  for i,w:=range ws {out[i]=flat[offset:offset+w.rows:offset+w.rows];offset+=w.rows}
@@ -980,9 +1014,9 @@ func (d *gpuDispatcher) runTrunkProjectionMulti(ws []weightMatrix,xs [][]float32
   !speedEnvEnabled("LIGHTLLAMA_METAL_PROJECTION_MULTI") || !speedEnvEnabled("LIGHTLLAMA_METAL_TRUNK_PREFILL") || !speedEnvEnabled("LIGHTLLAMA_METAL_PREFILL_MULTI") || len(ws)<2 || len(ws)>8 || len(xs)<2 || len(xs)>128 {return nil,false}
  cols:=ws[0].cols;total:=0
  if cols<=0 || cols%4!=0{return nil,false}
- for _,w:=range ws {if w.cols!=cols || w.rows<=0 || w.rows%4!=0{return nil,false};total+=w.rows}
+ for _,w:=range ws {if w.cols!=cols || w.rows<=0 || w.rows%4!=0 || (len(xs)>4 && w.trunk==nil){return nil,false};total+=w.rows}
  for _,x:=range xs {if len(x)!=cols{return nil,false}}
- entries,ok:=d.pinTrunk(ws,false);if !ok{return nil,false}
+ entries,ok:=d.pinProjectionGroup(ws);if !ok{return nil,false}
  defer d.releaseEntries(entries)
  mats:=make([]gpu.ResidentMatrix,len(entries))
  for i,e:=range entries {mats[i]=e.mat}
@@ -1011,7 +1045,7 @@ func (d *gpuDispatcher) runTrunkProjectionMulti(ws []weightMatrix,xs [][]float32
     off:=0
     for i,w:=range ws {
      if entries[i].key.typ==typ {
-      host,err:=w.trunk.load();if err!=nil || host.q==nil{return false}
+      host:=w;if w.trunk!=nil{var err error;host,err=w.trunk.load();if err!=nil{return false}};if host.q==nil{return false}
       for pos:=0;pos<n;pos++ {
        base:=pos*total+off
        if !gpuCheckRows(host.q,xs[start+pos],flatOut[base:base+w.rows]){return false}
@@ -1036,14 +1070,15 @@ func (d *gpuDispatcher) runTrunkProjectionMulti(ws []weightMatrix,xs [][]float32
   recordCompute(elapsed,int64(n)*int64(total)*int64(cols))
   start+=n
  }
- for _,e:=range entries {gpuTrunkHits.Add(1);gpuTrunkBytes.Add(int64(e.key.length))}
+ for i,e:=range entries {e.validated.Store(true);if ws[i].trunk!=nil{gpuTrunkHits.Add(1);gpuTrunkBytes.Add(int64(e.key.length))}}
  return out,true
 }
 
 func runTrunkProjectionBatch(ws []weightMatrix,xs [][]float32)([][][]float32,bool) {
- if len(ws)<2 || len(xs)==0 || ws[0].trunk==nil{return nil,false}
+ if len(ws)<2 || len(xs)==0{return nil,false}
+ d:=projectionDispatcher(ws);if d==nil{return nil,false}
  if len(xs)==1{return runTrunkSmallBatch(ws,xs,1)}
- return ws[0].trunk.d.runTrunkProjectionMulti(ws,xs)
+ return d.runTrunkProjectionMulti(ws,xs)
 }
 
 var gpuQSAWideGroups,gpuPLEPairGroups atomic.Int64
@@ -1052,11 +1087,12 @@ var gpuQSAWideGroups,gpuPLEPairGroups atomic.Int64
 // Reuse the resident group command and its existing first-use checks.
 // Large prompt batches keep the existing true matmat route.
 func runTrunkSmallBatch(ws []weightMatrix,xs [][]float32,maxPositions int)([][][]float32,bool){
- if len(ws)<2 || len(xs)==0 || len(xs)>maxPositions || ws[0].trunk==nil{return nil,false}
+ if len(ws)<2 || len(xs)==0 || len(xs)>maxPositions{return nil,false}
+ d:=projectionDispatcher(ws);if d==nil{return nil,false}
  out:=make([][][]float32,len(ws))
  for i:=range out{out[i]=make([][]float32,len(xs))}
  for pos,x:=range xs{
-  result,ok:=ws[0].trunk.d.runTrunkBatch(ws,x)
+  result,ok:=d.runTrunkBatch(ws,x)
   if !ok{return nil,false}
   for i,v:=range result{out[i][pos]=append([]float32(nil),v...)}
  }
@@ -1124,7 +1160,7 @@ func (d *gpuDispatcher) runTrunkFFN(g,u,down weightMatrix,x []float32)([]float32
  return out,true
 }
 
-var gpuMixedMoEGroups,gpuMixedMoEExperts,gpuSharedMoEGroups atomic.Int64
+var gpuMixedMoEGroups,gpuMixedMoEExperts,gpuSharedMoEGroups,gpuSpecMoEGroups,gpuSpecMoEJobs atomic.Int64
 
 func (d *gpuDispatcher) mixedMoESupported() bool {
  b,ok:=d.backend.(gpu.ResidentMixedMoEBackend)
@@ -1140,18 +1176,39 @@ func heterogeneousExperts(entries []*gpuCacheEntry) bool {
 // of the earlier homogeneous MoE gate. Raw experts check against the
 // CPU; already verified resident-only experts check the old fused path.
 func (d *gpuDispatcher) runMixedEntries(entries []*gpuCacheEntry,raw []*quantMatrix,x []float32)([][]float32,bool) {
+ return d.runMixedEntriesLayout(entries,raw,x,len(x),false)
+}
+func (d *gpuDispatcher) mixedMoEInputsSupported() bool {
+ _,ok:=d.backend.(gpu.ResidentMixedMoEInputsBackend)
+ return ok && d.mixedMoESupported() && !d.mixedMoEInputsFailed.Load() && speedEnvEnabled("LIGHTLLAMA_METAL_MOE_SPEC_BATCH")
+}
+// A short verification batch can reuse the decode-verified entries, even
+// before the older per-expert multi-position kernel has been exercised.
+func (d *gpuDispatcher) residentMixedInputReady(ns uint64,layer,id,hidden int) bool {
+ if ns==0 || !d.mixedMoEInputsSupported() || !speedEnvEnabled("LIGHTLLAMA_METAL_STABLE_WEIGHTS"){return false}
+ d.mu.Lock();defer d.mu.Unlock()
+ var es [3]*gpuCacheEntry
+ for part:=range es {es[part]=d.byIdentity[gpuWeightIdentity{ns,layer,id,part}];if es[part]==nil || !es[part].moeChecked.Load(){return false}}
+ g,u,down:=es[0],es[1],es[2]
+ return g.key.cols==hidden && u.key.cols==hidden && g.key.rows==u.key.rows && down.key.cols==g.key.rows && down.key.rows==hidden
+}
+func (d *gpuDispatcher) runMixedEntriesLayout(entries []*gpuCacheEntry,raw []*quantMatrix,x []float32,hidden int,separate bool)([][]float32,bool) {
  defer d.releaseEntries(entries)
  if !d.mixedMoESupported() || len(entries)%3!=0 || len(entries)<3 || len(entries)>27{return nil,false}
  b:=d.backend.(gpu.ResidentMixedMoEBackend)
  mats:=make([]gpu.ResidentMatrix,len(entries))
  for i,e:=range entries{mats[i]=e.mat}
- n:=len(entries)/3;flat:=make([]float32,n*len(x))
- start:=time.Now();err:=b.MixedMoEFFNQ(context.Background(),mats,x,flat)
+ n:=len(entries)/3
+ if hidden<=0 || (!separate && len(x)!=hidden) || (separate && (len(x)!=n*hidden || !d.mixedMoEInputsSupported())){return nil,false}
+ flat:=make([]float32,n*hidden)
+ start:=time.Now()
+ var err error
+ if separate {err=d.backend.(gpu.ResidentMixedMoEInputsBackend).MixedMoEFFNInputsQ(context.Background(),mats,x,flat)} else {err=b.MixedMoEFFNQ(context.Background(),mats,x,flat)}
  d.commandWallNS.Add(int64(time.Since(start)))
- if err!=nil{d.mixedMoEFailed.Store(true);return nil,false}
+ if err!=nil{if separate{d.mixedMoEInputsFailed.Store(true)}else{d.mixedMoEFailed.Store(true)};return nil,false}
  keyFor:=func(i int)gpuVerificationKey{
   g,u,down:=entries[i*3],entries[i*3+1],entries[i*3+2]
-  return gpuVerificationKey{op:13,g:g.key.typ,u:u.key.typ,down:down.key.typ,shape:g.key.rows}
+  op:=byte(13);if separate{op=14};return gpuVerificationKey{op:op,g:g.key.typ,u:u.key.typ,down:down.key.typ,shape:g.key.rows}
  }
  seen:=map[gpuVerificationKey]bool{}
  for i:=0;i<n;i++{
@@ -1159,17 +1216,18 @@ func (d *gpuDispatcher) runMixedEntries(entries []*gpuCacheEntry,raw []*quantMat
   if !d.verifyOnce(key,func()bool{
    for j:=0;j<n;j++{
     if keyFor(j)!=key{continue}
-    out:=flat[j*len(x):(j+1)*len(x)]
+    input:=x;if separate{input=x[j*hidden:(j+1)*hidden]}
+    out:=flat[j*hidden:(j+1)*hidden]
     if len(raw)==len(entries)&&raw[3*j]!=nil&&raw[3*j+1]!=nil&&raw[3*j+2]!=nil{
      gate,up,down:=raw[3*j],raw[3*j+1],raw[3*j+2]
      g,u:=make([]float32,gate.rows),make([]float32,up.rows)
-     gate.matvecCPUInto(x,g,0);up.matvecCPUInto(x,u,0)
+     gate.matvecCPUInto(input,g,0);up.matvecCPUInto(input,u,0)
      for k:=range g{g[k]=silu(g[k])*u[k]}
      if !gpuCheckRows(down,g,out){return false}
     }else{
      grouped,ok:=d.grouped();if !ok{return false}
-     want:=make([]float32,len(x));at:=3*j
-     if err:=grouped.FusedFFNQ(context.Background(),mats[at],mats[at+1],mats[at+2],x,want);err!=nil{return false}
+     want:=make([]float32,hidden);at:=3*j
+     if err:=grouped.FusedFFNQ(context.Background(),mats[at],mats[at+1],mats[at+2],input,want);err!=nil{return false}
      var diff,scale float64
      for k,v:=range want{
       a,b:=float64(v),float64(out[k])
@@ -1184,9 +1242,9 @@ func (d *gpuDispatcher) runMixedEntries(entries []*gpuCacheEntry,raw []*quantMat
  }
  for _,e:=range entries{e.validated.Store(true);e.moeChecked.Store(true)}
  d.dispatched.Add(int64(len(entries)));d.fusedFFN.Add(int64(n));d.commands.Add(1)
- d.moeGroups.Add(1);d.moeExperts.Add(int64(n));gpuMixedMoEGroups.Add(1);gpuMixedMoEExperts.Add(int64(n))
+ d.moeGroups.Add(1);d.moeExperts.Add(int64(n));gpuMixedMoEGroups.Add(1);gpuMixedMoEExperts.Add(int64(n));if separate{gpuSpecMoEGroups.Add(1);gpuSpecMoEJobs.Add(int64(n))}
  result:=make([][]float32,n)
- for i:=range result{result[i]=flat[i*len(x):(i+1)*len(x):(i+1)*len(x)]}
+ for i:=range result{result[i]=flat[i*hidden:(i+1)*hidden:(i+1)*hidden]}
  return result,true
 }
 
@@ -1922,8 +1980,8 @@ func runGPUSelfTest(w io.Writer, requested string) error {
 
  if mixed,ok:=b.(gpu.ResidentMixedMoEBackend);ok && mixed.MixedMoESupported(){
   rb:=b.(gpu.ResidentBackend);const hidden=512
-  input:=randX(hidden);var mats []gpu.ResidentMatrix
-  want:=make([]float32,2*hidden)
+  input:=randX(hidden);second:=randX(hidden);var mats []gpu.ResidentMatrix
+  want:=make([]float32,2*hidden);wantSeparate:=make([]float32,2*hidden)
   for i,inter:=range []int{256,512}{
    typ:=uint32(gpu.TypeQ4_K);if i==1{typ=gpu.TypeIQ2_XS}
    gw,uw,dw:=randWeights(typ,inter,hidden),randWeights(typ,inter,hidden),randWeights(typ,hidden,inter)
@@ -1936,10 +1994,21 @@ func runGPUSelfTest(w io.Writer, requested string) error {
    if err:=ref.MatVecQ(ctx,typ,uw,inter,hidden,input,u);err!=nil{return err}
    if err:=ref.SiLUMul(ctx,g,u,mid);err!=nil{return err}
    if err:=ref.MatVecQ(ctx,typ,dw,hidden,inter,mid,want[i*hidden:(i+1)*hidden]);err!=nil{return err}
+   if i==0{copy(wantSeparate,want[:hidden])}else{
+    if err:=ref.MatVecQ(ctx,typ,gw,inter,hidden,second,g);err!=nil{return err}
+    if err:=ref.MatVecQ(ctx,typ,uw,inter,hidden,second,u);err!=nil{return err}
+    if err:=ref.SiLUMul(ctx,g,u,mid);err!=nil{return err}
+    if err:=ref.MatVecQ(ctx,typ,dw,hidden,inter,mid,wantSeparate[hidden:]);err!=nil{return err}
+   }
   }
   got:=make([]float32,len(want))
   if err:=mixed.MixedMoEFFNQ(ctx,mats,input,got);err!=nil{return fmt.Errorf("gpu-selftest mixed expert widths: %w",err)}
   if err:=check("mixed expert widths and kernels",got,want);err!=nil{return err}
+  if independent,ok:=b.(gpu.ResidentMixedMoEInputsBackend);ok {
+   inputs:=append(append([]float32(nil),input...),second...)
+   if err:=independent.MixedMoEFFNInputsQ(ctx,mats,inputs,got);err!=nil{return fmt.Errorf("gpu-selftest independent MoE inputs: %w",err)}
+   if err:=check("mixed expert independent input offsets",got,wantSeparate);err!=nil{return err}
+  }
  }
 
 	// Timing: resident Q4_K 2048x2048, backend vs CPU reference.
