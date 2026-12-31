@@ -606,14 +606,17 @@ func (l *ssmLayer) StepBatch(xs [][]float32, state *ssmState, after ...func(int,
 			}
 		}
 	}
-	qkvzAll, err := ssmMatmat(w.QQKVZ, w.QKVZ, xs, cfg.qkvzDim(), cfg.Hidden)
-	if err != nil {
-		return nil, err
-	}
-	baAll, err := ssmMatmat(w.QBetaAlpha, w.BetaAlpha, xs, 2*cfg.ValueHeads, cfg.Hidden)
-	if err != nil {
-		return nil, err
-	}
+	var qkvzAll,baAll [][]float32
+ if len(xs)>1 && w.QQKVZ!=nil && w.QBetaAlpha!=nil && speedEnvEnabled("LIGHTLLAMA_METAL_SSM_PAIR") {
+  if out,ok:=runTrunkProjectionBatch([]weightMatrix{*w.QQKVZ,*w.QBetaAlpha},xs);ok{
+   qkvzAll,baAll=out[0],out[1];gpuSSMPairGroups.Add(int64(len(xs)))
+  }
+ }
+ if qkvzAll==nil {
+  var err error
+  qkvzAll,err=ssmMatmat(w.QQKVZ,w.QKVZ,xs,cfg.qkvzDim(),cfg.Hidden);if err!=nil{return nil,err}
+  baAll,err=ssmMatmat(w.QBetaAlpha,w.BetaAlpha,xs,2*cfg.ValueHeads,cfg.Hidden);if err!=nil{return nil,err}
+ }
 	os := make([][]float32, len(xs))
 	for p := range xs {
 		os[p] = l.stepCore(qkvzAll[p], baAll[p], state)

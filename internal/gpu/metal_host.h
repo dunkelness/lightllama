@@ -52,6 +52,10 @@ int ll_metal_run_batch(void *vh, const char *kernel, int kernel_stride,
                        const float *x, size_t x_count, float *out, size_t out_count,
                        char *err, int cap);
 
+int ll_metal_run_projection_multi(void *vh,const char *kernels,
+    const unsigned long long *ids,const unsigned int *rows,const unsigned char *params,
+    int matrices,int positions,const float *x,size_t x_count,float *out,size_t out_count,char *err,int cap);
+
 int ll_metal_run_ffn(void *vh,
                      unsigned long long gate_id, unsigned long long up_id,
                      unsigned long long down_id,

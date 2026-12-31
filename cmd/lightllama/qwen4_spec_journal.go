@@ -10,7 +10,7 @@ type qwen4SpecJournal struct {
  ready bool
 }
 
-func newQwen4SpecJournal(st *qwen4State,base *qwen4StateSnapshot,n int,budget int64)*qwen4SpecJournal{
+func newQwen4SpecJournal(st *qwen4State,base *qwen4StateSnapshot,n int,budget int64,reuse ...*qwen4SpecJournal)*qwen4SpecJournal{
  if base==nil || n<2 || budget<=0 || nativeResources.level.Load()!=0{return nil}
  // Budget includes copies of recurrent buffers and PLE history; reserve
  // overhead for per-layer slice headers, lengths and predecessor IDs.
@@ -20,6 +20,18 @@ func newQwen4SpecJournal(st *qwen4State,base *qwen4StateSnapshot,n int,budget in
  if bytes<=0{return nil}
  count:=int(min(int64(n-1),budget/bytes))
  if count==0{return nil}
+ // Reuse the bounded mutable checkpoint buffers on the next trial.
+ // Invalidate every prefix before capture, even if an earlier trial
+ // finished successfully. The journal must never restore stale state.
+ if len(reuse)>0 && reuse[0]!=nil && len(reuse[0].prefixes)==count && len(reuse[0].prefixes[0].ssmConv)==len(st.SSM) && len(reuse[0].prefixes[0].qsaLen)==len(st.QSA) {
+  j:=reuse[0];j.ready=false;j.base=base
+  for _,s:=range j.prefixes {
+   clear(s.ssmSteps);clear(s.qsaLen);s.pos=0;s.prev=s.prev[:0]
+   for i:=range s.ssmConv{s.ssmConv[i]=s.ssmConv[i][:0];s.ssmDelta[i]=s.ssmDelta[i][:0]}
+   for i:=range s.pleHist{s.pleHist[i]=s.pleHist[i][:0]}
+  }
+  return j
+ }
  j:=&qwen4SpecJournal{base:base,prefixes:make([]*qwen4StateSnapshot,count)}
  for i:=range j.prefixes{
   j.prefixes[i]=&qwen4StateSnapshot{
@@ -33,16 +45,16 @@ func newQwen4SpecJournal(st *qwen4State,base *qwen4StateSnapshot,n int,budget in
 func(j *qwen4SpecJournal) captureSSM(layer,p int,state *ssmState){
  if p>=len(j.prefixes){return}
  s:=j.prefixes[p]
- s.ssmConv[layer]=append([]float32(nil),state.Conv...)
- s.ssmDelta[layer]=append([]float32(nil),state.Delta...)
+ s.ssmConv[layer]=append(s.ssmConv[layer][:0],state.Conv...)
+ s.ssmDelta[layer]=append(s.ssmDelta[layer][:0],state.Delta...)
  s.ssmSteps[layer]=state.Steps
 }
 
 func(j *qwen4SpecJournal) capturePLE(p int,state *pleState){
  if p>=len(j.prefixes){return}
  s:=j.prefixes[p]
- s.pleHist=make([][]float32,len(state.History))
- for i,row:=range state.History{s.pleHist[i]=append([]float32(nil),row...)}
+ if len(s.pleHist)!=len(state.History){s.pleHist=make([][]float32,len(state.History))}
+ for i,row:=range state.History{s.pleHist[i]=append(s.pleHist[i][:0],row...)}
 }
 
 func(j *qwen4SpecJournal) finish(st *qwen4State,prev,chunk []int,cfg qwen4Config){
@@ -62,7 +74,7 @@ func(j *qwen4SpecJournal) finish(st *qwen4State,prev,chunk []int,cfg qwen4Config
    if len(s.pleHist)!=len(st.PLE.History){return}
    for i,row:=range st.PLE.History{if len(s.pleHist[i])!=len(row){return}}
   }
-  s.prev=append([]int(nil),prev...)
+  s.prev=append(s.prev[:0],prev...)
   if cfg.PLE!=nil{
    s.prev=append(s.prev,chunk[:count]...)
    if keep:=cfg.PLE.NGram-1;len(s.prev)>keep{s.prev=s.prev[len(s.prev)-keep:]}

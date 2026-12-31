@@ -86,7 +86,20 @@ func adaptiveNgramDraft(history []int,k,next int,auto bool)[]int {
   v:=history[i+2];count[v]++;total++
   if count[v]>bestCount {best,bestCount=v,count[v]}
  }
- if bestCount<3 || bestCount*4<total*3{return nil}
+ if bestCount<3 || bestCount*4<total*3{
+  // Cold history may not contain the previous-token context. Try a
+  // very conservative unigram successor only after four observations
+  // and >=90% agreement. The full model must still verify it.
+  if !speedEnvEnabled("LIGHTLLAMA_SPEC_SUCCESSOR"){return nil}
+  clear(count);total,best,bestCount=0,0,0
+  for i:=from;i+1<len(history)-1;i++ {
+   if history[i]!=next{continue}
+   v:=history[i+1];count[v]++;total++
+   if count[v]>bestCount{best,bestCount=v,count[v]}
+  }
+  if bestCount<4 || bestCount*10<total*9{return nil}
+  return []int{next,best}
+ }
  draft:=[]int{next,best}
  // Extend only from the same exact historical prefix, with at least
  // three examples and 75% agreement at every extra position.

@@ -882,3 +882,56 @@ func TestGPUAtomicHotGroup(t *testing.T){
  d.releaseEntries(es)
  for _,e:=range es{if e.refs!=0{t.Fatal("unbalanced pin")}}
 }
+
+type fakeProjectionMultiBackend struct {
+ *fakeGroupedBackend
+ widths []int
+ calls int
+ failAt int
+}
+func (f *fakeProjectionMultiBackend) MatVecProjectionMultiQ(ctx context.Context,mats []gpu.ResidentMatrix,x,out []float32,positions int)error {
+ f.calls++
+ if f.calls==f.failAt {out[0]=999;return errors.New("injected partial projection")}
+ cols,width:=len(x)/positions,len(out)/positions
+ for pos:=0;pos<positions;pos++ {
+  off:=pos*width
+  for i,m:=range mats {
+   if err:=m.MatVecQ(ctx,x[pos*cols:(pos+1)*cols],out[off:off+f.widths[i]]);err!=nil{return err}
+   off+=f.widths[i]
+  }
+ }
+ return nil
+}
+func TestGPUProjectionMultiResident(t *testing.T) {
+ t.Setenv("LIGHTLLAMA_METAL_PROJECTION_MULTI","1")
+ t.Setenv("LIGHTLLAMA_METAL_PREFILL_POSITIONS","2")
+ t.Setenv("LIGHTLLAMA_METAL_STABLE_WEIGHTS","1")
+ t.Setenv("LIGHTLLAMA_METAL_TRUNK_DIRECT","1")
+ fake:=&fakeProjectionMultiBackend{fakeGroupedBackend:&fakeGroupedBackend{fakeResidentBackend:&fakeResidentBackend{Reference:gpu.NewReference()}},widths:[]int{64,128}}
+ d,err:=newGPUDispatcher(fake,"test",1,16<<20);if err!=nil{t.Fatal(err)}
+ prev:=activeGPUDispatcher.Swap(d);defer activeGPUDispatcher.Store(prev)
+ qs:=make([]*quantMatrix,2)
+ ws:=make([]weightMatrix,2)
+ reads:=0
+ for i,rows:=range fake.widths {
+  q,x:=testQ4KMatrix(t,rows,512,uint32(101+i))
+  q.gpuIdentity=gpuWeightIdentity{1999,-2,i+1,0}
+  if !d.tryMatVec(q,x,make([]float32,rows)){t.Fatal("warm GPU")}
+  qs[i]=q
+  w,ok:=residentTrunkMatrix(q.gpuIdentity,rows,512,func()(weightMatrix,error){reads++;return weightMatrix{q:q,rows:q.rows,cols:q.cols},nil})
+  if !ok{t.Fatal("resident proxy")};ws[i]=w
+ }
+ d.verify=true
+ xs:=[][]float32{quantTestX(512,1),quantTestX(512,2),quantTestX(512,3),quantTestX(512,4)}
+ before:=d.commands.Load()
+ result,ok:=runTrunkProjectionBatch(ws,xs)
+ if !ok || fake.calls!=2 || d.commands.Load()-before!=2 {t.Fatalf("expected 2 grouped waits, calls=%d",fake.calls)}
+ for i,q:=range qs {for pos,x:=range xs {want:=make([]float32,q.rows);q.matvecCPUInto(x,want,0);closeEnough(t,result[i][pos],want)}}
+ warmReads:=reads
+ if _,ok=runTrunkProjectionBatch(ws,xs);!ok || reads!=warmReads{t.Fatal("warm path loaded host weights")}
+ // Multi-group failure after one good chunk must not expose partial results.
+ fake.failAt=fake.calls+2
+ if result,ok=runTrunkProjectionBatch(ws,xs);ok || result!=nil{t.Fatal("partial output escaped")}
+ if !d.projectionMultiFailed.Load(){t.Fatal("failing optional path still enabled")}
+ for _,e:=range d.cache{if e.refs!=0{t.Fatal("resident lease leaked")}}
+}

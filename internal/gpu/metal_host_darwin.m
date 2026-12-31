@@ -20,6 +20,7 @@ typedef struct {
     int batch_concurrent_failed;
     int ffn_concurrent_failed;
     int multi_concurrent_failed;
+    int projection_multi_concurrent_failed;
     // Reusable per-launch scratch (x in, out): grow-only, released
     // in ll_metal_destroy. Launches are serialised by the Go
     // nativeBackend mutex, so one pair serves every launch; decode
@@ -720,6 +721,62 @@ int ll_metal_run_multi(void *vh, unsigned long long buffer_id, const char *kerne
             if(!concurrent) return 0;
             h->multi_concurrent_failed=1;
             if(ll_metal_projection_parallel_strict()) {ll_metal_set_err(err,cap,@"concurrent multi-vector failed (strict test)");return 0;}
+        }
+        return 0;
+    }
+}
+
+// Multiple independent projections AND positions: one upload of activations,
+// one command buffer and one completion. All output ranges are disjoint;
+// the ordered encoder fallback uses the same kernels and output offsets.
+int ll_metal_run_projection_multi(void *vh,const char *kernels,
+    const unsigned long long *ids,const unsigned int *rows,const unsigned char *params,
+    int matrices,int positions,const float *x,size_t x_count,float *out,size_t out_count,char *err,int cap) {
+    ll_metal_handle *h=vh;
+    @autoreleasepool {
+        if(!h || !kernels || !ids || !rows || !params || !x || !out ||
+            matrices<2 || matrices>8 || positions<2 || positions>16 ||
+            !x_count || !out_count || x_count%positions || out_count%positions) {
+            ll_metal_set_err(err,cap,@"invalid multi-projection shape");return 0;
+        }
+        size_t cols=x_count/positions,width=out_count/positions,offset=0;
+        if(cols%4 || width%4) {ll_metal_set_err(err,cap,@"unaligned multi-projection shape");return 0;}
+        id<MTLBuffer> weights[8];
+        for(int i=0;i<matrices;i++) {
+            if(!rows[i] || rows[i]%4 || rows[i]>width-offset ||
+                !(weights[i]=ll_metal_resident(h,ids[i]))) {
+                ll_metal_set_err(err,cap,@"invalid multi-projection weight");return 0;
+            }
+            offset+=rows[i];
+        }
+        if(offset!=width) {ll_metal_set_err(err,cap,@"invalid multi-projection output");return 0;}
+        id<MTLBuffer> bx=ll_metal_scratch(h,&h->scratch_b,&h->scratch_b_cap,x_count*sizeof(float));
+        id<MTLBuffer> bo=ll_metal_scratch(h,&h->scratch_out,&h->scratch_out_cap,out_count*sizeof(float));
+        if(!bx || !bo) {ll_metal_set_err(err,cap,@"multi-projection scratch allocation failed");return 0;}
+        memcpy([bx contents],x,x_count*sizeof(float));
+        for(int pass=0;pass<2;pass++) {
+            int concurrent=(pass==0 && !h->projection_multi_concurrent_failed && ll_metal_projection_parallel_enabled());
+            id<MTLCommandBuffer> cmd=[h->queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc=nil;
+            if(concurrent) {
+                if(@available(macOS 10.14,*)) enc=[cmd computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                else concurrent=0;
+            }
+            if(!concurrent) enc=[cmd computeCommandEncoder];
+            int ok=enc!=nil;
+            for(int pos=0;pos<positions && ok;pos++) {
+                size_t off=(size_t)pos*width;
+                for(int i=0;i<matrices && ok;i++) {
+                    ok=ll_metal_encode_parallel(h,enc,kernels+i*64,weights[i],0,
+                        bx,(size_t)pos*cols*sizeof(float),bo,off*sizeof(float),params+i*48,rows[i]);
+                    off+=rows[i];
+                }
+            }
+            if(enc) [enc endEncoding];
+            if(ok && ll_metal_group_finish(h,cmd,bo,out,out_count,err,cap)) return 1;
+            if(!concurrent) return 0;
+            h->projection_multi_concurrent_failed=1;
+            if(ll_metal_projection_parallel_strict()) return 0;
         }
         return 0;
     }

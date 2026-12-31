@@ -198,6 +198,10 @@ func (p *expertLookahead) observe(frame *expertLookaheadFrame, layer int, choice
   target:=layer+d
   frame.pending[target]=append(frame.pending[target],lookaheadForecast{target:target,distance:d,ids:ids})
   q:=quality[d]
+  // The immediate layer can be stale while more distant targets
+  // are still useful. Never spend the optional budget on a target
+  // whose actual router has already run; retain shadow feedback.
+  if speedEnvEnabled("LIGHTLLAMA_ROUTE_PLAN_DEADLINE") && frame.latestRouted.Load()>=int32(target+1) {continue}
   // Far horizons start as shadow forecasts until measured precision is
   // useful; distance two can start early on sufficiently strong rows.
   minPrecision:=0.25+0.05*float64(d-2)

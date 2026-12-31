@@ -149,3 +149,18 @@ func TestMoELookaheadSparseScoringAndDecay(t *testing.T) {
  if r.hits[7]!=0 || r.active[0]&(1<<7)!=0 {t.Fatal("decayed zero remained active")}
  for j,h:=range r.hits {if (h!=0)!=(r.active[j/64]&(uint64(1)<<uint(j%64))!=0){t.Fatalf("stale mask %d",j)}}
 }
+
+func TestMoELookaheadSkipsAlreadyRoutedTarget(t *testing.T){
+ t.Setenv("LIGHTLLAMA_ROUTE_PLAN_DEADLINE","1")
+ p:=newExpertLookahead(8,32,4)
+ for i:=0;i<100;i++{
+  f:=&expertLookaheadFrame{}
+  for layer:=0;layer<8;layer++{p.observe(f,layer,[][]ExpertChoice{{{Expert:layer+1}}},true)}
+ }
+ f:=&expertLookaheadFrame{}
+ f.noteRouted(2)
+ plans:=p.observe(f,0,[][]ExpertChoice{{{Expert:1}}},true)
+ if len(plans)==0{t.Fatal("lost all useful distant plans")}
+ for _,plan:=range plans{if plan.target<=2{t.Fatalf("stale plan %+v",plan)}}
+ if len(f.pending[2])==0{t.Fatal("lost shadow feedback")}
+}

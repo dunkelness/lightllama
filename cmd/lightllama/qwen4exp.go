@@ -1010,10 +1010,13 @@ func (m *qwen4Model) qsaBatch(layer int, xs [][]float32, poss []int, st *qsaStat
 	var idxRawAll, qIdxAll [][]float32
  var qFullAll,kAll,vAll [][]float32
 	var err error
- // All five projections share the exact same input. On decode and
- // two-position verification, avoid a second CPU/Metal round trip.
+ // All five projections share the exact same input. Use one resident
+ // command per bounded position group; keep causal state updates below.
  if cfg.Compress[layer]>0 && speedEnvEnabled("LIGHTLLAMA_METAL_QSA_WIDE") {
-  if out,ok:=runTrunkSmallBatch([]weightMatrix{w.IdxK,w.IdxQ,w.Wq,w.Wk,w.Wv},xs,2);ok{
+  ws:=[]weightMatrix{w.IdxK,w.IdxQ,w.Wq,w.Wk,w.Wv}
+  out,ok:=runTrunkProjectionBatch(ws,xs)
+  if !ok && len(xs)==2 {out,ok=runTrunkSmallBatch(ws,xs,2)}
+  if ok{
    idxRawAll,qIdxAll,qFullAll,kAll,vAll=out[0],out[1],out[2],out[3],out[4]
    gpuQSAWideGroups.Add(int64(len(xs)))
   }
@@ -1032,11 +1035,11 @@ func (m *qwen4Model) qsaBatch(layer int, xs [][]float32, poss []int, st *qsaStat
 			if qIdxAll, err = w.IdxQ.matmat(xs, cfg.IndexerHeads*cfg.IndexerDim, cfg.Hidden); err != nil {return nil,err}
 		}
 	}
-	if qFullAll==nil && len(xs)==1 && w.Wq.trunk!=nil {
-		if out,ok:=w.Wq.trunk.d.runTrunkBatch([]weightMatrix{w.Wq,w.Wk,w.Wv},xs[0]);ok {
-			qFullAll,kAll,vAll=[][]float32{out[0]},[][]float32{out[1]},[][]float32{out[2]}
-		}
-	}
+	if qFullAll==nil && w.Wq.trunk!=nil {
+  if out,ok:=runTrunkProjectionBatch([]weightMatrix{w.Wq,w.Wk,w.Wv},xs);ok {
+   qFullAll,kAll,vAll=out[0],out[1],out[2]
+  }
+ }
 	if qFullAll==nil {
 		qFullAll,err=w.Wq.matmat(xs,2*cfg.NHead*cfg.HeadDim,cfg.Hidden);if err!=nil{return nil,err}
 		kAll,err=w.Wk.matmat(xs,cfg.NKVHead*cfg.HeadDim,cfg.Hidden);if err!=nil{return nil,err}
@@ -1357,11 +1360,13 @@ func (m *qwen4Model) pleBatchEmbeddingsLegacy(tokens, prevBefore []int) ([][]flo
 
 func (m *qwen4Model) pleBatchApply(residuals [][]float32, tokens []int, embs [][]float32, st *pleState, w pleWeights, after ...func(int,*pleState)) error {
 	cfg := m.Cfg
- if len(embs)==1 && len(tokens)==1 && speedEnvEnabled("LIGHTLLAMA_METAL_PLE_PAIR") {
-  if out,ok:=runTrunkSmallBatch([]weightMatrix{w.Key,w.Value},embs,1);ok{
-   gpuPLEPairGroups.Add(1)
-   if err:=m.pleApply(residuals[0],out[0][0],out[1][0],w,st);err!=nil{return fmt.Errorf("ple pos 0: %w",err)}
-   if len(after)>0 && after[0]!=nil{after[0](0,st)}
+ if len(embs)==len(tokens) && speedEnvEnabled("LIGHTLLAMA_METAL_PLE_PAIR") {
+  if out,ok:=runTrunkProjectionBatch([]weightMatrix{w.Key,w.Value},embs);ok{
+   gpuPLEPairGroups.Add(int64(len(tokens)))
+   for p:=range tokens {
+    if err:=m.pleApply(residuals[p],out[0][p],out[1][p],w,st);err!=nil{return fmt.Errorf("ple pos %d: %w",p,err)}
+    if len(after)>0 && after[0]!=nil{after[0](p,st)}
+   }
    return nil
   }
  }
@@ -1906,7 +1911,7 @@ func (m *qwen4Model) moeBatchMode(layer int,xs [][]float32,w qwen4MoEWeights,lea
 				if !forecast { routePlanStaleSkipped.Add(1) }
 				m.afterMoEForecast(layer, choices,len(xs)==1,forecast)
 				if m.lookahead!=nil && len(frames)>0 && frames[0]!=nil {
-					plans:=m.lookahead.observe(frames[0],layer,choicesAll,forecast && prefetchEnabled() && nativeResources.level.Load()==0)
+					plans:=m.lookahead.observe(frames[0],layer,choicesAll,prefetchEnabled() && nativeResources.level.Load()==0)
 					if m.src.prefetchFar!=nil {
 						capBytes:=int64(48<<20);if len(xs)>1 {capBytes=96<<20}
 						frames[0].cdnPlannedBytes+=m.src.prefetchFar(plans,max(0,capBytes-frames[0].cdnPlannedBytes),len(xs)==1)
@@ -2398,7 +2403,10 @@ func (m *qwen4Model) prefillBatchJournal(prompt []int, st *qwen4State, progress 
 			}
 		}
 
-		frame.waitRoutePlan() // all route learning for this chunk before checkpoint/reuse
+		// Include planning in non-final chunk timings. Only the final
+        // plan overlaps the output head, as in Forward; deferred wait
+        // still drains all learning before the request returns.
+        if !lastChunk {frame.waitRoutePlan()}
 		if cfg.PLE != nil {
 			window := append(prevBefore, chunk...)
 			if keep := cfg.PLE.NGram - 1; len(window) > keep {
@@ -2770,11 +2778,14 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 		// Retain the prior exact prefix only if both snapshots fit the
 		// existing budget; never keep a duplicate at the same position.
 		limit := speedEnvMB("LIGHTLLAMA_PROMPT_CHECKPOINT_MB", 128)
-		if stableSnap != nil && (floats*8 > limit || len(stableIDs) >= st.Pos) {
-			stableIDs, stableSnap = nil, nil
-		}
-		checkpointSnap = m.snapshotState(st, nil)
-	}
+		if stableSnap!=nil && len(stableIDs)==st.Pos && hasPrefixIDs(prompt,stableIDs) {
+   checkpointSnap=stableSnap
+   stableIDs,stableSnap=nil,nil
+  }else{
+   if stableSnap!=nil && (floats*8>limit || len(stableIDs)>=st.Pos){stableIDs,stableSnap=nil,nil}
+   checkpointSnap=m.snapshotState(st,checkpointSnap)
+  }
+ }
 	// Drop the old rollback copy once it has been consumed.
 	if cacheOn {
 		m.cachedPromptIDs, m.cachedPromptSnap = nil, nil
@@ -2877,6 +2888,7 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
  }
  draftLimit:=4
 	var snap *qwen4StateSnapshot
+ var journalReuse *qwen4SpecJournal
 	generated := []int{}
 	emit := func(next int) error {
 		generated = append(generated, next)
@@ -2901,7 +2913,8 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 		// Exact speculative round: draft must start with the token
 		// greedy sampling already chose, then every following draft
 		// token must equal greedy sampling at its verified position.
-		if specOn && nativeResources.level.Load()==0 && len(generated)+1 < maxNew && (specMode!="auto" || specCost.allow()) {
+		if nativeResources.level.Load()!=0 {journalReuse=nil}
+  if specOn && nativeResources.level.Load()==0 && len(generated)+1 < maxNew && (specMode!="auto" || specCost.allow()) {
 			if specMode=="auto" {draftLimit=specCost.draftLimit()}
 			if draft := adaptiveNgramDraft(history, min(draftLimit, maxNew-len(generated)),next,specMode=="auto"); len(draft) >= 2 {
 				// Truncate at an EOS draft token: generation would
@@ -2918,7 +2931,8 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 					snap = m.snapshotState(st, snap)
 					var journal *qwen4SpecJournal
 					if speedEnvEnabled("LIGHTLLAMA_SPEC_PARTIAL") {
-						journal=newQwen4SpecJournal(st,snap,len(draft),speedEnvMB("LIGHTLLAMA_SPEC_CHECKPOINT_MB",64))
+						journal=newQwen4SpecJournal(st,snap,len(draft),speedEnvMB("LIGHTLLAMA_SPEC_CHECKPOINT_MB",64),journalReuse)
+      journalReuse=journal
 					}
 					vStep, collected, vErr := m.prefillBatchJournal(draft, st, false, genStart, true,journal)
 					stats.add(vStep.Stats)

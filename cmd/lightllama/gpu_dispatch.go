@@ -123,6 +123,7 @@ type gpuDispatcher struct {
 	unsupportedTypes [64]atomic.Int64
 	moeMismatch atomic.Int64
 	multiFailed atomic.Bool
+ projectionMultiFailed atomic.Bool
  headMultiFailed atomic.Bool
  headMultiChecks sync.Map
  expertHeat map[gpuWeightIdentity]gpuExpertHeat
@@ -966,6 +967,83 @@ func (d *gpuDispatcher) runTrunkBatch(ws []weightMatrix,x []float32)([][]float32
 }
 
 
+var gpuProjectionMultiGroups,gpuProjectionMultiPositions,gpuProjectionMultiWaitsSaved atomic.Int64
+
+// Hold all verified resident projections while a bounded set of independent
+// positions is encoded into one command. On any failure discard every result,
+// including earlier chunks; callers use the original exact projection path.
+func (d *gpuDispatcher) runTrunkProjectionMulti(ws []weightMatrix,xs [][]float32)([][][]float32,bool) {
+ b,ok:=d.backend.(gpu.ResidentProjectionMultiBackend)
+ if !ok || d.backend.Kind()!=gpu.KindMetal || d.projectionMultiFailed.Load() ||
+  !speedEnvEnabled("LIGHTLLAMA_METAL_PROJECTION_MULTI") || !speedEnvEnabled("LIGHTLLAMA_METAL_TRUNK_PREFILL") || !speedEnvEnabled("LIGHTLLAMA_METAL_PREFILL_MULTI") || len(ws)<2 || len(ws)>8 || len(xs)<2 || len(xs)>128 {return nil,false}
+ cols:=ws[0].cols;total:=0
+ if cols<=0 || cols%4!=0{return nil,false}
+ for _,w:=range ws {if w.cols!=cols || w.rows<=0 || w.rows%4!=0{return nil,false};total+=w.rows}
+ for _,x:=range xs {if len(x)!=cols{return nil,false}}
+ entries,ok:=d.pinTrunk(ws,false);if !ok{return nil,false}
+ defer d.releaseEntries(entries)
+ mats:=make([]gpu.ResidentMatrix,len(entries))
+ for i,e:=range entries {mats[i]=e.mat}
+ out:=make([][][]float32,len(ws))
+ for i:=range out {out[i]=make([][]float32,len(xs))}
+ batch:=max(2,min(16,int(gpuEnvInt64("LIGHTLLAMA_METAL_PREFILL_POSITIONS",8))))
+ for start:=0;start<len(xs); {
+  n:=min(batch,len(xs)-start)
+  if n==1 {
+   result,ok:=d.runTrunkBatch(ws,xs[start]);if !ok{return nil,false}
+   for i,v:=range result {out[i][start]=append([]float32(nil),v...)}
+   break
+  }
+  flatX,flatOut:=make([]float32,n*cols),make([]float32,n*total)
+  for i:=0;i<n;i++ {copy(flatX[i*cols:],xs[start+i])}
+  begin:=time.Now()
+  err:=b.MatVecProjectionMultiQ(context.Background(),mats,flatX,flatOut,n)
+  elapsed:=time.Since(begin);d.commandWallNS.Add(int64(elapsed))
+  if err!=nil {d.projectionMultiFailed.Store(true);return nil,false}
+  // Independent gate for the new command layout (not the single-vector
+  // group gate); check every matrix of a type and every position.
+  seen:=map[uint32]bool{}
+  for _,e:=range entries {
+   typ:=e.key.typ;if seen[typ]{continue};seen[typ]=true
+   if !d.verifyOnce(gpuVerificationKey{op:12,g:typ},func()bool{
+    off:=0
+    for i,w:=range ws {
+     if entries[i].key.typ==typ {
+      host,err:=w.trunk.load();if err!=nil || host.q==nil{return false}
+      for pos:=0;pos<n;pos++ {
+       base:=pos*total+off
+       if !gpuCheckRows(host.q,xs[start+pos],flatOut[base:base+w.rows]){return false}
+      }
+     }
+     off+=w.rows
+    }
+    return true
+   }){return nil,false}
+  }
+  // QSA K/V and index rows can live for the entire context. Never retain
+  // unrelated Q/gate projections or other positions via shared backing.
+  off:=0
+  for i,w:=range ws {
+   for pos:=0;pos<n;pos++ {base:=pos*total+off;out[i][start+pos]=append([]float32(nil),flatOut[base:base+w.rows]...)}
+   off+=w.rows
+  }
+  d.dispatched.Add(int64(n*len(ws)));d.commands.Add(1)
+  gpuProjectionMultiGroups.Add(1);gpuProjectionMultiPositions.Add(int64(n))
+  // Compared with one multivec command per projection, not per token.
+  gpuProjectionMultiWaitsSaved.Add(int64(len(ws)-1))
+  recordCompute(elapsed,int64(n)*int64(total)*int64(cols))
+  start+=n
+ }
+ for _,e:=range entries {gpuTrunkHits.Add(1);gpuTrunkBytes.Add(int64(e.key.length))}
+ return out,true
+}
+
+func runTrunkProjectionBatch(ws []weightMatrix,xs [][]float32)([][][]float32,bool) {
+ if len(ws)<2 || len(xs)==0 || ws[0].trunk==nil{return nil,false}
+ if len(xs)==1{return runTrunkSmallBatch(ws,xs,1)}
+ return ws[0].trunk.d.runTrunkProjectionMulti(ws,xs)
+}
+
 var gpuQSAWideGroups,gpuPLEPairGroups atomic.Int64
 
 // Projection-major result for an independent small set of positions.
@@ -978,7 +1056,7 @@ func runTrunkSmallBatch(ws []weightMatrix,xs [][]float32,maxPositions int)([][][
  for pos,x:=range xs{
   result,ok:=ws[0].trunk.d.runTrunkBatch(ws,x)
   if !ok{return nil,false}
-  for i,v:=range result{out[i][pos]=v}
+  for i,v:=range result{out[i][pos]=append([]float32(nil),v...)}
  }
  return out,true
 }
@@ -1729,6 +1807,23 @@ func runGPUSelfTest(w io.Writer, requested string) error {
             if err:=ref.MatVecQ(ctx,gpu.TypeQ5_K,weights,rows,cols,inputs[i*cols:(i+1)*cols],want[i*rows:(i+1)*rows]);err!=nil {return err}
             if err:=check(fmt.Sprintf("prefill multivec position %d",i),got[i*rows:(i+1)*rows],want[i*rows:(i+1)*rows]);err!=nil {return err}
         }
+    }
+
+    if multi,ok:=b.(gpu.ResidentProjectionMultiBackend);ok && b.Kind()==gpu.KindMetal {
+        rb:=b.(gpu.ResidentBackend)
+        const cols,positions,r1,r2=512,4,64,128
+        w1,w2:=randWeights(gpu.TypeQ5_K,r1,cols),randWeights(gpu.TypeIQ2_XS,r2,cols)
+        a,err:=rb.UploadMatVecQ(gpu.TypeQ5_K,w1,r1,cols);if err!=nil{return err};defer a.Close()
+        c,err:=rb.UploadMatVecQ(gpu.TypeIQ2_XS,w2,r2,cols);if err!=nil{return err};defer c.Close()
+        inputs:=randX(positions*cols)
+        got,want:=make([]float32,positions*(r1+r2)),make([]float32,positions*(r1+r2))
+        if err:=multi.MatVecProjectionMultiQ(ctx,[]gpu.ResidentMatrix{a,c},inputs,got,positions);err!=nil{return fmt.Errorf("gpu-selftest multi-projection: %w",err)}
+        for i:=0;i<positions;i++ {
+            x:=inputs[i*cols:(i+1)*cols];off:=i*(r1+r2)
+            if err:=ref.MatVecQ(ctx,gpu.TypeQ5_K,w1,r1,cols,x,want[off:off+r1]);err!=nil{return err}
+            if err:=ref.MatVecQ(ctx,gpu.TypeIQ2_XS,w2,r2,cols,x,want[off+r1:off+r1+r2]);err!=nil{return err}
+        }
+        if err:=check("multi-position mixed projection offsets",got,want);err!=nil{return err}
     }
 
 	// Timing: resident Q4_K 2048x2048, backend vs CPU reference.

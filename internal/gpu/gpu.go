@@ -356,6 +356,12 @@ type ResidentGroupedBackend interface {
 type ResidentMultiFFNBackend interface {
     FusedFFNMultiQ(ctx context.Context,gate,up,down ResidentMatrix,x,out []float32,positions int) error
 }
+// ResidentProjectionMultiBackend evaluates several independent resident
+// projections over the same positions, in one command. Both input and
+// output are position-major; matrices are concatenated within a position.
+type ResidentProjectionMultiBackend interface {
+ MatVecProjectionMultiQ(ctx context.Context, matrices []ResidentMatrix, x,out []float32, positions int) error
+}
 type ResidentMultiVecBackend interface {
     MatVecMultiQ(ctx context.Context, mat ResidentMatrix, x,out []float32, positions int) error
 }
@@ -416,6 +422,9 @@ type groupedResidentRunner interface {
 
 type mixedProjectionResidentRunner interface {
  runResidentMixed(ids []uint64,kernels []string,params []Params,x,out []float32) error
+}
+type projectionMultiResidentRunner interface {
+ runResidentProjectionMulti(ids []uint64,kernels []string,params []Params,x,out []float32,positions int) error
 }
 type multiFFNResidentRunner interface {
     runResidentFFNMulti(ids [3]uint64,kernels [3]string,params [3]Params,silu Params,x,out []float32,positions int) error
@@ -761,6 +770,26 @@ func (b *nativeBackend) MatVecMultiQ(_ context.Context, mat ResidentMatrix, x,ou
         uint32(m.rows)>b.kind.Caps().MaxGridX || len(x)!=positions*m.cols || len(out)!=positions*m.rows {return ErrUnsupported}
     defer b.recordGPUTimeLocked()
     return rr.runResidentMulti(m.id,m.kernel,m.params,x,out,positions)
+}
+
+// Keep the lock and the immutable resident leases for the entire command.
+func (b *nativeBackend) MatVecProjectionMultiQ(_ context.Context, matrices []ResidentMatrix, x,out []float32, positions int) error {
+ if !b.GroupedSupported() || positions<2 || positions>16 || len(matrices)<2 || len(matrices)>8 || len(x)%positions!=0 || len(out)%positions!=0 {return ErrUnsupported}
+ cols, width:=len(x)/positions,len(out)/positions
+ if cols==0 || width==0 || cols%4!=0 || width%4!=0{return ErrUnsupported}
+ b.lockMeasured(true);defer b.mu.Unlock()
+ rr,ok:=b.runner.(projectionMultiResidentRunner);if !ok{return ErrUnsupported}
+ ids:=make([]uint64,len(matrices));kernels:=make([]string,len(matrices));params:=make([]Params,len(matrices))
+ offset:=0
+ for i,mat:=range matrices {
+  m,err:=b.checkedResidentLocked(mat);if err!=nil{return err}
+  if m.cols!=cols || m.rows<=0 || m.rows%4!=0 || uint32(m.rows)>b.kind.Caps().MaxGridX || m.rows>width-offset{return ErrUnsupported}
+  ids[i],kernels[i],params[i]=m.id,m.kernel,m.params
+  offset+=m.rows
+ }
+ if offset!=width{return ErrUnsupported}
+ defer b.recordGPUTimeLocked()
+ return rr.runResidentProjectionMulti(ids,kernels,params,x,out,positions)
 }
 
 func (b *nativeBackend) MatVecBatchQ(_ context.Context, matrices []ResidentMatrix, x, out []float32) error {

@@ -235,6 +235,25 @@ func (r *metalRunner) runResidentMixed(ids []uint64,kernels []string,params []Pa
  return nil
 }
 
+func (r *metalRunner) runResidentProjectionMulti(ids []uint64,kernels []string,params []Params,x,out []float32,positions int) error {
+ if len(ids)<2 || len(ids)>8 || len(ids)!=len(kernels) || len(ids)!=len(params) || len(x)==0 || len(out)==0{return ErrUnsupported}
+ const stride=64
+ var names [8*stride]byte
+ var packed [8*ParamsBytes]byte
+ var rows [8]uint32
+ for i,p:=range params {
+  if len(kernels[i])==0 || len(kernels[i])>=stride{return ErrUnsupported}
+  copy(names[i*stride:],kernels[i]);raw:=p.MarshalBinary();copy(packed[i*ParamsBytes:],raw[:]);rows[i]=p.Rows
+ }
+ var errBuf [512]byte
+ ok:=C.ll_metal_run_projection_multi(r.h,(*C.char)(unsafe.Pointer(&names[0])),(*C.ulonglong)(unsafe.Pointer(&ids[0])),
+  (*C.uint)(unsafe.Pointer(&rows[0])),(*C.uchar)(unsafe.Pointer(&packed[0])),C.int(len(ids)),C.int(positions),
+  (*C.float)(unsafe.Pointer(&x[0])),C.size_t(len(x)),(*C.float)(unsafe.Pointer(&out[0])),C.size_t(len(out)),
+  (*C.char)(unsafe.Pointer(&errBuf[0])),C.int(len(errBuf)))
+ if ok==0{return fmt.Errorf("gpu: metal multi-projection: %s",cstrMetal(errBuf[:]))}
+ return nil
+}
+
 func (r *metalRunner) runResidentFFN(ids [3]uint64, kernels [3]string, params [3]Params, silu Params, x, out []float32) error {
 	if len(x) == 0 || len(out) == 0 {
 		return ErrUnsupported

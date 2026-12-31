@@ -73,3 +73,27 @@ func TestSpeculativeCostCountsExactPartial(t *testing.T){
  p.observeVerified(4,2,time.Second)
  if p.savedForwards!=2 || p.trials!=1 {t.Fatalf("partial result counted incorrectly: %+v",p)}
 }
+
+func TestQwen4SpecJournalReuse(t *testing.T){
+ m:=qwen4SyntheticModel(t,qwen4SyntheticInfo())
+ st:=m.NewState()
+ base:=m.snapshotState(st,nil)
+ j:=newQwen4SpecJournal(st,base,3,64<<20)
+ if j==nil{t.Fatal("journal")}
+ if _,_,err:=m.prefillBatchJournal([]int{1,2,3},st,false,time.Now(),true,j);err!=nil{t.Fatal(err)}
+ n,s:=j.checkpoint(2);if n!=2||s==nil{t.Fatal("first checkpoint")}
+ m.restoreState(st,s)
+ // Another trial reuses allocations, not old validity or old route/state.
+ base=m.snapshotState(st,base)
+ j2:=newQwen4SpecJournal(st,base,3,64<<20,j)
+ if j2!=j{t.Fatal("did not reuse journal")}
+ if n,s=j2.checkpoint(2);n!=0||s!=nil{t.Fatal("stale verified prefix")}
+ if _,_,err:=m.prefillBatchJournal([]int{4,5,6},st,false,time.Now(),true,j2);err!=nil{t.Fatal(err)}
+ n,s=j2.checkpoint(1);if n!=1||s==nil{t.Fatal("second checkpoint")}
+ m.restoreState(st,s)
+ got,err:=m.Forward(7,st);if err!=nil{t.Fatal(err)}
+ ref:=m.NewState()
+ var want qwen4Step
+ for _,token:=range []int{1,2,4,7}{want,err=m.Forward(token,ref);if err!=nil{t.Fatal(err)}}
+ if !reflect.DeepEqual(got.Logits,want.Logits)||st.Pos!=ref.Pos{t.Fatal("reused checkpoint changed logits")}
+}

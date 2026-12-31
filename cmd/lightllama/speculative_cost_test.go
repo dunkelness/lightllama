@@ -41,3 +41,15 @@ func TestQwen4SpeculativeLengthLearning(t *testing.T){
  p.observeVerified(4,4,1400*time.Millisecond)
  if p.draftLimit()!=2{t.Fatal("did not prefer cheaper exact tokens",p)}
 }
+
+func TestQwen4SpeculativeSuccessor(t *testing.T){
+ t.Setenv("LIGHTLLAMA_SPEC_SUCCESSOR","1")
+ history:=[]int{9,2,3,7,8,2,3,7,6,2,3,7,5,2,3,7,1}
+ draft:=adaptiveNgramDraft(history,4,2,true)
+ if len(draft)!=2 || draft[0]!=2 || draft[1]!=3{t.Fatal(draft)}
+ history[14]=4
+ if draft:=adaptiveNgramDraft(history,4,2,true);len(draft)!=0{t.Fatal("ambiguous successor",draft)}
+ t.Setenv("LIGHTLLAMA_SPEC_SUCCESSOR","0")
+ history[14]=3
+ if draft:=adaptiveNgramDraft(history,4,2,true);len(draft)!=0{t.Fatal("disabled successor",draft)}
+}
