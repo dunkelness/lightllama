@@ -17,6 +17,7 @@ package main
 
 import (
 	"fmt"
+ "github.com/dunkelness/lightllama/internal/gpu"
 	"math"
 	"sort"
 	"strconv"
@@ -322,6 +323,11 @@ func moeForwardLogitsBatchShared(xs, logitsAll [][]float32, topK, layer int, cfg
 	// each expert 1 worker = serial NEON matvec per expert, 8
 	// experts across 8 cores, instead of 64 competing goroutines.
 	computeSlots := max(1, min(computeWorkers(), workers))
+ if len(xs)>1 && d!=nil && d.backend.Kind()==gpu.KindMetal && d.moeSupported() {
+  // Metal has one serialized command queue. Keep host IO workers wide,
+  // but avoid many concurrent submitters waiting on the same backend lock.
+  if speedEnvEnabled("LIGHTLLAMA_METAL_PREFILL_COMPUTE_SLOTS"){computeSlots=min(computeSlots,int(gpuEnvInt64("LIGHTLLAMA_METAL_PREFILL_COMPUTE_SLOTS",2)))}
+ }
 	perExpert := max(1, computeWorkers()/computeSlots)
 	type fetchedExpert struct {di int; w expertFFNWeights; resident bool}
 	fetchHost:=func(di int)(fetchedExpert,bool){

@@ -8,7 +8,7 @@ import (
 
 // Bounded per-model I/O hints. The real router, weights and sampler
 // are never changed. Only observed routes are learned.
-const tokenRouteSlots = 256
+const tokenRouteSlots = 1024
 const tokenRouteLayers = 8
 const tokenRouteMaxCandidates = 8
 const tokenRouteBatchSamples = 16
@@ -20,8 +20,12 @@ type tokenRouteEntry struct {
 	last, stable [tokenRouteLayers][]int
 }
 type tokenRouteHints struct {
-	mu             sync.Mutex
-	slots, backoff [tokenRouteSlots]tokenRouteEntry
+	mu                                               sync.Mutex
+	storeMu                                          sync.Mutex
+	storePath                                        string
+	storeVocab, storeExperts, storeLayers, storeTopK int
+	dirty                                            int
+	slots, backoff                                   [tokenRouteSlots]tokenRouteEntry
 }
 
 var tokenRouteQueries, tokenRoutePredictions, tokenRouteHits, tokenRouteStaged atomic.Int64
@@ -98,6 +102,7 @@ func (p *tokenRouteHints) observe(k tokenRouteKey, choices [][]ExpertChoice) {
 	trainTokenRouteEntry(&p.slots[k.slot()], k, routes)
 	b := tokenOnlyKey(k)
 	trainTokenRouteEntry(&p.backoff[b.slot()], b, routes)
+	p.dirty++
 }
 
 // Round-robin: cover each upcoming layer before adding second choices.

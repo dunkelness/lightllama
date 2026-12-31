@@ -2863,6 +2863,7 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 	var stats fetchStats
 	hitEOS := false
 	if m.lookahead!=nil {defer m.lookahead.flushCounts()}
+ if tokenRouteHintEnabled(){defer m.tokenRoutes.flushStore()}
 	if len(prompt) == 0 {
 		return nil, stats, hitEOS, fmt.Errorf("architecture qwen4exp: empty prompt")
 	}
@@ -3115,6 +3116,8 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
  // continuation. Replay that target draw after rollback (including
  // the no-journal case) rather than advancing the RNG a second time.
  var pendingSamples []int
+ normalCalibration:=0
+ lastNormalAt:=0
  learnDraft:=specMode=="auto" && specOn && speedEnvEnabled("LIGHTLLAMA_SPEC_LEARNED")
  if learnDraft{defer m.specLearned.flushStore()}
  contextOn:=learnDraft&&speedEnvEnabled("LIGHTLLAMA_SPEC_CONTEXT")
@@ -3148,7 +3151,9 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 		// token must equal the actual target draw at its verified position.
 		if nativeResources.level.Load()!=0 {journalReuse=nil}
   // Auto mode never delays delivery of the first token for a draft.
-  if specOn && !replaying && (specMode!="auto" || len(generated)>0) && nativeResources.level.Load()==0 && len(generated)+1 < maxNew {
+  calibrate:=specMode=="auto"&&speedEnvEnabled("LIGHTLLAMA_SPEC_CALIBRATE")&&(normalCalibration<2||len(generated)-lastNormalAt>=24)
+  if calibrate&&specOn&&len(generated)>0 {specCalibrationSkips.Add(1)}
+  if specOn && !calibrate && !replaying && (specMode!="auto" || len(generated)>0) && nativeResources.level.Load()==0 && len(generated)+1 < maxNew {
             // A costly weak proposal must not suppress a profitable exact
             // context match. Tick cooldowns per generated step, then use
             // the cost and length policy belonging to the actual draft.
@@ -3254,7 +3259,7 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 		}
 		// If there is no useful history draft, try a two-token
 		// intermediate proposal without recomputing its early layers.
-		if earlyOn&&!replaying&&!triedNgram&&nativeResources.level.Load()==0&&len(generated)+1<maxNew&&earlyCost.samples>=2&&len(generated)%16>=2&&(m.earlyLearner.mayPredict(next)||os.Getenv("LIGHTLLAMA_SPEC_EARLY_HEAD")=="1")&&earlyCost.allow(){
+		if earlyOn&&!calibrate&&!replaying&&!triedNgram&&nativeResources.level.Load()==0&&len(generated)+1<maxNew&&earlyCost.samples>=2&&len(generated)%16>=2&&(m.earlyLearner.mayPredict(next)||os.Getenv("LIGHTLLAMA_SPEC_EARLY_HEAD")=="1")&&earlyCost.allow(){
 			started:=time.Now()
 			snap=m.snapshotState(st,snap)
 			ids,verified,fs,drafted:=m.tryEarlySpec(st,snap,next,history,cfg,isEOS,rng,earlyExit)
@@ -3297,6 +3302,7 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 		fedIDs = append(fedIDs, next)
   checkpointDecode()
   elapsed:=time.Since(normalStart)
+  normalCalibration++;lastNormalAt=len(generated)
   if specMode=="auto"{specCost.observeNormal(elapsed);consensusCost.observeNormal(elapsed);successorCost.observeNormal(elapsed);learnedCost.observeNormal(elapsed);cheapCost.observeNormal(elapsed);contextCost.observeNormal(elapsed)}
   if earlyOn{earlyCost.observeNormal(elapsed)}
 	}
@@ -3495,6 +3501,7 @@ func loadQwen4ModelShards(set *shardSet) (*qwen4Model, error) {
   }
  }
  if m.lookahead!=nil {m.lookahead.attachStore(lookaheadStorePath(set.Model))}
+ m.tokenRoutes.attachStore(tokenRouteStorePath(set,cfg),cfg.Vocab,cfg.ExpertCount,cfg.Layers,cfg.ExpertTopK)
  if exit:=qwen4EarlyExit(cfg.Layers);exit>0&&speedEnvEnabled("LIGHTLLAMA_SPEC_LEARN_PERSIST"){
   m.earlyLearner.attachStore(earlyDraftStorePath(set.Model,exit,cfg.Vocab,cfg.Hidden,cfg.Layers),cfg.Vocab)
  }

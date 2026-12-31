@@ -464,6 +464,14 @@ func cacheDirBytes() int64 {
 // Pipeline counters are generation-only deltas. IO and GPU times can
 // overlap; summed waits are not mutually exclusive wall-clock phases.
 type metricsPipeline struct {
+ GPUQueueCommandS float64 `json:"gpu_queue_command_sum_s"`
+ GPUQueueMaintenanceS float64 `json:"gpu_queue_maintenance_sum_s"`
+ TokenRouteQueries int64 `json:"token_route_queries"`
+ TokenRoutePredicted int64 `json:"token_route_predicted"`
+ TokenRouteHits int64 `json:"token_route_hits"`
+ TokenRouteStoreLoaded int64 `json:"token_route_store_loaded_process"`
+ TokenRouteStoreSaved int64 `json:"token_route_store_saved"`
+ SpecCalibrationSkips int64 `json:"spec_calibration_skips"`
  ContextSpecTrials int64 `json:"context_spec_trials"`
  ContextSpecExtraAccepted int64 `json:"context_spec_extra_accepted"`
  SharedJoinGroups int64 `json:"shared_join_groups"`
@@ -957,6 +965,8 @@ func runMetricsBenchOnce(s *nativeSession, ids []int, maxNew int, plan ContextPl
 	cacheAfter := expertFetchCacheMetrics()
 	a,b:=perfBefore,perfAfter
 	run.Pipeline=&metricsPipeline{
+  GPUQueueCommandS:float64(b.queueCommandNS-a.queueCommandNS)/1e9,GPUQueueMaintenanceS:float64(b.queueMaintenanceNS-a.queueMaintenanceNS)/1e9,
+  TokenRouteQueries:b.tokenRouteQueries-a.tokenRouteQueries,TokenRoutePredicted:b.tokenRoutePredictions-a.tokenRoutePredictions,TokenRouteHits:b.tokenRouteHits-a.tokenRouteHits,TokenRouteStoreLoaded:b.tokenRouteStoreLoaded,TokenRouteStoreSaved:b.tokenRouteStoreSaved-a.tokenRouteStoreSaved,SpecCalibrationSkips:b.specCalibrationSkips-a.specCalibrationSkips,
   ModelEmbeddingHits:b.modelEmbeddingHits-a.modelEmbeddingHits,ModelPLEHits:b.modelPLEHits-a.modelPLEHits,
   QuietWarmPlans:b.quietPlans-a.quietPlans,PartialSharedMoEGroups:b.partialSharedGroups-a.partialSharedGroups,SSMCoreS:float64(b.ssmCoreNS-a.ssmCoreNS)/1e9,VectorCacheHits:b.vectorCacheHits-a.vectorCacheHits,
   SpecHeadGroups:b.headMultiGroups-a.headMultiGroups,SpecHeadPositions:b.headMultiPositions-a.headMultiPositions,SpecHeadRejects:b.headMultiRejects-a.headMultiRejects,

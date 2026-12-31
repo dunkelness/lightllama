@@ -89,3 +89,47 @@ MoE or row-addressable embedding table can be far cheaper. The 100 GB
 model must be audited by actual architecture, not total size or an
 assumption that every model has Qwen's sparsity. None of these figures
 is a measured target-device speed or guarantee.
+
+## Persistent learning and queue calibration
+
+The token-first hint cache now has 1024 direct-mapped context slots plus
+1024 token-only backoff slots. When token hinting is enabled, it saves a
+bounded (4 MiB maximum) local versioned sidecar at generation completion.
+It loads on the next model instance, checks vocabulary/layer/expert/top-k
+geometry, validates each record, and uses the model/revision identity
+plus indexed shard fingerprint metadata where available. It contains token
+IDs and predecessor IDs and observed expert IDs (not full prompt text,
+weights, or hidden states); these token pairs may still reveal fragments
+of input text. The file is local, permission 0600, and opt-out is
+`LIGHTLLAMA_TOKEN_ROUTE_PERSIST=0`. Last writer wins if separate processes
+use the same model concurrently. No sidecar is required for inference.
+This is a statistical table, not a second trained neural network.
+Other existing persistent learners use their own model-specific files.
+
+To limit Metal lock contention, the multi-position expert pipeline now
+uses at most two compute submitters, with independent IO workers.
+`LIGHTLLAMA_METAL_PREFILL_COMPUTE_SLOTS=0` restores the previous behavior;
+`=1` tests a single submitter. Auto speculative decoding takes two ordinary
+forward measurements per generation and refreshes the baseline after 24
+emitted tokens without an ordinary forward. This fixes the starvation of
+cost observations when every learned draft is accepted. Set
+`LIGHTLLAMA_SPEC_CALIBRATE=0` for the older behavior. Neither mechanism
+changes routing, target verification or weights.
+
+Benchtest deliberately strips inherited LIGHTLLAMA variables. Use explicit
+profiles to test the learner:
+`lightllama benchtest qwen4:35b-a3b --backend metal --profiles route-memory,route-persist,route-cdn --repeat 3 --max-new 130`.
+For queue/calibration A/B use `--profiles auto,queue-wide,queue-one,spec-calibrate-off`.
+The queue and token-route counters now appear in JSON pipeline output.
+Because cache and learning state persist and evolve, these runs are
+as-found comparisons, not controlled pristine-cache measurements.
+
+Observed M1 run (user log): 1.61 tokens/s, 8.481 s TTFT, 49/63 token
+hint hits, zero demand expert CDN misses, 14 demand PLE requests,
+40.703 s summed GPU command queue waits, 32.062 s GPU device time.
+The 50.613 s speculative trial sum is not wasted time: it includes
+successful target computation. Earlier benchtest medians 1.498, 1.473,
+1.565 tokens/s (decode-172, decode-3ts, decode-memory). All nine outputs
+matched token hash; this one prompt does not prove general equivalence.
+The objective is to get all required weights into a device-usable buffer
+just before computation, not maximize speculative bytes or worker counts.
