@@ -43,3 +43,16 @@ func TestExpertLookaheadFailedSaveRetries(t *testing.T) {
  r:=q.rows[[3]int{0,2,1}]
  if r==nil || r.hits[3]!=1 || r.active[0]&(1<<3)==0 {t.Fatal("learned row not restored")}
 }
+
+func TestExpertLookaheadLearnedHorizonOrder(t *testing.T){
+ t.Setenv("LIGHTLLAMA_ADAPTIVE_LOOKAHEAD","1")
+ p:=newExpertLookahead(8,8,4)
+ p.lead=4
+ p.quality[2]=lookaheadScore{hits:60,total:64}
+ p.quality[3]=lookaheadScore{hits:40,total:64}
+ p.quality[4]=lookaheadScore{hits:20,total:64}
+ order:=p.learnedHorizonOrder(&p.quality)
+ if order[0]!=2 || order[1]!=3 || order[2]!=4 {t.Fatal(order)}
+ order=p.learnedHorizonOrder(&p.qualityBatch)
+ if order[0]!=4{t.Fatal("cold prefill must preserve lead",order)}
+}

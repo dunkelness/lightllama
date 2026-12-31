@@ -52,3 +52,22 @@ func (p *speculativeCostPolicy) observeVerified(n,verified int,d time.Duration){
   }else{p.probeFailures=0;p.cooldown=0;p.recoveryPending=false;p.trials=0}
  }
 }
+
+// A short history match is eligible only when the exact, already sampled
+// next token had a consistent successor in at least three prior examples.
+// The proposal is still verified by the full target, never trusted directly.
+func adaptiveNgramDraft(history []int,k,next int,auto bool)[]int {
+ if draft:=ngramDraftKnown(history,k,next);len(draft)>=2{return draft}
+ if !auto || k<2 || len(history)<9 || !speedEnvEnabled("LIGHTLLAMA_SPEC_CONSENSUS"){return nil}
+ prev:=history[len(history)-1]
+ from:=max(0,len(history)-4096)
+ count:=map[int]int{}
+ total,best,bestCount:=0,0,0
+ for i:=from;i+2<len(history)-1;i++ {
+  if history[i]!=prev || history[i+1]!=next{continue}
+  v:=history[i+2];count[v]++;total++
+  if count[v]>bestCount {best,bestCount=v,count[v]}
+ }
+ if bestCount>=3 && bestCount*4>=total*3{return []int{next,best}}
+ return nil
+}

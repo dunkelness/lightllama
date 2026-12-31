@@ -630,10 +630,11 @@ func (b *nativeBackend) uploadMatVecQ(typ uint32, weights []byte, rows, cols int
 		a = PackU32LE(a)
 	}
 	var id uint64
+ sharedBacking:=false
  if shared && b.kind==KindMetal && SharedWeightsEnabled() {
   if sr,ok:=b.runner.(interface{uploadSharedResident([]byte)(uint64,error)});ok {
    id,err=sr.uploadSharedResident(a)
-   if id!=0 && err==nil {sharedUploadCount.Add(1);sharedUploadBytes.Add(int64(len(a)))}else{id=0;sharedUploadFallbacks.Add(1)}
+   if id!=0 && err==nil {sharedBacking=true;sharedUploadCount.Add(1);sharedUploadBytes.Add(int64(len(a)))}else{id=0;sharedUploadFallbacks.Add(1)}
   }
  }
  if id==0 {id,err=rr.uploadResident(a)}
@@ -641,7 +642,7 @@ func (b *nativeBackend) uploadMatVecQ(typ uint32, weights []byte, rows, cols int
 		return nil, fmt.Errorf("gpu: %s upload %dx%d: %w", b.kind, rows, cols, err)
 	}
 	return &nativeResident{backend: b, id: id, kernel: kernel, params: p,
-		rows: rows, cols: cols, bytes: len(weights), generation: b.generation}, nil
+		rows: rows, cols: cols, bytes: len(weights), generation: b.generation, sharedBacking: sharedBacking}, nil
 }
 
 type nativeResident struct {
@@ -652,6 +653,7 @@ type nativeResident struct {
 	rows    int
 	cols    int
 	bytes   int
+ sharedBacking bool // immutable, true only after successful no-copy upload
 
 	// Lifetime is protected by backend.mu so multi-resident commands
 	// can validate all handles atomically without lock-order hazards.
@@ -660,6 +662,7 @@ type nativeResident struct {
 }
 
 func (m *nativeResident) Bytes() int { return m.bytes }
+func (m *nativeResident) SharedWeightBacking() bool { return m.sharedBacking }
 
 func (m *nativeResident) MatVecQ(_ context.Context, x, out []float32) error {
 	if len(x) != m.cols || len(out) != m.rows {

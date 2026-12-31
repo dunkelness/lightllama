@@ -451,3 +451,12 @@ func TestQwen4QSAPooledCacheAndRollback(t *testing.T) {
  assertExact(t,"pooled rollback logits",got.Logits,want.Logits)
  assertQwen4StateEqual(t,st,wantState)
 }
+
+func TestQwen4PrefillDiscardIncompleteTrial(t *testing.T){
+ var p prefillChunkTuner
+ p.choose(64,true,0)
+ p.observe(64,time.Second,512);p.observe(64,time.Second,512)
+ p.observe(96,time.Second,512)
+ p.finish()
+ if p.size!=64 || p.samples!=0 || p.sampleNS!=0 || p.trying{t.Fatal(p)}
+}

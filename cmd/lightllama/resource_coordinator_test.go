@@ -77,3 +77,13 @@ func TestResourceCoordinatorTelemetryFailureShrinks(t *testing.T) {
 		t.Fatal("prolonged telemetry failure did not shrink caches")
 	}
 }
+
+func TestResourceCoordinatorSharedBudgetCredit(t *testing.T){
+ s:=adaptiveRAMSample{TotalBytes:16<<30,AvailableBytes:4<<30,AvailableKnown:true}
+ if got:=sharedBudgetCredit(s,0,2<<30);got!=256<<20{t.Fatal(got)}
+ if sharedBudgetCredit(s,1,2<<30)!=0 || sharedBudgetCredit(s,0,0)!=0{t.Fatal("unsafe credit")}
+ s.AvailableBytes=2<<30
+ if sharedBudgetCredit(s,0,2<<30)!=0{t.Fatal("reserve consumed")}
+ s.AvailableKnown=false
+ if sharedBudgetCredit(s,0,2<<30)!=0{t.Fatal("unknown headroom")}
+}

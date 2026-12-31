@@ -6,6 +6,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+ "github.com/dunkelness/lightllama/internal/gpu"
 )
 
 // resourceCoordinator shares one pressure signal across native resident
@@ -102,13 +103,18 @@ func startResourceCoordinator() {
 		probe := defaultAdaptiveRAMProbe()
 		tick := func() {
 			var level int32
-			if s, err := probe(); err == nil {
+			s,err:=probe()
+   if err == nil {
 				level = nativeResources.observe(s)
 			} else {
 				level = nativeResources.observeFailure()
 			}
 			if d := activeGPUDispatcher.Load(); d != nil && d.adaptiveBudget {
-				d.resizeBudget(resourceScaledBudget(d.baseBudget, level))
+				target:=resourceScaledBudget(d.baseBudget,level)
+    if err==nil && gpu.SharedWeightsEnabled() && os.Getenv("LIGHTLLAMA_METAL_SHARED_BUDGET")=="1" {
+     target+=sharedBudgetCredit(s,level,sharedExpertPages.overlapBytes())
+    }
+    d.resizeBudget(target)
 			}
 		}
 		// Prime the pressure signal before the first large residency
@@ -122,4 +128,13 @@ func startResourceCoordinator() {
 			}
 		}()
 	})
+}
+
+// Reclaim a bounded part of confirmed overlap, never historical upload
+// savings. Keep the system reserve, and allow no bonus under pressure or
+// unknown telemetry. A small cap bounds lag between five-second samples.
+func sharedBudgetCredit(s adaptiveRAMSample,level int32,overlap int64)int64{
+ if level!=0 || !s.AvailableKnown || s.TotalBytes<=0 || overlap<=0{return 0}
+ reserve:=s.TotalBytes/8
+ return min64(256<<20,min64(overlap/4,max64(0,(s.AvailableBytes-reserve)/4)))
 }

@@ -190,7 +190,7 @@ func (p *expertLookahead) observe(frame *expertLookaheadFrame, layer int, choice
  if !allow {return nil}
  var plans []lookaheadForecast
  remaining:=6 // same bounded candidate budget, lead chosen by measured wait
- order:=p.horizonOrder()
+ order:=p.learnedHorizonOrder(quality)
  for _,d:=range order {
   if layer+d>=p.layers{continue}
   ids:=p.forecast(layer,d,current)
@@ -260,6 +260,24 @@ func (p *expertLookahead) horizonOrder() []int{
  lead:=min(p.distance,max(2,p.lead))
  order=append(order,lead)
  for d:=2;d<=p.distance;d++{if d!=lead{order=append(order,d)}}
+ return order
+}
+
+// Among mature horizons, use the measured quality to spend the limited
+// candidate budget; keep a modest lead-time bonus and stable cold-start order.
+// Separate batch/decode scores are already persisted as actual route counts.
+func (p *expertLookahead) learnedHorizonOrder(q *[maxExpertLookahead+1]lookaheadScore) []int {
+ order:=p.horizonOrder()
+ if !speedEnvEnabled("LIGHTLLAMA_ADAPTIVE_LOOKAHEAD"){return order}
+ for _,d:=range order {if q[d].total<24{return order}}
+ score:=func(d int)float64{
+  v:=float64(q[d].hits+4)/float64(q[d].total+8)
+  if d==p.lead{v+=.08}
+  return v
+ }
+ for i:=1;i<len(order);i++ {
+  for j:=i;j>0 && score(order[j])>score(order[j-1]);j--{order[j],order[j-1]=order[j-1],order[j]}
+ }
  return order
 }
 

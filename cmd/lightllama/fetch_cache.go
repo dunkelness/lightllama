@@ -217,6 +217,7 @@ type fetchCacheEntry struct {
 }
 
 type fetchMemEntry struct {
+ sharedPage *sharedPage
 	key        string
 	data       []byte
 	prefetched bool // admitted by prefetch, not yet demanded: evict first
@@ -607,6 +608,8 @@ func (c *expertFetchCache) memRemoveLocked(e *fetchMemEntry) {
 	c.memLRU.Remove(e.elem)
 	delete(c.memIndex, e.key)
 	c.memStored -= int64(len(e.data))
+ sharedExpertPages.hostDrop(e.sharedPage)
+ e.sharedPage=nil
 	if e.prefetched {
 		c.memPrefetched--
 		if e.ramOnlyPrefetch {
@@ -664,6 +667,9 @@ func (c *expertFetchCache) markGPUBacked(key string,want int64) {
 	defer c.mu.Unlock()
 	me:=c.memIndex[key]
 	if me==nil || me.prefetched || me.gpuShadowElem!=nil || int64(len(me.data))!=want {return}
+ if gpu.SharedWeightsEnabled() {
+  if data:=sharedExpertPages.lookup(c,key,want);data!=nil {c.mu.Unlock();sharedExpertHits.Add(1);sharedExpertHitBytes.Add(int64(len(data)));return data,true}
+ }
 	e:=c.lookupLocked(key)
 	if e==nil || !e.ready || e.size!=want {return}
 	me.gpuShadowElem=c.memGPUShadow.PushBack(me)
@@ -721,6 +727,7 @@ func (c *expertFetchCache) memAdmitLocked(key string, data []byte) bool {
 	e.elem = c.memLRU.PushBack(e)
 	c.memIndex[key] = e
 	c.memStored += int64(len(data))
+ if gpu.SharedWeightsEnabled() && strings.Contains(key,":expert") && len(data)>=128<<10 {e.sharedPage=sharedExpertPages.hostAdd(c,key,data)}
 	return true
 }
 
@@ -748,6 +755,7 @@ func (c *expertFetchCache) memAdmitPrefetchLocked(key string, data []byte) bool 
 	e.elem = c.memLRU.PushBack(e)
 	c.memIndex[key] = e
 	c.memStored += int64(len(data))
+ if gpu.SharedWeightsEnabled() && strings.Contains(key,":expert") && len(data)>=128<<10 {e.sharedPage=sharedExpertPages.hostAdd(c,key,data)}
 	c.memPrefetched++
 	e.prefetchElem=c.memSpecLRU.PushBack(e)
 	c.metrics.PrefetchRAMAdmitted++
@@ -822,7 +830,11 @@ func (c *expertFetchCache) has(key string, want int64, promote, allowRAM bool) b
 		c.mu.Unlock()
 		return true
 	}
-	e := c.lookupLocked(key)
+	if allowRAM && gpu.SharedWeightsEnabled() && sharedExpertPages.lookup(c,key,want)!=nil {
+  if promote {if se:=c.lookupLocked(key);se!=nil{c.markUsedLocked(se)}}
+  c.mu.Unlock();return true
+ }
+ e := c.lookupLocked(key)
 	if e == nil || !e.ready || (want > 0 && e.size != want) {
 		c.mu.Unlock()
 		return false
@@ -863,6 +875,7 @@ func (c *expertFetchCache) hasStored(key string, want int64) bool {
 	if e, ok := c.memIndex[key]; ok && (want <= 0 || int64(len(e.data)) == want) {
 		return true
 	}
+ if gpu.SharedWeightsEnabled() && sharedExpertPages.lookup(c,key,want)!=nil{return true}
 	e := c.lookupLocked(key)
 	return e != nil && e.ready && (want <= 0 || e.size == want)
 }
@@ -1098,6 +1111,19 @@ func (c *expertFetchCache) get(key string, want int64, fetch func() ([]byte, boo
 			c.memRemoveLocked(e)
 		}
 
+  // Metal can still own the exact host pages after fetch-cache eviction.
+  if gpu.SharedWeightsEnabled() {
+   if data:=sharedExpertPages.lookup(c,key,want);data!=nil {
+    if prefetch {c.metrics.PrefetchHits++;c.mu.Unlock();return nil,true,nil}
+    c.memAdmitLocked(key,data)
+    if se:=c.lookupLocked(key);se!=nil{c.markUsedLocked(se)}
+    c.metrics.Hits++;c.metrics.MemHits++
+    c.metrics.HitBytes+=int64(len(data));c.metrics.ServedBytes+=int64(len(data))
+    if expertDemand {c.expertDemandHits++;expertPlannerHits.Add(1)}
+    sharedExpertHits.Add(1);sharedExpertHitBytes.Add(int64(len(data)))
+    c.mu.Unlock();return data,true,nil
+   }
+  }
 		// Join an in-flight fetch (demand or prefetch) instead of paying
 		// for a second CDN pull of the same slice.
 		if call, ok := c.inflight[key]; ok {

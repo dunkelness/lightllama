@@ -74,6 +74,7 @@ type gpuCacheEntry struct {
 	key     gpuCacheKey
 	data    []byte // pinned: prevents address reuse while cached
 	mat     gpu.ResidentMatrix
+ sharedPage *sharedPage
 	bytes   int64
 	refs    int
 	protected bool
@@ -271,7 +272,10 @@ func (d *gpuDispatcher) acquire(q *quantMatrix) (*gpuCacheEntry, bool) {
 	}
 	e := &gpuCacheEntry{key: key, mat: mat,
 		bytes: charge, refs: 1, protected: !q.gpuTransient}
-	if !stable {e.data=q.data} // only pointer-keyed entries need a host pin
+	if m,ok:=mat.(interface{SharedWeightBacking() bool});ok && m.SharedWeightBacking() {
+  e.sharedPage=sharedExpertPages.deviceAdd(q.data)
+ }
+ if !stable {e.data=q.data} // only pointer-keyed entries need a host pin
 	d.cache[key] = e
 	if stable {d.byIdentity[key.identity]=e}
 	d.bytes += e.bytes
@@ -345,6 +349,8 @@ func (d *gpuDispatcher) evictEntryLocked(victim *gpuCacheEntry) {
 	if victim.frequent { d.frequentBytes -= victim.bytes }
 	d.evictions.Add(1)
 	_ = victim.mat.Close()
+ sharedExpertPages.deviceDrop(victim.sharedPage)
+ victim.sharedPage=nil
 }
 
 func (d *gpuDispatcher) trimLocked(target int64) {

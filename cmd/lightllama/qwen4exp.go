@@ -2433,7 +2433,7 @@ func (m *qwen4Model) prefillBatchJournal(prompt []int, st *qwen4State, progress 
 	}
 	if tuned && nativeResources.level.Load()==0 {
 		// Store only the last confirmed size, not an unmeasured trial.
-		if tuner.trying {tuner.size=tuner.prior;tuner.trying=false}
+		tuner.finish()
 		m.prefillTuneMu.Lock();m.prefillTune=tuner;m.prefillTuneMu.Unlock()
 	}
 	return step, collected, nil
@@ -2882,7 +2882,7 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 		// token must equal greedy sampling at its verified position.
 		if specOn && nativeResources.level.Load()==0 && len(generated)+1 < maxNew && (specMode!="auto" || specCost.allow()) {
 			if specMode=="auto" {draftLimit=specCost.draftLimit()}
-			if draft := ngramDraftKnown(history, min(draftLimit, maxNew-len(generated)),next); len(draft) >= 2 {
+			if draft := adaptiveNgramDraft(history, min(draftLimit, maxNew-len(generated)),next,specMode=="auto"); len(draft) >= 2 {
 				// Truncate at an EOS draft token: generation would
 				// stop there, never emit or feed it.
 				for i, d := range draft {

@@ -14,3 +14,13 @@ func TestQwen4SpeculativeCost(t *testing.T){
  p.observeTrial(2,true,400*time.Millisecond)
  if !p.allow() || p.probeFailures!=0 {t.Fatal("profitable probe did not recover")}
 }
+
+func TestQwen4SpeculativeConsensus(t *testing.T){
+ t.Setenv("LIGHTLLAMA_SPEC_CONSENSUS","1")
+ history:=[]int{1,2,3,7, 1,2,3,8, 1,2,3,9, 1}
+ d:=adaptiveNgramDraft(history,4,2,true)
+ if len(d)!=2 || d[0]!=2 || d[1]!=3 {t.Fatalf("consensus: %v",d)}
+ if d:=adaptiveNgramDraft(history,4,2,false);len(d)!=0{t.Fatal("forced baseline changed")}
+ history=[]int{1,2,3,7,1,2,4,8,1,2,5,9,1}
+ if d:=adaptiveNgramDraft(history,4,2,true);len(d)!=0{t.Fatal("ambiguous prediction")}
+}

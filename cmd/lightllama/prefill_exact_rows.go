@@ -104,3 +104,9 @@ func (t *prefillChunkTuner) observe(n int,elapsed time.Duration,remaining int){
  t.prior,t.priorNS=t.size,ns
  t.size=min(128,t.size+32);t.trying=true;prefillTuneUps.Add(1)
 }
+
+// Do not carry timing samples from an abandoned candidate into a different
+// chunk size on the next agent step.
+func (t *prefillChunkTuner) finish(){
+ if t.trying {t.size=t.prior;t.trying=false;t.samples=0;t.sampleNS=0}
+}
