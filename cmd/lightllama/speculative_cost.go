@@ -12,7 +12,9 @@ type speculativeCostPolicy struct {
  samples,trials,cooldown,limit int
  probeFailures int
  recoveryPending,probing bool
+ lengthStats [5]specLengthStats
 }
+type specLengthStats struct{ samples int; elapsed,accepted float64 }
 var specTrialNS,specCooldownSkips atomic.Int64
 func (p *speculativeCostPolicy) observeNormal(d time.Duration) {
  if d<=0{return}
@@ -37,12 +39,28 @@ func (p *speculativeCostPolicy) observeVerified(n,verified int,d time.Duration){
  saved:=float64(verified)
  if p.trials==0 {p.trialNS=float64(d);p.savedForwards=saved}else{p.trialNS=.7*p.trialNS+.3*float64(d);p.savedForwards=.7*p.savedForwards+.3*saved}
  p.trials++
+ if n<len(p.lengthStats){
+  q:=&p.lengthStats[n]
+  if q.samples==0{q.elapsed=float64(d);q.accepted=float64(verified)}else{q.elapsed=.75*q.elapsed+.25*float64(d);q.accepted=.75*q.accepted+.25*float64(verified)}
+  q.samples++
+ }
  p.limit=p.draftLimit()
  if verified<n {p.limit=max(2,p.limit-1)}else if p.samples>=2 && float64(d)<float64(n)*p.normalNS*.85 {p.limit=min(4,p.limit+1)}
  if p.trials>=2 && p.samples>=2 && p.trialNS>=p.savedForwards*p.normalNS*.9 {
   p.cooldown=16
   p.recoveryPending=true
   p.limit=2
+ }
+ // Once multiple lengths have enough samples, choose based on measured
+ // saved wall time per committed token. Every eighth trial still explores.
+ if p.cooldown==0 && p.samples>=2 && p.trials%8!=0 && speedEnvEnabled("LIGHTLLAMA_SPEC_LENGTH_LEARNING") {
+  best,bestGain:=0,0.0
+  for k:=2;k<len(p.lengthStats);k++{
+   q:=p.lengthStats[k];if q.samples<3 || q.accepted<=0{continue}
+   gain:=p.normalNS-q.elapsed/q.accepted
+   if gain>bestGain{best,bestGain=k,gain}
+  }
+  if best>0 && p.lengthStats[p.limit].samples>=3 {p.limit=best}
  }
  if p.probing {
   p.probing=false
@@ -68,6 +86,22 @@ func adaptiveNgramDraft(history []int,k,next int,auto bool)[]int {
   v:=history[i+2];count[v]++;total++
   if count[v]>bestCount {best,bestCount=v,count[v]}
  }
- if bestCount>=3 && bestCount*4>=total*3{return []int{next,best}}
- return nil
+ if bestCount<3 || bestCount*4<total*3{return nil}
+ draft:=[]int{next,best}
+ // Extend only from the same exact historical prefix, with at least
+ // three examples and 75% agreement at every extra position.
+ for len(draft)<k && len(draft)<4{
+  clear(count);total,best,bestCount=0,0,0
+  for i:=from;i+len(draft)+1<len(history)-1;i++{
+   if history[i]!=prev{continue}
+   match:=true
+   for j,v:=range draft{if history[i+1+j]!=v{match=false;break}}
+   if !match{continue}
+   v:=history[i+len(draft)+1];count[v]++;total++
+   if count[v]>bestCount{best,bestCount=v,count[v]}
+  }
+  if bestCount<3 || bestCount*4<total*3{break}
+  draft=append(draft,best)
+ }
+ return draft
 }

@@ -189,7 +189,7 @@ func (p *expertLookahead) observe(frame *expertLookaheadFrame, layer int, choice
  frame.routes[slot],frame.routeLayer[slot]=current,layer
  if !allow {return nil}
  var plans []lookaheadForecast
- remaining:=6 // same bounded candidate budget, lead chosen by measured wait
+ remaining:=p.candidateBudget(quality,len(choices)>1)
  order:=p.learnedHorizonOrder(quality)
  for _,d:=range order {
   if layer+d>=p.layers{continue}
@@ -279,6 +279,20 @@ func (p *expertLookahead) learnedHorizonOrder(q *[maxExpertLookahead+1]lookahead
   for j:=i;j>0 && score(order[j])>score(order[j-1]);j--{order[j],order[j-1]=order[j-1],order[j]}
  }
  return order
+}
+
+// The persisted precision of actual routes governs breadth. Batch
+// precision is a union across multiple positions and must not justify
+// increasing decode's speculative traffic. Unknown quality stays at six.
+func (p *expertLookahead) candidateBudget(q *[maxExpertLookahead+1]lookaheadScore,batch bool)int{
+ if !speedEnvEnabled("LIGHTLLAMA_ADAPTIVE_LOOKAHEAD"){return 6}
+ var hits,total int64
+ for d:=2;d<=p.distance;d++{if q[d].total>=24{hits+=q[d].hits;total+=q[d].total}}
+ if total<48{return 6}
+ if hits*100<total*40{return 3}
+ if hits*100<total*55{return 4}
+ if !batch && p.lead>=3 && hits*100>=total*75{return 8}
+ return 6
 }
 
 // Bound optional CDN bytes by the observed time until the target layer.

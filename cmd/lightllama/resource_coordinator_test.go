@@ -80,10 +80,17 @@ func TestResourceCoordinatorTelemetryFailureShrinks(t *testing.T) {
 
 func TestResourceCoordinatorSharedBudgetCredit(t *testing.T){
  s:=adaptiveRAMSample{TotalBytes:16<<30,AvailableBytes:4<<30,AvailableKnown:true}
- if got:=sharedBudgetCredit(s,0,2<<30);got!=256<<20{t.Fatal(got)}
+ if got:=sharedBudgetCredit(s,0,2<<30);got!=512<<20{t.Fatal(got)}
  if sharedBudgetCredit(s,1,2<<30)!=0 || sharedBudgetCredit(s,0,0)!=0{t.Fatal("unsafe credit")}
  s.AvailableBytes=2<<30
  if sharedBudgetCredit(s,0,2<<30)!=0{t.Fatal("reserve consumed")}
  s.AvailableKnown=false
  if sharedBudgetCredit(s,0,2<<30)!=0{t.Fatal("unknown headroom")}
+}
+
+func TestResourceCoordinatorSharedCreditRamp(t *testing.T){
+ var c sharedCreditTuner
+ if c.observe(512<<20,false)!=0{t.Fatal("unneeded credit")}
+ if c.observe(512<<20,true)!=128<<20 || c.observe(512<<20,true)!=256<<20{t.Fatal("ramp")}
+ if c.observe(128<<20,false)!=128<<20 || c.observe(0,true)!=0{t.Fatal("did not revoke credit")}
 }

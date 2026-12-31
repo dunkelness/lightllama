@@ -718,6 +718,10 @@ func TestGPUTrunkDirectGroupedAndFFN(t *testing.T) {
  u.matvecCPUInto(x,ref,0);closeEnough(t,batch[1],ref)
  before:=reads
  if _,ok:=d.runTrunkBatch(ws[:2],x);!ok||reads!=before{t.Fatal("batch reloaded weights")}
+ grouped,ok:=runTrunkSmallBatch(ws[:2],[][]float32{x,x},2)
+ if !ok || len(grouped)!=2 || reads!=before{t.Fatal("small block reloaded weights")}
+ for i:=range batch{for j:=range grouped[i]{closeEnough(t,grouped[i][j],batch[i])}}
+ if _,ok:=runTrunkSmallBatch(ws[:2],[][]float32{x,x,x},2);ok{t.Fatal("large batch bypassed matmat")}
  fake.failGroup=true
  out,err=ffnWeightMatricesW(x,ws[0],ws[1],ws[2],512,256,0);if err!=nil{t.Fatal(err)}
  closeEnough(t,out,want)
@@ -863,4 +867,18 @@ func TestGPUTrunkDirectMultiFFNPrefill(t *testing.T) {
  if _,err:=ffnWeightMatricesBatch(xs,ws[0],ws[1],ws[2],512,256);err!=nil||reads!=before{t.Fatalf("unexpected second batch host reads: %d err=%v",reads,err)}
  fake.failMulti=true
  if got,ok:=d.runTrunkMultiFFN(ws[0],ws[1],ws[2],xs);ok||got!=nil||!d.multiFFNFailed.Load(){t.Fatal("partial output accepted")}
+}
+
+func TestGPUAtomicHotGroup(t *testing.T){
+ t.Setenv("LIGHTLLAMA_METAL_ATOMIC_HOT_GROUP","1")
+ f:=&fakeResidentBackend{Reference:gpu.NewReference()}
+ d,_:=newGPUDispatcher(f,"hot group",1,16<<20)
+ a,_:=testQ4KMatrix(t,256,512,701)
+ b,_:=testQ4KMatrix(t,256,512,702)
+ es,ok:=d.acquireGroup([]*quantMatrix{a,b});if !ok{t.Fatal("cold group")};d.releaseEntries(es)
+ before:=gpuAtomicHotGroups.Load()
+ es,ok=d.acquireGroup([]*quantMatrix{a,b,a});if !ok || len(es)!=3 || es[0]!=es[2] || f.uploads!=2{t.Fatal("hot group")}
+ if gpuAtomicHotGroups.Load()!=before+1{t.Fatal("not grouped")}
+ d.releaseEntries(es)
+ for _,e:=range es{if e.refs!=0{t.Fatal("unbalanced pin")}}
 }

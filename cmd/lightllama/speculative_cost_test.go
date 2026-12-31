@@ -24,3 +24,20 @@ func TestQwen4SpeculativeConsensus(t *testing.T){
  history=[]int{1,2,3,7,1,2,4,8,1,2,5,9,1}
  if d:=adaptiveNgramDraft(history,4,2,true);len(d)!=0{t.Fatal("ambiguous prediction")}
 }
+
+func TestQwen4SpeculativeLongConsensus(t *testing.T){
+ t.Setenv("LIGHTLLAMA_SPEC_CONSENSUS","1")
+ history:=[]int{1,2,3,4,5,7,1,2,3,4,5,8,1,2,3,4,5,9,1}
+ draft:=adaptiveNgramDraft(history,4,2,true)
+ if len(draft)!=4 || draft[0]!=2 || draft[3]!=5{t.Fatal(draft)}
+}
+func TestQwen4SpeculativeLengthLearning(t *testing.T){
+ t.Setenv("LIGHTLLAMA_SPEC_LENGTH_LEARNING","1")
+ var p speculativeCostPolicy
+ p.observeNormal(time.Second);p.observeNormal(time.Second)
+ for i:=0;i<5;i++{p.observeVerified(2,2,200*time.Millisecond)}
+ for i:=0;i<5;i++{p.observeVerified(4,4,1400*time.Millisecond)}
+ p.limit=4
+ p.observeVerified(4,4,1400*time.Millisecond)
+ if p.draftLimit()!=2{t.Fatal("did not prefer cheaper exact tokens",p)}
+}

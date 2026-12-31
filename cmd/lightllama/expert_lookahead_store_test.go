@@ -56,3 +56,13 @@ func TestExpertLookaheadLearnedHorizonOrder(t *testing.T){
  order=p.learnedHorizonOrder(&p.qualityBatch)
  if order[0]!=4{t.Fatal("cold prefill must preserve lead",order)}
 }
+
+func TestExpertLookaheadAdaptiveBreadth(t *testing.T){
+ t.Setenv("LIGHTLLAMA_ADAPTIVE_LOOKAHEAD","1")
+ p:=newExpertLookahead(8,8,4)
+ if p.candidateBudget(&p.quality,false)!=6{t.Fatal("cold start")}
+ p.quality[2]=lookaheadScore{hits:16,total:64}
+ if p.candidateBudget(&p.quality,false)!=3{t.Fatal("wasteful forecasts")}
+ p.quality[2]=lookaheadScore{hits:60,total:64};p.lead=3
+ if p.candidateBudget(&p.quality,false)!=8 || p.candidateBudget(&p.quality,true)!=6{t.Fatal("mode breadth")}
+}

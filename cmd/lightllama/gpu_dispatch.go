@@ -184,16 +184,23 @@ func (d *gpuDispatcher) frequentCapLocked() int64 {
  return min(available,max64(base,min(d.budget*3/8,available*3/4)))
 }
 
-func (d *gpuDispatcher) acquire(q *quantMatrix) (*gpuCacheEntry, bool) {
-	if len(q.data) == 0 {
-		return nil, false
-	}
-	key := gpuCacheKey{ptr: uintptr(unsafe.Pointer(&q.data[0])),
-		length: len(q.data), typ: q.typ, rows: q.rows, cols: q.cols}
-	stable:=d.backend.Kind()==gpu.KindMetal && q.gpuIdentity.namespace!=0 && speedEnvEnabled("LIGHTLLAMA_METAL_STABLE_WEIGHTS")
-	if stable {key.ptr=0;key.identity=q.gpuIdentity}
-	d.mu.Lock()
-	defer d.mu.Unlock()
+func (d *gpuDispatcher) weightCacheKey(q *quantMatrix)(gpuCacheKey,bool){
+ if q==nil || len(q.data)==0{return gpuCacheKey{},false}
+ key:=gpuCacheKey{ptr:uintptr(unsafe.Pointer(&q.data[0])),length:len(q.data),typ:q.typ,rows:q.rows,cols:q.cols}
+ stable:=d.backend.Kind()==gpu.KindMetal && q.gpuIdentity.namespace!=0 && speedEnvEnabled("LIGHTLLAMA_METAL_STABLE_WEIGHTS")
+ if stable{key.ptr=0;key.identity=q.gpuIdentity}
+ return key,true
+}
+func (d *gpuDispatcher) acquire(q *quantMatrix)(*gpuCacheEntry,bool){
+ key,ok:=d.weightCacheKey(q);if !ok{return nil,false}
+ d.mu.Lock();defer d.mu.Unlock()
+ return d.acquireLocked(q,key)
+}
+// Caller holds d.mu. Hot grouped calls acquire all references atomically;
+// cold calls retain the existing per-matrix locking/upload path.
+func (d *gpuDispatcher) acquireLocked(q *quantMatrix,key gpuCacheKey)(*gpuCacheEntry,bool){
+ stable:=key.identity.namespace!=0
+
 	if d.disabled.Load() {
 		return nil, false
 	}
@@ -582,6 +589,8 @@ func gpuCheckRows(q *quantMatrix, x, out []float32) bool {
 // Grouped operations hold every resident reference until the command
 // completes. A failed or unsupported group is fully recomputed on CPU/
 // ordinary matvec, never accepts a partial GPU output.
+var gpuAtomicHotGroups atomic.Int64
+
 func (d *gpuDispatcher) acquireGroup(qs []*quantMatrix) ([]*gpuCacheEntry, bool) {
 	for _, q := range qs {
 		if q == nil || !gpu.MatVecSupportedTypeFor(d.backend.Kind(), q.typ) ||
@@ -589,6 +598,28 @@ func (d *gpuDispatcher) acquireGroup(qs []*quantMatrix) ([]*gpuCacheEntry, bool)
 			return nil, false
 		}
 	}
+ if speedEnvEnabled("LIGHTLLAMA_METAL_ATOMIC_HOT_GROUP") && len(qs)>1 && len(qs)<=64 {
+  var keyBuf [64]gpuCacheKey
+  keys:=keyBuf[:len(qs)]
+  valid:=true
+  for i,q:=range qs{var ok bool;keys[i],ok=d.weightCacheKey(q);if !ok{valid=false;break}}
+  if valid{
+   d.mu.Lock()
+   hot:=!d.disabled.Load()
+   for _,key:=range keys{if d.cache[key]==nil{hot=false;break}}
+   if hot{
+    entries:=make([]*gpuCacheEntry,0,len(qs))
+    for i,q:=range qs{
+     e,ok:=d.acquireLocked(q,keys[i])
+     if !ok{for _,p:=range entries{d.releaseEntryLocked(p)};d.finishReleaseLocked();d.mu.Unlock();return nil,false}
+     entries=append(entries,e)
+    }
+    d.mu.Unlock();gpuAtomicHotGroups.Add(1);return entries,true
+   }
+   d.mu.Unlock()
+  }
+ }
+
 	var entries []*gpuCacheEntry
 	for _, q := range qs {
 		e, ok := d.acquire(q)
@@ -934,6 +965,23 @@ func (d *gpuDispatcher) runTrunkBatch(ws []weightMatrix,x []float32)([][]float32
  return out,true
 }
 
+
+var gpuQSAWideGroups,gpuPLEPairGroups atomic.Int64
+
+// Projection-major result for an independent small set of positions.
+// Reuse the resident group command and its existing first-use checks.
+// Large prompt batches keep the existing true matmat route.
+func runTrunkSmallBatch(ws []weightMatrix,xs [][]float32,maxPositions int)([][][]float32,bool){
+ if len(ws)<2 || len(xs)==0 || len(xs)>maxPositions || ws[0].trunk==nil{return nil,false}
+ out:=make([][][]float32,len(ws))
+ for i:=range out{out[i]=make([][]float32,len(xs))}
+ for pos,x:=range xs{
+  result,ok:=ws[0].trunk.d.runTrunkBatch(ws,x)
+  if !ok{return nil,false}
+  for i,v:=range result{out[i][pos]=v}
+ }
+ return out,true
+}
 
 var gpuSSMPairGroups atomic.Int64
 // QKVZ and beta/alpha are independent projections of the same SSM

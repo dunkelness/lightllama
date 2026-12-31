@@ -1008,10 +1008,19 @@ func (m *qwen4Model) qsaBatch(layer int, xs [][]float32, poss []int, st *qsaStat
 		return nil, fmt.Errorf("qwen4exp qsa layer %d: %d inputs but %d positions", layer, len(xs), len(poss))
 	}
 	var idxRawAll, qIdxAll [][]float32
+ var qFullAll,kAll,vAll [][]float32
 	var err error
+ // All five projections share the exact same input. On decode and
+ // two-position verification, avoid a second CPU/Metal round trip.
+ if cfg.Compress[layer]>0 && speedEnvEnabled("LIGHTLLAMA_METAL_QSA_WIDE") {
+  if out,ok:=runTrunkSmallBatch([]weightMatrix{w.IdxK,w.IdxQ,w.Wq,w.Wk,w.Wv},xs,2);ok{
+   idxRawAll,qIdxAll,qFullAll,kAll,vAll=out[0],out[1],out[2],out[3],out[4]
+   gpuQSAWideGroups.Add(int64(len(xs)))
+  }
+ }
 	// Independent projections of the same input can share one command.
 	// Keep the original single-projection path on any shape/type/cache miss.
-	if cfg.Compress[layer] > 0 {
+	if cfg.Compress[layer] > 0 && idxRawAll==nil {
 		group:=[]weightMatrix{w.IdxK,w.IdxQ}
 		if len(xs)==1 && group[0].trunk!=nil {
 			if out,ok:=group[0].trunk.d.runTrunkBatch(group,xs[0]);ok {
@@ -1023,8 +1032,7 @@ func (m *qwen4Model) qsaBatch(layer int, xs [][]float32, poss []int, st *qsaStat
 			if qIdxAll, err = w.IdxQ.matmat(xs, cfg.IndexerHeads*cfg.IndexerDim, cfg.Hidden); err != nil {return nil,err}
 		}
 	}
-	var qFullAll,kAll,vAll [][]float32
-	if len(xs)==1 && w.Wq.trunk!=nil {
+	if qFullAll==nil && len(xs)==1 && w.Wq.trunk!=nil {
 		if out,ok:=w.Wq.trunk.d.runTrunkBatch([]weightMatrix{w.Wq,w.Wk,w.Wv},xs[0]);ok {
 			qFullAll,kAll,vAll=[][]float32{out[0]},[][]float32{out[1]},[][]float32{out[2]}
 		}
@@ -1226,6 +1234,11 @@ func (m *qwen4Model) pleStep(residual []float32, token int, prev []int, st *pleS
 		emb,err=m.pleEmb(token,prev)
 		if err!=nil {return err}
 	}
+ if speedEnvEnabled("LIGHTLLAMA_METAL_PLE_PAIR") {
+  if out,ok:=runTrunkSmallBatch([]weightMatrix{w.Key,w.Value},[][]float32{emb},1);ok{
+   gpuPLEPairGroups.Add(1);return m.pleApply(residual,out[0][0],out[1][0],w,st)
+  }
+ }
 	keyRaw, err := w.Key.matvec(emb, cfg.hcDim(), cfg.Hidden)
 	if err != nil {
 		return err
@@ -1344,6 +1357,14 @@ func (m *qwen4Model) pleBatchEmbeddingsLegacy(tokens, prevBefore []int) ([][]flo
 
 func (m *qwen4Model) pleBatchApply(residuals [][]float32, tokens []int, embs [][]float32, st *pleState, w pleWeights, after ...func(int,*pleState)) error {
 	cfg := m.Cfg
+ if len(embs)==1 && len(tokens)==1 && speedEnvEnabled("LIGHTLLAMA_METAL_PLE_PAIR") {
+  if out,ok:=runTrunkSmallBatch([]weightMatrix{w.Key,w.Value},embs,1);ok{
+   gpuPLEPairGroups.Add(1)
+   if err:=m.pleApply(residuals[0],out[0][0],out[1][0],w,st);err!=nil{return fmt.Errorf("ple pos 0: %w",err)}
+   if len(after)>0 && after[0]!=nil{after[0](0,st)}
+   return nil
+  }
+ }
 	keyAll, err := w.Key.matmat(embs, cfg.hcDim(), cfg.Hidden)
 	if err != nil {
 		return err

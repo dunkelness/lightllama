@@ -101,7 +101,9 @@ func startResourceCoordinator() {
 	}
 	resourceOnce.Do(func() {
 		probe := defaultAdaptiveRAMProbe()
-		tick := func() {
+		var credit sharedCreditTuner
+  var previousEvictions int64
+  tick := func() {
 			var level int32
 			s,err:=probe()
    if err == nil {
@@ -111,9 +113,13 @@ func startResourceCoordinator() {
 			}
 			if d := activeGPUDispatcher.Load(); d != nil && d.adaptiveBudget {
 				target:=resourceScaledBudget(d.baseBudget,level)
+    capCredit:=int64(0)
     if err==nil && gpu.SharedWeightsEnabled() && os.Getenv("LIGHTLLAMA_METAL_SHARED_BUDGET")=="1" {
-     target+=sharedBudgetCredit(s,level,sharedExpertPages.overlapBytes())
+     capCredit=sharedBudgetCredit(s,level,sharedExpertPages.overlapBytes())
     }
+    evictions:=d.evictions.Load()
+    target+=credit.observe(capCredit,evictions>previousEvictions)
+    previousEvictions=evictions
     d.resizeBudget(target)
 			}
 		}
@@ -136,5 +142,14 @@ func startResourceCoordinator() {
 func sharedBudgetCredit(s adaptiveRAMSample,level int32,overlap int64)int64{
  if level!=0 || !s.AvailableKnown || s.TotalBytes<=0 || overlap<=0{return 0}
  reserve:=s.TotalBytes/8
- return min64(256<<20,min64(overlap/4,max64(0,(s.AvailableBytes-reserve)/4)))
+ return min64(768<<20,min64(overlap/3,max64(0,(s.AvailableBytes-reserve)/4)))
+}
+
+// Add at most 128 MiB per healthy sample when real eviction pressure
+// exists. A shrinking overlap or pressure immediately revokes the credit.
+type sharedCreditTuner struct { current int64 }
+func (t *sharedCreditTuner) observe(cap int64,evicting bool)int64{
+ cap=max64(0,cap)
+ if cap<t.current{t.current=cap}else if evicting{t.current=min64(cap,t.current+(128<<20))}
+ return t.current
 }

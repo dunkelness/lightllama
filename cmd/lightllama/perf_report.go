@@ -50,6 +50,7 @@ type perfSnapshot struct {
  commandWallNS, uploadWallNS, residentHeadHits,residentExpertHits,gpuSpecSkipped int64
  queueCommandNS,queueMaintenanceNS uint64
  moeJoinTries,moeJoinGroups,moeJoinWaitNS int64
+ atomicHotGroups,qsaWideGroups,plePairGroups int64
  cpuSeconds float64
  unsupportedTypes [64]int64
  moeMismatch int64
@@ -82,6 +83,7 @@ func capturePerfSnapshot() perfSnapshot {
  p.headMergedGroups,p.headMergedRows=mergedHeadGroups.Load(),mergedHeadRows.Load()
  p.trunkHits,p.trunkBytes,p.trunkFallbacks,p.trunkPrefetchSkipped=gpuTrunkHits.Load(),gpuTrunkBytes.Load(),gpuTrunkFallbacks.Load(),gpuTrunkPrefetchSkipped.Load()
  p.ssmPairGroups=gpuSSMPairGroups.Load()
+ p.atomicHotGroups,p.qsaWideGroups,p.plePairGroups=gpuAtomicHotGroups.Load(),gpuQSAWideGroups.Load(),gpuPLEPairGroups.Load()
  p.cpuSeconds,_=processCPUSeconds()
  p.routeJoinNS=routePlanJoinNS.Load()
  p.stalePlans=routePlanStaleSkipped.Load()
@@ -135,6 +137,7 @@ func formatPerfReport(t *turnStats, a,b perfSnapshot) string {
  if b.gpu.CommandNS>a.gpu.CommandNS { gpuTime=fmt.Sprintf("%.3f",float64(b.gpu.CommandNS-a.gpu.CommandNS)/1e9) }
  fmt.Fprintf(&s,"[perf] gpu_device_s=%s commands=%d projections=%d moe_groups=%d moe_experts=%d uploads=%d gpu_hits=%d gpu_evictions=%d gpu_call_sum_s=%.3f gpu_upload_sum_s=%.3f fallback_attempts=%d head_resident_hits=%d expert_resident_hits=%d gpu_prefetch_skips=%d\n",gpuTime,b.gpu.Commands-a.gpu.Commands,b.gpu.Projections-a.gpu.Projections,b.gpu.MoEGroups-a.gpu.MoEGroups,b.gpu.MoEExperts-a.gpu.MoEExperts,b.gpu.Uploads-a.gpu.Uploads,b.gpu.CacheHits-a.gpu.CacheHits,b.gpu.Evictions-a.gpu.Evictions,time.Duration(b.commandWallNS-a.commandWallNS).Seconds(),time.Duration(b.uploadWallNS-a.uploadWallNS).Seconds(),b.gpu.Fallbacks-a.gpu.Fallbacks,b.residentHeadHits-a.residentHeadHits,b.residentExpertHits-a.residentExpertHits,b.gpuSpecSkipped-a.gpuSpecSkipped)
  fmt.Fprintf(&s,"[perf] gpu_queue_command_sum_s=%.3f gpu_queue_maintenance_sum_s=%.3f moe_join_tries=%d moe_join_groups=%d moe_join_wait_sum_s=%.3f\n",float64(b.queueCommandNS-a.queueCommandNS)/1e9,float64(b.queueMaintenanceNS-a.queueMaintenanceNS)/1e9,b.moeJoinTries-a.moeJoinTries,b.moeJoinGroups-a.moeJoinGroups,float64(b.moeJoinWaitNS-a.moeJoinWaitNS)/1e9)
+ fmt.Fprintf(&s,"[perf] atomic_hot_groups=%d qsa_wide_groups=%d ple_pair_groups=%d\n",b.atomicHotGroups-a.atomicHotGroups,b.qsaWideGroups-a.qsaWideGroups,b.plePairGroups-a.plePairGroups)
  fmt.Fprintf(&s,"[perf] moe_attempts=%d moe_singletons=%d moe_reject_shape=%d type=%d small=%d cache=%d launch=%d cpu_small=%d cpu_unsupported=%d cpu_budget=%d cpu_admission=%d cpu_errors=%d\n",b.gpu.MoEAttempts-a.gpu.MoEAttempts,b.gpu.MoESingletons-a.gpu.MoESingletons,b.gpu.MoERejectShape-a.gpu.MoERejectShape,b.gpu.MoERejectType-a.gpu.MoERejectType,b.gpu.MoERejectSize-a.gpu.MoERejectSize,b.gpu.MoERejectCache-a.gpu.MoERejectCache,b.gpu.MoERejectLaunch-a.gpu.MoERejectLaunch,b.gpu.FallbackSmall-a.gpu.FallbackSmall,b.gpu.FallbackUnsupported-a.gpu.FallbackUnsupported,b.gpu.FallbackBudget-a.gpu.FallbackBudget,b.gpu.FallbackAdmission-a.gpu.FallbackAdmission,b.gpu.FallbackError-a.gpu.FallbackError)
  fmt.Fprintf(&s,"[perf] moe_mixed_type=%d unsupported_types=",b.moeMismatch-a.moeMismatch)
  for i,n:=range b.unsupportedTypes {if delta:=n-a.unsupportedTypes[i];delta>0 {fmt.Fprintf(&s,"%s:%d,",ggmlTypeName(uint32(i)),delta)}}
