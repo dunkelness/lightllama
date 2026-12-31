@@ -788,6 +788,10 @@ var gpuTrunkHits,gpuTrunkBytes,gpuTrunkFallbacks,gpuTrunkPrefetchSkipped atomic.
 func (d *gpuDispatcher) residentTrunkAvailable(id gpuWeightIdentity,rows,cols int) bool {
  if d==nil || d.backend.Kind()!=gpu.KindMetal || d.disabled.Load() || id.namespace==0 {return false}
  d.mu.Lock();defer d.mu.Unlock()
+ return d.residentTrunkAvailableLocked(id,rows,cols)
+}
+func (d *gpuDispatcher) residentTrunkAvailableLocked(id gpuWeightIdentity,rows,cols int) bool {
+ if d.disabled.Load() || id.namespace==0{return false}
  e:=d.byIdentity[id]
  return e!=nil && e.protected && e.validated.Load() &&
   (rows==0 || e.key.rows==rows && e.key.cols==cols)

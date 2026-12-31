@@ -19,6 +19,7 @@ typedef struct {
     int moe_concurrent_failed;
     int mixed_moe_concurrent_failed;
     int mixed_moe_inputs_concurrent_failed;
+    int mixed_moe_single_failed, mixed_moe_inputs_single_failed;
     int batch_concurrent_failed;
     int ffn_concurrent_failed;
     int multi_concurrent_failed;
@@ -717,21 +718,37 @@ int ll_metal_run_mixed_moe(void *vh,const unsigned long long *ids,int count,
         memcpy([bx contents],x,x_count*sizeof(float));
         const char *mode=getenv("LIGHTLLAMA_METAL_MOE_PARALLEL");
         int *failed=separate?&h->mixed_moe_inputs_concurrent_failed:&h->mixed_moe_concurrent_failed;
-        for(int pass=0;pass<2;pass++){
-            int concurrent=(pass==0 && !*failed && (!mode||strcmp(mode,"0")!=0));
+        int *single_failed=separate?&h->mixed_moe_inputs_single_failed:&h->mixed_moe_single_failed;
+        const char *single_mode=getenv("LIGHTLLAMA_METAL_MIXED_SINGLE_ENCODER");
+        const char *activation_mode=getenv("LIGHTLLAMA_METAL_MOE_ACTIVATION_BATCH");
+        int batch_activation=!activation_mode || strcmp(activation_mode,"0")!=0;
+        unsigned char activation[48];
+        memcpy(activation,params+96,48);
+        unsigned int flat_count=(unsigned int)total;
+        memcpy(activation,&flat_count,sizeof(flat_count));
+        memcpy(activation+4,&flat_count,sizeof(flat_count));
+        // Prefer a single concurrent encoder, with explicit buffer
+        // barriers between dependent phases. Retry the old three-encoder
+        // command before disabling concurrent execution for this layout.
+        for(int pass=0;pass<3;pass++){
+            int concurrent=(pass<2 && !*failed && (!mode||strcmp(mode,"0")!=0));
+            int single=(pass==0 && concurrent && !*single_failed && (!single_mode||strcmp(single_mode,"0")!=0));
+            if(pass==0 && !single)continue;
+            if(pass==1 && !concurrent)continue;
+            if(pass==2 && mode && strcmp(mode,"force")==0)return 0;
+            if(concurrent){if(@available(macOS 10.14,*)){}else{continue;}}
             id<MTLCommandBuffer> cmd=[h->queue commandBuffer];
             int ok=cmd!=nil;
-            // Each phase has its own encoder; tracked buffers enforce
-            // ordering even in the ordered fallback. No host waits between phases.
+            id<MTLComputeCommandEncoder> enc=nil;
             for(int phase=0;phase<3 && ok;phase++){
-                id<MTLComputeCommandEncoder> enc=nil;
-                if(concurrent){
-                    if(@available(macOS 10.14,*))enc=[cmd computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
-                    else concurrent=0;
+                if(!single || phase==0){
+                    if(concurrent)enc=[cmd computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                    else enc=[cmd computeCommandEncoder];
                 }
-                if(!concurrent)enc=[cmd computeCommandEncoder];
                 ok=enc!=nil;
-                for(int i=0;i<count && ok;i++){
+                if(phase==1 && batch_activation){
+                    if(ok)ok=ll_metal_encode_parallel(h,enc,"ll_silu_mul",bg,0,bu,0,bm,0,activation,(flat_count+255)/256);
+                }else for(int i=0;i<count && ok;i++){
                     const unsigned char *p=params+i*192;
                     const char *k=kernels+i*3*64;
                     size_t off=offsets[i], xoff=separate?(size_t)i*hidden*sizeof(float):0;
@@ -743,12 +760,15 @@ int ll_metal_run_mixed_moe(void *vh,const unsigned long long *ids,int count,
                     else
                         ok=ll_metal_encode_parallel(h,enc,k+128,weights[3*i+2],0,bm,off,bo,(size_t)i*hidden*sizeof(float),p+144,(unsigned int)hidden);
                 }
-                if(enc)[enc endEncoding];
+                if(enc){
+                    if(single && phase<2 && ok)[enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    else{[enc endEncoding];enc=nil;}
+                }
             }
             if(ok && ll_metal_group_finish(h,cmd,bo,out,out_count,err,cap))return 1;
-            if(!concurrent)return 0;
-            *failed=1;
-            if(mode && strcmp(mode,"force")==0)return 0;
+            if(single){*single_failed=1;continue;}
+            if(concurrent){*failed=1;continue;}
+            return 0;
         }
         return 0;
     }

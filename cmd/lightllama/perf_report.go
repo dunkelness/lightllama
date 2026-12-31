@@ -12,6 +12,7 @@ import (
 // Speculation may complete across turn boundaries; these are deltas, not
 // percentages of a single batch.
 var (
+ decodeCheckpointHits,trunkPrefetchHotSkipped,trunkPrefetchBusySkipped atomic.Int64
  ssdReadJoined,ssdReadBytesAvoided atomic.Int64
  expertStageRequests atomic.Int64
  expertStageReady atomic.Int64
@@ -52,7 +53,7 @@ type perfSnapshot struct {
  moeJoinTries,moeJoinGroups,moeJoinWaitNS int64
  atomicHotGroups,qsaWideGroups,plePairGroups int64
  projectionMultiGroups,projectionMultiPositions,projectionMultiWaits int64
- mixedMoEGroups,mixedMoEExperts,sharedMoEGroups,specMoEGroups,specMoEJobs int64
+ mixedMoEGroups,mixedMoEExperts,sharedMoEGroups,specMoEGroups,specMoEJobs,decodeCheckpointHits,trunkPrefetchHotSkipped,trunkPrefetchBusySkipped int64
  cpuSeconds float64
  unsupportedTypes [64]int64
  moeMismatch int64
@@ -89,6 +90,8 @@ func capturePerfSnapshot() perfSnapshot {
  p.projectionMultiGroups,p.projectionMultiPositions,p.projectionMultiWaits=gpuProjectionMultiGroups.Load(),gpuProjectionMultiPositions.Load(),gpuProjectionMultiWaitsSaved.Load()
  p.mixedMoEGroups,p.mixedMoEExperts,p.sharedMoEGroups=gpuMixedMoEGroups.Load(),gpuMixedMoEExperts.Load(),gpuSharedMoEGroups.Load()
  p.specMoEGroups,p.specMoEJobs=gpuSpecMoEGroups.Load(),gpuSpecMoEJobs.Load()
+ p.decodeCheckpointHits=decodeCheckpointHits.Load()
+ p.trunkPrefetchHotSkipped,p.trunkPrefetchBusySkipped=trunkPrefetchHotSkipped.Load(),trunkPrefetchBusySkipped.Load()
  p.cpuSeconds,_=processCPUSeconds()
  p.routeJoinNS=routePlanJoinNS.Load()
  p.stalePlans=routePlanStaleSkipped.Load()
@@ -142,6 +145,7 @@ func formatPerfReport(t *turnStats, a,b perfSnapshot) string {
  if b.gpu.CommandNS>a.gpu.CommandNS { gpuTime=fmt.Sprintf("%.3f",float64(b.gpu.CommandNS-a.gpu.CommandNS)/1e9) }
  fmt.Fprintf(&s,"[perf] gpu_device_s=%s commands=%d projections=%d moe_groups=%d moe_experts=%d uploads=%d gpu_hits=%d gpu_evictions=%d gpu_call_sum_s=%.3f gpu_upload_sum_s=%.3f fallback_attempts=%d head_resident_hits=%d expert_resident_hits=%d gpu_prefetch_skips=%d\n",gpuTime,b.gpu.Commands-a.gpu.Commands,b.gpu.Projections-a.gpu.Projections,b.gpu.MoEGroups-a.gpu.MoEGroups,b.gpu.MoEExperts-a.gpu.MoEExperts,b.gpu.Uploads-a.gpu.Uploads,b.gpu.CacheHits-a.gpu.CacheHits,b.gpu.Evictions-a.gpu.Evictions,time.Duration(b.commandWallNS-a.commandWallNS).Seconds(),time.Duration(b.uploadWallNS-a.uploadWallNS).Seconds(),b.gpu.Fallbacks-a.gpu.Fallbacks,b.residentHeadHits-a.residentHeadHits,b.residentExpertHits-a.residentExpertHits,b.gpuSpecSkipped-a.gpuSpecSkipped)
  fmt.Fprintf(&s,"[perf] gpu_queue_command_sum_s=%.3f gpu_queue_maintenance_sum_s=%.3f moe_join_tries=%d moe_join_groups=%d moe_join_wait_sum_s=%.3f\n",float64(b.queueCommandNS-a.queueCommandNS)/1e9,float64(b.queueMaintenanceNS-a.queueMaintenanceNS)/1e9,b.moeJoinTries-a.moeJoinTries,b.moeJoinGroups-a.moeJoinGroups,float64(b.moeJoinWaitNS-a.moeJoinWaitNS)/1e9)
+ fmt.Fprintf(&s,"[perf] decode_checkpoint_hits=%d trunk_prefetch_hot_skipped=%d trunk_prefetch_busy_skipped=%d\n",b.decodeCheckpointHits-a.decodeCheckpointHits,b.trunkPrefetchHotSkipped-a.trunkPrefetchHotSkipped,b.trunkPrefetchBusySkipped-a.trunkPrefetchBusySkipped)
  fmt.Fprintf(&s,"[perf] spec_moe_groups=%d spec_moe_jobs=%d\n",b.specMoEGroups-a.specMoEGroups,b.specMoEJobs-a.specMoEJobs)
  fmt.Fprintf(&s,"[perf] mixed_moe_groups=%d mixed_moe_experts=%d shared_moe_groups=%d\n",b.mixedMoEGroups-a.mixedMoEGroups,b.mixedMoEExperts-a.mixedMoEExperts,b.sharedMoEGroups-a.sharedMoEGroups)
  fmt.Fprintf(&s,"[perf] projection_multi_groups=%d projection_multi_positions=%d projection_multi_waits_avoided=%d\n",b.projectionMultiGroups-a.projectionMultiGroups,b.projectionMultiPositions-a.projectionMultiPositions,b.projectionMultiWaits-a.projectionMultiWaits)

@@ -49,6 +49,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+ "github.com/dunkelness/lightllama/internal/gpu"
 )
 
 // qwen4Config is everything the trunk forward needs that is not a weight.
@@ -182,6 +184,8 @@ type qwen4Model struct {
 	cachedPromptStep qwen4Step // exact end checkpoint logits, if available
 	cachedStableIDs []int
 	cachedStableSnap *qwen4StateSnapshot
+ cachedDecodeIDs []int
+ cachedDecodeSnap *qwen4StateSnapshot
 }
 
 // --- config parsing ---------------------------------------------------------
@@ -1627,14 +1631,26 @@ func (c *qwen4RawCache) get(name string) (TensorInfo, []byte, error) {
 // surface when get waits on the entry, exactly as an on-demand fetch
 // error would.
 func (c *qwen4RawCache) prefetch(layer int, names []string) {
-	c.mu.Lock()
-	if c.prefetchStop != nil { close(c.prefetchStop) }
-	stop := make(chan struct{})
-	c.prefetchStop = stop
-	c.keepLayer = layer
-	c.mu.Unlock()
-	if c.adaptive && nativeResources.level.Load() >= 2 { return }
-	if !prefetchEnabled() { return }
+ c.mu.Lock()
+ if c.prefetchStop!=nil {close(c.prefetchStop);c.prefetchStop=nil}
+ c.keepLayer=layer
+ if (c.adaptive && nativeResources.level.Load()>=2) || !prefetchEnabled(){c.mu.Unlock();return}
+ if speedEnvEnabled("LIGHTLLAMA_TRUNK_PREFETCH_HOT_SKIP"){
+  // Mark the whole hot layer in one cache critical section. No
+  // worker semaphore, goroutine or entryFor lock per cached tensor.
+  missing:=make([]string,0,len(names))
+  for _,name:=range names{
+   if e:=c.entries[name];e!=nil{
+    c.clock++;e.lastUse=c.clock;e.layer=layer
+    trunkPrefetchHotSkipped.Add(1)
+   }else{missing=append(missing,name)}
+  }
+  names=missing
+ }
+ if len(names)==0{c.mu.Unlock();return}
+ stop:=make(chan struct{})
+ c.prefetchStop=stop
+ c.mu.Unlock()
 	// Keep filling the next layer as workers free up, instead of
 	// dropping every tensor after the first wave. Cancel unstarted
 	// work when a newer layer arrives. Demand never waits on a
@@ -1686,23 +1702,30 @@ func (m *qwen4Model) prefetchLayer(layer int) {
 	// Don't read a duplicate host copy of a verified GPU-only trunk.
 	// If the buffer is evicted before demand, its proxy reloads exact bytes.
 	if m.gpuTrunkNamespace!=0 && speedEnvEnabled("LIGHTLLAMA_METAL_TRUNK_DIRECT") && speedEnvEnabled("LIGHTLLAMA_METAL_STABLE_WEIGHTS") {
-		if d:=activeGPUDispatcher.Load();d!=nil {
-			m.gpuTrunkMu.Lock()
-			keep:=make([]string,0,len(names))
-			var ssmNames []string
-			if m.Cfg.Recurrent[layer] {ssmNames=ssmLayerTensors(layer)}
-			for _,name:=range names {
-				id,ok:=m.gpuTrunkIDs[name]
-				identity:=gpuWeightIdentity{m.gpuTrunkNamespace,-2,id,0}
-				if !ok && len(ssmNames)>0 {
-					for _,part:=range []int{0,1,6} {if name==ssmNames[part] {identity=gpuWeightIdentity{m.gpuTrunkNamespace,layer,-1,part};ok=true;break}}
-				}
-				if ok && d.residentTrunkAvailable(identity,0,0) {gpuTrunkPrefetchSkipped.Add(1);continue}
-				keep=append(keep,name)
-			}
-			m.gpuTrunkMu.Unlock()
-			names=keep
-		}
+  if d:=activeGPUDispatcher.Load();d!=nil && d.backend.Kind()==gpu.KindMetal && !d.disabled.Load() {
+   m.gpuTrunkMu.Lock()
+   keep:=make([]string,0,len(names))
+   var ssmNames []string
+   if m.Cfg.Recurrent[layer]{ssmNames=ssmLayerTensors(layer)}
+   // Advisory prefetch must not queue behind a Metal upload. Batch
+   // all residency probes under one opportunistic cache acquisition.
+   nonblocking:=speedEnvEnabled("LIGHTLLAMA_TRUNK_PREFETCH_NONBLOCK")
+   locked:=false
+   if nonblocking{locked=d.mu.TryLock()}else{d.mu.Lock();locked=true}
+   for _,name:=range names{
+    id,ok:=m.gpuTrunkIDs[name]
+    identity:=gpuWeightIdentity{m.gpuTrunkNamespace,-2,id,0}
+    if !ok && len(ssmNames)>0{
+     for _,part:=range []int{0,1,6}{if name==ssmNames[part]{identity=gpuWeightIdentity{m.gpuTrunkNamespace,layer,-1,part};ok=true;break}}
+    }
+    if ok && !locked{trunkPrefetchBusySkipped.Add(1);continue}
+    if ok && d.residentTrunkAvailableLocked(identity,0,0){gpuTrunkPrefetchSkipped.Add(1);continue}
+    keep=append(keep,name)
+   }
+   if locked{d.mu.Unlock()}
+   m.gpuTrunkMu.Unlock()
+   names=keep
+  }
 	}
 	if m.rawCache != nil {
 		m.rawCache.prefetch(layer, names)
@@ -2595,17 +2618,24 @@ func ngramDraftKnown(history []int,k,next int) []int {
     if k<2 || len(history)<5 {return nil}
     const maxSearch=4096
     from:=max(0,len(history)-maxSearch)
-    for order:=min(8,(len(history)-2)/2);order>=2;order-- {
-        suffixStart:=len(history)-order
-        for i:=suffixStart-order-2;i>=from;i-- {
-            start:=i+order
-            if history[start]!=next {continue}
-            match:=true
-            for j:=0;j<order;j++ {if history[i+j]!=history[suffixStart+j] {match=false;break}}
-            if !match {continue}
-            end:=min(start+k,suffixStart)
-            if end-start>=2 {return append([]int(nil),history[start:end]...)}
+    maxOrder:=min(8,(len(history)-2)/2)
+    bestOrder,bestStart:=0,-1
+    // Each candidate successor is visited once. Backward comparison
+    // finds the longest legal suffix, with the most recent tie winner.
+    for start:=len(history)-4;start>=from+2;start--{
+        if history[start]!=next{continue}
+        bound:=min(maxOrder,start-from,len(history)-start-2)
+        if bound<=bestOrder || bound<2{continue}
+        order:=0
+        for order<bound && history[start-order-1]==history[len(history)-order-1]{order++}
+        if order>=2 && order>bestOrder{
+            bestOrder,bestStart=order,start
+            if order==maxOrder{break}
         }
+    }
+    if bestStart>=0{
+        end:=min(bestStart+k,len(history)-bestOrder)
+        return append([]int(nil),history[bestStart:end]...)
     }
     return nil
 }
@@ -2621,6 +2651,17 @@ type qwen4StateSnapshot struct {
 	pleHist  [][]float32
 	prev     []int
 	pos      int
+}
+
+// Mutable snapshot payload (KV rows are shared by prefix length).
+func snapshotRetainedBytes(s *qwen4StateSnapshot)int64{
+ if s==nil{return 0}
+ var bytes int64
+ for _,rows:=range [][][]float32{s.ssmConv,s.ssmDelta,s.pleHist}{
+  bytes+=int64(cap(rows))*24
+  for _,row:=range rows{bytes+=int64(cap(row))*4}
+ }
+ return bytes+int64(cap(s.ssmSteps)+cap(s.qsaLen)+cap(s.prev))*8
 }
 
 func (m *qwen4Model) snapshotState(st *qwen4State, snap *qwen4StateSnapshot) *qwen4StateSnapshot {
@@ -2749,6 +2790,16 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 		prefill = prompt[reused:]
 		step = m.cachedStep
 		recordPromptCache(reused)
+ } else if cacheOn && m.cachedState!=nil && m.cachedDecodeSnap!=nil &&
+  len(prompt)>len(m.cachedDecodeIDs) && hasPrefixIDs(prompt,m.cachedDecodeIDs) {
+  // A rendered tool call may change only the trailing tokens. Restore
+  // an exact checkpoint inside the generated response, not its start.
+  st=m.cachedState
+  m.restoreState(st,m.cachedDecodeSnap)
+  reused=len(m.cachedDecodeIDs)
+  prefill=prompt[reused:]
+  recordPromptCache(reused)
+  decodeCheckpointHits.Add(1)
 	} else if cacheOn && m.cachedState != nil && m.cachedPromptSnap != nil &&
 		len(m.cachedPromptIDs) > 0 && (len(prompt) > len(m.cachedPromptIDs) || (len(prompt)==len(m.cachedPromptIDs)&&len(m.cachedPromptStep.Logits)==m.Cfg.Vocab)) &&
 		hasPrefixIDs(prompt, m.cachedPromptIDs) {
@@ -2778,7 +2829,7 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 	var stableSnap *qwen4StateSnapshot
 	if cacheOn && reused > 0 {
 		for _, candidate := range []struct{ ids []int; snap *qwen4StateSnapshot }{
-			{m.cachedPromptIDs, m.cachedPromptSnap}, {m.cachedStableIDs, m.cachedStableSnap},
+			{m.cachedPromptIDs, m.cachedPromptSnap}, {m.cachedStableIDs, m.cachedStableSnap}, {m.cachedDecodeIDs,m.cachedDecodeSnap},
 		} {
 			if candidate.snap != nil && len(candidate.ids) > len(stableIDs) &&
 				len(candidate.ids) <= reused && hasPrefixIDs(prompt, candidate.ids) {
@@ -2789,6 +2840,8 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 	var checkpointIDs []int
 	var checkpointSnap *qwen4StateSnapshot
 	var checkpointStep qwen4Step
+ var decodeIDs []int
+ var decodeSnap *qwen4StateSnapshot
 	checkpoint := func() {
 		if !cacheOn || st.Pos <= 0 || st.Pos > len(prompt) || st.Pos > promptCacheMaxTokens() {
 			return
@@ -2822,6 +2875,7 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 		m.cachedPromptIDs, m.cachedPromptSnap = nil, nil
 		m.cachedPromptStep=qwen4Step{}
 		m.cachedStableIDs, m.cachedStableSnap = nil, nil
+  m.cachedDecodeIDs,m.cachedDecodeSnap=nil,nil
 	}
 	// fedIDs/step always describe the state exactly (for the cache
 	// write-back); stateOK=false after any mid-forward error.
@@ -2835,6 +2889,7 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 			m.cachedState, m.cachedIDs, m.cachedStep = st, append([]int(nil), fedIDs...), step
 			m.cachedPromptIDs, m.cachedPromptSnap = checkpointIDs, checkpointSnap
 			m.cachedPromptStep=checkpointStep
+   m.cachedDecodeIDs,m.cachedDecodeSnap=decodeIDs,decodeSnap
 			if checkpointSnap == nil && stableSnap != nil {
 				m.cachedPromptIDs, m.cachedPromptSnap = stableIDs, stableSnap
 			} else {
@@ -2845,6 +2900,7 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 			m.cachedPromptIDs, m.cachedPromptSnap = nil, nil
 			m.cachedPromptStep=qwen4Step{}
 			m.cachedStableIDs, m.cachedStableSnap = nil, nil
+  m.cachedDecodeIDs,m.cachedDecodeSnap=nil,nil
 		}
 	}
 	prefillReusedCount.Add(int64(reused))
@@ -2895,6 +2951,26 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
    if stableSnap!=nil&&floats*8+logitsBytes>limit {stableIDs,stableSnap=nil,nil}
    checkpointStep=qwen4Step{Logits:append([]float32(nil),step.Logits...),Early:step.Early}
   }
+ }
+ // Keep at most one rolling exact decode snapshot, without copying
+ // KV rows. Charge the real retained capacities to the same budget.
+ // Never displace the prompt/template checkpoints to make room.
+ checkpointDecode:=func(){
+  if nativeResources.level.Load()!=0{decodeIDs,decodeSnap=nil,nil;return}
+  if !cacheOn || !speedEnvEnabled("LIGHTLLAMA_PROMPT_DECODE_CHECKPOINT") || !speedEnvEnabled("LIGHTLLAMA_PROMPT_CHECKPOINT") ||
+   checkpointSnap==nil || st.Pos!=len(fedIDs) || st.Pos>promptCacheMaxTokens(){return}
+  interval:=max(8,min(512,int(gpuEnvInt64("LIGHTLLAMA_PROMPT_DECODE_CHECKPOINT_TOKENS",64))))
+  last:=len(prompt);if len(decodeIDs)>last{last=len(decodeIDs)}
+  if st.Pos-last<interval{return}
+  limit:=speedEnvMB("LIGHTLLAMA_PROMPT_CHECKPOINT_MB",128)
+  fixed:=snapshotRetainedBytes(checkpointSnap)+snapshotRetainedBytes(stableSnap)+int64(cap(checkpointStep.Logits))*4
+  // Existing rolling snapshot can be overwritten; its shape is fixed
+  // by this model. Account for allocation slack conservatively.
+  estimate:=snapshotRetainedBytes(checkpointSnap)
+  if limit<=0 || fixed+estimate>limit{return}
+  candidate:=m.snapshotState(st,decodeSnap)
+  if fixed+snapshotRetainedBytes(candidate)>limit{decodeIDs,decodeSnap=nil,nil;return}
+  decodeSnap=candidate;decodeIDs=append(decodeIDs[:0],fedIDs...)
  }
 	specMode := speculativeMode()
  // The cost-controlled greedy verifier is safe to try on a native GPU.
@@ -3015,6 +3091,7 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 						for layer,choices:=range step.Choices {m.afterMoEForecast(layer,choices,true,false)}
 						if m.expCache!=nil && prefetchEnabled(){m.stageEarlyRoutes(step.Choices)}
 						fedIDs=append(fedIDs,draft[:accepted]...)
+      checkpointDecode()
 						for _,d:=range draft[:accepted]{
 							if err:=emit(d);err!=nil{saveCache();return generated,stats,hitEOS,err}
 						}
@@ -3039,6 +3116,7 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 				if m.expCache!=nil&&prefetchEnabled(){m.stageEarlyRoutes(step.Choices)}
 				earlyCost.observeVerified(2,len(ids),time.Since(started))
 				fedIDs=append(fedIDs,ids...)
+    checkpointDecode()
 				for _,id:=range ids{if err:=emit(id);err!=nil{saveCache();return generated,stats,hitEOS,err}}
 				continue
 			}
@@ -3061,6 +3139,7 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 			return generated, stats, hitEOS, fmt.Errorf("decode pos %d: %w", st.Pos, err)
 		}
 		fedIDs = append(fedIDs, next)
+  checkpointDecode()
 	}
 	saveCache()
 	return generated, stats, hitEOS, nil

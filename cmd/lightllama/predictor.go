@@ -263,6 +263,12 @@ func (p *expertPredictor) predictProbs(layer int, current []ExpertChoice, limit 
 	// candidates absent from a well-observed row get negative lift.
 	if rows := p.trans[layer-1]; rows != nil && len(curIDs) > 0 {
 		rowN := p.transRowN[layer-1]
+		// Build the whole candidate universe before applying absence
+		// evidence. Otherwise a candidate introduced by a later row
+		// escaped earlier rows' negative evidence.
+		for _, from := range curIDs {
+			if rowN[from]>0 {for to:=range rows[from] {if _,ok:=score[to];!ok{score[to]=0}}}
+		}
 		for _, from := range curIDs {
 			row := rows[from]
 			n := rowN[from]
@@ -270,9 +276,7 @@ func (p *expertPredictor) predictProbs(layer int, current []ExpertChoice, limit 
 				continue
 			}
 			wf := curW[from]
-			seen := map[int]bool{}
 			for to, c := range row {
-				seen[to] = true
 				marg, _ := marginalLocked(lp, to)
 				if marg <= 0 {
 					// No marginal sample for the target layer
@@ -289,7 +293,7 @@ func (p *expertPredictor) predictProbs(layer int, current []ExpertChoice, limit 
 				// row never produced: log(α/(n+α)).
 				neg := predTransWeight * wf * clampFloat(math.Log(predTransSmooth/(n+predTransSmooth)), -1.5, 0)
 				for id := range score {
-					if !seen[id] {
+					if _,seen:=row[id];!seen {
 						score[id] += neg
 					}
 				}
