@@ -243,6 +243,14 @@ func moeForwardLogitsBatch(xs, logitsAll [][]float32, topK, layer int, cfg route
 // last position's routing under this layer's fetch+compute instead
 // of after it.
 func moeForwardLogitsBatchOnRoute(xs, logitsAll [][]float32, topK, layer int, cfg routerConfig, src expertSource, onRoute func([][]ExpertChoice), namespace ...uint64) ([][]float32, [][]ExpertChoice, fetchStats, error) {
+ return moeForwardLogitsBatchShared(xs,logitsAll,topK,layer,cfg,src,onRoute,nil,namespace...)
+}
+
+// Shared positions can fill unused slots in exact short verification
+// commands. Missing positions use the unchanged shared FFN fallback.
+type sharedSpecBatch struct{weights []weightMatrix; results [][]float32}
+var gpuSpecSharedGroups,gpuSpecSharedPositions,gpuSharedJoinGroups,gpuSharedJoinTries,gpuSharedJoinWaitNS atomic.Int64
+func moeForwardLogitsBatchShared(xs, logitsAll [][]float32, topK, layer int, cfg routerConfig, src expertSource, onRoute func([][]ExpertChoice), shared *sharedSpecBatch,namespace ...uint64) ([][]float32, [][]ExpertChoice, fetchStats, error) {
 	var stats fetchStats
 	if len(xs) == 0 || len(xs) != len(logitsAll) {
 		return nil, nil, stats, fmt.Errorf("moeForwardBatch: %d positions but %d router logit rows", len(xs), len(logitsAll))
@@ -356,9 +364,9 @@ func moeForwardLogitsBatchOnRoute(xs, logitsAll [][]float32, topK, layer int, cf
   misses:=len(jobs);close(jobs)
   var wg sync.WaitGroup
   for i:=0;i<min(workers,misses);i++ {wg.Add(1);go func(){defer wg.Done();for di:=range jobs{if e,ok:=fetchOne(di);ok{ready<-e}}}()}
-  go func(){wg.Wait();close(ready)}()
+  if misses==0{close(ready)}else{go func(){wg.Wait();close(ready)}()}
   computeGroup:=func(batch []fetchedExpert)bool{
-   if len(batch)<2 || !d.mixedMoEInputsSupported(){return false}
+   if len(batch)==0 || !d.mixedMoEInputsSupported(){return false}
    var entries []*gpuCacheEntry
    var raw []*quantMatrix
    var inputs []float32
@@ -380,10 +388,24 @@ func moeForwardLogitsBatchOnRoute(xs, logitsAll [][]float32, topK, layer int, cf
      slots=append(slots,a);inputs=append(inputs,xs[a.pos]...)
     }
    }
+   var sharedPositions []int
+   if shared!=nil{
+    for p,x:=range xs{
+     if len(entries)/3>=9{break}
+     if shared.results[p]!=nil{continue}
+     pin,ok:=d.pinTrunk(shared.weights,true);if !ok{break}
+     entries=append(entries,pin...);raw=append(raw,nil,nil,nil);inputs=append(inputs,x...);sharedPositions=append(sharedPositions,p)
+    }
+   }
+   if len(entries)<6{d.releaseEntries(entries);return false}
    result,ok:=d.runMixedEntriesLayout(entries,raw,inputs,hidden,true)
    if !ok{return false}
    d.residentExpertHits.Add(int64(residentJobs))
    for j,a:=range slots{outs[a.pos][a.choice]=result[j]}
+   if len(sharedPositions)>0{
+    for j,p:=range sharedPositions{shared.results[p]=result[len(slots)+j]}
+    gpuSpecSharedGroups.Add(1);gpuSpecSharedPositions.Add(int64(len(sharedPositions)))
+   }
    return true
   }
   fallbackGate:=make(chan struct{},computeSlots)
@@ -540,6 +562,36 @@ func moeReadyExpertBatchesShared(d *gpuDispatcher,x []float32,layer int,experts 
 			}
 		}()
 	}
+ // Try to save a second command if the last one or two cold siblings
+ // arrive promptly. Never wait for CDN: the bounded adaptive probe
+ // backs off when the saved command does not pay for the delay.
+ var early []readyExpert
+ if shared!=nil&&len(pinned)>0&&n<=maxBatch&&n-len(pinned)<=2&&speedEnvEnabled("LIGHTLLAMA_METAL_MOE_SHARED_JOIN")&&d.sharedJoinTune.allow(){
+  gpuSharedJoinTries.Add(1)
+  need:=n-len(pinned);started:=time.Now()
+  for len(early)<need{select{case e:=<-ready:early=append(early,e);default:goto sharedJoinWait}}
+ sharedJoinWait:
+  us:=max(0,min(250,int(gpuEnvInt64("LIGHTLLAMA_METAL_MOE_JOIN_US",100))))
+  if len(early)<need&&us>0{
+   timer:=time.NewTimer(time.Duration(us)*time.Microsecond)
+  collectShared:
+   for len(early)<need{select{case e:=<-ready:early=append(early,e);case <-timer.C:break collectShared}}
+   timer.Stop()
+  }
+  waited:=time.Since(started);gpuSharedJoinWaitNS.Add(int64(waited))
+  if len(early)==need{
+   weights:=make([]expertFFNWeights,len(early));for i,e:=range early{weights[i]=e.weights}
+   out,consumed,ok:=d.tryJoinedSharedMoE(pinned,weights,shared.weights,x)
+   if ok{
+    for j,p:=range pinned{results[p.index]=out[j]}
+    for j,e:=range early{results[e.index]=out[len(pinned)+j]}
+    shared.result=out[n];gpuSharedJoinGroups.Add(1);gpuPartialSharedMoEGroups.Add(1)
+    d.sharedJoinTune.observe(waited,true);close(jobs);fetchWG.Wait();return stats,results,errs
+   }
+   if consumed{for _,p:=range pinned{jobs<-p.index};pinned=nil;shared.fallback();shared=nil}
+  }
+  d.sharedJoinTune.observe(waited,false)
+ }
  // The cold fetch workers are already running. A resident subgroup
  // and the independent shared FFN now use one command, no extra wait.
  if shared!=nil {
@@ -557,7 +609,6 @@ func moeReadyExpertBatchesShared(d *gpuDispatcher,x []float32,layer int,experts 
  // A mostly resident route with only one or two cold siblings can often
  // execute as a single command. Wait only a bounded amount; cold network
  // fetches still overlap the original resident command.
- var early []readyExpert
  if len(pinned)>0 && n<=maxBatch && n-len(pinned)>0 && n-len(pinned)<=2 && speedEnvEnabled("LIGHTLLAMA_METAL_MOE_JOIN_READY") && d.joinTune.allow() {
   moeJoinTries.Add(1)
   need:=n-len(pinned)

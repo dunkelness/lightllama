@@ -13,7 +13,7 @@ import (
 // may accept an emitted token. A proposal is never an answer.
 var earlySpecTrials,earlySpecDrafted,earlySpecAccepted,earlySpecReusedLayers,earlySpecLearned,earlySpecHead atomic.Int64
 var earlyDraftObservations,earlyDraftNoCandidate atomic.Int64
-var cheapSpecTrials,cheapSpecAccepted,learnedSpecTrials,learnedSpecAccepted atomic.Int64
+var cheapSpecTrials,cheapSpecAccepted,learnedSpecTrials,learnedSpecAccepted,contextSpecTrials,contextSpecAccepted atomic.Int64
 
 func qwen4EarlyExit(layers int)int{
  raw:=os.Getenv("LIGHTLLAMA_SPEC_EARLY_LAYER")

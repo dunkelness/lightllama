@@ -464,6 +464,14 @@ func cacheDirBytes() int64 {
 // Pipeline counters are generation-only deltas. IO and GPU times can
 // overlap; summed waits are not mutually exclusive wall-clock phases.
 type metricsPipeline struct {
+ ContextSpecTrials int64 `json:"context_spec_trials"`
+ ContextSpecExtraAccepted int64 `json:"context_spec_extra_accepted"`
+ SharedJoinGroups int64 `json:"shared_join_groups"`
+ SharedJoinTries int64 `json:"shared_join_tries"`
+ SharedJoinWaitS float64 `json:"shared_join_wait_s"`
+ SpecSharedGroups int64 `json:"spec_shared_groups"`
+ SpecSharedPositions int64 `json:"spec_shared_positions"`
+ WarmFarScoresSkipped int64 `json:"warm_far_scores_skipped"`
  HCMixMultiGroups int64 `json:"hc_mix_multi_groups"`
  HCMixMultiPositions int64 `json:"hc_mix_multi_positions"`
  CheapSpecTrials int64 `json:"cheap_spec_trials"`
@@ -957,6 +965,7 @@ func runMetricsBenchOnce(s *nativeSession, ids []int, maxNew int, plan ContextPl
   EarlySpecTrials:b.earlyTrials-a.earlyTrials,EarlySpecDrafted:b.earlyDrafted-a.earlyDrafted,EarlySpecAccepted:b.earlyAccepted-a.earlyAccepted,EarlySpecReusedLayers:b.earlyLayers-a.earlyLayers,EarlySpecLearned:b.earlyLearned-a.earlyLearned,EarlySpecHead:b.earlyHead-a.earlyHead,
   EarlyCandidates:b.earlyCandidates-a.earlyCandidates,IntermediateHits:b.intermediateHits-a.intermediateHits,IntermediateProbes:b.intermediateProbes-a.intermediateProbes,IntermediateS:float64(b.intermediateNS-a.intermediateNS)/1e9,
   HCMixMultiGroups:b.hcMixMultiGroups-a.hcMixMultiGroups,HCMixMultiPositions:b.hcMixMultiPositions-a.hcMixMultiPositions,CheapSpecTrials:b.cheapTrials-a.cheapTrials,CheapSpecExtraAccepted:b.cheapAccepted-a.cheapAccepted,LearnedSpecTrials:b.learnedTrials-a.learnedTrials,LearnedSpecExtraAccepted:b.learnedAccepted-a.learnedAccepted,
+  ContextSpecTrials:b.contextTrials-a.contextTrials,ContextSpecExtraAccepted:b.contextAccepted-a.contextAccepted,SharedJoinGroups:b.sharedJoinGroups-a.sharedJoinGroups,SharedJoinTries:b.sharedJoinTries-a.sharedJoinTries,SharedJoinWaitS:float64(b.sharedJoinWaitNS-a.sharedJoinWaitNS)/1e9,SpecSharedGroups:b.specSharedGroups-a.specSharedGroups,SpecSharedPositions:b.specSharedPositions-a.specSharedPositions,WarmFarScoresSkipped:b.warmScoreSkipped-a.warmScoreSkipped,
   SpecTrialS:float64(b.specTrialNS-a.specTrialNS)/1e9,SpecCooldownSkips:b.specCooldownSkips-a.specCooldownSkips,LookaheadCloserRetries:b.closerRetries-a.closerRetries,
   SpecRounds:specAfter.SpecRounds-specBefore.SpecRounds,SpecDrafted:specAfter.SpecDrafted-specBefore.SpecDrafted,SpecAccepted:specAfter.SpecAccepted-specBefore.SpecAccepted,
   PrefillTokens:b.prefillPositions-a.prefillPositions,PrefillChunks:b.prefillChunks-a.prefillChunks,PrefillS:float64(b.prefillNS-a.prefillNS)/1e9,

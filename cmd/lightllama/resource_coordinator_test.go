@@ -94,3 +94,12 @@ func TestResourceCoordinatorSharedCreditRamp(t *testing.T){
  if c.observe(512<<20,true)!=128<<20 || c.observe(512<<20,true)!=256<<20{t.Fatal("ramp")}
  if c.observe(128<<20,false)!=128<<20 || c.observe(0,true)!=0{t.Fatal("did not revoke credit")}
 }
+
+func TestResourceExtendedSharedBudget(t *testing.T){
+ t.Setenv("LIGHTLLAMA_METAL_SHARED_BUDGET_EXTENDED","1")
+ s:=adaptiveRAMSample{TotalBytes:16<<30,AvailableBytes:6<<30,AvailableKnown:true}
+ if got:=sharedBudgetCredit(s,0,3<<30);got<=768<<20||got>1536<<20{t.Fatal(got)}
+ if sharedBudgetCredit(s,1,3<<30)!=0{t.Fatal("pressure")}
+ s.AvailableKnown=false
+ if sharedBudgetCredit(s,0,3<<30)!=0{t.Fatal("unknown headroom")}
+}

@@ -55,7 +55,7 @@ type perfSnapshot struct {
  moeJoinTries,moeJoinGroups,moeJoinWaitNS int64
  atomicHotGroups,qsaWideGroups,plePairGroups int64
  projectionMultiGroups,projectionMultiPositions,projectionMultiWaits int64
- mixedMoEGroups,mixedMoEExperts,sharedMoEGroups,specMoEGroups,specMoEJobs,decodeCheckpointHits,trunkPrefetchHotSkipped,trunkPrefetchBusySkipped,sampledSpecTrials,sampledSpecReplays,hcMixGroups,hcMixMultiGroups,hcMixMultiPositions,cheapTrials,cheapAccepted,learnedTrials,learnedAccepted int64
+ mixedMoEGroups,mixedMoEExperts,sharedMoEGroups,specMoEGroups,specMoEJobs,decodeCheckpointHits,trunkPrefetchHotSkipped,trunkPrefetchBusySkipped,sampledSpecTrials,sampledSpecReplays,hcMixGroups,hcMixMultiGroups,hcMixMultiPositions,cheapTrials,cheapAccepted,learnedTrials,learnedAccepted,contextTrials,contextAccepted,sharedJoinGroups,sharedJoinTries,sharedJoinWaitNS,specSharedGroups,specSharedPositions,warmScoreSkipped int64
  cpuSeconds float64
  unsupportedTypes [64]int64
  moeMismatch int64
@@ -97,6 +97,8 @@ func capturePerfSnapshot() perfSnapshot {
  p.trunkPrefetchHotSkipped,p.trunkPrefetchBusySkipped=trunkPrefetchHotSkipped.Load(),trunkPrefetchBusySkipped.Load()
  p.sampledSpecTrials,p.sampledSpecReplays=sampledSpecTrials.Load(),sampledSpecReplays.Load()
  p.cheapTrials,p.cheapAccepted,p.learnedTrials,p.learnedAccepted=cheapSpecTrials.Load(),cheapSpecAccepted.Load(),learnedSpecTrials.Load(),learnedSpecAccepted.Load()
+ p.contextTrials,p.contextAccepted=contextSpecTrials.Load(),contextSpecAccepted.Load()
+ p.sharedJoinGroups,p.sharedJoinTries,p.sharedJoinWaitNS,p.specSharedGroups,p.specSharedPositions,p.warmScoreSkipped=gpuSharedJoinGroups.Load(),gpuSharedJoinTries.Load(),gpuSharedJoinWaitNS.Load(),gpuSpecSharedGroups.Load(),gpuSpecSharedPositions.Load(),lookaheadWarmScoreSkipped.Load()
  p.hcMixGroups=gpuHCMixGroups.Load();p.hcMixMultiGroups=gpuHCMixMultiGroups.Load();p.hcMixMultiPositions=gpuHCMixMultiPositions.Load()
  p.cpuSeconds,_=processCPUSeconds()
  p.routeJoinNS=routePlanJoinNS.Load()
@@ -153,6 +155,7 @@ func formatPerfReport(t *turnStats, a,b perfSnapshot) string {
  fmt.Fprintf(&s,"[perf] gpu_queue_command_sum_s=%.3f gpu_queue_maintenance_sum_s=%.3f moe_join_tries=%d moe_join_groups=%d moe_join_wait_sum_s=%.3f\n",float64(b.queueCommandNS-a.queueCommandNS)/1e9,float64(b.queueMaintenanceNS-a.queueMaintenanceNS)/1e9,b.moeJoinTries-a.moeJoinTries,b.moeJoinGroups-a.moeJoinGroups,float64(b.moeJoinWaitNS-a.moeJoinWaitNS)/1e9)
  fmt.Fprintf(&s,"[perf] decode_checkpoint_hits=%d trunk_prefetch_hot_skipped=%d trunk_prefetch_busy_skipped=%d\n",b.decodeCheckpointHits-a.decodeCheckpointHits,b.trunkPrefetchHotSkipped-a.trunkPrefetchHotSkipped,b.trunkPrefetchBusySkipped-a.trunkPrefetchBusySkipped)
  fmt.Fprintf(&s,"[perf] cheap_spec_trials=%d cheap_spec_extra_accepted=%d learned_spec_trials=%d learned_spec_extra_accepted=%d\n",b.cheapTrials-a.cheapTrials,b.cheapAccepted-a.cheapAccepted,b.learnedTrials-a.learnedTrials,b.learnedAccepted-a.learnedAccepted)
+ fmt.Fprintf(&s,"[perf] context_spec_trials=%d context_spec_extra_accepted=%d shared_join_groups=%d shared_join_tries=%d shared_join_wait_s=%.3f spec_shared_groups=%d spec_shared_positions=%d warm_far_scores_skipped=%d\n",b.contextTrials-a.contextTrials,b.contextAccepted-a.contextAccepted,b.sharedJoinGroups-a.sharedJoinGroups,b.sharedJoinTries-a.sharedJoinTries,float64(b.sharedJoinWaitNS-a.sharedJoinWaitNS)/1e9,b.specSharedGroups-a.specSharedGroups,b.specSharedPositions-a.specSharedPositions,b.warmScoreSkipped-a.warmScoreSkipped)
  fmt.Fprintf(&s,"[perf] hc_mix_groups=%d hc_mix_multi_groups=%d hc_mix_multi_positions=%d\n",b.hcMixGroups-a.hcMixGroups,b.hcMixMultiGroups-a.hcMixMultiGroups,b.hcMixMultiPositions-a.hcMixMultiPositions)
  fmt.Fprintf(&s,"[perf] sampled_spec_trials=%d sampled_spec_replays=%d\n",b.sampledSpecTrials-a.sampledSpecTrials,b.sampledSpecReplays-a.sampledSpecReplays)
  fmt.Fprintf(&s,"[perf] spec_moe_groups=%d spec_moe_jobs=%d\n",b.specMoEGroups-a.specMoEGroups,b.specMoEJobs-a.specMoEJobs)

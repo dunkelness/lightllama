@@ -93,6 +93,7 @@ type gpuDispatcher struct {
 	baseBudget int64
 	adaptiveBudget bool
  joinTune moeJoinPolicy
+ sharedJoinTune moeJoinPolicy
 
 	mu       sync.Mutex
 	cache    map[gpuCacheKey]*gpuCacheEntry
@@ -1384,6 +1385,26 @@ func (d *gpuDispatcher) runPinnedShared(batch []pinnedGPUExpert,shared []weightM
  entries=append(entries,trunk...)
  out,ok=d.runMixedEntries(entries,nil,x)
  if ok{gpuSharedMoEGroups.Add(1);d.residentExpertHits.Add(int64(len(batch)))}
+ return out,true,ok
+}
+
+// Join already fetched cold siblings with the resident shared expert.
+// All leases are released on error; the caller retains fetched host bytes.
+func(d *gpuDispatcher) tryJoinedSharedMoE(pinned []pinnedGPUExpert,ws []expertFFNWeights,shared []weightMatrix,x []float32)([][]float32,bool,bool){
+ if len(pinned)==0||len(ws)==0||len(pinned)+len(ws)>8||len(shared)!=3||!d.mixedMoESupported(){return nil,false,false}
+ qs:=make([]*quantMatrix,0,3*len(ws))
+ for _,w:=range ws{
+  if !w.quantized()||w.Hidden!=len(x)||!w.shapesOK(){return nil,false,false}
+  for _,q:=range []*quantMatrix{w.QGate.q,w.QUp.q,w.QDown.q}{if q==nil{return nil,false,false};qs=append(qs,q)}
+ }
+ trunk,ok:=d.pinTrunk(shared,true);if !ok{return nil,false,false}
+ fresh,ok:=d.acquireGroup(qs);if !ok{d.releaseEntries(trunk);return nil,false,false}
+ entries:=make([]*gpuCacheEntry,0,3*(len(pinned)+len(ws)+1))
+ for _,p:=range pinned{entries=append(entries,p.entries[:]...)}
+ entries=append(entries,fresh...);entries=append(entries,trunk...)
+ raw:=make([]*quantMatrix,len(entries));copy(raw[3*len(pinned):],qs)
+ out,ok:=d.runMixedEntries(entries,raw,x)
+ if ok{gpuSharedMoEGroups.Add(1);d.residentExpertHits.Add(int64(len(pinned)))}
  return out,true,ok
 }
 

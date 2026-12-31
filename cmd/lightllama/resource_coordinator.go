@@ -151,6 +151,9 @@ func sharedBudgetEnabled(goos,goarch string,mem int64)bool{
 func sharedBudgetCredit(s adaptiveRAMSample,level int32,overlap int64)int64{
  if level!=0 || !s.AvailableKnown || s.TotalBytes<=0 || overlap<=0{return 0}
  reserve:=s.TotalBytes/8
+ if os.Getenv("LIGHTLLAMA_METAL_SHARED_BUDGET_EXTENDED")=="1" && s.TotalBytes>=15<<30 && s.AvailableBytes>=reserve {
+  return min64(1536<<20,min64(overlap/2,max64(0,(s.AvailableBytes-reserve)/3)))
+ }
  return min64(768<<20,min64(overlap/3,max64(0,(s.AvailableBytes-reserve)/4)))
 }
 

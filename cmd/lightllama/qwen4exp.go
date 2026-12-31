@@ -133,6 +133,7 @@ type qwen4Sources struct {
 	prefetchExperts func(layer int, choices []ExpertChoice)
 	prefetchExpertsMode func(layer int,choices []ExpertChoice,decode bool)
 	prefetchFar func([]lookaheadForecast,int64,bool)int64
+ skipFarScore func(int)bool
 	// recordExperts, when set, records the LAST layer's routing
 	// into the persistent index learners (no next layer to warm).
 	recordExperts func(layer int, choices []ExpertChoice)
@@ -161,8 +162,9 @@ type qwen4Model struct {
 	prefillTune prefillChunkTuner
  specTuneMu sync.Mutex
  specTune speculativeCostPolicy
- specConsensusTune,specSuccessorTune,specLearnedTune,specCheapTune speculativeCostPolicy
+ specConsensusTune,specSuccessorTune,specLearnedTune,specCheapTune,specContextTune speculativeCostPolicy
  specLearned specTransitionLearner
+ specContext specContextLearner
  vectorMu sync.Mutex
  vectors map[string][]float32
  vectorBytes int
@@ -2001,7 +2003,9 @@ func (m *qwen4Model) moeBatchMode(layer int,xs [][]float32,w qwen4MoEWeights,lea
 				if !forecast { routePlanStaleSkipped.Add(1) }
 				m.afterMoEForecast(layer, choices,len(xs)==1,forecast)
 				if m.lookahead!=nil && len(frames)>0 && frames[0]!=nil {
-					plans:=m.lookahead.observe(frames[0],layer,choicesAll,prefetchEnabled() && nativeResources.level.Load()==0)
+					allow:=prefetchEnabled()&&nativeResources.level.Load()==0
+     if allow&&len(xs)==1&&m.src.skipFarScore!=nil&&m.src.skipFarScore(layer){allow=false;lookaheadWarmScoreSkipped.Add(1)}
+     plans:=m.lookahead.observe(frames[0],layer,choicesAll,allow)
 					if m.src.prefetchFar!=nil {
 						capBytes:=int64(48<<20);if len(xs)>1 {capBytes=96<<20}
 						frames[0].cdnPlannedBytes+=m.src.prefetchFar(plans,max(0,capBytes-frames[0].cdnPlannedBytes),len(xs)==1)
@@ -2053,9 +2057,23 @@ func (m *qwen4Model) moeBatchMode(layer int,xs [][]float32,w qwen4MoEWeights,lea
   }
  }
  if outs==nil {
-  startShared()
-  outs,choicesAll,stats,err=moeForwardLogitsBatchOnRoute(xs,logitsAll,cfg.ExpertTopK,layer,cfg.Router,m.src.experts,onRoute,m.gpuExpertNamespace)
-  shared=<-sharedCh
+  if d:=gpuDispatcherFor();len(xs)>=2&&len(xs)<=4&&d!=nil&&d.mixedMoEInputsSupported()&&w.gate.trunk!=nil&&w.up.trunk!=nil&&w.down.trunk!=nil&&speedEnvEnabled("LIGHTLLAMA_METAL_MOE_SPEC_SHARED") {
+   batch:=&sharedSpecBatch{weights:[]weightMatrix{w.gate,w.up,w.down},results:make([][]float32,len(xs))}
+   outs,choicesAll,stats,err=moeForwardLogitsBatchShared(xs,logitsAll,cfg.ExpertTopK,layer,cfg.Router,m.src.experts,onRoute,batch,m.gpuExpertNamespace)
+   if err==nil{
+    var missing [][]float32;var positions []int
+    for p,x:=range xs{if batch.results[p]==nil{missing=append(missing,x);positions=append(positions,p)}}
+    if len(missing)>0{
+     result,e:=ffnWeightMatricesBatchW(missing,w.gate,w.up,w.down,cfg.Hidden,cfg.SharedInter,sharedWorkers)
+     shared.err=e;if e==nil{for i,p:=range positions{batch.results[p]=result[i]}}
+    }
+    shared.outs=batch.results
+   }
+  }else{
+   startShared()
+   outs,choicesAll,stats,err=moeForwardLogitsBatchOnRoute(xs,logitsAll,cfg.ExpertTopK,layer,cfg.Router,m.src.experts,onRoute,m.gpuExpertNamespace)
+   shared=<-sharedCh
+  }
  }
  routeWG.Wait()
 	if err != nil {
@@ -3059,14 +3077,14 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
  }
 	stochastic:=cfg.sanitized().Temperature>0
  specOn := specMode != "" && (!stochastic || speedEnvEnabled("LIGHTLLAMA_SPEC_SAMPLED"))
-	var specCost,consensusCost,successorCost,learnedCost,cheapCost speculativeCostPolicy
+	var specCost,consensusCost,successorCost,learnedCost,cheapCost,contextCost speculativeCostPolicy
  if specMode=="auto" {
-  m.specTuneMu.Lock();specCost,consensusCost,successorCost,learnedCost,cheapCost=m.specTune,m.specConsensusTune,m.specSuccessorTune,m.specLearnedTune,m.specCheapTune;m.specTuneMu.Unlock()
-  defer func(){m.specTuneMu.Lock();m.specTune,m.specConsensusTune,m.specSuccessorTune,m.specLearnedTune,m.specCheapTune=specCost,consensusCost,successorCost,learnedCost,cheapCost;m.specTuneMu.Unlock()}()
+  m.specTuneMu.Lock();specCost,consensusCost,successorCost,learnedCost,cheapCost,contextCost=m.specTune,m.specConsensusTune,m.specSuccessorTune,m.specLearnedTune,m.specCheapTune,m.specContextTune;m.specTuneMu.Unlock()
+  defer func(){m.specTuneMu.Lock();m.specTune,m.specConsensusTune,m.specSuccessorTune,m.specLearnedTune,m.specCheapTune,m.specContextTune=specCost,consensusCost,successorCost,learnedCost,cheapCost,contextCost;m.specTuneMu.Unlock()}()
  }
 	earlyExit:=qwen4EarlyExit(m.Cfg.Layers)
- earlyLearnOn:=earlyExit>0&&cfg.sanitized().Temperature<=0
- earlyOn:=specOn&&earlyLearnOn&&earlySplitEnabled()
+ earlyLearnOn:=earlyExit>0&&(!stochastic||speedEnvEnabled("LIGHTLLAMA_SPEC_SAMPLED_LEARNING"))
+ earlyOn:=specOn&&earlyLearnOn&&!stochastic&&earlySplitEnabled()
  cheapOn:=specMode=="auto"&&specOn&&earlyLearnOn&&speedEnvEnabled("LIGHTLLAMA_SPEC_EARLY_CHEAP")
  if earlyLearnOn{defer m.earlyLearner.flushStore()}
  var earlyCost speculativeCostPolicy
@@ -3084,7 +3102,10 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
  var pendingSamples []int
  learnDraft:=specMode=="auto" && specOn && speedEnvEnabled("LIGHTLLAMA_SPEC_LEARNED")
  if learnDraft{defer m.specLearned.flushStore()}
+ contextOn:=learnDraft&&speedEnvEnabled("LIGHTLLAMA_SPEC_CONTEXT")
+ if contextOn{defer m.specContext.flush();if contextCost.limit==0{contextCost.limit=4}}
  emit :=  func(next int) error {
+  if contextOn{m.specContext.observe(generated,next)}
   if learnDraft && len(generated)>=2 {m.specLearned.observe(generated[len(generated)-2],generated[len(generated)-1],next)}
 		generated = append(generated, next)
 		history = append(history, next)
@@ -3101,7 +3122,7 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 			saveCache()
 			return generated, stats, hitEOS, fmt.Errorf("architecture qwen4exp: sampler returned %d", next)
 		}
-		if earlyLearnOn {m.earlyLearner.observe(step.Early,next)}
+		if earlyLearnOn && len(generated)>0 {m.earlyLearner.observe(step.Early,next)}
 		if isEOS[next] {
 			hitEOS = true
 			break
@@ -3123,16 +3144,19 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
              if sourceLearning{draftLimit=max(draftLimit,consensusCost.draftLimit(),learnedCost.draftLimit())}
             }
             draft,source:=adaptiveNgramDraftSource(history,min(draftLimit,maxNew-len(generated)),next,specMode=="auto")
+            if contextOn&&contextCost.cooldown==0{
+             if proposal:=m.specContext.draft(generated,next,min(contextCost.draftLimit(),maxNew-len(generated)));len(proposal)>len(draft){draft,source=proposal,5}
+            }
             if learnDraft && len(draft)<2 && learnedCost.cooldown==0 {
              draft=m.specLearned.draft(history,next,min(learnedCost.draftLimit(),maxNew-len(generated)));if len(draft)>=2{source=3}
             }
             if cheapOn&&len(draft)<2&&cheapCost.cooldown==0{
              draft=m.earlyLearner.cheapDraft(next,min(cheapCost.draftLimit(),maxNew-len(generated)));if len(draft)>=2{source=4}
             }
-            if source==4{cost=&cheapCost}else if source==3{cost=&learnedCost}else if sourceLearning{if source==1{cost=&consensusCost}else if source==2{cost=&successorCost}}
+            if source==5{cost=&contextCost}else if source==4{cost=&cheapCost}else if source==3{cost=&learnedCost}else if sourceLearning{if source==1{cost=&consensusCost}else if source==2{cost=&successorCost}}
             allowed:=true
             if specMode=="auto"{
-             for _,p:=range []*speculativeCostPolicy{&specCost,&consensusCost,&successorCost,&learnedCost,&cheapCost}{
+             for _,p:=range []*speculativeCostPolicy{&specCost,&consensusCost,&successorCost,&learnedCost,&cheapCost,&contextCost}{
               if p==cost && len(draft)>=2{allowed=p.allow()}else if p.cooldown>0{p.cooldown--;specCooldownSkips.Add(1)}
              }
              if len(draft)>cost.draftLimit(){draft=draft[:cost.draftLimit()]}
@@ -3189,7 +3213,8 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
       sampledSpecReplays.Add(int64(len(pendingSamples)))
      }
      if specMode=="auto"&&accepted==0{cost.observeVerified(len(draft),accepted,time.Since(trialStart))}
-					if source==4{cheapSpecTrials.Add(1);cheapSpecAccepted.Add(int64(max(0,accepted-1)))}
+					if source==5{contextSpecTrials.Add(1);contextSpecAccepted.Add(int64(max(0,accepted-1)))}
+     if source==4{cheapSpecTrials.Add(1);cheapSpecAccepted.Add(int64(max(0,accepted-1)))}
      if source==3{learnedSpecTrials.Add(1);learnedSpecAccepted.Add(int64(max(0,accepted-1)))}
      recordSpeculative(len(draft),accepted)
 					if accepted>0{
@@ -3250,7 +3275,7 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 		fedIDs = append(fedIDs, next)
   checkpointDecode()
   elapsed:=time.Since(normalStart)
-  if specMode=="auto"{specCost.observeNormal(elapsed);consensusCost.observeNormal(elapsed);successorCost.observeNormal(elapsed);learnedCost.observeNormal(elapsed);cheapCost.observeNormal(elapsed)}
+  if specMode=="auto"{specCost.observeNormal(elapsed);consensusCost.observeNormal(elapsed);successorCost.observeNormal(elapsed);learnedCost.observeNormal(elapsed);cheapCost.observeNormal(elapsed);contextCost.observeNormal(elapsed)}
   if earlyOn{earlyCost.observeNormal(elapsed)}
 	}
 	saveCache()
@@ -3360,7 +3385,10 @@ func loadQwen4ModelShards(set *shardSet) (*qwen4Model, error) {
 		prefetchExpertsMode:func(layer int,choices []ExpertChoice,decode bool){
 			if expCache!=nil {set.prefetchNextLayerPlan(layer,choices,expCache.stagePredicted,decode)} else {set.prefetchNextLayerPlan(layer,choices,nil,decode)}
 		},
-		prefetchFar: func(plans []lookaheadForecast,remaining int64,decode bool) int64 {
+		skipFarScore:func(layer int)bool{
+   return speedEnvEnabled("LIGHTLLAMA_METAL_FAR_SCORE_SKIP")&&speedEnvEnabled("LIGHTLLAMA_METAL_WARM_PLAN")&&set.index!=nil&&set.index.skipWarmFarPlan(layer)
+  },
+  prefetchFar: func(plans []lookaheadForecast,remaining int64,decode bool) int64 {
 			if expCache!=nil {return set.prefetchLookahead(plans,expCache.stagePredicted,remaining,decode)};return set.prefetchLookahead(plans,nil,remaining,decode)
 		},
 		recordExperts: func(layer int, choices []ExpertChoice) {
@@ -3447,7 +3475,7 @@ func loadQwen4ModelShards(set *shardSet) (*qwen4Model, error) {
  if exit:=qwen4EarlyExit(cfg.Layers);exit>0&&speedEnvEnabled("LIGHTLLAMA_SPEC_LEARN_PERSIST"){
   m.earlyLearner.attachStore(earlyDraftStorePath(set.Model,exit,cfg.Vocab,cfg.Hidden,cfg.Layers),cfg.Vocab)
  }
-	if speedEnvEnabled("LIGHTLLAMA_SPEC_LEARN_PERSIST")&&speedEnvEnabled("LIGHTLLAMA_SPEC_LEARNED_PERSIST")&&speedEnvEnabled("LIGHTLLAMA_SPEC_LEARNED"){m.specLearned.attachStore(specTransitionStorePath(set.Model,cfg.Vocab,cfg.Hidden,cfg.Layers),cfg.Vocab)}
+	if speedEnvEnabled("LIGHTLLAMA_SPEC_LEARN_PERSIST")&&speedEnvEnabled("LIGHTLLAMA_SPEC_LEARNED_PERSIST")&&speedEnvEnabled("LIGHTLLAMA_SPEC_LEARNED"){m.specLearned.attachStore(specTransitionStorePath(set.Model,cfg.Vocab,cfg.Hidden,cfg.Layers),cfg.Vocab);if speedEnvEnabled("LIGHTLLAMA_SPEC_CONTEXT"){m.specContext.attach(specContextPath(set.Model,cfg.Vocab,cfg.Hidden,cfg.Layers),cfg.Vocab)}}
  m.gpuExpertNamespace=set.gpuNamespace.Load()
 	m.gpuTrunkNamespace=nextGPUWeightNamespace.Add(1)
 	return m, nil

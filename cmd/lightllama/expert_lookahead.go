@@ -239,7 +239,7 @@ func (p *expertLookahead) observe(frame *expertLookaheadFrame, layer int, choice
 // This is a conservative feedback heuristic, not a measured per-horizon
 // causal speed-up. Global late-wait counters may include other sessions;
 // exact inference is independent of every decision here.
-var lookaheadLeadChanges atomic.Int64
+var lookaheadLeadChanges,lookaheadWarmScoreSkipped atomic.Int64
 func (p *expertLookahead) updateLead(frame *expertLookaheadFrame,layer int,batch bool){
  ns:=&p.layerNSDecode
  if batch {ns=&p.layerNSBatch}

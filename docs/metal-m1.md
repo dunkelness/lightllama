@@ -164,3 +164,34 @@ bitwise comparison against singleton GPU outputs guards each shape; a failure
 disables this optional path and keeps the existing projection path.
 Disable with `LIGHTLLAMA_METAL_HC_MULTI=0`. Native Metal validation and speed
 measurements must be performed on the target Mac.
+
+### Decode 1.72 → next iteration
+
+`decode-172` disables the new switches while retaining the existing
+multi-position HC path; `decode-3ts` enables them. The name denotes the goal,
+not measured throughput. The profile comparison is not an older build.
+Run multiple repetitions and compare exact token hashes.
+
+- `LIGHTLLAMA_METAL_MOE_SHARED_JOIN` opportunistically joins one or two cold
+  siblings with the shared and resident experts. The measured join policy
+  backs off if the short bounded wait does not save a command.
+- `LIGHTLLAMA_METAL_MOE_SPEC_SHARED` fills spare slots in short speculative
+  MoE groups with shared FFN positions. Missing slots use the original FFN.
+- `LIGHTLLAMA_SPEC_SAMPLED_LEARNING` allows exact emitted-token sketch
+  learning and cheap proposals under stochastic sampling. The split
+  intermediate verifier remains greedy-only.
+- `LIGHTLLAMA_SPEC_CONTEXT` learns four-token generated contexts, including
+  across restarts. Single observations require a chain of at least two
+  proposed successors. Full target sampling and rollback are mandatory.
+  The local owner-only cache is governed by the existing learned-persistence
+  flags; no prompt tokens are inserted into this new context cache.
+- `LIGHTLLAMA_METAL_FAR_SCORE_SKIP` skips optional warm far-horizon scoring
+  when scheduling would already skip it, but preserves all routing training
+  and periodic scoring probes.
+
+The optional `decode-memory` profile tests a larger overlap credit up to
+1536 MiB (rather than 768 MiB) with
+`LIGHTLLAMA_METAL_SHARED_BUDGET_EXTENDED=1`. The real measured shared pages
+and available headroom still bound the credit; pressure revokes it.
+Use it only with healthy memory telemetry, and monitor memory pressure/swap.
+Native Metal and large-model speed are still measured on the Mac.

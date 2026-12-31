@@ -1070,6 +1070,20 @@ func TestGPUSpecMoEIndependentInputs(t *testing.T){
  got,_,_,err:=moeForwardLogitsBatchOnRoute(xs,logits,2,2,routerConfig{},src,nil,8)
  if err!=nil||f.distinctCalls!=1||d.commands.Load()!=before+1||loads.Load()!=0{t.Fatalf("expected one command, no fetch: calls=%d commands=%d loads=%d err=%v",f.distinctCalls,d.commands.Load()-before,loads.Load(),err)}
  for i:=range got{closeEnough(t,got[i],want[i])}
+ // The same group can carry both shared FFN positions without a
+ // separate command. All slots are bit-identical to reference.
+ g,_:=testQ4KMatrix(t,256,512,501);u,_:=testQ4KMatrix(t,256,512,502);down,_:=testQ4KMatrix(t,512,256,503)
+ var shared []weightMatrix
+ for j,q:=range []*quantMatrix{g,u,down}{q.gpuIdentity=gpuWeightIdentity{9,-2,j+1,0}}
+ tmp:=make([]float32,512)
+ sharedWant:=make([][]float32,len(xs))
+ for i,x:=range xs{if !d.tryFFN(g,u,down,x,tmp){t.Fatal("warm shared")};sharedWant[i]=append([]float32(nil),tmp...)}
+ for _,q:=range []*quantMatrix{g,u,down}{qq:=q;w,ok:=residentTrunkMatrix(q.gpuIdentity,q.rows,q.cols,func()(weightMatrix,error){return weightMatrix{q:qq,rows:qq.rows,cols:qq.cols},nil});if !ok{t.Fatal("shared proxy")};shared=append(shared,w)}
+ batch:=&sharedSpecBatch{weights:shared,results:make([][]float32,len(xs))}
+ before=d.commands.Load()
+ got,_,_,err=moeForwardLogitsBatchShared(xs,logits,2,2,routerConfig{},src,nil,batch,8)
+ if err!=nil||d.commands.Load()!=before+1{t.Fatalf("shared spec command count %d %v",d.commands.Load()-before,err)}
+ for i:=range got{closeEnough(t,got[i],want[i]);if !sameFloatBits(batch.results[i],sharedWant[i]){t.Fatal("shared spec changed output")}}
  f.failDistinct=true
  var entries []*gpuCacheEntry
  for _,p:=range d.reserveResidentExperts(8,2,[]int{0,1},512){entries=append(entries,p.entries[:]...)}

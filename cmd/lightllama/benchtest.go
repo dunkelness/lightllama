@@ -58,7 +58,7 @@ func parseBenchtest(args []string, out io.Writer) (benchtestOptions,error) {
  if len(args)>0 && !strings.HasPrefix(args[0],"-"){o.model=args[0];args=args[1:]}
  f:=flag.NewFlagSet("benchtest",flag.ContinueOnError);f.SetOutput(out)
  f.StringVar(&o.backend,"backend",o.backend,"auto, metal or cpu")
- f.StringVar(&o.profiles,"profiles","","comma-separated: auto,spec-off,prefill-tune-off,ml-alt,prefetch-off,ram-only-off,deadline-off,adaptive-off,prefill-64,prefill-128,prefill-tune,rows-off,lookahead-static,cache-coord-off,time-budget-off,stage-probe-off,spec-auto,spec-ngram,spec-head,spec-partial-off,ple-pipeline-off,spec-early,spec-early-learned,resident-prefill-off,heat-off,stage-join-off,coalesce-static,layer-probe-20,model-rows-off,early-stage-off,decode-prev,decode-fast,decode-next,decode-current,decode-ssm-interleave")
+ f.StringVar(&o.profiles,"profiles","","comma-separated: auto,spec-off,prefill-tune-off,ml-alt,prefetch-off,ram-only-off,deadline-off,adaptive-off,prefill-64,prefill-128,prefill-tune,rows-off,lookahead-static,cache-coord-off,time-budget-off,stage-probe-off,spec-auto,spec-ngram,spec-head,spec-partial-off,ple-pipeline-off,spec-early,spec-early-learned,resident-prefill-off,heat-off,stage-join-off,coalesce-static,layer-probe-20,model-rows-off,early-stage-off,decode-prev,decode-fast,decode-next,decode-current,decode-172,decode-3ts,decode-memory,decode-ssm-interleave")
  f.IntVar(&o.repeat,"repeat",1,"repetitions per profile (3+ recommended)")
  f.IntVar(&o.maxNew,"max-new",64,"max generated tokens per run")
  f.IntVar(&o.timeout,"timeout",600,"timeout seconds per child")
@@ -83,6 +83,9 @@ func benchtestProfiles(o benchtestOptions)([]benchtestProfile,error){
   "decode-fast":{"LIGHTLLAMA_METAL_SHARED_WEIGHTS":"1","LIGHTLLAMA_METAL_MOE_SHARED_PARTIAL":"1","LIGHTLLAMA_METAL_HEAT_EVICTION":"1","LIGHTLLAMA_METAL_SHARED_BUDGET":"1","LIGHTLLAMA_METAL_QUIET_WARM_PLAN":"1","LIGHTLLAMA_QWEN4_SSM_VECTOR_CACHE":"1"},
   "decode-current":{"LIGHTLLAMA_METAL_SHARED_WEIGHTS":"1","LIGHTLLAMA_METAL_HC_MULTI":"0","LIGHTLLAMA_SPEC_EARLY_CHEAP":"0","LIGHTLLAMA_SPEC_LEARNED_PERSIST":"0","LIGHTLLAMA_SPEC_EARLY_SPLIT":"1"},
   "decode-next":{"LIGHTLLAMA_METAL_SHARED_WEIGHTS":"1","LIGHTLLAMA_METAL_HC_MULTI":"1","LIGHTLLAMA_SPEC_EARLY_CHEAP":"1","LIGHTLLAMA_SPEC_LEARNED_PERSIST":"1","LIGHTLLAMA_SPEC_EARLY_SPLIT":"0"},
+  "decode-172":{"LIGHTLLAMA_METAL_SHARED_WEIGHTS":"1","LIGHTLLAMA_METAL_MOE_SHARED_JOIN":"0","LIGHTLLAMA_METAL_MOE_SPEC_SHARED":"0","LIGHTLLAMA_SPEC_SAMPLED_LEARNING":"0","LIGHTLLAMA_SPEC_CONTEXT":"0","LIGHTLLAMA_METAL_FAR_SCORE_SKIP":"0"},
+  "decode-3ts":{"LIGHTLLAMA_METAL_SHARED_WEIGHTS":"1","LIGHTLLAMA_METAL_MOE_SHARED_JOIN":"1","LIGHTLLAMA_METAL_MOE_SPEC_SHARED":"1","LIGHTLLAMA_SPEC_SAMPLED_LEARNING":"1","LIGHTLLAMA_SPEC_CONTEXT":"1","LIGHTLLAMA_METAL_FAR_SCORE_SKIP":"1"},
+  "decode-memory":{"LIGHTLLAMA_METAL_SHARED_WEIGHTS":"1","LIGHTLLAMA_METAL_SHARED_BUDGET_EXTENDED":"1"},
   "decode-ssm-interleave":{"LIGHTLLAMA_METAL_SHARED_WEIGHTS":"1","LIGHTLLAMA_SSM_INTERLEAVE":"1"},
   "spec-off":{"LIGHTLLAMA_SPECULATIVE":"off"},
   "prefill-tune-off":{"LIGHTLLAMA_PREFILL_AUTOTUNE":"0"},
