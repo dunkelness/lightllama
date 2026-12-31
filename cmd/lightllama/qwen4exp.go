@@ -161,7 +161,11 @@ type qwen4Model struct {
 	prefillTune prefillChunkTuner
  specTuneMu sync.Mutex
  specTune speculativeCostPolicy
- specConsensusTune,specSuccessorTune speculativeCostPolicy
+ specConsensusTune,specSuccessorTune,specLearnedTune speculativeCostPolicy
+ specLearned specTransitionLearner
+ vectorMu sync.Mutex
+ vectors map[string][]float32
+ vectorBytes int
  earlySpecTuneMu sync.Mutex
  earlySpecTune speculativeCostPolicy
  earlyLearner earlyDraftLearner
@@ -653,6 +657,18 @@ func (m *qwen4Model) loadHC(prefix string, hasInject bool) (hcWeights, error) {
 }
 
 func (m *qwen4Model) getChecked(name string, want int) ([]float32, error) {
+ // The raw cache retains quantized bytes; these tiny immutable vectors
+ // otherwise require dequantization and cache locking on every layer.
+ cached:=m.src.getRaw!=nil && want>0 && want<=65536 &&
+  (strings.Contains(name,"norm") || strings.HasSuffix(name,"ffn_gate_inp_shexp.weight") || strings.HasSuffix(name,"ple_conv1d.weight")) &&
+  speedEnvEnabled("LIGHTLLAMA_QWEN4_VECTOR_CACHE")
+ if cached {
+  m.vectorMu.Lock()
+  if nativeResources.level.Load()!=0 {m.vectors=nil;m.vectorBytes=0;cached=false}
+  v:=m.vectors[name]
+  m.vectorMu.Unlock()
+  if cached&&len(v)==want{return v,nil}
+ }
 	// Vectors (norms, gates) are small but numerous and were re-read
 	// from SSD + dequantized every token through src.get, bypassing
 	// the trunk RAM cache. Serve them from the cached raw bytes when
@@ -661,6 +677,14 @@ func (m *qwen4Model) getChecked(name string, want int) ([]float32, error) {
 	if m.src.getRaw != nil {
 		if t, data, err := m.src.getRaw(name); err == nil {
 			if vals, derr := dequantTensor(t, data); derr == nil && len(vals) == want {
+    if cached {
+     m.vectorMu.Lock()
+     if nativeResources.level.Load()==0 && m.vectors[name]==nil && m.vectorBytes+len(vals)*4<=8<<20 {
+      if m.vectors==nil{m.vectors=make(map[string][]float32)}
+      m.vectors[name]=vals;m.vectorBytes+=len(vals)*4
+     }
+     m.vectorMu.Unlock()
+    }
 				return vals, nil
 			}
 		}
@@ -2994,10 +3018,10 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
  }
 	stochastic:=cfg.sanitized().Temperature>0
  specOn := specMode != "" && (!stochastic || speedEnvEnabled("LIGHTLLAMA_SPEC_SAMPLED"))
-	var specCost,consensusCost,successorCost speculativeCostPolicy
+	var specCost,consensusCost,successorCost,learnedCost speculativeCostPolicy
  if specMode=="auto" {
-  m.specTuneMu.Lock();specCost,consensusCost,successorCost=m.specTune,m.specConsensusTune,m.specSuccessorTune;m.specTuneMu.Unlock()
-  defer func(){m.specTuneMu.Lock();m.specTune,m.specConsensusTune,m.specSuccessorTune=specCost,consensusCost,successorCost;m.specTuneMu.Unlock()}()
+  m.specTuneMu.Lock();specCost,consensusCost,successorCost,learnedCost=m.specTune,m.specConsensusTune,m.specSuccessorTune,m.specLearnedTune;m.specTuneMu.Unlock()
+  defer func(){m.specTuneMu.Lock();m.specTune,m.specConsensusTune,m.specSuccessorTune,m.specLearnedTune=specCost,consensusCost,successorCost,learnedCost;m.specTuneMu.Unlock()}()
  }
 	earlyExit:=qwen4EarlyExit(m.Cfg.Layers)
  earlyLearnOn:=earlyExit>0&&cfg.sanitized().Temperature<=0
@@ -3016,7 +3040,9 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
  // continuation. Replay that target draw after rollback (including
  // the no-journal case) rather than advancing the RNG a second time.
  var pendingSamples []int
+ learnDraft:=specMode=="auto" && specOn && speedEnvEnabled("LIGHTLLAMA_SPEC_LEARNED")
  emit :=  func(next int) error {
+  if learnDraft && len(history)>=2 {m.specLearned.observe(history[len(history)-2],history[len(history)-1],next)}
 		generated = append(generated, next)
 		history = append(history, next)
 		if onToken != nil {
@@ -3051,13 +3077,16 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
             sourceLearning:=speedEnvEnabled("LIGHTLLAMA_SPEC_SOURCE_LEARNING")
             if specMode=="auto"{
              draftLimit=specCost.draftLimit()
-             if sourceLearning{draftLimit=max(draftLimit,consensusCost.draftLimit())}
+             if sourceLearning{draftLimit=max(draftLimit,consensusCost.draftLimit(),learnedCost.draftLimit())}
             }
             draft,source:=adaptiveNgramDraftSource(history,min(draftLimit,maxNew-len(generated)),next,specMode=="auto")
-            if sourceLearning{if source==1{cost=&consensusCost}else if source==2{cost=&successorCost}}
+            if learnDraft && len(draft)<2 && learnedCost.cooldown==0 {
+             draft=m.specLearned.draft(history,next,min(learnedCost.draftLimit(),maxNew-len(generated)));if len(draft)>=2{source=3}
+            }
+            if source==3{cost=&learnedCost}else if sourceLearning{if source==1{cost=&consensusCost}else if source==2{cost=&successorCost}}
             allowed:=true
             if specMode=="auto"{
-             for _,p:=range []*speculativeCostPolicy{&specCost,&consensusCost,&successorCost}{
+             for _,p:=range []*speculativeCostPolicy{&specCost,&consensusCost,&successorCost,&learnedCost}{
               if p==cost && len(draft)>=2{allowed=p.allow()}else if p.cooldown>0{p.cooldown--;specCooldownSkips.Add(1)}
              }
              if len(draft)>cost.draftLimit(){draft=draft[:cost.draftLimit()]}
@@ -3162,7 +3191,7 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 		}
 		normalStart:=time.Now()
 		step, err = m.Forward(next, st)
-		if specMode=="auto" && err==nil {elapsed:=time.Since(normalStart);specCost.observeNormal(elapsed);consensusCost.observeNormal(elapsed);successorCost.observeNormal(elapsed)}
+		if specMode=="auto" && err==nil {elapsed:=time.Since(normalStart);specCost.observeNormal(elapsed);consensusCost.observeNormal(elapsed);successorCost.observeNormal(elapsed);learnedCost.observeNormal(elapsed)}
 		if earlyOn&&err==nil{earlyCost.observeNormal(time.Since(normalStart))}
 		stats.add(step.Stats)
 		if err != nil {
@@ -3318,7 +3347,7 @@ func loadQwen4ModelShards(set *shardSet) (*qwen4Model, error) {
 			return chunkedLMHeadQuantized(h, cfg.Vocab, cfg.Hidden, lmHeadChunkRows, headType, headRaw,headNamespace)
 		}
   src.lmHeadMulti=func(xs [][]float32)([][]float32,bool){
-   if os.Getenv("LIGHTLLAMA_METAL_SPEC_HEAD_MULTI")!="1" || !speedEnvEnabled("LIGHTLLAMA_METAL_HEAD_MERGE") || !speedEnvEnabled("LIGHTLLAMA_METAL_STABLE_WEIGHTS") || !speedEnvEnabled("LIGHTLLAMA_METAL_HEAD_BATCH"){return nil,false}
+   if !speedEnvEnabled("LIGHTLLAMA_METAL_SPEC_HEAD_MULTI") || !speedEnvEnabled("LIGHTLLAMA_METAL_HEAD_MERGE") || !speedEnvEnabled("LIGHTLLAMA_METAL_STABLE_WEIGHTS") || !speedEnvEnabled("LIGHTLLAMA_METAL_HEAD_BATCH"){return nil,false}
    d:=activeGPUDispatcher.Load();if d==nil{return nil,false}
    ranges,ok:=mergedHeadRanges(cfg.Vocab,cfg.Hidden,headType)
    if !ok{return nil,false}

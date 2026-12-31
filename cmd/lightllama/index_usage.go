@@ -52,6 +52,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -140,13 +141,23 @@ func (s *indexUseStats) ensure() {
 // indexExpertKey is the Counts/Coactive key for one expert. Layer is
 // part of the key because expert ids repeat in every layer.
 func indexExpertKey(layer, expert int) string {
-	return fmt.Sprintf("L%d.E%d", layer, expert)
+	return "L" + strconv.Itoa(layer) + ".E" + strconv.Itoa(expert)
 }
 
 func parseIndexExpertKey(key string) (layer, expert int, ok bool) {
-	var l, e int
-	n, err := fmt.Sscanf(key, "L%d.E%d", &l, &e)
-	if err != nil || n != 2 || indexExpertKey(l, e) != key {
+	if len(key) < 5 || key[0] != 'L' {
+		return 0, 0, false
+	}
+	lstr, estr, found := strings.Cut(key[1:], ".E")
+	if !found {
+		return 0, 0, false
+	}
+	l, err := strconv.Atoi(lstr)
+	if err != nil || strconv.Itoa(l) != lstr {
+		return 0, 0, false
+	}
+	e, err := strconv.Atoi(estr)
+	if err != nil || strconv.Itoa(e) != estr {
 		return 0, 0, false
 	}
 	return l, e, true
@@ -567,21 +578,42 @@ func (s *indexUseStats) predictLayer(targetLayer int, prevExperts []int, topic s
 	weights := opts.Weights.normalized()
 	topic = indexTopicKey(topic)
 
-	candidates := map[int]bool{}
-	for key := range s.Counts {
-		if l, e, ok := parseIndexExpertKey(key); ok && l == targetLayer {
-			candidates[e] = true
+	// Parse only this layer; materialize numeric history once, including
+	// coactivation peers, rather than formatting keys inside the nested loop.
+	prefix := "L" + strconv.Itoa(targetLayer) + ".E"
+	candidates := make(map[int]bool, max(0, opts.NumExperts))
+	counts := make(map[int]int64, max(0, opts.NumExperts))
+	topicCounts := make(map[int]int64)
+	for key, count := range s.Counts {
+		if strings.HasPrefix(key, prefix) {
+			if _, e, ok := parseIndexExpertKey(key); ok {
+				candidates[e] = true
+				counts[e] = count
+			}
 		}
 	}
+	type transitionRow struct {
+		counts map[int]int64
+		n      int64
+	}
+	rows := make([]transitionRow, 0, len(prevExperts))
 	for _, p := range prevExperts {
-		for e := range s.Transitions[indexExpertKey(targetLayer-1, p)] {
+		key := indexExpertKey(targetLayer-1, p)
+		row := s.Transitions[key]
+		for e := range row {
 			candidates[e] = true
+		}
+		if n := s.Counts[key]; len(row) > 0 && n != 0 {
+			rows = append(rows, transitionRow{row, n})
 		}
 	}
 	if topic != "" {
-		for key := range s.Topics[topic] {
-			if l, e, ok := parseIndexExpertKey(key); ok && l == targetLayer {
-				candidates[e] = true
+		for key, count := range s.Topics[topic] {
+			if strings.HasPrefix(key, prefix) {
+				if _, e, ok := parseIndexExpertKey(key); ok {
+					candidates[e] = true
+					topicCounts[e] = count
+				}
 			}
 		}
 	}
@@ -592,7 +624,15 @@ func (s *indexUseStats) predictLayer(targetLayer int, prevExperts []int, topic s
 		return nil
 	}
 
-	routings := s.layerRoutings(targetLayer)
+	routings := s.LayerRoutings[targetLayer]
+	if routings <= 0 {
+		routings = 0
+		for _, count := range counts {
+			if count > routings {
+				routings = count
+			}
+		}
+	}
 	topicRoutings := int64(0)
 	if topic != "" {
 		topicRoutings = s.TopicLayerRoutings[topic][targetLayer]
@@ -607,7 +647,7 @@ func (s *indexUseStats) predictLayer(targetLayer int, prevExperts []int, topic s
 	preds := make([]indexExpertPrediction, 0, len(candidates))
 	for e := range candidates {
 		key := indexExpertKey(targetLayer, e)
-		count := s.Counts[key]
+		count := counts[e]
 		pred := indexExpertPrediction{Layer: targetLayer, Expert: e}
 		pred.History = (float64(count) + alpha) / (float64(routings) + alpha*float64(universe))
 
@@ -623,14 +663,9 @@ func (s *indexUseStats) predictLayer(targetLayer int, prevExperts []int, topic s
 		// Transition: average P(e next | p fired) over prev experts
 		// that have any transition data.
 		var transSum float64
-		transN := 0
-		for _, p := range prevExperts {
-			prevKey := indexExpertKey(targetLayer-1, p)
-			if len(s.Transitions[prevKey]) == 0 || s.Counts[prevKey] == 0 {
-				continue
-			}
-			transSum += float64(s.Transitions[prevKey][e]) / float64(s.Counts[prevKey])
-			transN++
+		transN := len(rows)
+		for _, row := range rows {
+			transSum += float64(row.counts[e]) / float64(row.n)
 		}
 		if transN > 0 {
 			pred.Transition = transSum / float64(transN)
@@ -648,7 +683,7 @@ func (s *indexUseStats) predictLayer(targetLayer int, prevExperts []int, topic s
 				if share > 1 {
 					share = 1
 				}
-				peerRate := float64(s.Counts[indexExpertKey(targetLayer, peer)]) / float64(maxInt64(routings, 1))
+				peerRate := float64(counts[peer]) / float64(maxInt64(routings, 1))
 				num += share * peerRate
 				den += share
 			}
@@ -659,7 +694,7 @@ func (s *indexUseStats) predictLayer(targetLayer int, prevExperts []int, topic s
 		}
 
 		if topicRoutings > 0 {
-			pred.Topic = float64(s.Topics[topic][key]) / float64(topicRoutings)
+			pred.Topic = float64(topicCounts[e]) / float64(topicRoutings)
 			add(weights.Topic, pred.Topic, true)
 		}
 
@@ -716,7 +751,11 @@ func (s *indexUseStats) layerRoutings(layer int) int64 {
 		return n
 	}
 	var max int64
+	prefix := "L" + strconv.Itoa(layer) + ".E"
 	for key, count := range s.Counts {
+		if !strings.HasPrefix(key, prefix) {
+			continue
+		}
 		if l, _, ok := parseIndexExpertKey(key); ok && l == layer && count > max {
 			max = count
 		}

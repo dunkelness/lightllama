@@ -364,14 +364,26 @@ func calibrateProbs(ranked []predictedExpert,expectedK int) {
  }
  ph:=math.Exp((ranked[len(ranked)-1].Score-1.5-ref)/predScoreTemp)
  target:=float64(expectedK)
+ // Safeguarded Newton: preserve the bracket and the same probability
+ // tolerance, but use the logistic derivative to avoid dozens of scans.
+ mid:=(lo+hi)/2
  for i:=0;i<80;i++ {
-  mid:=(lo+hi)/2
   if mid==lo||mid==hi {break}
   x:=math.Exp((mid-ref)/predScoreTemp)
-  sum:=float64(phantoms)*ph/(ph+x)
-  for _,e:=range exps {sum+=e/(e+x)}
+  pp:=ph/(ph+x)
+  sum:=float64(phantoms)*pp
+  slope:=float64(phantoms)*pp*(1-pp)
+  for _,e:=range exps {p:=e/(e+x);sum+=p;slope+=p*(1-p)}
   if math.Abs(sum-target)<1e-10 {lo,hi=mid,mid;break}
   if sum>target {lo=mid}else{hi=mid}
+  next:=(lo+hi)/2
+  // Avoid Newton's slow saturated-tail steps and retain bisection
+  // convergence for ill-conditioned or out-of-range target masses.
+  if i<16 && slope>1e-12 {
+   n:=mid+(sum-target)*predScoreTemp/slope
+   if n>lo && n<hi {next=n}
+  }
+  mid=next
  }
  x:=math.Exp(((lo+hi)/2-ref)/predScoreTemp)
  for i,e:=range exps {ranked[i].Prob=e/(e+x)}

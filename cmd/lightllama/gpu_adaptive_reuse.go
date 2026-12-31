@@ -39,15 +39,36 @@ func (d *gpuDispatcher) tryResidentHeadMulti(ns uint64,typ uint32,hidden,vocab i
  flatX:=make([]float32,len(xs)*hidden)
  results:=make([][]float32,len(xs))
  for i,x:=range xs {copy(flatX[i*hidden:],x);results[i]=make([]float32,vocab)}
+ // One command can cover all resident head extents and all positions.
+ // If a driver cannot encode that shape, retain the per-extent path.
+ var grouped []float32
+ groupFailureKey:=[5]uint64{ns,uint64(typ),0,uint64(vocab),uint64(len(xs))|1<<62}
+ _,groupFailed:=d.headMultiChecks.Load(groupFailureKey)
+ if multi,ok:=d.backend.(gpu.ResidentProjectionMultiBackend);ok && !groupFailed && len(entries)>=2 && len(entries)<=8 {
+  matrices:=make([]gpu.ResidentMatrix,len(entries))
+  for i,e:=range entries {matrices[i]=e.mat}
+  out:=make([]float32,len(xs)*vocab)
+  start:=time.Now()
+  err:=multi.MatVecProjectionMultiQ(context.Background(),matrices,flatX,out,len(xs))
+  d.commandWallNS.Add(int64(time.Since(start)));d.commands.Add(1)
+  if err==nil{grouped=out}else{d.headMultiChecks.Store(groupFailureKey,true)}
+ }
  for i,e:=range entries {
   r:=ranges[i];flatOut:=make([]float32,len(xs)*r.count)
-  start:=time.Now()
-  err:=b.MatVecMultiQ(context.Background(),e.mat,flatX,flatOut,len(xs))
-  d.commandWallNS.Add(int64(time.Since(start)));d.commands.Add(1)
-  if err!=nil {d.headMultiFailed.Store(true);gpuHeadMultiRejects.Add(1);return nil,false}
+  var start time.Time
+  var err error
+  if grouped!=nil{
+   for j:=range xs{copy(flatOut[j*r.count:(j+1)*r.count],grouped[j*vocab+r.start:j*vocab+r.start+r.count])}
+  }else{
+   start=time.Now()
+   err=b.MatVecMultiQ(context.Background(),e.mat,flatX,flatOut,len(xs))
+   d.commandWallNS.Add(int64(time.Since(start)));d.commands.Add(1)
+   if err!=nil {d.headMultiFailed.Store(true);gpuHeadMultiRejects.Add(1);return nil,false}
+  }
   // Shape, namespace, quantization and candidate count matter. Include the
   // merged range so each immutable head extent gets a full first-use check.
   key:=[5]uint64{ns,uint64(typ),uint64(r.start),uint64(r.count),uint64(len(xs))}
+  if grouped!=nil {key[4]|=1<<63}
   if _,verified:=d.headMultiChecks.Load(key);!verified {
    serial:=make([]float32,r.count)
    for j,x:=range xs {

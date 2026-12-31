@@ -54,3 +54,33 @@ with exact recurrent checkpoints, per-model draft cost learning across sessions,
 and larger layer-major prefill schedules. Require token identity and hardware
 benchmarks before promoting any experimental path. Five tokens/second remains
 a target, not a measured result.
+
+### Faster predictor and grouped exact verification
+
+The index predictor now builds numeric history/topic counts for only the target
+layer, resolves previous transition rows once and reuses numeric coactivation
+counts. The JSON sidecar format and all blending weights remain unchanged.
+The global predictor uses safeguarded Newton steps within its original logistic
+calibration bracket, retaining the bisection fallback. Neither predictor changes
+the target router or sampling policy.
+
+Qwen4 auto speculation now also learns bounded two-token contexts from committed
+output tokens across turns in a single model instance. Conflicting observations
+decay confidence; a separate measured cost/cooldown policy controls these
+proposals. All draft tokens still pass the full-target verifier (including RNG
+replay for sampled generation). Disable with `LIGHTLLAMA_SPEC_LEARNED=0`.
+
+Resident speculative LM-head multi-position verification is enabled by default
+on Metal and can group 2–8 merged head extents in one command. Each shape and
+execution path must pass exact bitwise logit comparison before reuse; unsupported
+grouping falls back to the original per-extent operation. Disable with
+`LIGHTLLAMA_METAL_SPEC_HEAD_MULTI=0`. Qwen4 also retains up to 8 MiB of
+immutable dequantized small vectors, bypassing repeat raw-cache reads; the
+cache clears under resource pressure (`LIGHTLLAMA_QWEN4_VECTOR_CACHE=0`
+disables it).
+
+On Linux amd64, the dense synthetic 40-layer/256-expert index prediction
+benchmark measured 11.56 ms/op before vs 0.69 ms/op after. This is a
+microbenchmark, not an M1 decode throughput measurement. Compare
+`plan_predict_s`, `route_plan_join_s`, `spec_head_multi_groups`, `commands`,
+`decode_tok_s` and `ttft_s` on identical warm M1 runs.
