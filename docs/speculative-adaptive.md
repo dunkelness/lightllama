@@ -84,3 +84,47 @@ benchmark measured 11.56 ms/op before vs 0.69 ms/op after. This is a
 microbenchmark, not an M1 decode throughput measurement. Compare
 `plan_predict_s`, `route_plan_join_s`, `spec_head_multi_groups`, `commands`,
 `decode_tok_s` and `ttft_s` on identical warm M1 runs.
+
+### Warm decode after the 1.45 tok/s regression
+
+The latest M1 measurement showed plan prediction down to 3.855 s and
+route-plan join down to 0, yet GPU call wall sum increased to 88.355 s.
+Do not interpret overlapping call sums as elapsed utilization. This round
+targets optional work and resident shared FFN dispatches:
+
+- A partial resident MoE batch can include the shared FFN in the same
+  command while actual cold expert reads run. Full-hot, CPU, unsupported
+  shape and failure paths retain their existing correct fallback. Disable
+  with `LIGHTLLAMA_METAL_MOE_SHARED_PARTIAL=0`.
+- On the 16 GiB Apple unified-memory profile with automatic budgets,
+  confirmed shared overlap can now earn the existing bounded GPU budget
+  credit (at most 768 MiB; only measured available memory and no pressure).
+  Opt out using `LIGHTLLAMA_METAL_SHARED_BUDGET=0`.
+- GPU eviction prefers colder entries among the oldest 16 transient
+  candidates; a stronger real-route heat score can promote a reupload.
+  Disable with `LIGHTLLAMA_METAL_HEAT_EVICTION=0`.
+- When the rolling demand hit rate is at least 99.8%, quiet warm planning
+  skips optional rank/stage work on three of four eligible layers.
+  Learning and periodic probes remain active. A cold burst exits the
+  quiet mode. Disable with `LIGHTLLAMA_METAL_QUIET_WARM_PLAN=0`.
+- SSM convolution, decay, bias and normalization weights now use the
+  bounded 16 MiB immutable small-vector cache. The existing source and
+  shape checks remain. Disable the SSM-specific path with
+  `LIGHTLLAMA_QWEN4_SSM_VECTOR_CACHE=0`.
+- Four-row interleaved SSM CPU arithmetic is bit-identical in the Linux
+  test, but its microbenchmark was nearly neutral on x86; it is **opt-in**
+  (`LIGHTLLAMA_SSM_INTERLEAVE=1`) until measured on Apple Silicon.
+
+Use the controlled A/B profiles (fresh processes, rotated order, same
+greedy prompt and generated token hash):
+
+```sh
+lightllama benchtest qwen4:35b-a3b --backend metal --profiles decode-prev,decode-fast --repeat 3 --max-new 130
+```
+
+These profiles toggle the new paths rather than changing the binary or
+clearing the disk cache. Compare median decode tok/s, identity, GPU
+commands, `partial_shared_moe_groups`, `quiet_warm_plans`,
+`ssm_core_sum_s`, `vector_cache_hits`, and memory pressure.
+The M1 is required to validate the real throughput and Metal numerical
+behavior. Linux reference backend tests do not establish 3 tok/s.

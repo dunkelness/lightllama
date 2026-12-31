@@ -2,6 +2,7 @@ package main
 
 import (
 	"os"
+ "runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -114,7 +115,7 @@ func startResourceCoordinator() {
 			if d := activeGPUDispatcher.Load(); d != nil && d.adaptiveBudget {
 				target:=resourceScaledBudget(d.baseBudget,level)
     capCredit:=int64(0)
-    if err==nil && gpu.SharedWeightsEnabled() && os.Getenv("LIGHTLLAMA_METAL_SHARED_BUDGET")=="1" {
+    if err==nil && gpu.SharedWeightsEnabled() && sharedBudgetEnabled(runtime.GOOS,runtime.GOARCH,s.TotalBytes) {
      capCredit=sharedBudgetCredit(s,level,sharedExpertPages.overlapBytes())
     }
     evictions:=d.evictions.Load()
@@ -134,6 +135,14 @@ func startResourceCoordinator() {
 			}
 		}()
 	})
+}
+
+// Explicit flags still win. Only the known 16 GiB Apple unified-memory
+// profile opts in automatically; the measured overlap and headroom gates
+// below never grant a credit when pressure telemetry is missing.
+func sharedBudgetEnabled(goos,goarch string,mem int64)bool{
+ if strings.TrimSpace(os.Getenv("LIGHTLLAMA_METAL_SHARED_BUDGET"))!="" {return speedEnvEnabled("LIGHTLLAMA_METAL_SHARED_BUDGET")}
+ return apple16GiBPerformance(goos,goarch,mem) && automaticResourceBudget("LIGHTLLAMA_EXPERT_RAM_CACHE_MB")
 }
 
 // Reclaim a bounded part of confirmed overlap, never historical upload

@@ -656,18 +656,20 @@ func (m *qwen4Model) loadHC(prefix string, hasInject bool) (hcWeights, error) {
 	return w, nil
 }
 
+var qwen4VectorCacheHits atomic.Int64
+
 func (m *qwen4Model) getChecked(name string, want int) ([]float32, error) {
  // The raw cache retains quantized bytes; these tiny immutable vectors
  // otherwise require dequantization and cache locking on every layer.
  cached:=m.src.getRaw!=nil && want>0 && want<=65536 &&
-  (strings.Contains(name,"norm") || strings.HasSuffix(name,"ffn_gate_inp_shexp.weight") || strings.HasSuffix(name,"ple_conv1d.weight")) &&
+  (strings.Contains(name,"norm") || strings.HasSuffix(name,"ffn_gate_inp_shexp.weight") || strings.HasSuffix(name,"ple_conv1d.weight") || strings.HasSuffix(name,"ssm_conv1d.weight") || strings.HasSuffix(name,"ssm_dt.bias") || strings.HasSuffix(name,"ssm_a")) &&
   speedEnvEnabled("LIGHTLLAMA_QWEN4_VECTOR_CACHE")
  if cached {
   m.vectorMu.Lock()
   if nativeResources.level.Load()!=0 {m.vectors=nil;m.vectorBytes=0;cached=false}
   v:=m.vectors[name]
   m.vectorMu.Unlock()
-  if cached&&len(v)==want{return v,nil}
+  if cached&&len(v)==want{qwen4VectorCacheHits.Add(1);return v,nil}
  }
 	// Vectors (norms, gates) are small but numerous and were re-read
 	// from SSD + dequantized every token through src.get, bypassing
@@ -679,7 +681,7 @@ func (m *qwen4Model) getChecked(name string, want int) ([]float32, error) {
 			if vals, derr := dequantTensor(t, data); derr == nil && len(vals) == want {
     if cached {
      m.vectorMu.Lock()
-     if nativeResources.level.Load()==0 && m.vectors[name]==nil && m.vectorBytes+len(vals)*4<=8<<20 {
+     if nativeResources.level.Load()==0 && m.vectors[name]==nil && m.vectorBytes+len(vals)*4<=16<<20 {
       if m.vectors==nil{m.vectors=make(map[string][]float32)}
       m.vectors[name]=vals;m.vectorBytes+=len(vals)*4
      }
@@ -697,6 +699,25 @@ func (m *qwen4Model) getChecked(name string, want int) ([]float32, error) {
 		return nil, fmt.Errorf("%s: %d values, want %d", name, len(vals), want)
 	}
 	return vals, nil
+}
+
+// SSM vectors were bypassing the model's raw/vector cache entirely.
+ // Only the four immutable vectors are served through getChecked; large
+ // matrices still use the original lazy resident/raw path.
+func (m *qwen4Model) loadSSM(layer int)(ssmWeights,error) {
+ cfg:=m.Cfg.SSM
+ get:=m.src.get
+ if m.src.getRaw!=nil && speedEnvEnabled("LIGHTLLAMA_QWEN4_VECTOR_CACHE") && speedEnvEnabled("LIGHTLLAMA_QWEN4_SSM_VECTOR_CACHE") {
+  get=func(name string)([]float32,error){
+   switch {
+   case strings.HasSuffix(name,"ssm_conv1d.weight"):return m.getChecked(name,cfg.ConvKernel*cfg.convChannels())
+   case strings.HasSuffix(name,"ssm_dt.bias"),strings.HasSuffix(name,"ssm_a"):return m.getChecked(name,cfg.ValueHeads)
+   case strings.HasSuffix(name,"ssm_norm.weight"):return m.getChecked(name,cfg.StateSize)
+   default:return m.src.get(name)
+   }
+  }
+ }
+ return loadSSMWeightsRaw(nil,cfg,layer,get,m.src.getRaw,m.gpuTrunkNamespace)
 }
 
 // getMatrix loads one projection matrix quantized-resident when raw
@@ -1986,8 +2007,13 @@ func (m *qwen4Model) moeBatchMode(layer int,xs [][]float32,w qwen4MoEWeights,lea
 	var outs [][]float32
  var choicesAll [][]ExpertChoice
  var shared sharedResult
- // Warm decode: one completion for the entire MoE and shared FFN.
- // Router order, weighting and the shared-gate sum stay unchanged.
+ // Warm decode: the same shared FFN can join any verified resident
+ // subset while the rest load. When no group is available, start the
+ // original parallel shared path. Preserve the actual router order.
+ startShared:=func(){go func(){
+  o,e:=ffnWeightMatricesBatchW(xs,w.gate,w.up,w.down,cfg.Hidden,cfg.SharedInter,sharedWorkers)
+  sharedCh<-sharedResult{o,e}
+ }()}
  if len(xs)==1 && speedEnvEnabled("LIGHTLLAMA_METAL_MOE_SHARED") {
   if d:=gpuDispatcherFor();d!=nil && d.mixedMoESupported() && w.gate.trunk!=nil && w.up.trunk!=nil && w.down.trunk!=nil {
    choices:=moeRoute(logitsAll[0],cfg.Router,cfg.ExpertTopK)
@@ -1997,9 +2023,18 @@ func (m *qwen4Model) moeBatchMode(layer int,xs [][]float32,w qwen4MoEWeights,lea
     if c.Expert<0{unique=false}
     for _,id:=range ids[:i]{if id==c.Expert{unique=false}}
    }
-   if unique && len(ids)>0 {
+   if unique && len(ids)>0 && len(ids)<=8 {
     ca:=[][]ExpertChoice{choices}
-    if result,ok:=d.tryResidentSharedMoE(m.gpuExpertNamespace,layer,ids,[]weightMatrix{w.gate,w.up,w.down},xs[0],func(){onRoute(ca)});ok{
+    sharedWeights:=[]weightMatrix{w.gate,w.up,w.down}
+    if speedEnvEnabled("LIGHTLLAMA_METAL_MOE_SHARED_PARTIAL"){
+     choicesAll=ca;d.observeExpertHeat(m.gpuExpertNamespace,layer,ca);onRoute(ca)
+     batch:=&sharedDecodeBatch{weights:sharedWeights,fallback:startShared}
+     fs,result,errs:=moeReadyExpertBatchesShared(d,xs[0],layer,ids,m.src.experts,m.gpuExpertNamespace,batch)
+     out:=make([]float32,cfg.Hidden)
+     for i,c:=range choices{stats.add(fs[i]);if errs[i]!=nil {if err==nil{err=errs[i]};continue};axpyF32(out,c.Weight,result[i])}
+     outs=[][]float32{out}
+     if batch.result!=nil{shared.outs=[][]float32{batch.result}}else{shared=<-sharedCh}
+    }else if result,ok:=d.tryResidentSharedMoE(m.gpuExpertNamespace,layer,ids,sharedWeights,xs[0],func(){onRoute(ca)});ok{
      choicesAll=ca;d.observeExpertHeat(m.gpuExpertNamespace,layer,ca)
      out:=make([]float32,cfg.Hidden)
      for i,c:=range choices{axpyF32(out,c.Weight,result[i])}
@@ -2009,10 +2044,7 @@ func (m *qwen4Model) moeBatchMode(layer int,xs [][]float32,w qwen4MoEWeights,lea
   }
  }
  if outs==nil {
-  go func(){
-   o,e:=ffnWeightMatricesBatchW(xs,w.gate,w.up,w.down,cfg.Hidden,cfg.SharedInter,sharedWorkers)
-   sharedCh<-sharedResult{o,e}
-  }()
+  startShared()
   outs,choicesAll,stats,err=moeForwardLogitsBatchOnRoute(xs,logitsAll,cfg.ExpertTopK,layer,cfg.Router,m.src.experts,onRoute,m.gpuExpertNamespace)
   shared=<-sharedCh
  }
@@ -2103,7 +2135,7 @@ func (m *qwen4Model) Forward(token int, st *qwen4State) (qwen4Step, error) {
 		}
 		var branch []float32
 		if cfg.Recurrent[layer] {
-			w, err := loadSSMWeightsRaw(nil, cfg.SSM, layer, m.src.get, m.src.getRaw, m.gpuTrunkNamespace)
+			w, err := m.loadSSM(layer)
 			if err != nil {
 				return step, fmt.Errorf("layer %d: %w", layer, err)
 			}
@@ -2383,7 +2415,7 @@ func (m *qwen4Model) prefillBatchJournal(prompt []int, st *qwen4State, progress 
 			var ssm *ssmLayer
 			var qsaW qsaWeights
 			if cfg.Recurrent[layer] {
-				w, err := loadSSMWeightsRaw(nil, cfg.SSM, layer, m.src.get, m.src.getRaw, m.gpuTrunkNamespace)
+				w, err := m.loadSSM(layer)
 				if err != nil {
 					return step, nil, fmt.Errorf("prefill layer %d: %w", layer, err)
 				}

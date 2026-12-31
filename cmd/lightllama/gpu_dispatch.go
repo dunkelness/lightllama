@@ -296,7 +296,14 @@ func (d *gpuDispatcher) acquireLocked(q *quantMatrix,key gpuCacheKey)(*gpuCacheE
 	} else if stable && d.expertHeatScoreLocked(key.identity)>=3 && speedEnvEnabled("LIGHTLLAMA_METAL_HOT_EXPERTS") {
 		// An actual route observed repeatedly before eviction can earn
 		// residency on re-upload rather than waiting for another cache hit.
-		if e.bytes<=d.frequentCapLocked()-d.frequentBytes {e.frequent=true;d.frequentBytes+=e.bytes;gpuHeatPromotions.Add(1)}
+		if speedEnvEnabled("LIGHTLLAMA_METAL_HEAT_EVICTION") && e.bytes>d.frequentCapLocked()-d.frequentBytes {
+   // A high-confidence re-upload may replace a colder frequent entry;
+   // never demote a more valuable entry merely for speculative admission.
+   if old:=d.frequentLRU.Back();old!=nil && d.expertHeatScoreLocked(key.identity)>d.expertHeatScoreLocked(old.Value.(*gpuCacheEntry).key.identity) {
+    d.demoteFrequentLocked(d.frequentCapLocked()-e.bytes)
+   }
+  }
+  if e.bytes<=d.frequentCapLocked()-d.frequentBytes {e.frequent=true;d.frequentBytes+=e.bytes;gpuHeatPromotions.Add(1)}
 	}
 	d.uploads.Add(1)
 	return e, true
@@ -339,6 +346,18 @@ func (d *gpuDispatcher) evictOneLocked(allowProtected bool) bool {
 	if elem == nil {
 		return false
 	}
+ // The oldest few transient weights often belong to repeated
+ // experts. Prefer a genuinely cold victim in this small bounded
+ // window, without touching pinned or protected trunk entries.
+ if d.backend.Kind()==gpu.KindMetal && speedEnvEnabled("LIGHTLLAMA_METAL_HEAT_EVICTION") && elem==d.transientLRU.Back() {
+  best:=d.expertHeatScoreLocked(elem.Value.(*gpuCacheEntry).key.identity)
+  if best>0{
+   for candidate,n:=elem.Prev(),1;candidate!=nil&&n<16;candidate,n=candidate.Prev(),n+1 {
+    e:=candidate.Value.(*gpuCacheEntry)
+    if score:=d.expertHeatScoreLocked(e.key.identity);score<best{elem,best=candidate,score;if best==0{break}}
+   }
+  }
+ }
 	d.evictEntryLocked(elem.Value.(*gpuCacheEntry))
 	return true
 }
@@ -1307,6 +1326,20 @@ func (d *gpuDispatcher) tryResidentSharedMoE(ns uint64,layer int,ids []int,share
  out,ok:=d.runMixedEntries(entries,nil,x)
  if ok{gpuSharedMoEGroups.Add(1);d.residentExpertHits.Add(int64(len(ids)))}
  return out,ok
+}
+
+// A partial hot route can share the same device command with the
+// shared FFN while its cold siblings load. The caller owns pinned
+// references unless consumed is true; all outputs retain input order.
+func (d *gpuDispatcher) runPinnedShared(batch []pinnedGPUExpert,shared []weightMatrix,x []float32)(out [][]float32,consumed,ok bool){
+ if len(batch)==0||len(batch)>8||len(shared)!=3||!d.mixedMoESupported(){return nil,false,false}
+ trunk,ready:=d.pinTrunk(shared,true);if !ready{return nil,false,false}
+ entries:=make([]*gpuCacheEntry,0,3*(len(batch)+1))
+ for _,p:=range batch{entries=append(entries,p.entries[:]...)}
+ entries=append(entries,trunk...)
+ out,ok=d.runMixedEntries(entries,nil,x)
+ if ok{gpuSharedMoEGroups.Add(1);d.residentExpertHits.Add(int64(len(batch)))}
+ return out,true,ok
 }
 
 type pinnedGPUExpert struct {index int;entries [3]*gpuCacheEntry}

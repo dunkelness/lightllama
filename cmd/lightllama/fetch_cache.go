@@ -1825,6 +1825,8 @@ func (s *shardSet) prefetchNextLayer(layer int, choices []ExpertChoice) int {
 
 // One plan owns both speculative CDN requests and local RAM staging.
 // The optional consumer may read only RAM/SSD/local bytes for these IDs.
+var expertQuietWarmPlans atomic.Int64
+
 func (s *shardSet) prefetchNextLayerPlan(layer int, choices []ExpertChoice, stage func(int,[]int),decode ...bool) int {
 	started:=time.Now(); defer func(){expertPlanCalls.Add(1);expertPlanNS.Add(int64(time.Since(started)))}()
 	c := defaultExpertFetchCache()
@@ -1863,6 +1865,15 @@ func (s *shardSet) prefetchNextLayerPlan(layer int, choices []ExpertChoice, stag
 		}
 		if nativeResources.level.Load()>0 { extra=0 }
 	}
+ if fast && s.index.quietWarmPlan(layer) {
+  // Cheap warm-cache mode: preserve every training observation and
+  // periodically probe the normal ranker. Actual demand never waits
+  // for optional staging or downloads to be scheduled.
+  expertPlanFast.Add(1)
+  expertQuietWarmPlans.Add(1)
+  expertPlanPredictNS.Add(int64(time.Since(predictStart)))
+  return 0
+ }
 	if fast {extra=0;expertPlanFast.Add(1)}
 	limit := len(choices) + extra
 	global := c.predictExpertsRanked(layer+1, choices, limit)

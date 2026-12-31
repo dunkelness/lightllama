@@ -477,17 +477,35 @@ func moeForwardLogitsBatchOnRoute(xs, logitsAll [][]float32, topK, layer int, cf
 // Only a bounded number of experts are fetched. A short coalescing
 // window avoids waiting for a slow CDN request before dispatching ready
 // work. Output and errors are stored by route index, not arrival order.
-var moeJoinTries,moeJoinGroups,moeJoinWaitNS atomic.Int64
+var moeJoinTries,moeJoinGroups,moeJoinWaitNS,gpuPartialSharedMoEGroups atomic.Int64
 
 func moeReadyExpertBatches(d *gpuDispatcher, x []float32, layer int, experts []int, src expertSource,namespace ...uint64) ([]fetchStats, [][]float32, []error) {
+ var ns uint64;if len(namespace)>0 {ns=namespace[0]}
+ return moeReadyExpertBatchesShared(d,x,layer,experts,src,ns,nil)
+}
+
+// Fallback starts the independent shared FFN exactly once, only when
+// the fused resident path cannot include it.
+type sharedDecodeBatch struct{
+ weights []weightMatrix
+ result []float32
+ fallback func()
+}
+func moeReadyExpertBatchesShared(d *gpuDispatcher,x []float32,layer int,experts []int,src expertSource,ns uint64,shared *sharedDecodeBatch)([]fetchStats,[][]float32,[]error){
 	type readyExpert struct { index int; weights expertFFNWeights }
 	n := len(experts)
 	stats := make([]fetchStats, n)
 	results := make([][]float32, n)
 	errs := make([]error, n)
-	var ns uint64;if len(namespace)>0 {ns=namespace[0]}
 	pinned:=d.reserveResidentExperts(ns,layer,experts,len(x))
     maxBatch:=max(2,min(8,int(gpuEnvInt64("LIGHTLLAMA_METAL_MOE_BATCH_SIZE",8))))
+    if shared!=nil && len(pinned)==n && n>0 {
+     out,consumed,ok:=d.runPinnedShared(pinned,shared.weights,x)
+     if ok{for j,p:=range pinned{results[p.index]=out[j]};shared.result=out[n];return stats,results,errs}
+     if consumed{pinned=nil}
+     shared.fallback();shared=nil
+    }
+    if shared!=nil && len(pinned)==0{shared.fallback();shared=nil}
     // All routed experts are already verified and resident. Avoid
     // opening channels, timers and fetch workers for the common hot path.
     if n>0 && len(pinned)==n && n<=maxBatch {
@@ -522,6 +540,20 @@ func moeReadyExpertBatches(d *gpuDispatcher, x []float32, layer int, experts []i
 			}
 		}()
 	}
+ // The cold fetch workers are already running. A resident subgroup
+ // and the independent shared FFN now use one command, no extra wait.
+ if shared!=nil {
+  out,consumed,ok:=d.runPinnedShared(pinned,shared.weights,x)
+  if ok{
+   for j,p:=range pinned{results[p.index]=out[j]}
+   shared.result=out[len(pinned)]
+   gpuPartialSharedMoEGroups.Add(1)
+   pinned=nil
+  }else{
+   shared.fallback()
+   if consumed{for _,p:=range pinned{jobs<-p.index};pinned=nil}
+  }
+ }
  // A mostly resident route with only one or two cold siblings can often
  // execute as a single command. Wait only a bounded amount; cold network
  // fetches still overlap the original resident command.

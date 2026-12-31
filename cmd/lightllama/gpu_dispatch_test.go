@@ -1013,6 +1013,26 @@ func TestGPUSharedMoEAllResident(t *testing.T){
  if !ok||len(got)!=3||callbacks!=1||d.commands.Load()!=before+1{t.Fatal("shared group did not use one command")}
  for i:=range want{closeEnough(t,got[i],want[i])};closeEnough(t,got[2],sharedWant)
  if got,ok:=d.tryResidentSharedMoE(8,2,[]int{0,99},shared,x,func(){callbacks++});ok||got!=nil||callbacks!=1{t.Fatal("partial resident path should refuse")}
+ // Expert 99 is cold to the resident identity lookup. Its source
+ // returns the same immutable data as expert 1 for an exact oracle.
+ // The existing hot expert and shared FFN must execute together while
+ // that cold sibling is fetched.
+ fetches,fallbacks:=0,0
+ src:=func(layer,id int)(expertFFNWeights,fetchStats,error){
+  if layer!=2||id!=99{t.Fatalf("unexpected fetch: %d/%d",layer,id)}
+  fetches++;return ws[1],fetchStats{},nil
+ }
+ batch:=&sharedDecodeBatch{weights:shared,fallback:func(){fallbacks++}}
+ beforePartial:=gpuPartialSharedMoEGroups.Load()
+ _,partial,errs:=moeReadyExpertBatchesShared(d,x,2,[]int{0,99},src,8,batch)
+ if errs[0]!=nil||errs[1]!=nil||fetches!=1||fallbacks!=0||batch.result==nil||gpuPartialSharedMoEGroups.Load()!=beforePartial+1 {t.Fatal("partial shared group",errs,fetches,fallbacks)}
+ closeEnough(t,partial[0],want[0]);closeEnough(t,partial[1],want[1]);closeEnough(t,batch.result,sharedWant)
+ // An unavailable shared trunk must preserve the normal exact path,
+ // start the fallback once and release every lease.
+ fallback:=&sharedDecodeBatch{fallback:func(){fallbacks++}}
+ _,partial,errs=moeReadyExpertBatchesShared(d,x,2,[]int{0,99},src,8,fallback)
+ if errs[0]!=nil||errs[1]!=nil||fallbacks!=1||fallback.result!=nil{t.Fatal("partial fallback",errs,fallbacks)}
+ closeEnough(t,partial[0],want[0]);closeEnough(t,partial[1],want[1])
  for _,e:=range d.cache{if e.refs!=0{t.Fatal("leaked lease")}}
 }
 

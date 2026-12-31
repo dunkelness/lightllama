@@ -61,3 +61,12 @@ func TestBenchtestCacheControls(t *testing.T) {
  p,e:=benchtestProfiles(o)
  if e!=nil || len(p)!=4 || p[1].Env["LIGHTLLAMA_CACHE_COORDINATION"]!="0" || p[2].Env["LIGHTLLAMA_PREFETCH_TIME_BUDGET"]!="0" || p[3].Env["LIGHTLLAMA_STAGE_PROBE"]!="0" {t.Fatal(p,e)}
 }
+
+func TestBenchtestDecodeABProfiles(t *testing.T){
+ o:=benchtestOptions{backend:"metal",profiles:"decode-prev,decode-fast,decode-ssm-interleave"}
+ ps,err:=benchtestProfiles(o);if err!=nil||len(ps)!=3{t.Fatal(ps,err)}
+ for _,key:=range []string{"LIGHTLLAMA_METAL_MOE_SHARED_PARTIAL","LIGHTLLAMA_METAL_HEAT_EVICTION","LIGHTLLAMA_METAL_SHARED_BUDGET","LIGHTLLAMA_METAL_QUIET_WARM_PLAN","LIGHTLLAMA_QWEN4_SSM_VECTOR_CACHE"}{
+  if ps[0].Env[key]!="0"||ps[1].Env[key]!="1"{t.Fatal(key,ps)}
+ }
+ for _,p:=range ps{if p.Env["LIGHTLLAMA_METAL_SHARED_WEIGHTS"]!="1"||p.Env["LIGHTLLAMA_METAL_VERIFY"]!="1"{t.Fatal(p)}}
+}

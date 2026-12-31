@@ -41,8 +41,11 @@ package main
 import (
 	"fmt"
 	"math"
+	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 )
 
 // ssmOutputGate selects the activation applied to z in the gated norm.
@@ -318,11 +321,11 @@ func loadSSMWeightsRaw(info *GGUFInfo, cfg ssmConfig, layer int, get tensorGette
 			return nil, fmt.Errorf("%s: %w", name, err)
 		}
 		if q, qerr := newQuantMatrix(t.Type, data, rows, cols); qerr == nil {
-            // Same immutable projection across decode and prefill, even
-            // when the host cache reloads it at a different address.
-            if len(gpuNamespace)>0 && gpuNamespace[0]!=0 {
-                q.gpuIdentity=gpuWeightIdentity{gpuNamespace[0],layer,-1,part}
-            }
+			// Same immutable projection across decode and prefill, even
+			// when the host cache reloads it at a different address.
+			if len(gpuNamespace) > 0 && gpuNamespace[0] != 0 {
+				q.gpuIdentity = gpuWeightIdentity{gpuNamespace[0], layer, -1, part}
+			}
 			return &weightMatrix{q: q, rows: rows, cols: cols}, nil
 		}
 		vals, err := dequantTensor(t, data)
@@ -334,14 +337,20 @@ func loadSSMWeightsRaw(info *GGUFInfo, cfg ssmConfig, layer int, get tensorGette
 		}
 		return &weightMatrix{f32: vals, rows: rows, cols: cols}, nil
 	}
-	mat:=func(name string,rows,cols,part int)(*weightMatrix,error){
-		if len(gpuNamespace)>0 && gpuNamespace[0]!=0 {
-			id:=gpuWeightIdentity{gpuNamespace[0],layer,-1,part}
-			if matrix,ok:=residentTrunkMatrix(id,rows,cols,func()(weightMatrix,error){
-				host,err:=hostMat(name,rows,cols,part);if err!=nil{return weightMatrix{},err};return *host,nil
-			});ok{return &matrix,nil}
+	mat := func(name string, rows, cols, part int) (*weightMatrix, error) {
+		if len(gpuNamespace) > 0 && gpuNamespace[0] != 0 {
+			id := gpuWeightIdentity{gpuNamespace[0], layer, -1, part}
+			if matrix, ok := residentTrunkMatrix(id, rows, cols, func() (weightMatrix, error) {
+				host, err := hostMat(name, rows, cols, part)
+				if err != nil {
+					return weightMatrix{}, err
+				}
+				return *host, nil
+			}); ok {
+				return &matrix, nil
+			}
 		}
-		return hostMat(name,rows,cols,part)
+		return hostMat(name, rows, cols, part)
 	}
 	var err error
 	if w.QQKVZ, err = mat(names[0], cfg.qkvzDim(), cfg.Hidden, 0); err != nil {
@@ -494,24 +503,10 @@ func ssmDeltaStep(cfg ssmConfig, state *ssmState, q, k, v, beta, gate []float32)
 		// Each row only depends on its own previous state. Keep the
 		// original float32 accumulation order, but fuse decay+dot and
 		// update+readout while the row is hot in L1.
-		for j := 0; j < S; j++ {
-			row := st[j*S : (j+1)*S]
-			var sk float32
-			if decay != 1 {
-				for i := 0; i < S; i++ {
-					row[i] *= decay
-					sk += row[i] * kk[i]
-				}
-			} else {
-				for i := 0; i < S; i++ { sk += row[i] * kk[i] }
-			}
-			d := beta[h] * (vv[j] - sk)
-			var sum float32
-			for i := 0; i < S; i++ {
-				row[i] += d * kk[i]
-				sum += row[i] * qq[i]
-			}
-			oo[j] = sum * scale
+		if S >= 32 && os.Getenv("LIGHTLLAMA_SSM_INTERLEAVE") == "1" {
+			ssmDeltaRows(st, qq, kk, vv, oo, decay, beta[h], scale)
+		} else {
+			ssmDeltaRowsReference(st, qq, kk, vv, oo, decay, beta[h], scale)
 		}
 	}
 
@@ -530,11 +525,83 @@ func ssmDeltaStep(cfg ssmConfig, state *ssmState, q, k, v, beta, gate []float32)
 		wg.Add(1)
 		go func(worker int) {
 			defer wg.Done()
-			for h := worker; h < Hv; h += workers { head(h) }
+			for h := worker; h < Hv; h += workers {
+				head(h)
+			}
 		}(i)
 	}
 	wg.Wait()
 	return out
+}
+
+// The four row accumulators are independent: interleave instructions
+// to hide the float32 add latency on CPU, retaining ascending key order,
+// separate f32 multiplication/addition and the exact per-row update.
+func ssmDeltaRows(st, q, k, v, out []float32, decay, beta, scale float32) {
+	n := len(k)
+	j := 0
+	for ; j+4 <= n; j += 4 {
+		a, b, c, d := st[j*n:(j+1)*n], st[(j+1)*n:(j+2)*n], st[(j+2)*n:(j+3)*n], st[(j+3)*n:(j+4)*n]
+		var sa, sb, sc, sd float32
+		if decay != 1 {
+			for i, kv := range k {
+				a[i] *= decay
+				b[i] *= decay
+				c[i] *= decay
+				d[i] *= decay
+				sa += a[i] * kv
+				sb += b[i] * kv
+				sc += c[i] * kv
+				sd += d[i] * kv
+			}
+		} else {
+			for i, kv := range k {
+				sa += a[i] * kv
+				sb += b[i] * kv
+				sc += c[i] * kv
+				sd += d[i] * kv
+			}
+		}
+		da, db, dc, dd := beta*(v[j]-sa), beta*(v[j+1]-sb), beta*(v[j+2]-sc), beta*(v[j+3]-sd)
+		sa, sb, sc, sd = 0, 0, 0, 0
+		for i, qv := range q {
+			kv := k[i]
+			a[i] += da * kv
+			b[i] += db * kv
+			c[i] += dc * kv
+			d[i] += dd * kv
+			sa += a[i] * qv
+			sb += b[i] * qv
+			sc += c[i] * qv
+			sd += d[i] * qv
+		}
+		out[j], out[j+1], out[j+2], out[j+3] = sa*scale, sb*scale, sc*scale, sd*scale
+	}
+	ssmDeltaRowsReference(st[j*n:], q, k, v[j:], out[j:], decay, beta, scale)
+}
+func ssmDeltaRowsReference(st, q, k, v, out []float32, decay, beta, scale float32) {
+	n := len(k)
+	for j, vj := range v {
+		row := st[j*n : (j+1)*n]
+		var sk float32
+		if decay != 1 {
+			for i, kv := range k {
+				row[i] *= decay
+				sk += row[i] * kv
+			}
+		} else {
+			for i, kv := range k {
+				sk += row[i] * kv
+			}
+		}
+		d := beta * (vj - sk)
+		var sum float32
+		for i, qv := range q {
+			row[i] += d * k[i]
+			sum += row[i] * qv
+		}
+		out[j] = sum * scale
+	}
 }
 
 // ssmLayer is a validated config+weights pair ready to step.
@@ -571,14 +638,22 @@ func (l *ssmLayer) Step(x []float32, state *ssmState) ([]float32, error) {
 		return nil, err
 	}
 
-	var qkvz,ba []float32
-	if w.QQKVZ!=nil && w.QBetaAlpha!=nil && speedEnvEnabled("LIGHTLLAMA_METAL_SSM_PAIR") {
-		if d:=gpuDispatcherFor();d!=nil {qkvz,ba,_=d.trySSMPair(w.QQKVZ,w.QBetaAlpha,x)}
+	var qkvz, ba []float32
+	if w.QQKVZ != nil && w.QBetaAlpha != nil && speedEnvEnabled("LIGHTLLAMA_METAL_SSM_PAIR") {
+		if d := gpuDispatcherFor(); d != nil {
+			qkvz, ba, _ = d.trySSMPair(w.QQKVZ, w.QBetaAlpha, x)
+		}
 	}
-	if qkvz==nil {
+	if qkvz == nil {
 		var err error
-		qkvz,err=ssmMatvec(w.QQKVZ,w.QKVZ,x,cfg.qkvzDim(),cfg.Hidden);if err!=nil{return nil,err}
-		ba,err=ssmMatvec(w.QBetaAlpha,w.BetaAlpha,x,2*cfg.ValueHeads,cfg.Hidden);if err!=nil{return nil,err}
+		qkvz, err = ssmMatvec(w.QQKVZ, w.QKVZ, x, cfg.qkvzDim(), cfg.Hidden)
+		if err != nil {
+			return nil, err
+		}
+		ba, err = ssmMatvec(w.QBetaAlpha, w.BetaAlpha, x, 2*cfg.ValueHeads, cfg.Hidden)
+		if err != nil {
+			return nil, err
+		}
 	}
 	o := l.stepCore(qkvz, ba, state)
 	return ssmMatvec(w.QOut, w.Out, o, cfg.Hidden, cfg.valueDim())
@@ -591,7 +666,7 @@ func (l *ssmLayer) Step(x []float32, state *ssmState) ([]float32, error) {
 // in order, since position p's state is position p-1's output. That
 // split is exact: projections are position-independent, the core is
 // not. Results and final state are bit-identical to Step per position.
-func (l *ssmLayer) StepBatch(xs [][]float32, state *ssmState, after ...func(int,*ssmState)) ([][]float32, error) {
+func (l *ssmLayer) StepBatch(xs [][]float32, state *ssmState, after ...func(int, *ssmState)) ([][]float32, error) {
 	cfg, w := l.Cfg, l.Weights
 	if err := state.validate(cfg); err != nil {
 		return nil, err
@@ -606,21 +681,30 @@ func (l *ssmLayer) StepBatch(xs [][]float32, state *ssmState, after ...func(int,
 			}
 		}
 	}
-	var qkvzAll,baAll [][]float32
- if len(xs)>1 && w.QQKVZ!=nil && w.QBetaAlpha!=nil && speedEnvEnabled("LIGHTLLAMA_METAL_SSM_PAIR") {
-  if out,ok:=runTrunkProjectionBatch([]weightMatrix{*w.QQKVZ,*w.QBetaAlpha},xs);ok{
-   qkvzAll,baAll=out[0],out[1];gpuSSMPairGroups.Add(int64(len(xs)))
-  }
- }
- if qkvzAll==nil {
-  var err error
-  qkvzAll,err=ssmMatmat(w.QQKVZ,w.QKVZ,xs,cfg.qkvzDim(),cfg.Hidden);if err!=nil{return nil,err}
-  baAll,err=ssmMatmat(w.QBetaAlpha,w.BetaAlpha,xs,2*cfg.ValueHeads,cfg.Hidden);if err!=nil{return nil,err}
- }
+	var qkvzAll, baAll [][]float32
+	if len(xs) > 1 && w.QQKVZ != nil && w.QBetaAlpha != nil && speedEnvEnabled("LIGHTLLAMA_METAL_SSM_PAIR") {
+		if out, ok := runTrunkProjectionBatch([]weightMatrix{*w.QQKVZ, *w.QBetaAlpha}, xs); ok {
+			qkvzAll, baAll = out[0], out[1]
+			gpuSSMPairGroups.Add(int64(len(xs)))
+		}
+	}
+	if qkvzAll == nil {
+		var err error
+		qkvzAll, err = ssmMatmat(w.QQKVZ, w.QKVZ, xs, cfg.qkvzDim(), cfg.Hidden)
+		if err != nil {
+			return nil, err
+		}
+		baAll, err = ssmMatmat(w.QBetaAlpha, w.BetaAlpha, xs, 2*cfg.ValueHeads, cfg.Hidden)
+		if err != nil {
+			return nil, err
+		}
+	}
 	os := make([][]float32, len(xs))
 	for p := range xs {
 		os[p] = l.stepCore(qkvzAll[p], baAll[p], state)
-		if len(after)>0 && after[0]!=nil {after[0](p,state)}
+		if len(after) > 0 && after[0] != nil {
+			after[0](p, state)
+		}
 	}
 	return ssmMatmat(w.QOut, w.Out, os, cfg.Hidden, cfg.valueDim())
 }
@@ -629,7 +713,11 @@ func (l *ssmLayer) StepBatch(xs [][]float32, state *ssmState, after ...func(int,
 // projections and the output projection: beta/gate, causal conv, L2
 // norms, gated delta rule, gated RMSNorm. qkvz/ba are this token's
 // projection outputs; returns the gated o [valueDim] pre-out-projection.
+var ssmCoreNS atomic.Int64
+
 func (l *ssmLayer) stepCore(qkvz, ba []float32, state *ssmState) []float32 {
+	started := time.Now()
+	defer func() { ssmCoreNS.Add(int64(time.Since(started))) }()
 	cfg, w := l.Cfg, l.Weights
 	beta := make([]float32, cfg.ValueHeads)
 	gate := make([]float32, cfg.ValueHeads)

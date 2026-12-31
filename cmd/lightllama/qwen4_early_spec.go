@@ -137,7 +137,7 @@ func(m *qwen4Model) earlyLayers(st *qwen4State,ids,prev []int,residuals [][]floa
   mixed,inject,e:=m.hcMixBatch(residuals,attn);if e!=nil{return stats,e}
   var branch [][]float32
   if cfg.Recurrent[layer]{
-   w,e:=loadSSMWeightsRaw(nil,cfg.SSM,layer,m.src.get,m.src.getRaw,m.gpuTrunkNamespace);if e!=nil{return stats,e}
+   w,e:=m.loadSSM(layer);if e!=nil{return stats,e}
    l,e:=newSSMLayer(cfg.SSM,w);if e!=nil{return stats,e}
    branch,e=l.StepBatch(mixed,st.SSM[layer],func(p int,state *ssmState){j.captureSSM(layer,offset+p,state)})
    if e!=nil{return stats,e}

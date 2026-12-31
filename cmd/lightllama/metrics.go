@@ -466,6 +466,10 @@ func cacheDirBytes() int64 {
 type metricsPipeline struct {
  ModelEmbeddingHits int64 `json:"model_embedding_row_hits"`
  ModelPLEHits int64 `json:"model_ple_row_hits"`
+ QuietWarmPlans int64 `json:"quiet_warm_plans"`
+ PartialSharedMoEGroups int64 `json:"partial_shared_moe_groups"`
+ SSMCoreS float64 `json:"ssm_core_sum_s"`
+ VectorCacheHits int64 `json:"vector_cache_hits"`
  SpecHeadGroups int64 `json:"spec_head_multi_groups"`
  SpecHeadPositions int64 `json:"spec_head_multi_positions"`
  SpecHeadRejects int64 `json:"spec_head_multi_rejects"`
@@ -940,6 +944,7 @@ func runMetricsBenchOnce(s *nativeSession, ids []int, maxNew int, plan ContextPl
 	a,b:=perfBefore,perfAfter
 	run.Pipeline=&metricsPipeline{
   ModelEmbeddingHits:b.modelEmbeddingHits-a.modelEmbeddingHits,ModelPLEHits:b.modelPLEHits-a.modelPLEHits,
+  QuietWarmPlans:b.quietPlans-a.quietPlans,PartialSharedMoEGroups:b.partialSharedGroups-a.partialSharedGroups,SSMCoreS:float64(b.ssmCoreNS-a.ssmCoreNS)/1e9,VectorCacheHits:b.vectorCacheHits-a.vectorCacheHits,
   SpecHeadGroups:b.headMultiGroups-a.headMultiGroups,SpecHeadPositions:b.headMultiPositions-a.headMultiPositions,SpecHeadRejects:b.headMultiRejects-a.headMultiRejects,
   ResidentPrefillExperts:b.residentPrefillExperts-a.residentPrefillExperts,ResidentPrefillBytes:b.residentPrefillBytes-a.residentPrefillBytes,HeatPromotions:b.heatPromotions-a.heatPromotions,
   StageDemandJoined:b.stageDemandJoined-a.stageDemandJoined,StageDemandJoinS:float64(b.stageDemandJoinNS-a.stageDemandJoinNS)/1e9,StageDemandJoinTimeout:b.stageDemandJoinTimeout-a.stageDemandJoinTimeout,

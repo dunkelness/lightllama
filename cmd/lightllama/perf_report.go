@@ -47,6 +47,7 @@ func recordCDNMissClass(key string,size int64) {
 type perfSnapshot struct {
  gpu telemetryGPU
  requested, ready, used, dropped, misses, planNS, plans int64
+ quietPlans,partialSharedGroups,ssmCoreNS,vectorCacheHits int64
  fastPlans,planRecordNS,planPredictNS,planScheduleNS,headMergedGroups,headMergedRows int64
  trunkHits,trunkBytes,trunkFallbacks,trunkPrefetchSkipped int64
  commandWallNS, uploadWallNS, residentHeadHits,residentExpertHits,gpuSpecSkipped int64
@@ -83,6 +84,7 @@ type perfSnapshot struct {
 }
 func capturePerfSnapshot() perfSnapshot {
  p:=perfSnapshot{gpu:snapshotGPUDispatch(),requested:expertStageRequests.Load(),ready:expertStageReady.Load(),used:expertStageUsed.Load(),dropped:expertStageDropped.Load(),misses:expertStageMisses.Load(),planNS:expertPlanNS.Load(),plans:expertPlanCalls.Load()}
+ p.quietPlans,p.partialSharedGroups,p.ssmCoreNS,p.vectorCacheHits=expertQuietWarmPlans.Load(),gpuPartialSharedMoEGroups.Load(),ssmCoreNS.Load(),qwen4VectorCacheHits.Load()
  p.fastPlans,p.planRecordNS,p.planPredictNS,p.planScheduleNS=expertPlanFast.Load(),expertPlanRecordNS.Load(),expertPlanPredictNS.Load(),expertPlanScheduleNS.Load()
  p.headMergedGroups,p.headMergedRows=mergedHeadGroups.Load(),mergedHeadRows.Load()
  p.trunkHits,p.trunkBytes,p.trunkFallbacks,p.trunkPrefetchSkipped=gpuTrunkHits.Load(),gpuTrunkBytes.Load(),gpuTrunkFallbacks.Load(),gpuTrunkPrefetchSkipped.Load()
@@ -174,6 +176,7 @@ func formatPerfReport(t *turnStats, a,b perfSnapshot) string {
  fmt.Fprintf(&s,"[perf] gpu_prefill_ffn_groups=%d gpu_prefill_ffn_positions=%d gpu_ssm_pair_groups=%d\n",b.multiFFNGroups-a.multiFFNGroups,b.multiFFNPositions-a.multiFFNPositions,b.ssmPairGroups-a.ssmPairGroups)
  fmt.Fprintf(&s,"[perf] trunk_gpu_hits=%d trunk_host_weight_mib_avoided=%.2f trunk_host_fallbacks=%d trunk_prefetch_skips=%d\n",b.trunkHits-a.trunkHits,float64(b.trunkBytes-a.trunkBytes)/(1<<20),b.trunkFallbacks-a.trunkFallbacks,b.trunkPrefetchSkipped-a.trunkPrefetchSkipped)
  fmt.Fprintf(&s,"[perf] plan_fast=%d plan_record_s=%.3f plan_predict_s=%.3f plan_schedule_s=%.3f head_merged_groups=%d head_merged_rows=%d\n",b.fastPlans-a.fastPlans,time.Duration(b.planRecordNS-a.planRecordNS).Seconds(),time.Duration(b.planPredictNS-a.planPredictNS).Seconds(),time.Duration(b.planScheduleNS-a.planScheduleNS).Seconds(),b.headMergedGroups-a.headMergedGroups,b.headMergedRows-a.headMergedRows)
+ fmt.Fprintf(&s,"[perf] quiet_warm_plans=%d partial_shared_moe_groups=%d ssm_core_sum_s=%.3f vector_cache_hits=%d\n",b.quietPlans-a.quietPlans,b.partialSharedGroups-a.partialSharedGroups,time.Duration(b.ssmCoreNS-a.ssmCoreNS).Seconds(),b.vectorCacheHits-a.vectorCacheHits)
  fmt.Fprintf(&s,"[perf] expert_plan_hits=%d expert_plan_misses=%d far_warm_skips=%d ple_page_lookups=%d ple_page_fallbacks=%d\n",b.expertPlannerHits-a.expertPlannerHits,b.expertPlannerMisses-a.expertPlannerMisses,b.expertFarWarmSkipped-a.expertFarWarmSkipped,b.plePageLookups-a.plePageLookups,b.plePageFallbacks-a.plePageFallbacks)
  fmt.Fprintf(&s,"[perf] model_embedding_row_hits=%d model_ple_row_hits=%d\n",b.modelEmbeddingHits-a.modelEmbeddingHits,b.modelPLEHits-a.modelPLEHits)
  fmt.Fprintf(&s,"[perf] early_route_stage_candidates=%d\n",b.earlyCandidates-a.earlyCandidates)

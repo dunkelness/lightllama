@@ -1682,6 +1682,7 @@ type warmIndexPlanState struct {
  hits,misses,predictNS int64
  calls,refresh int
  initialized,active bool
+ quiet bool
 }
 // Feedback uses expert demand misses (not speculative probes) and actual
 // planner cost. When warm, expensive scoring is sampled rather than running
@@ -1698,9 +1699,13 @@ func (p *warmIndexPlanState) fastCost(hits,misses int64,layer,token int,predictN
  p.calls++
  dh,dm:=hits-p.hits,misses-p.misses
  if dm>=8 && dm*20>dh+dm {p.active=false;p.refresh=8}
+ // Quiet mode is stricter than normal warm mode: two or more recent
+ // misses at >0.5% immediately restore the ordinary speculative path.
+ if dm>=2 && dm*200>dh+dm {p.quiet=false}
  if p.calls>=64 {
   if dh+dm>=256 {
    p.active=dm*50<=dh+dm
+   p.quiet=dm*500<=dh+dm
    p.refresh=8
    // >=99% demand hits and >=1ms mean predictor work: sample less
    // often. >=99.7% and >=2ms: sample every 32 layers.
@@ -1713,7 +1718,7 @@ func (p *warmIndexPlanState) fastCost(hits,misses int64,layer,token int,predictN
     if dm*100<=dh+dm && mean>=4_000_000 {p.refresh=32}
     if dm*333<=dh+dm && mean>=6_000_000 {p.refresh=64}
    }
-  }
+  }else{p.quiet=false}
   p.hits,p.misses,p.predictNS,p.calls=hits,misses,predictNS,0
  }
  period:=max(8,p.refresh)
@@ -1722,6 +1727,14 @@ func (p *warmIndexPlanState) fastCost(hits,misses int64,layer,token int,predictN
 func (w *indexWiring) fastWarmPlan(layer int,hits,misses int64) bool {
  w.mu.Lock();defer w.mu.Unlock()
  return w.warmPlan.fast(hits,misses,layer,w.tokenPos)
+}
+
+// Keep a periodic full-path probe and suspend only optional ranking and
+// staging, not training, routing, or demand. If the hit rate changes,
+// fastCost restores forecasts immediately.
+func (w *indexWiring) quietWarmPlan(layer int)bool{
+ w.mu.Lock();defer w.mu.Unlock()
+ return speedEnvEnabled("LIGHTLLAMA_METAL_QUIET_WARM_PLAN") && w.warmPlan.active && w.warmPlan.quiet && (layer+w.tokenPos)%4!=0
 }
 
 func (w *indexWiring) skipWarmFarPlan(layer int) bool {
