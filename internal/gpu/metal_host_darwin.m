@@ -774,6 +774,35 @@ int ll_metal_run_mixed_moe(void *vh,const unsigned long long *ids,int count,
     }
 }
 
+// Two dependent HC projections, one command and no host activation roundtrip.
+int ll_metal_run_hc(void *vh,const unsigned long long *ids,const char *kernels,
+ const unsigned char *params,unsigned int down_rows,unsigned int rank,
+ const float *x,size_t x_count,float *gate,size_t gate_count,float *inject,size_t inject_count,char *err,int cap){
+ ll_metal_handle *h=vh;
+ @autoreleasepool {
+  if(!h||!ids||!kernels||!params||!x||!gate||!rank||rank%4||down_rows!=rank+inject_count||
+     !x_count||gate_count!=x_count||(inject_count&&!inject))return 0;
+  id<MTLBuffer> dw=ll_metal_resident(h,ids[0]),uw=ll_metal_resident(h,ids[1]);
+  id<MTLBuffer> bx=ll_metal_scratch(h,&h->scratch_b,&h->scratch_b_cap,x_count*sizeof(float));
+  id<MTLBuffer> bd=ll_metal_scratch(h,&h->scratch_gate,&h->scratch_gate_cap,down_rows*sizeof(float));
+  id<MTLBuffer> bm=ll_metal_scratch(h,&h->scratch_mid,&h->scratch_mid_cap,rank*sizeof(float));
+  id<MTLBuffer> bo=ll_metal_scratch(h,&h->scratch_out,&h->scratch_out_cap,gate_count*sizeof(float));
+  if(!dw||!uw||!bx||!bd||!bm||!bo)return 0;
+  memcpy([bx contents],x,x_count*sizeof(float));
+  id<MTLCommandBuffer> cmd=[h->queue commandBuffer];
+  // Serial dispatch encoder orders dependent kernels automatically.
+  id<MTLComputeCommandEncoder> enc=[cmd computeCommandEncoder];
+  if(!enc)return 0;
+  int ok=ll_metal_encode_parallel(h,enc,kernels,dw,0,bx,0,bd,0,params,down_rows)
+      && ll_metal_encode_parallel(h,enc,"ll_hc_scaled_silu",bd,0,bd,0,bm,0,params+48,(rank+255)/256)
+      && ll_metal_encode_parallel(h,enc,kernels+64,uw,0,bm,0,bo,0,params+96,(unsigned int)gate_count);
+  [enc endEncoding];
+  if(!ok||!ll_metal_group_finish(h,cmd,bo,gate,gate_count,err,cap))return 0;
+  if(inject_count)memcpy(inject,(const float*)[bd contents]+rank,inject_count*sizeof(float));
+  return 1;
+ }
+}
+
 // Multiple position vectors, one immutable matrix and one command.
 int ll_metal_run_multi(void *vh, unsigned long long buffer_id, const char *kernel,
     const unsigned char *params, unsigned int rows, unsigned int cols, int count,

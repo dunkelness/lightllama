@@ -126,6 +126,7 @@ type gpuDispatcher struct {
  projectionMultiFailed atomic.Bool
  mixedMoEFailed atomic.Bool
  mixedMoEInputsFailed atomic.Bool
+ hcMixFailed atomic.Bool
  headMultiFailed atomic.Bool
  headMultiChecks sync.Map
  expertHeat map[gpuWeightIdentity]gpuExpertHeat
@@ -961,6 +962,45 @@ func projectionDispatcher(ws []weightMatrix)*gpuDispatcher{
  for _,w:=range ws{if w.trunk!=nil{return w.trunk.d}}
  if speedEnvEnabled("LIGHTLLAMA_METAL_COLD_PROJECTION_GROUP"){return activeGPUDispatcher.Load()}
  return nil
+}
+
+var gpuHCMixGroups atomic.Int64
+
+// Down/inject and up share a dependent scaled-SiLU activation.
+// Keep the raw injected tail and the final gate; never expose partial
+// writes or replace the CPU path if a shape or driver refuses fusion.
+func (d *gpuDispatcher) runHCMix(down,up weightMatrix,x []float32,rank,tail int,scale float32)([]float32,[]float32,bool){
+ b,ok:=d.backend.(gpu.ResidentHCMixBackend)
+ if !ok||d.backend.Kind()!=gpu.KindMetal||d.disabled.Load()||d.hcMixFailed.Load()||
+  !speedEnvEnabled("LIGHTLLAMA_METAL_HC_FUSED")||rank<=0||rank%4!=0||tail<0||
+  down.rows!=rank+tail||down.cols!=len(x)||up.cols!=rank||up.rows!=len(x){return nil,nil,false}
+ ws:=[]weightMatrix{down,up}
+ entries,ok:=d.pinProjectionGroup(ws);if !ok{return nil,nil,false}
+ defer d.releaseEntries(entries)
+ gate,inject:=make([]float32,up.rows),make([]float32,tail)
+ started:=time.Now()
+ err:=b.HCMixQ(context.Background(),entries[0].mat,entries[1].mat,x,gate,inject,scale)
+ elapsed:=time.Since(started);d.commandWallNS.Add(int64(elapsed))
+ if err!=nil{d.hcMixFailed.Store(true);return nil,nil,false}
+ key:=gpuVerificationKey{op:15,g:entries[0].key.typ,u:entries[1].key.typ,shape:down.rows}
+ if !d.verifyOnce(key,func()bool{
+  qs:=make([]*quantMatrix,2)
+  for i,w:=range ws {
+   if w.trunk!=nil{var err error;w,err=w.trunk.load();if err!=nil{return false}}
+   if w.q==nil{return false};qs[i]=w.q
+  }
+  lo:=make([]float32,down.rows);qs[0].matvecCPUInto(x,lo,0)
+  for j,v:=range inject{
+   diff:=math.Abs(float64(v)-float64(lo[rank+j]))
+   if math.IsNaN(diff)||math.IsInf(diff,0)||diff>1e-3*math.Max(1,math.Abs(float64(lo[rank+j]))){return false}
+  }
+  for j:=0;j<rank;j++{lo[j]=silu(lo[j]*scale)}
+  return gpuCheckRows(qs[1],lo[:rank],gate)
+ }){return nil,nil,false}
+ for i,e:=range entries{e.validated.Store(true);if ws[i].trunk!=nil{gpuTrunkHits.Add(1);gpuTrunkBytes.Add(int64(e.key.length))}}
+ d.commands.Add(1);d.dispatched.Add(2);gpuHCMixGroups.Add(1)
+ recordCompute(elapsed,int64(down.rows)*int64(down.cols)+int64(up.rows)*int64(up.cols))
+ return gate,inject,true
 }
 
 func (d *gpuDispatcher) runTrunkBatch(ws []weightMatrix,x []float32)([][]float32,bool) {
@@ -2013,6 +2053,22 @@ func runGPUSelfTest(w io.Writer, requested string) error {
    if err:=independent.MixedMoEFFNInputsQ(ctx,mats,inputs,got);err!=nil{return fmt.Errorf("gpu-selftest independent MoE inputs: %w",err)}
    if err:=check("mixed expert independent input offsets",got,wantSeparate);err!=nil{return err}
   }
+ }
+
+ if hc,ok:=b.(gpu.ResidentHCMixBackend);ok && b.Kind()==gpu.KindMetal {
+  rb:=b.(gpu.ResidentBackend);const rank,hidden,tail=256,512,4
+  typ:=uint32(gpu.TypeQ4_K);dw:=randWeights(typ,rank+tail,hidden);uw:=randWeights(typ,hidden,rank)
+  down,err:=rb.UploadMatVecQ(typ,dw,rank+tail,hidden);if err!=nil{return err};defer down.Close()
+  up,err:=rb.UploadMatVecQ(typ,uw,hidden,rank);if err!=nil{return err};defer up.Close()
+  x:=randX(hidden);lo:=make([]float32,rank+tail)
+  if err:=ref.MatVecQ(ctx,typ,dw,rank+tail,hidden,x,lo);err!=nil{return err}
+  wantTail:=append([]float32(nil),lo[rank:]...)
+  for i:=0;i<rank;i++{lo[i]=silu(lo[i]*0.25)}
+  want,got,inject:=make([]float32,hidden),make([]float32,hidden),make([]float32,tail)
+  if err:=ref.MatVecQ(ctx,typ,uw,hidden,rank,lo[:rank],want);err!=nil{return err}
+  if err:=hc.HCMixQ(ctx,down,up,x,got,inject,0.25);err!=nil{return fmt.Errorf("gpu-selftest HC fusion: %w",err)}
+  if err:=check("HC dependent projection",got,want);err!=nil{return err}
+  if err:=check("HC raw injection tail",inject,wantTail);err!=nil{return err}
  }
 
 	// Timing: resident Q4_K 2048x2048, backend vs CPU reference.

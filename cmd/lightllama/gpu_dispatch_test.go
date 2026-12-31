@@ -1088,3 +1088,38 @@ func TestGPUColdProjectionGroup(t *testing.T){
  if got,ok:=runTrunkSmallBatch([]weightMatrix{proxy,wb},[][]float32{x},1);ok||got!=nil{t.Fatal("partial output escaped")}
  for _,e:=range d.cache{if e.refs!=0{t.Fatal("leaked lease")}}
 }
+
+type fakeHCMixBackend struct{
+ *fakeGroupedBackend
+ calls int
+ fail bool
+}
+func(f *fakeHCMixBackend) HCMixQ(ctx context.Context,down,up gpu.ResidentMatrix,x,gate,inject []float32,scale float32)error{
+ f.calls++
+ if f.fail{gate[0]=999;return errors.New("injected HC failure")}
+ lo:=make([]float32,f.inter+len(inject))
+ if err:=down.MatVecQ(ctx,x,lo);err!=nil{return err}
+ copy(inject,lo[f.inter:])
+ for i:=0;i<f.inter;i++{lo[i]=silu(lo[i]*scale)}
+ return up.MatVecQ(ctx,lo[:f.inter],gate)
+}
+func TestGPUHCMixFusion(t *testing.T){
+ t.Setenv("LIGHTLLAMA_METAL_HC_FUSED","1")
+ t.Setenv("LIGHTLLAMA_METAL_COLD_PROJECTION_GROUP","1")
+ f:=&fakeHCMixBackend{fakeGroupedBackend:&fakeGroupedBackend{fakeResidentBackend:&fakeResidentBackend{Reference:gpu.NewReference()},inter:256}}
+ d,_:=newGPUDispatcher(f,"hc",1,16<<20)
+ d.verify=true
+ down,x:=testQ4KMatrix(t,260,512,123)
+ up,_:=testQ4KMatrix(t,512,256,345)
+ dw,uw:=weightMatrix{q:down,rows:260,cols:512},weightMatrix{q:up,rows:512,cols:256}
+ lo:=make([]float32,260);down.matvecCPUInto(x,lo,0)
+ wantTail:=append([]float32(nil),lo[256:]...)
+ for i:=0;i<256;i++{lo[i]=silu(lo[i]*0.25)}
+ want:=make([]float32,512);up.matvecCPUInto(lo[:256],want,0)
+ gate,tail,ok:=d.runHCMix(dw,uw,x,256,4,0.25)
+ if !ok||f.calls!=1||d.commands.Load()!=1{t.Fatal("HC fusion refused")}
+ closeEnough(t,gate,want);closeEnough(t,tail,wantTail)
+ f.fail=true
+ if gate,tail,ok:=d.runHCMix(dw,uw,x,256,4,0.25);ok||gate!=nil||tail!=nil||!d.hcMixFailed.Load()||d.disabled.Load(){t.Fatal("optional HC failure exposed partial result")}
+ for _,e:=range d.cache{if e.refs!=0{t.Fatal("leaked HC lease")}}
+}

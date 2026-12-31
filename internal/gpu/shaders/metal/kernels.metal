@@ -1985,3 +1985,18 @@ kernel void ll_silu_mul(device const uchar *a [[buffer(0)]],
     float g = gate[i];
     out[i] = g / (1.0f + exp(-g)) * b[i];
 }
+
+// HC low-rank activation; raw injection tail remains in the down buffer.
+kernel void ll_hc_scaled_silu(device const uchar *a [[buffer(0)]],
+                        device const float *unused [[buffer(1)]],
+                        device float *out [[buffer(2)]],
+                        constant LLParams &p [[buffer(3)]],
+                        uint tid [[thread_index_in_threadgroup]],
+                        uint2 tgid [[threadgroup_position_in_grid]],
+                        uint2 tpg [[threadgroups_per_grid]]) {
+    device const float *down = reinterpret_cast<device const float *>(a);
+    uint i = (tgid.y * tpg.x + tgid.x) * 256u + tid;
+    if (i >= p.rows) return;
+    float g = down[i] * p.scale;
+    out[i] = g / (1.0f + exp(-g));
+}

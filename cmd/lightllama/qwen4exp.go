@@ -771,11 +771,22 @@ func (m *qwen4Model) hcMixBatch(residuals [][]float32, w hcWeights) (mixedAll, i
 	if w.HasInject {
 		rows += cfg.HC
 	}
+ invHC:=float32(1)/float32(cfg.HC)
+ var gateAll [][]float32
+ if len(xnAll)==1 && speedEnvEnabled("LIGHTLLAMA_METAL_HC_FUSED"){
+  tail:=0;if w.HasInject{tail=cfg.HC}
+  if d:=projectionDispatcher([]weightMatrix{w.DownInject,w.Up});d!=nil{
+   if gate,raw,ok:=d.runHCMix(w.DownInject,w.Up,xnAll[0],cfg.LowRank,tail,invHC);ok{
+    for i:=range raw{raw[i]*=invHC}
+    gateAll=[][]float32{gate};injectAll=[][]float32{raw}
+   }
+  }
+ }
+ if gateAll==nil{
 	loInjectAll, err := w.DownInject.matmat(xnAll, rows, cfg.hcDim())
 	if err != nil {
 		return nil, nil, err
 	}
-	invHC := float32(1) / float32(cfg.HC)
 	loAll := make([][]float32, len(residuals))
 	injectAll = make([][]float32, len(residuals))
 	for p := range residuals {
@@ -790,10 +801,12 @@ func (m *qwen4Model) hcMixBatch(residuals [][]float32, w hcWeights) (mixedAll, i
 			}
 		}
 	}
-	gateAll, err := w.Up.matmat(loAll, cfg.hcDim(), cfg.LowRank)
+	gateAll, err = w.Up.matmat(loAll, cfg.hcDim(), cfg.LowRank)
 	if err != nil {
 		return nil, nil, err
 	}
+ }
+
 	mixedAll = make([][]float32, len(residuals))
 	for p := range residuals {
 		mixed := make([]float32, cfg.Hidden)
@@ -2549,9 +2562,10 @@ func (m *qwen4Model) prefillBatchJournal(prompt []int, st *qwen4State, progress 
 // position, so accepted output is exactly the greedy sequence —
 // never an approximation. A mismatch restores the pre-verify state
 // snapshot and falls through to the normal single-token step.
-// Sampling (temperature>0) never speculates: exact rejection
-// sampling against the top-k/top-p/penalty-transformed distribution
-// is not implemented, and faking it would change the distribution.
+// With sampling (temperature>0), history proposals are guesses only.
+// Draw once from the target sampler at each verified position and
+// preserve any unmatched draw across rollback, so the RNG is not
+// advanced twice and the target distribution is unchanged.
 // auto additionally disables itself for the rest of the generation
 // if acceptance stays under 50% after 8 rounds; adaptive draft lengths.
 
@@ -2978,7 +2992,8 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
  if strings.TrimSpace(os.Getenv("LIGHTLLAMA_SPECULATIVE"))=="" {
   if d:=activeGPUDispatcher.Load();d!=nil&&d.moeSupported(){specMode="auto"}
  }
-	specOn := specMode != "" && cfg.sanitized().Temperature <= 0
+	stochastic:=cfg.sanitized().Temperature>0
+ specOn := specMode != "" && (!stochastic || speedEnvEnabled("LIGHTLLAMA_SPEC_SAMPLED"))
 	var specCost,consensusCost,successorCost speculativeCostPolicy
  if specMode=="auto" {
   m.specTuneMu.Lock();specCost,consensusCost,successorCost=m.specTune,m.specConsensusTune,m.specSuccessorTune;m.specTuneMu.Unlock()
@@ -2997,7 +3012,11 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 	var snap *qwen4StateSnapshot
  var journalReuse *qwen4SpecJournal
 	generated := []int{}
-	emit := func(next int) error {
+ // A verifier can draw a real target token then reject the proposed
+ // continuation. Replay that target draw after rollback (including
+ // the no-journal case) rather than advancing the RNG a second time.
+ var pendingSamples []int
+ emit :=  func(next int) error {
 		generated = append(generated, next)
 		history = append(history, next)
 		if onToken != nil {
@@ -3006,8 +3025,10 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 		return nil
 	}
 	for len(generated) < maxNew {
-		next := sampleLogits(step.Logits, cfg, history, rng)
-		if next < 0 {
+		replaying:=len(pendingSamples)>0
+  var next int
+  if replaying{next=pendingSamples[0];pendingSamples=pendingSamples[1:]}else{next=sampleLogits(step.Logits,cfg,history,rng)}
+  if next < 0 {
 			saveCache()
 			return generated, stats, hitEOS, fmt.Errorf("architecture qwen4exp: sampler returned %d", next)
 		}
@@ -3018,10 +3039,11 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 		}
 		triedNgram:=false
 		// Exact speculative round: draft must start with the token
-		// greedy sampling already chose, then every following draft
-		// token must equal greedy sampling at its verified position.
+		// target sampling already chose, then every following draft
+		// token must equal the actual target draw at its verified position.
 		if nativeResources.level.Load()!=0 {journalReuse=nil}
-  if specOn && nativeResources.level.Load()==0 && len(generated)+1 < maxNew {
+  // Auto mode never delays delivery of the first token for a draft.
+  if specOn && !replaying && (specMode!="auto" || len(generated)>0) && nativeResources.level.Load()==0 && len(generated)+1 < maxNew {
             // A costly weak proposal must not suppress a profitable exact
             // context match. Tick cooldowns per generated step, then use
             // the cost and length policy belonging to the actual draft.
@@ -3061,6 +3083,7 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 					vStep, collected, vErr := m.prefillBatchJournal(draft, st, false, genStart, true,journal)
 					stats.add(vStep.Stats)
 					verified:=0
+     var sampled []int
 					if vErr==nil && len(collected)==len(draft) {
 						// The first token was sampled by the full target before
 						// drafting. Check every later token with its own prefix.
@@ -3068,6 +3091,7 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 						hist:=append(append([]int(nil),history...),draft[0])
 						for i:=0;i+1<len(draft);i++ {
 							target:=sampleLogits(collected[i].Logits,cfg,hist,rng)
+       if stochastic{sampled=append(sampled,target)}
 							// The prefix up to i is exact, even if its proposed successor is wrong.
 							if earlyLearnOn&&target>=0&&target==draft[i+1]{m.earlyLearner.observe(collected[i].Early,target)}
 							if target!=draft[i+1]{break}
@@ -3081,7 +3105,15 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 						accepted,partial=journal.checkpoint(verified)
 						if partial!=nil{m.restoreState(st,partial)}else{m.restoreState(st,snap)}
 					}
-					if specMode=="auto"{cost.observeVerified(len(draft),accepted,time.Since(trialStart))}
+					if stochastic && len(sampled)>0{
+      // accepted includes the first (previously sampled) token.
+      // All subsequent draws, including the first mismatch or EOS,
+      // are genuine target draws for precisely this causal prefix.
+      pendingSamples=append(pendingSamples[:0],sampled[min(len(sampled),max(0,accepted-1)):]...)
+      sampledSpecTrials.Add(1)
+      sampledSpecReplays.Add(int64(len(pendingSamples)))
+     }
+     if specMode=="auto"{cost.observeVerified(len(draft),accepted,time.Since(trialStart))}
 					recordSpeculative(len(draft),accepted)
 					if accepted>0{
 						step=collected[accepted-1]
@@ -3103,7 +3135,7 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 		}
 		// If there is no useful history draft, try a two-token
 		// intermediate proposal without recomputing its early layers.
-		if earlyOn&&!triedNgram&&nativeResources.level.Load()==0&&len(generated)+1<maxNew&&earlyCost.samples>=2&&len(generated)%16>=2&&earlyCost.allow()&&(m.earlyLearner.mayPredict(next)||os.Getenv("LIGHTLLAMA_SPEC_EARLY_HEAD")=="1"){
+		if earlyOn&&!replaying&&!triedNgram&&nativeResources.level.Load()==0&&len(generated)+1<maxNew&&earlyCost.samples>=2&&len(generated)%16>=2&&earlyCost.allow()&&(m.earlyLearner.mayPredict(next)||os.Getenv("LIGHTLLAMA_SPEC_EARLY_HEAD")=="1"){
 			started:=time.Now()
 			snap=m.snapshotState(st,snap)
 			ids,verified,fs,drafted:=m.tryEarlySpec(st,snap,next,history,cfg,isEOS,rng,earlyExit)

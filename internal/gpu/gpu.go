@@ -373,6 +373,11 @@ type ResidentMixedMoEBackend interface {
  MixedMoEFFNQ(ctx context.Context, matrices []ResidentMatrix, x,out []float32) error
 }
 // Independent inputs, one per FFN triplet, for exact speculative verification.
+// HCMixQ computes down -> scaled SiLU -> up in one device command.
+ // inject holds the unscaled tail of the down projection.
+ type ResidentHCMixBackend interface {
+ HCMixQ(ctx context.Context,down,up ResidentMatrix,x,gate,inject []float32,scale float32) error
+ }
 type ResidentMixedMoEInputsBackend interface {
  MixedMoEFFNInputsQ(ctx context.Context, matrices []ResidentMatrix, x,out []float32) error
 }
@@ -447,6 +452,9 @@ type mixedMoEResidentRunner interface {
 }
 type moeResidentRunner interface {
 	runResidentMoE(ids []uint64, kernels [3]string, params []Params, silu Params, x, out []float32) error
+}
+type hcMixResidentRunner interface {
+ runResidentHC(ids [2]uint64,kernels [2]string,params [3]Params,x,gate,inject []float32) error
 }
 type timedRunner interface {
 	gpuCommandNanoseconds() uint64
@@ -885,6 +893,20 @@ func (b *nativeBackend) MoESupported() bool {
 	return b.kind == KindMetal && b.GroupedSupported()
 }
 
+func (b *nativeBackend) HCMixQ(_ context.Context,down,up ResidentMatrix,x,gate,inject []float32,scale float32) error {
+ if b.kind!=KindMetal || !b.GroupedSupported() || scale<=0 || math.IsNaN(float64(scale)) || math.IsInf(float64(scale),0){return ErrUnsupported}
+ b.lockMeasured(true);defer b.mu.Unlock()
+ rr,ok:=b.runner.(hcMixResidentRunner);if !ok{return ErrUnsupported}
+ d,err:=b.checkedResidentLocked(down);if err!=nil{return err}
+ u,err:=b.checkedResidentLocked(up);if err!=nil{return err}
+ rank:=u.cols
+ if rank<=0 || rank%4!=0 || d.rows!=rank+len(inject) || d.cols!=len(x) || u.rows!=len(gate) || u.rows!=d.cols ||
+  d.rows<=0 || uint32(d.rows)>b.kind.Caps().MaxGridX || uint32(u.rows)>b.kind.Caps().MaxGridX{return ErrUnsupported}
+ act:=Params{Rows:uint32(rank),Cols:uint32(rank),Scale:scale}
+ defer b.recordGPUTimeLocked()
+ return rr.runResidentHC([2]uint64{d.id,u.id},[2]string{d.kernel,u.kernel},[3]Params{d.params,act,u.params},x,gate,inject)
+}
+
 func (b *nativeBackend) MixedMoESupported() bool {return b.MoESupported()}
 
 func (b *nativeBackend) MixedMoEFFNQ(_ context.Context, matrices []ResidentMatrix,x,out []float32) error {
@@ -1063,7 +1085,7 @@ func KernelNames() []string {
 func KernelNamesFor(kind Kind) []string {
 	names := KernelNames()
 	if kind == KindMetal {
-		names = append(names, "ll_matvec_iq1_s", "ll_matvec_iq3_s", "ll_matvec_iq4_nl", "ll_matvec_f16", "ll_matvec_q4_0", "ll_matvec_iq2_xxs", "ll_matvec_iq2_xs", "ll_matvec_iq3_xxs", "ll_matvec_iq2_s", "ll_matvec_iq4_xs", "ll_matvec_iq1_m", "ll_matvec_q5_k", "ll_matvec_bf16")
+		names = append(names, "ll_matvec_iq1_s", "ll_matvec_iq3_s", "ll_matvec_iq4_nl", "ll_matvec_f16", "ll_matvec_q4_0", "ll_matvec_iq2_xxs", "ll_matvec_iq2_xs", "ll_matvec_iq3_xxs", "ll_matvec_iq2_s", "ll_matvec_iq4_xs", "ll_matvec_iq1_m", "ll_matvec_q5_k", "ll_matvec_bf16", "ll_hc_scaled_silu")
 	}
 	return names
 }
