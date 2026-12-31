@@ -38,7 +38,7 @@ func (d *gpuDispatcher) tryResidentHeadMulti(ns uint64,typ uint32,hidden,vocab i
  defer d.releaseEntries(entries)
  flatX:=make([]float32,len(xs)*hidden)
  results:=make([][]float32,len(xs))
- for i,x:=range xs {copy(flatX[i*hidden:],x);results[i]=make([]float32,vocab)}
+ for i,x:=range xs {copy(flatX[i*hidden:],x)}
  // One command can cover all resident head extents and all positions.
  // If a driver cannot encode that shape, retain the per-extent path.
  var grouped []float32
@@ -53,13 +53,17 @@ func (d *gpuDispatcher) tryResidentHeadMulti(ns uint64,typ uint32,hidden,vocab i
   d.commandWallNS.Add(int64(time.Since(start)));d.commands.Add(1)
   if err==nil{grouped=out}else{d.headMultiChecks.Store(groupFailureKey,true)}
  }
+ // The grouped backend already writes complete position-major logits.
+ // Expose capacity-clipped slices instead of copying each extent twice.
+ for j:=range xs {
+  if grouped!=nil {results[j]=grouped[j*vocab:(j+1)*vocab:(j+1)*vocab]} else {results[j]=make([]float32,vocab)}
+ }
  for i,e:=range entries {
-  r:=ranges[i];flatOut:=make([]float32,len(xs)*r.count)
+  r:=ranges[i];var flatOut []float32
   var start time.Time
   var err error
-  if grouped!=nil{
-   for j:=range xs{copy(flatOut[j*r.count:(j+1)*r.count],grouped[j*vocab+r.start:j*vocab+r.start+r.count])}
-  }else{
+  if grouped==nil{
+   flatOut=make([]float32,len(xs)*r.count)
    start=time.Now()
    err=b.MatVecMultiQ(context.Background(),e.mat,flatX,flatOut,len(xs))
    d.commandWallNS.Add(int64(time.Since(start)));d.commands.Add(1)
@@ -74,13 +78,15 @@ func (d *gpuDispatcher) tryResidentHeadMulti(ns uint64,typ uint32,hidden,vocab i
    for j,x:=range xs {
     start=time.Now();err=e.mat.MatVecQ(context.Background(),x,serial)
     d.commandWallNS.Add(int64(time.Since(start)));d.commands.Add(1)
-    if err!=nil || !sameFloatBits(serial,flatOut[j*r.count:(j+1)*r.count]) {
+    var actual []float32
+    if grouped!=nil {actual=results[j][r.start:r.start+r.count]} else {actual=flatOut[j*r.count:(j+1)*r.count]}
+    if err!=nil || !sameFloatBits(serial,actual) {
      d.headMultiFailed.Store(true);gpuHeadMultiRejects.Add(1);return nil,false
     }
    }
    d.headMultiChecks.Store(key,true)
   }
-  for j:=range xs {copy(results[j][r.start:r.start+r.count],flatOut[j*r.count:(j+1)*r.count])}
+  if grouped==nil {for j:=range xs {copy(results[j][r.start:r.start+r.count],flatOut[j*r.count:(j+1)*r.count])}}
   d.dispatched.Add(int64(len(xs)));d.residentHeadHits.Add(1)
   gpuHeadMultiGroups.Add(1);gpuHeadMultiPositions.Add(int64(len(xs)))
  }

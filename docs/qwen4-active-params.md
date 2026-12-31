@@ -212,3 +212,45 @@ lectura plana de ficheros. Pendiente de esa aprobación: (a) verificar
 con `analyze`/`index --plan` los bytes exactos por clase (sustituir
 los ≈ derivados), (b) implementar `qwen4ActiveParams` + test,
 (c) correr el A/B del índice en los estados de arriba. Sin push.
+
+## Exact index audit and token-first experiment (2026-12-31)
+
+The bundled UD-IQ1_S index has 21,272,334,624 bytes across its two GGUF
+shards (19.81 GiB). Counting only one representation of routed tensors
+(the per-expert slices, not the overlapping aggregate tensor entries),
+excluding the unused MTP extra block and using eight experts per trunk
+layer gives the following raw quantized weight footprint per ordinary
+decode position:
+
+| Piece | Bytes |
+|---|---:|
+| 40 fixed trunk layers (including shared experts) | 1,278,906,880 |
+| 320 routed expert slices | 231,211,008 |
+| Output projection | 286,064,640 |
+| Output HC | 4,489,216 |
+| Input embedding row + 16 PLE rows | 2,304 |
+| Total | 1,800,674,048 |
+
+The 10.73 GiB PLE table contains 160,003,584 rows of 72 bytes. Only
+16 rows are needed for a position; their IDs are deterministic from the
+token and predecessor window. These are raw tensor bytes referenced,
+not actual DRAM traffic, downloads or peak working memory.
+
+Experimental hardware-independent token-first route hinting:
+`LIGHTLLAMA_TOKEN_ROUTE_HINT=1` uses a bounded per-model, in-memory
+256-slot table keyed by (token, previous token) during ordinary Qwen4
+Forward. After two successful observations the intersection of the last
+two actual routes can hint at most two experts per layer for layers 0–3.
+It does not replace the router, fetch from the CDN, persist user token IDs,
+or modify logits. Existing local-only staging admission, pressure and
+device-residency gates apply. Batched prefill and speculative verification
+do not train this experimental table directly; this deliberately keeps
+the first experiment small. Compare the same benchmark with flag unset
+and set; report `token_route_queries`, `predicted`, `hits` and
+`stage_candidates`. Candidates are not confirmed staging successes.
+The experiment is opt-in until real-machine A/B demonstrates a benefit.
+
+The resident grouped Metal multi-position LM head also now exposes
+capacity-clipped views of the position-major output rather than allocating
+a second full set of logits and copying each extent twice. The original
+bitwise first-use validation and per-extent fallback remain.

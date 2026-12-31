@@ -39,11 +39,15 @@ func TestGPUResidentSpecHeadGroupedWait(t *testing.T) {
 	}
 	xs := [][]float32{x, append([]float32(nil), x...)}
 	xs[1][1] += 1
+	serial2 := make([]float32, 128)
+	if !d.tryMatVec(q, xs[1], serial2[:64]) || !d.tryMatVec(q2, xs[1], serial2[64:]) {
+		t.Fatal("warm second position")
+	}
 	ranges := []rowRange{{0, 64}, {64, 64}}
 	for i := 0; i < 2; i++ {
 		before := d.commands.Load()
 		out, ok := d.tryResidentHeadMulti(123, q.typ, 512, 128, ranges, xs)
-		if !ok || !sameFloatBits(out[0], serial) {
+		if !ok || !sameFloatBits(out[0], serial) || !sameFloatBits(out[1], serial2) || cap(out[0]) != len(out[0]) {
 			t.Fatal("group logits")
 		}
 		if i == 1 && d.commands.Load()-before != 1 {

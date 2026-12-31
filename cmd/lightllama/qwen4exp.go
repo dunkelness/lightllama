@@ -172,6 +172,7 @@ type qwen4Model struct {
  earlySpecTune speculativeCostPolicy
  earlyLearner earlyDraftLearner
  earlyRoutes earlyExpertRoutes
+ tokenRoutes tokenRouteHints
 	// Prompt-prefix state cache (exact reuse across chat turns):
 	// the state after cachedIDs were fed, plus the step (logits)
 	// that state produced. A new prompt with cachedIDs as a strict
@@ -2107,6 +2108,12 @@ func (m *qwen4Model) Forward(token int, st *qwen4State) (qwen4Step, error) {
 	if st == nil || len(st.SSM) != cfg.Layers || len(st.QSA) != cfg.Layers {
 		return step, fmt.Errorf("architecture qwen4exp: state does not match %d trunk layers (use NewState)", cfg.Layers)
 	}
+ // Token ID and predecessor are known before any layer computes.
+ // Train only after a successful ordinary forward (never on a guessed route).
+ routeHintOn:=tokenRouteHintEnabled()
+ var routeHintKey tokenRouteKey
+ var routeHints [tokenRouteLayers][]int
+ if routeHintOn {routeHintKey=makeTokenRouteKey(token,st.Prev);routeHints=m.stageTokenRouteHints(routeHintKey)}
 	if m.src.warmHead != nil {
 		m.src.warmHead() // LM-head chunks stream under trunk compute
 	}
@@ -2233,6 +2240,7 @@ func (m *qwen4Model) Forward(token int, st *qwen4State) (qwen4Step, error) {
 			st.Prev = append([]int(nil), st.Prev[len(st.Prev)-keep:]...)
 		}
 	}
+ if routeHintOn {m.observeTokenRouteHints(routeHintKey,routeHints,step.Choices)}
 	st.Pos++
 	return step, nil
 }
