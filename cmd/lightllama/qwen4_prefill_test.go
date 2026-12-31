@@ -460,3 +460,34 @@ func TestQwen4PrefillDiscardIncompleteTrial(t *testing.T){
  p.finish()
  if p.size!=64 || p.samples!=0 || p.sampleNS!=0 || p.trying{t.Fatal(p)}
 }
+
+func TestQwen4TokenRouteHintPrefillAndDecodeExact(t *testing.T) {
+ prompt:=[]int{1,2,3,1,2,3,1,2,3}
+ t.Setenv("LIGHTLLAMA_TOKEN_ROUTE_HINT","0")
+ a:=qwen4SyntheticModel(t,qwen4SyntheticInfo())
+ as:=a.NewState()
+ before,err:=a.prefillBatch(prompt,as,false,time.Now());if err!=nil{t.Fatal(err)}
+ t.Setenv("LIGHTLLAMA_TOKEN_ROUTE_HINT","1")
+ t.Setenv("LIGHTLLAMA_TOKEN_ROUTE_CDN","0")
+ b:=qwen4SyntheticModel(t,qwen4SyntheticInfo());bs:=b.NewState()
+ learned:=tokenRouteLearned.Load()
+ after,err:=b.prefillBatch(prompt,bs,false,time.Now());if err!=nil{t.Fatal(err)}
+ if tokenRouteLearned.Load()<=learned{t.Fatal("no prefill training")}
+ assertExact(t,"hint prefill",after.Logits,before.Logits)
+ assertQwen4StateEqual(t,as,bs)
+ for _,tok:=range []int{1,2,3} {
+  t.Setenv("LIGHTLLAMA_TOKEN_ROUTE_HINT","0")
+  x,err:=a.Forward(tok,as);if err!=nil{t.Fatal(err)}
+  t.Setenv("LIGHTLLAMA_TOKEN_ROUTE_HINT","1")
+  y,err:=b.Forward(tok,bs);if err!=nil{t.Fatal(err)}
+  assertExact(t,"hint decode",x.Logits,y.Logits)
+  assertQwen4StateEqual(t,as,bs)
+ }
+}
+
+func BenchmarkGroupedRMSNorm(b *testing.B) {
+ x,w:=make([]float32,8192),make([]float32,8192)
+ for i:=range x {x[i]=float32(i%17)*.2;w[i]=.9}
+ b.Run("direct",func(b *testing.B){b.ReportAllocs();for i:=0;i<b.N;i++{_ = groupedRMSNorm(x,w,2048,4,1e-5)}})
+ b.Run("legacy",func(b *testing.B){b.ReportAllocs();for i:=0;i<b.N;i++{out:=make([]float32,len(x));for s:=0;s<4;s++{copy(out[s*2048:(s+1)*2048],rmsNorm(x[s*2048:(s+1)*2048],w[s*2048:(s+1)*2048],1e-5))}}})
+}

@@ -133,6 +133,7 @@ type qwen4Sources struct {
 	prefetchExperts func(layer int, choices []ExpertChoice)
 	prefetchExpertsMode func(layer int,choices []ExpertChoice,decode bool)
 	prefetchFar func([]lookaheadForecast,int64,bool)int64
+ prefetchTokenRoutes func([tokenRouteLayers][]int) int64
  skipFarScore func(int)bool
 	// recordExperts, when set, records the LAST layer's routing
 	// into the persistent index learners (no next layer to warm).
@@ -173,6 +174,7 @@ type qwen4Model struct {
  earlyLearner earlyDraftLearner
  earlyRoutes earlyExpertRoutes
  tokenRoutes tokenRouteHints
+ tokenRouteCDNBusy atomic.Bool
 	// Prompt-prefix state cache (exact reuse across chat turns):
 	// the state after cachedIDs were fed, plus the step (logits)
 	// that state produced. A new prompt with cachedIDs as a strict
@@ -780,8 +782,7 @@ func (m *qwen4Model) getMatrixHost(name string, rows, cols int) (weightMatrix, e
 func groupedRMSNorm(x, w []float32, hidden, hc int, eps float32) []float32 {
 	out := make([]float32, len(x))
 	for s := 0; s < hc; s++ {
-		copy(out[s*hidden:(s+1)*hidden],
-			rmsNorm(x[s*hidden:(s+1)*hidden], w[s*hidden:(s+1)*hidden], eps))
+  rmsNormInto(out[s*hidden:(s+1)*hidden],x[s*hidden:(s+1)*hidden],w[s*hidden:(s+1)*hidden],eps)
 	}
 	return out
 }
@@ -2360,6 +2361,10 @@ func (m *qwen4Model) prefillBatchJournal(prompt []int, st *qwen4State, progress 
 		lastChunk := chunkEnd == len(prompt)
 		startPos := st.Pos
 		prevBefore := append([]int(nil), st.Prev...)
+  var tokenBatch *tokenRouteBatch
+  if !collect && tokenRouteHintEnabled() {
+   tokenBatch=m.startTokenRouteBatch(chunk,prevBefore)
+  }
 		// All prompt IDs and their predecessor windows are exact. Overlap
 		// PLE page reads with embeddings and the early trunk, one chunk
 		// at a time; the existing shared fetch gate bounds network IO.
@@ -2533,6 +2538,7 @@ func (m *qwen4Model) prefillBatchJournal(prompt []int, st *qwen4State, progress 
 			if err != nil {
 				return step, nil, fmt.Errorf("prefill layer %d moe: %w", layer, err)
 			}
+   if tokenBatch!=nil {tokenBatch.capture(layer,choicesAll)}
 			// Next-layer prediction already fired at route time
 			// inside moeBatch (last position's routing).
 			if lastChunk {
@@ -2561,6 +2567,7 @@ func (m *qwen4Model) prefillBatchJournal(prompt []int, st *qwen4State, progress 
 			}
 		}
 
+  if tokenBatch!=nil {m.finishTokenRouteBatch(tokenBatch)}
 		// Include planning in non-final chunk timings. Only the final
         // plan overlaps the output head, as in Forward; deferred wait
         // still drains all learning before the request returns.
@@ -3232,6 +3239,7 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 						// enter the persistent predictor's transition counts.
 						for layer,choices:=range step.Choices {m.afterMoEForecast(layer,choices,true,false)}
 						if m.expCache!=nil && prefetchEnabled(){m.stageEarlyRoutes(step.Choices)}
+      if tokenRouteHintEnabled() {m.learnAcceptedTokenRoutes(fedIDs,draft[:accepted],collected[:accepted])}
 						fedIDs=append(fedIDs,draft[:accepted]...)
       checkpointDecode()
       if specMode=="auto"{cost.observeVerified(len(draft),accepted,time.Since(trialStart))}
@@ -3257,6 +3265,12 @@ func (m *qwen4Model) GenerateStream(prompt []int, maxNew int, cfg SamplerConfig,
 				step=verified
 				for layer,choices:=range step.Choices{m.afterMoEForecast(layer,choices,true,false)}
 				if m.expCache!=nil&&prefetchEnabled(){m.stageEarlyRoutes(step.Choices)}
+    if tokenRouteHintEnabled() && len(ids)>0 {
+     prefix:=fedIDs
+     if len(ids)>1 {prefix=ids[:len(ids)-1]}
+     m.tokenRoutes.observe(makeTokenRouteKey(ids[len(ids)-1],prefix),step.Choices)
+     tokenRouteLearned.Add(1)
+    }
 				fedIDs=append(fedIDs,ids...)
     checkpointDecode()
     earlyCost.observeVerified(2,len(ids),time.Since(started))
@@ -3396,6 +3410,7 @@ func loadQwen4ModelShards(set *shardSet) (*qwen4Model, error) {
 		skipFarScore:func(layer int)bool{
    return speedEnvEnabled("LIGHTLLAMA_METAL_FAR_SCORE_SKIP")&&speedEnvEnabled("LIGHTLLAMA_METAL_WARM_PLAN")&&set.index!=nil&&set.index.skipWarmFarPlan(layer)
   },
+  prefetchTokenRoutes: set.prefetchTokenRouteHints,
   prefetchFar: func(plans []lookaheadForecast,remaining int64,decode bool) int64 {
 			if expCache!=nil {return set.prefetchLookahead(plans,expCache.stagePredicted,remaining,decode)};return set.prefetchLookahead(plans,nil,remaining,decode)
 		},

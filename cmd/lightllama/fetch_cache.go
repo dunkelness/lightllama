@@ -2160,3 +2160,24 @@ func cachedChunkModelRange(key string, m Model, start, length int64) ([]byte, bo
 func expertFetchCacheMetrics() fetchCacheMetrics {
 	return defaultExpertFetchCache().Metrics()
 }
+
+// Token-first hints exist before layer zero. Limit each speculative request
+// independently of the layer-lookahead planner; actual cache keys and
+// demand-priority fetch scheduler are shared. Never fetch the full tensor.
+func (s *shardSet) prefetchTokenRouteHints(hints [tokenRouteLayers][]int) int64 {
+ if !prefetchEnabled()||nativeResources.level.Load()!=0{return 0}
+ budget:=int64(2<<20)
+ if b:=prefetchCallBudgetBytes();b>=0{budget=min(budget,b/4)}
+ initial:=budget
+ for l:=2;l<len(hints)&&budget>0;l++ {
+  if nativeResources.level.Load()!=0 {break}
+  inflight,waiting:=globalCDNGate.Load().load()
+  if waiting>0 || inflight>0 {break}
+  if len(hints[l])==0 {continue}
+  ids:=s.filterResidentExpertForecast(l,hints[l])
+  if len(ids)==0 {continue}
+  _,spent:=s.schedulePredictedExperts(l,ids,budget)
+  budget-=spent
+ }
+ return initial-budget
+}

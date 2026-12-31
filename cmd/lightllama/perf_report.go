@@ -79,6 +79,7 @@ type perfSnapshot struct {
  earlyTrials,earlyDrafted,earlyAccepted,earlyLayers,earlyLearned,earlyHead int64
  earlyObservations,earlyNoCandidate int64
  tokenRouteQueries,tokenRoutePredictions,tokenRouteHits,tokenRouteStaged int64
+ tokenRouteLearned,tokenRouteBatchSamples,tokenRouteCDNBytes,tokenRouteCDNSkipped int64
  modelEmbeddingHits,modelPLEHits int64
  gpuShadowHints,gpuShadowEvicted,deadlineClamps,stageSkipped int64
  farPredicted,farHits,farScheduled [maxExpertLookahead+1]int64
@@ -119,6 +120,7 @@ func capturePerfSnapshot() perfSnapshot {
  p.gpuShadowHints,p.gpuShadowEvicted,p.deadlineClamps,p.stageSkipped=gpuShadowHints.Load(),gpuShadowEvictedBytes.Load(),prefetchDeadlineClamps.Load(),stageProbeSkipped.Load()
  p.earlyCandidates=earlyRouteStageCandidates.Load()
  p.tokenRouteQueries,p.tokenRoutePredictions,p.tokenRouteHits,p.tokenRouteStaged=tokenRouteQueries.Load(),tokenRoutePredictions.Load(),tokenRouteHits.Load(),tokenRouteStaged.Load()
+ p.tokenRouteLearned,p.tokenRouteBatchSamples,p.tokenRouteCDNBytes,p.tokenRouteCDNSkipped=tokenRouteLearned.Load(),tokenRouteBatchSamplesSeen.Load(),tokenRouteCDNBytes.Load(),tokenRouteCDNSkipped.Load()
  p.earlyTrials,p.earlyDrafted,p.earlyAccepted,p.earlyLayers,p.earlyLearned,p.earlyHead=earlySpecTrials.Load(),earlySpecDrafted.Load(),earlySpecAccepted.Load(),earlySpecReusedLayers.Load(),earlySpecLearned.Load(),earlySpecHead.Load()
  p.earlyObservations,p.earlyNoCandidate=earlyDraftObservations.Load(),earlyDraftNoCandidate.Load()
  p.modelEmbeddingHits,p.modelPLEHits=modelEmbeddingHits.Load(),modelPLEHits.Load()
@@ -190,7 +192,7 @@ func formatPerfReport(t *turnStats, a,b perfSnapshot) string {
  fmt.Fprintf(&s,"[perf] early_learning_observations=%d early_no_candidate=%d\n",b.earlyObservations-a.earlyObservations,b.earlyNoCandidate-a.earlyNoCandidate)
  fmt.Fprintf(&s,"[perf] early_spec_trials=%d drafted=%d accepted=%d reused_layer_positions=%d learned=%d head=%d\n",b.earlyTrials-a.earlyTrials,b.earlyDrafted-a.earlyDrafted,b.earlyAccepted-a.earlyAccepted,b.earlyLayers-a.earlyLayers,b.earlyLearned-a.earlyLearned,b.earlyHead-a.earlyHead)
  fmt.Fprintf(&s,"[perf] intermediate_probe_hits=%d/%d intermediate_probe_s=%.3f\n",b.intermediateHits-a.intermediateHits,b.intermediateProbes-a.intermediateProbes,time.Duration(b.intermediateNS-a.intermediateNS).Seconds())
- if b.tokenRouteQueries>a.tokenRouteQueries {fmt.Fprintf(&s,"[perf] token_route_queries=%d predicted=%d hits=%d stage_candidates=%d\n",b.tokenRouteQueries-a.tokenRouteQueries,b.tokenRoutePredictions-a.tokenRoutePredictions,b.tokenRouteHits-a.tokenRouteHits,b.tokenRouteStaged-a.tokenRouteStaged)}
+ if b.tokenRouteQueries>a.tokenRouteQueries {fmt.Fprintf(&s,"[perf] token_route_queries=%d predicted=%d hits=%d stage_candidates=%d learned=%d prefill_samples=%d cdn_planned_mib=%.2f worker_busy_skips=%d\n",b.tokenRouteQueries-a.tokenRouteQueries,b.tokenRoutePredictions-a.tokenRoutePredictions,b.tokenRouteHits-a.tokenRouteHits,b.tokenRouteStaged-a.tokenRouteStaged,b.tokenRouteLearned-a.tokenRouteLearned,b.tokenRouteBatchSamples-a.tokenRouteBatchSamples,float64(b.tokenRouteCDNBytes-a.tokenRouteCDNBytes)/(1<<20),b.tokenRouteCDNSkipped-a.tokenRouteCDNSkipped)}
  fmt.Fprintf(&s,"[perf] spec_head_multi_groups=%d positions=%d rejected=%d resident_prefill_experts=%d host_weight_mib_avoided=%.2f heat_promotions=%d stage_demand_joined=%d stage_join_s=%.3f stage_join_timeout=%d\n",b.headMultiGroups-a.headMultiGroups,b.headMultiPositions-a.headMultiPositions,b.headMultiRejects-a.headMultiRejects,b.residentPrefillExperts-a.residentPrefillExperts,float64(b.residentPrefillBytes-a.residentPrefillBytes)/(1<<20),b.heatPromotions-a.heatPromotions,b.stageDemandJoined-a.stageDemandJoined,time.Duration(b.stageDemandJoinNS-a.stageDemandJoinNS).Seconds(),b.stageDemandJoinTimeout-a.stageDemandJoinTimeout)
  fmt.Fprintf(&s,"[perf] spec_auto_trial_s=%.3f spec_cooldown_skips=%d lookahead_closer_retries=%d\n",time.Duration(b.specTrialNS-a.specTrialNS).Seconds(),b.specCooldownSkips-a.specCooldownSkips,b.closerRetries-a.closerRetries)
  fmt.Fprintf(&s,"[perf] prefill_embedding_rows_avoided=%d ple_rows_avoided=%d prefill_tune_up=%d prefill_tune_down=%d lookahead_lead_changes=%d\n",b.embeddingAvoided-a.embeddingAvoided,b.pleAvoided-a.pleAvoided,b.tuneUps-a.tuneUps,b.tuneDowns-a.tuneDowns,b.leadChanges-a.leadChanges)

@@ -24,10 +24,20 @@ func rmsNorm(x []float32, weight []float32, eps float32) []float32 {
 	if len(x) == 0 {
 		return nil
 	}
+	out := make([]float32, len(x))
+	rmsNormInto(out, x, weight, eps)
+	return out
+}
+
+// Same reduction and multiplication order, but callers that own an output
+// buffer can avoid allocating a temporary for each normalized stream.
+func rmsNormInto(out, x, weight []float32, eps float32) {
+	if len(x) == 0 {
+		return
+	}
 	a := dotAcc{}.add(x, x)
 	sum := (a.s0 + a.s1) + (a.s2 + a.s3)
 	scale := float32(1.0 / math.Sqrt(sum/float64(len(x))+float64(eps)))
-	out := make([]float32, len(x))
 	for i := range x {
 		w := float32(1)
 		if i < len(weight) {
@@ -35,7 +45,6 @@ func rmsNorm(x []float32, weight []float32, eps float32) []float32 {
 		}
 		out[i] = x[i] * scale * w
 	}
-	return out
 }
 
 // RoPE cos/sin tables, cached per (dim, base, pos). The

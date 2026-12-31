@@ -41,3 +41,61 @@ func TestTokenRouteHints(t *testing.T) {
 		t.Fatal("colliding key was reused")
 	}
 }
+
+func TestTokenRouteBackoffAndBudget(t *testing.T) {
+	var p tokenRouteHints
+	k1 := makeTokenRouteKey(5, []int{1})
+	k2 := makeTokenRouteKey(5, []int{2})
+	k3 := makeTokenRouteKey(5, []int{3})
+	choices := make([][]ExpertChoice, tokenRouteLayers)
+	for l := range choices {
+		choices[l] = []ExpertChoice{{Expert: l + 1}, {Expert: l + 20}}
+	}
+	p.observe(k1, choices)
+	p.observe(k2, choices)
+	got := limitTokenRouteHints(p.predictBackoff(k3))
+	total := 0
+	for l, ids := range got {
+		if len(ids) != 1 || ids[0] != l+1 {
+			t.Fatalf("layer %d: %v", l, ids)
+		}
+		total += len(ids)
+	}
+	if total != tokenRouteMaxCandidates {
+		t.Fatal("budget", total)
+	}
+	if len(p.predict(k3)[0]) != 0 {
+		t.Fatal("backoff polluted exact pair")
+	}
+}
+func TestTokenRouteAcceptedOnly(t *testing.T) {
+	m := &qwen4Model{}
+	steps := []qwen4Step{{Choices: [][]ExpertChoice{{{Expert: 1}}}}, {Choices: [][]ExpertChoice{{{Expert: 2}}}}, {Choices: [][]ExpertChoice{{{Expert: 3}}}}}
+	for i := 0; i < 2; i++ {
+		m.learnAcceptedTokenRoutes([]int{6}, []int{7, 8}, steps)
+	}
+	got := m.tokenRoutes.predict(makeTokenRouteKey(8, []int{7}))
+	if !reflect.DeepEqual(got[0], []int{2}) {
+		t.Fatal(got)
+	}
+	if len(m.tokenRoutes.predict(makeTokenRouteKey(9, []int{8}))[0]) != 0 {
+		t.Fatal("rejected token learned")
+	}
+}
+
+func TestTokenRouteWorkerBounded(t *testing.T) {
+	t.Setenv("LIGHTLLAMA_TOKEN_ROUTE_CDN", "1")
+	started, release := make(chan struct{}), make(chan struct{})
+	m := &qwen4Model{}
+	m.src.prefetchTokenRoutes = func(h [tokenRouteLayers][]int) int64 { close(started); <-release; return 0 }
+	var h [tokenRouteLayers][]int
+	h[2] = []int{9}
+	m.stageTokenRoutePlan(h)
+	<-started
+	before := tokenRouteCDNSkipped.Load()
+	m.stageTokenRoutePlan(h)
+	if tokenRouteCDNSkipped.Load() != before+1 {
+		t.Fatal("second worker not skipped")
+	}
+	close(release)
+}

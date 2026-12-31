@@ -254,3 +254,8 @@ The resident grouped Metal multi-position LM head also now exposes
 capacity-clipped views of the position-major output rather than allocating
 a second full set of logits and copying each extent twice. The original
 bitwise first-use validation and per-extent fallback remain.
+
+The next iteration extends the experimental hinting to eight layers,
+prefill/accepted routes, bounded token-only backoff and optional
+demand-priority CDN staging. See [streaming inference research](streaming-inference-research.md)
+for current flags, exact limits, and the offline index/cache audit.
