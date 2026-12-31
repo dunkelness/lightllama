@@ -1040,3 +1040,35 @@ func TestFetchCacheSSDSingleflightSharedStageDemand(t *testing.T) {
  }
  if reads.Load()!=1 || calls.Load()!=1 || c.Metrics().SSDHits!=2 {t.Fatalf("reads=%d CDN=%d metrics=%+v",reads.Load(),calls.Load(),c.Metrics())}
 }
+
+// VM benchmark (not M1): victim selection when thousands of demanded
+// chunks sit cold in front of a few unused prefetches at the hot end.
+// Eviction prefers unused prefetches, so this is the per-eviction cost
+// on a warm 32 GiB cache.
+func BenchmarkFetchCacheVictimManyUsed(b *testing.B) {
+	c := newExpertFetchCache(fetchCacheConfig{Dir: b.TempDir(), BudgetBytes: 1 << 40})
+	c.scanned = true
+	add := func(key string, prefetched bool) {
+		e := &fetchCacheEntry{key: key, path: key, size: 1 << 20, prefetched: prefetched, used: !prefetched, ready: true}
+		e.elem = c.lru.PushBack(e)
+		if prefetched {
+			e.specElem = c.specLRU.PushBack(e)
+		}
+		c.index[key] = e
+		c.stored += e.size
+		c.unusedPrefetchBytes += prefetchContrib(e)
+	}
+	for i := 0; i < 4096; i++ {
+		add(fmt.Sprintf("used-%d", i), false)
+	}
+	for i := 0; i < 64; i++ {
+		add(fmt.Sprintf("spec-%d", i), true)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if v := c.victimLocked(false); v == nil || v.key != "spec-0" {
+			b.Fatalf("victim=%v", v)
+		}
+	}
+}

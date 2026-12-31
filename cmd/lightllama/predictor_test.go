@@ -244,3 +244,27 @@ func TestMoEPredictorCalibrationFastMatchesReference(t *testing.T) {
   }
  }
 }
+
+// VM benchmark (not M1): trained 128-expert layer, top-8 routing.
+func BenchmarkPredictProbsTrained(b *testing.B) {
+	p := newExpertPredictor()
+	choices := func(tok, layer int) []ExpertChoice {
+		out := make([]ExpertChoice, 8)
+		for i := range out {
+			out[i] = ExpertChoice{Expert: (tok*7 + layer*13 + i*17) % 128, Weight: 0.125}
+		}
+		return out
+	}
+	for tok := 0; tok < 400; tok++ {
+		p.record(0, choices(tok, 0))
+		p.record(1, choices(tok, 1))
+	}
+	cur := choices(401, 0)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if got := p.predictProbs(1, cur, 10); len(got) != 10 {
+			b.Fatal(len(got))
+		}
+	}
+}

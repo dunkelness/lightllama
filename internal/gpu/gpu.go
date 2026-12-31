@@ -829,7 +829,7 @@ func (b *nativeBackend) MatVecProjectionMultiQ(_ context.Context, matrices []Res
  if cols==0 || width==0 || cols%4!=0 || width%4!=0{return ErrUnsupported}
  defer b.unlockMeasured(true,b.lockMeasured(true))
  rr,ok:=b.runner.(projectionMultiResidentRunner);if !ok{return ErrUnsupported}
- ids:=make([]uint64,len(matrices));kernels:=make([]string,len(matrices));params:=make([]Params,len(matrices))
+ var ids [8]uint64;var kernels [8]string;var params [8]Params
  offset:=0
  for i,mat:=range matrices {
   m,err:=b.checkedResidentLocked(mat);if err!=nil{return err}
@@ -839,7 +839,7 @@ func (b *nativeBackend) MatVecProjectionMultiQ(_ context.Context, matrices []Res
  }
  if offset!=width{return ErrUnsupported}
  defer b.recordGPUTimeLocked()
- return rr.runResidentProjectionMulti(ids,kernels,params,x,out,positions)
+ return rr.runResidentProjectionMulti(ids[:len(matrices)],kernels[:len(matrices)],params[:len(matrices)],x,out,positions)
 }
 
 func (b *nativeBackend) MatVecBatchQ(_ context.Context, matrices []ResidentMatrix, x, out []float32) error {
@@ -851,9 +851,9 @@ func (b *nativeBackend) MatVecBatchQ(_ context.Context, matrices []ResidentMatri
 	if !ok {
 		return ErrUnsupported
 	}
-	ids := make([]uint64, len(matrices))
-	params := make([]Params, len(matrices))
-	kernels:=make([]string,len(matrices))
+	var ids [64]uint64
+	var params [64]Params
+	var kernels [64]string
  mixed:=false
 	rows := 0
 	for i, mat := range matrices {
@@ -877,9 +877,9 @@ func (b *nativeBackend) MatVecBatchQ(_ context.Context, matrices []ResidentMatri
 	defer b.recordGPUTimeLocked()
 	if mixed {
   mr,ok:=b.runner.(mixedProjectionResidentRunner);if !ok{return ErrUnsupported}
-  return mr.runResidentMixed(ids,kernels,params,x,out)
+  return mr.runResidentMixed(ids[:len(matrices)],kernels[:len(matrices)],params[:len(matrices)],x,out)
  }
- return rr.runResidentBatch(ids,kernels[0],params,x,out)
+ return rr.runResidentBatch(ids[:len(matrices)],kernels[0],params[:len(matrices)],x,out)
 }
 
 func (b *nativeBackend) FusedFFNQ(_ context.Context, gate, up, down ResidentMatrix, x, out []float32) error {
@@ -965,7 +965,7 @@ func (b *nativeBackend) mixedMoEFFN(matrices []ResidentMatrix,x,out []float32,di
  if !b.MixedMoESupported() || n<1 || n>limit || len(matrices)!=3*n || hidden<=0 || hidden%4!=0 || len(out)!=n*hidden{return ErrUnsupported}
  defer b.unlockMeasured(true,b.lockMeasured(true))
  rr,ok:=b.runner.(mixedMoEResidentRunner);if !ok{return ErrUnsupported}
- ids:=make([]uint64,len(matrices));kernels:=make([]string,len(matrices));params:=make([]Params,len(matrices));silus:=make([]Params,n)
+ var ids [48]uint64;var kernels [48]string;var params [48]Params;var silus [16]Params
  for i:=0;i<n;i++{
   var ms [3]*nativeResident
   for j:=0;j<3;j++{m,err:=b.checkedResidentLocked(matrices[3*i+j]);if err!=nil{return err};ms[j]=m}
@@ -976,7 +976,7 @@ func (b *nativeBackend) mixedMoEFFN(matrices []ResidentMatrix,x,out []float32,di
   for j,m:=range ms {at:=3*i+j;ids[at],kernels[at],params[at]=m.id,m.kernel,m.params}
  }
  defer b.recordGPUTimeLocked()
- return rr.runResidentMixedMoE(ids,kernels,params,silus,x,out,distinct)
+ return rr.runResidentMixedMoE(ids[:len(matrices)],kernels[:len(matrices)],params[:len(matrices)],silus[:n],x,out,distinct)
 }
 
 func (b *nativeBackend) MoEFFNQ(_ context.Context, matrices []ResidentMatrix, x, out []float32) error {
@@ -988,8 +988,8 @@ func (b *nativeBackend) MoEFFNQ(_ context.Context, matrices []ResidentMatrix, x,
 	if !ok {
 		return ErrUnsupported
 	}
-	ids := make([]uint64, len(matrices))
-	params := make([]Params, len(matrices))
+	var ids [24]uint64
+	var params [24]Params
 	var kernels [3]string
 	var inter, hidden int
 	for i, mat := range matrices {
@@ -1012,7 +1012,7 @@ func (b *nativeBackend) MoEFFNQ(_ context.Context, matrices []ResidentMatrix, x,
 	silu, err := elementwiseShape(OpSiLUMul, inter, 0, 0)
 	if err != nil { return err }
 	defer b.recordGPUTimeLocked()
-	return rr.runResidentMoE(ids, kernels, params, silu, x, out)
+	return rr.runResidentMoE(ids[:len(matrices)], kernels, params[:len(matrices)], silu, x, out)
 }
 
 func (b *nativeBackend) MatVecQ(_ context.Context, typ uint32, weights []byte, rows, cols int, x, out []float32) error {

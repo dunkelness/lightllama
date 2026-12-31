@@ -207,6 +207,19 @@ func (d *gpuDispatcher) weightCacheKey(q *quantMatrix)(gpuCacheKey,bool){
  if stable{key.ptr=0;key.identity=q.gpuIdentity}
  return key,true
 }
+// No-copy shared upload was expert-only; stable trunk/head weights are
+// equally immutable (identity-keyed, never mutated) and the Metal
+// runner pins the backing allocation until the resident buffer is
+// freed, so they can share pages too and skip the duplicate copy in
+// unified memory. Alignment/capacity refusal falls back to the
+// ordinary copy upload inside the backend, and the budget charge is
+// unchanged, so admission/LRU accounting cannot grow. This only
+// extends the existing opt-in LIGHTLLAMA_METAL_SHARED_WEIGHTS=1
+// experiment; LIGHTLLAMA_METAL_SHARED_TRUNK=0 restores expert-only.
+func gpuSharedUploadWanted(stable,transient,sharedEnabled bool) bool {
+ if !stable || !sharedEnabled {return false}
+ return transient || speedEnvEnabled("LIGHTLLAMA_METAL_SHARED_TRUNK")
+}
 func (d *gpuDispatcher) acquire(q *quantMatrix)(*gpuCacheEntry,bool){
  key,ok:=d.weightCacheKey(q);if !ok{return nil,false}
  d.mu.Lock();defer d.mu.Unlock()
@@ -291,7 +304,7 @@ func (d *gpuDispatcher) acquireLocked(q *quantMatrix,key gpuCacheKey)(*gpuCacheE
 	startedGPU := time.Now()
 	var mat gpu.ResidentMatrix
  var err error
- if shared,ok:=d.resident.(gpu.SharedResidentBackend);ok && stable && q.gpuTransient && gpu.SharedWeightsEnabled() {
+ if shared,ok:=d.resident.(gpu.SharedResidentBackend);ok && gpuSharedUploadWanted(stable,q.gpuTransient,gpu.SharedWeightsEnabled()) {
   mat,err=shared.UploadSharedMatVecQ(q.typ,q.data,q.rows,q.cols)
  } else {mat,err=d.resident.UploadMatVecQ(q.typ,q.data,q.rows,q.cols)}
 	d.uploadWallNS.Add(int64(time.Since(startedGPU)))

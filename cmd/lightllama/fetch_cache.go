@@ -214,6 +214,7 @@ type fetchCacheEntry struct {
 	pins      int // readers in flight; eviction skips pinned entries
 	mtime     time.Time
 	elem      *list.Element
+	specElem  *list.Element // same ordering as lru, only prefetched-unused
 }
 
 type fetchMemEntry struct {
@@ -241,6 +242,7 @@ type expertFetchCache struct {
 	mu        sync.Mutex
 	scanned   bool
 	lru       *list.List // front = coldest, back = hottest; *fetchCacheEntry
+	specLRU   *list.List // prefetched-unused only, mirroring lru order
 	index     map[string]*fetchCacheEntry
 	stored    int64
 	memLRU    *list.List // *fetchMemEntry
@@ -310,6 +312,7 @@ func newExpertFetchCache(cfg fetchCacheConfig) *expertFetchCache {
 	return &expertFetchCache{
 		cfg:            cfg,
 		lru:            list.New(),
+		specLRU:        list.New(),
 		index:          map[string]*fetchCacheEntry{},
 		memLRU:         list.New(),
 		memSpecLRU:     list.New(),
@@ -416,6 +419,10 @@ func (c *expertFetchCache) removeEntryLocked(e *fetchCacheEntry, deleteFile bool
 		c.lru.Remove(e.elem)
 		e.elem = nil
 	}
+	if e.specElem != nil {
+		c.specLRU.Remove(e.specElem)
+		e.specElem = nil
+	}
 	c.stored -= e.size
 	if deleteFile {
 		_ = os.Remove(e.path) // under lock: no rename race with a refetch
@@ -478,6 +485,9 @@ func (c *expertFetchCache) applyRetention(key string, want int64, reuseProb floa
 			if e.elem != nil {
 				c.lru.MoveToBack(e.elem)
 			}
+			if e.specElem != nil {
+				c.specLRU.MoveToBack(e.specElem)
+			}
 			action = retentionPromoted
 		case reuseProb < 0.03 && e.prefetched && !e.used:
 			c.metrics.Evictions++
@@ -490,6 +500,9 @@ func (c *expertFetchCache) applyRetention(key string, want int64, reuseProb floa
 		case reuseProb < 0.12:
 			if e.elem != nil {
 				c.lru.MoveToFront(e.elem)
+			}
+			if e.specElem != nil {
+				c.specLRU.MoveToFront(e.specElem)
 			}
 			if action == retentionNone {
 				action = retentionDemoted
@@ -510,45 +523,37 @@ func (c *expertFetchCache) applyRetention(key string, want int64, reuseProb floa
 
 // victimLocked picks the coldest evictable entry. Unused prefetches go
 // first (they are unproven); when prefetchOnly is set they are the only
-// candidates, so prefetch can never evict demanded data.
+// candidates, so prefetch can never evict demanded data. specLRU mirrors
+// lru order among prefetched-unused entries (insertion, retention moves
+// and demand promotion all maintain it, as memSpecLRU does for RAM), so
+// the speculative victim is found without scanning thousands of demanded
+// chunks that sit cold in front of hot-end prefetches on every eviction
+// under the cache lock. The victim chosen is exactly the one the full
+// LRU scan chose; if the exact unused-prefetch counter says such an
+// entry exists but specLRU yields none (a construction path bypassed
+// maintenance), the original full scan rescues the choice.
 func (c *expertFetchCache) victimLocked(prefetchOnly bool) *fetchCacheEntry {
-	if c.unusedPrefetchBytes == 0 {
-		// No unused prefetch exists, so the scan below could only
-		// return the coldest ready unpinned entry (or nil for
-		// prefetchOnly). Return it directly instead of walking the
-		// whole LRU under the cache lock on every demand eviction —
-		// with thousands of resident chunks that was O(n) per
-		// evicted slice, O(n*k) to free k slices. Same victim the
-		// full scan chose: unusedPrefetchBytes is exact (see
-		// adjustPrefetchContribLocked), so no prefetched-unused
-		// ready unpinned entry can hide later in the list.
-		if prefetchOnly {
-			return nil
-		}
-		for el := c.lru.Front(); el != nil; el = el.Next() {
-			if e := el.Value.(*fetchCacheEntry); e.ready && e.pins == 0 {
-				return e
-			}
-		}
-		return nil
-	}
-	var firstUsed *fetchCacheEntry
-	for el := c.lru.Front(); el != nil; el = el.Next() {
-		e := el.Value.(*fetchCacheEntry)
-		if !e.ready || e.pins > 0 {
-			continue
-		}
-		if e.prefetched && !e.used {
+	for el := c.specLRU.Front(); el != nil; el = el.Next() {
+		if e := el.Value.(*fetchCacheEntry); e.ready && e.pins == 0 && !e.used {
 			return e
 		}
-		if firstUsed == nil {
-			firstUsed = e
+	}
+	if c.unusedPrefetchBytes > 0 {
+		for el := c.lru.Front(); el != nil; el = el.Next() {
+			if e := el.Value.(*fetchCacheEntry); e.ready && e.pins == 0 && e.prefetched && !e.used {
+				return e
+			}
 		}
 	}
 	if prefetchOnly {
 		return nil
 	}
-	return firstUsed
+	for el := c.lru.Front(); el != nil; el = el.Next() {
+		if e := el.Value.(*fetchCacheEntry); e.ready && e.pins == 0 {
+			return e
+		}
+	}
+	return nil
 }
 
 // evictLocked frees room for incoming bytes (0 = just enforce budget).
@@ -774,6 +779,10 @@ func (c *expertFetchCache) markUsedLocked(e *fetchCacheEntry) {
 	}
 	e.used = true
 	c.adjustPrefetchContribLocked(e, before)
+	if e.specElem != nil {
+		c.specLRU.Remove(e.specElem)
+		e.specElem = nil
+	}
 	if e.elem != nil {
 		c.lru.MoveToBack(e.elem)
 	}
@@ -1327,6 +1336,9 @@ func (c *expertFetchCache) get(key string, want int64, fetch func() ([]byte, boo
 					storeDone: make(chan struct{}),
 				}
 				entry.elem = c.lru.PushBack(entry)
+				if entry.prefetched && !entry.used {
+					entry.specElem = c.specLRU.PushBack(entry)
+				}
 				c.index[key] = entry
 				c.stored += size
 			}

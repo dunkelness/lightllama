@@ -641,24 +641,33 @@ func parallelRowRanges(rows, cols, workers int, fn func(worker, start, end int))
 	}
 	grab := grabRows(cols)
 	var next atomic.Int64
+	work := func(w int) {
+		for {
+			start := int(next.Add(int64(grab))) - grab
+			if start >= rows {
+				return
+			}
+			end := start + grab
+			if end > rows {
+				end = rows
+			}
+			fn(w, start, end)
+		}
+	}
+	// The calling goroutine is worker 0: decode issues hundreds of
+	// matvecs per token, and spawning a goroutine only to park the
+	// caller on wg.Wait is pure scheduler latency. Row results are
+	// independent of which worker grabs them, so arithmetic is
+	// unchanged.
 	var wg sync.WaitGroup
-	for w := 0; w < workers; w++ {
+	for w := 1; w < workers; w++ {
 		wg.Add(1)
 		go func(w int) {
 			defer wg.Done()
-			for {
-				start := int(next.Add(int64(grab))) - grab
-				if start >= rows {
-					return
-				}
-				end := start + grab
-				if end > rows {
-					end = rows
-				}
-				fn(w, start, end)
-			}
+			work(w)
 		}(w)
 	}
+	work(0)
 	wg.Wait()
 }
 

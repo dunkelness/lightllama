@@ -49,7 +49,23 @@ typedef struct {
     // Resident dictionary owns buffers; invalidate matching entries on free.
     struct { unsigned long long ident; id<MTLBuffer> buffer; } resident_cache[4096];
     int last_simd_rows;
+    // Dispatch modes are parsed once at handle creation instead of
+    // getenv on every command (several per layer per token). A/B
+    // and kill switches therefore apply per process/backend, which
+    // is how bench/selftest already set them.
+    int proj_parallel, proj_parallel_strict;
+    int moe_parallel, moe_parallel_force;
+    int moe_activation_batch, mixed_single_encoder;
+    int serial_single_encoder;
 } ll_metal_handle;
+
+// mode: unset or anything but "0" enables; "force" also makes a
+// concurrent-dispatch failure fatal instead of falling back.
+static void ll_metal_env_mode(const char *name, int *enabled, int *force) {
+    const char *mode = getenv(name);
+    *enabled = !mode || strcmp(mode, "0") != 0;
+    if (force) *force = mode && strcmp(mode, "force") == 0;
+}
 
 // Grow-only scratch acquisition: returns a buffer of at least
 // `bytes`, reusing the cached one when it fits. On allocation
@@ -97,6 +113,11 @@ void *ll_metal_create(const char *source, const char *names_csv,
         ll_metal_handle *h = calloc(1, sizeof *h);
         if (!h) { ll_metal_set_err(err, cap, @"out of memory"); return NULL; }
         h->next_id = 1;
+        ll_metal_env_mode("LIGHTLLAMA_METAL_PROJECTIONS_PARALLEL", &h->proj_parallel, &h->proj_parallel_strict);
+        ll_metal_env_mode("LIGHTLLAMA_METAL_MOE_PARALLEL", &h->moe_parallel, &h->moe_parallel_force);
+        ll_metal_env_mode("LIGHTLLAMA_METAL_MOE_ACTIVATION_BATCH", &h->moe_activation_batch, NULL);
+        ll_metal_env_mode("LIGHTLLAMA_METAL_MIXED_SINGLE_ENCODER", &h->mixed_single_encoder, NULL);
+        ll_metal_env_mode("LIGHTLLAMA_METAL_SERIAL_SINGLE_ENCODER", &h->serial_single_encoder, NULL);
         h->simd_rows_enabled = strstr(source, "#define LL_METAL_SIMD_ROWS 1") != NULL;
         h->simd_group_rows=8;
         if(strstr(source,"#define LL_METAL_SIMD_GROUP_ROWS 2\n")) h->simd_group_rows=2;
@@ -431,13 +452,11 @@ static int ll_metal_moe_concurrent(ll_metal_handle *h, const unsigned long long 
     const char *g, const char *u, const char *d, const unsigned char *params,
     unsigned int inter, const float *x, size_t hidden, int distinct_inputs, float *out, size_t out_count,
     char *err, int cap);
-static int ll_metal_projection_parallel_strict(void) {
-    const char *mode = getenv("LIGHTLLAMA_METAL_PROJECTIONS_PARALLEL");
-    return mode && strcmp(mode,"force")==0;
+static int ll_metal_projection_parallel_strict(ll_metal_handle *h) {
+    return h->proj_parallel_strict;
 }
-static int ll_metal_projection_parallel_enabled(void) {
-    const char *mode = getenv("LIGHTLLAMA_METAL_PROJECTIONS_PARALLEL");
-    return !mode || strcmp(mode,"0") != 0;
+static int ll_metal_projection_parallel_enabled(ll_metal_handle *h) {
+    return h->proj_parallel;
 }
 
 int ll_metal_run_batch(void *vh, const char *kernel, int kernel_stride,
@@ -473,7 +492,7 @@ int ll_metal_run_batch(void *vh, const char *kernel, int kernel_stride,
             ll_metal_set_err(err,cap,@"grouped matvec output size mismatch");
             return 0;
         }
-        if (!h->batch_concurrent_failed && ll_metal_projection_parallel_enabled()) {
+        if (!h->batch_concurrent_failed && ll_metal_projection_parallel_enabled(h)) {
             if (@available(macOS 10.14, *)) {
                 id<MTLCommandBuffer> parallel = [h->queue commandBuffer];
                 id<MTLComputeCommandEncoder> enc = [parallel computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
@@ -491,10 +510,29 @@ int ll_metal_run_batch(void *vh, const char *kernel, int kernel_stride,
                 // Failed parallel paths are disabled independently; the
                 // original ordered command recomputes the whole output.
                 h->batch_concurrent_failed=1;
-                if (ll_metal_projection_parallel_strict()) { ll_metal_set_err(err,cap,@"concurrent projections failed (strict test)"); return 0; }
+                if (ll_metal_projection_parallel_strict(h)) { ll_metal_set_err(err,cap,@"concurrent projections failed (strict test)"); return 0; }
             }
         }
+        // Serial fallback (concurrent off/failed): ranges were
+        // validated above, outputs are disjoint, so one serial
+        // encoder replaces one encoder per projection. Same kernels,
+        // offsets and order; LIGHTLLAMA_METAL_SERIAL_SINGLE_ENCODER=0
+        // restores per-projection encoders.
         id<MTLCommandBuffer> cmd = [h->queue commandBuffer];
+        if (h->serial_single_encoder) {
+            id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+            int ok = enc != nil;
+            size_t offset = 0;
+            for (int i = 0; i < count && ok; ++i) {
+                ok = ll_metal_encode_parallel(h, enc, kernel+i*kernel_stride,
+                    ll_metal_resident(h, ids[i]), 0, bx, 0, bo,
+                    offset * sizeof(float), params + i * 48, rows[i]);
+                offset += rows[i];
+            }
+            if (enc) [enc endEncoding];
+            if (!ok) { ll_metal_set_err(err, cap, @"grouped matvec serial encode failed"); return 0; }
+            return ll_metal_group_finish(h, cmd, bo, out, out_count, err, cap);
+        }
         size_t offset = 0;
         for (int i = 0; i < count; ++i) {
             if (offset > out_count || rows[i] > out_count - offset || offset % 4) {
@@ -531,14 +569,14 @@ int ll_metal_run_ffn(void *vh,
         }
         // Gate and up are independent even for a single/shared expert.
         // Reuse the grouped three-phase encoder when its aligned shape fits.
-        if (!h->ffn_concurrent_failed && ll_metal_projection_parallel_enabled() &&
+        if (!h->ffn_concurrent_failed && ll_metal_projection_parallel_enabled(h) &&
             x_count==out_count && x_count%4==0 && inter%4==0) {
             if (@available(macOS 10.14, *)) {
                 const unsigned long long ids[3]={gate_id,up_id,down_id};
                 if (ll_metal_moe_concurrent(h,ids,1,gate_kernel,up_kernel,down_kernel,
                     params,inter,x,x_count,0,out,out_count,err,cap)) return 1;
                 h->ffn_concurrent_failed=1;
-                if (ll_metal_projection_parallel_strict()) { ll_metal_set_err(err,cap,@"concurrent FFN failed (strict test)"); return 0; }
+                if (ll_metal_projection_parallel_strict(h)) { ll_metal_set_err(err,cap,@"concurrent FFN failed (strict test)"); return 0; }
             }
         }
         size_t mid_bytes = (size_t)inter * sizeof(float);
@@ -558,6 +596,21 @@ int ll_metal_run_ffn(void *vh,
         }
         memcpy([bx contents], x, x_count * sizeof(float));
         id<MTLCommandBuffer> cmd = [h->queue commandBuffer];
+        if (h->serial_single_encoder) {
+            if (@available(macOS 10.14, *)) {
+                id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+                int ok = enc != nil
+                    && ll_metal_encode_parallel(h, enc, gate_kernel, ll_metal_resident(h, gate_id), 0, bx, 0, bg, 0, params, inter)
+                    && ll_metal_encode_parallel(h, enc, up_kernel, ll_metal_resident(h, up_id), 0, bx, 0, bu, 0, params + 48, inter);
+                if (ok) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                ok = ok && ll_metal_encode_parallel(h, enc, "ll_silu_mul", bg, 0, bu, 0, bm, 0, params + 96, (inter + 255) / 256);
+                if (ok) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                ok = ok && ll_metal_encode_parallel(h, enc, down_kernel, ll_metal_resident(h, down_id), 0, bm, 0, bo, 0, params + 144, (unsigned int)out_count);
+                if (enc) [enc endEncoding];
+                if (!ok) { ll_metal_set_err(err, cap, @"fused FFN serial encode failed"); return 0; }
+                return ll_metal_group_finish(h, cmd, bo, out, out_count, err, cap);
+            }
+        }
         if (!ll_metal_encode(h, cmd, gate_kernel, ll_metal_resident(h, gate_id),
                 bx, bg, 0, params, inter, err, cap) ||
             !ll_metal_encode(h, cmd, up_kernel, ll_metal_resident(h, up_id),
@@ -618,8 +671,7 @@ static int ll_metal_moe_concurrent(ll_metal_handle *h, const unsigned long long 
            && ll_metal_encode_parallel(h,enc,u,ll_metal_resident(h,ids[3*i+1]),0,bx,inoff,bu,off,p+48,inter);
     }
     if (ok) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-    const char *activation_mode=getenv("LIGHTLLAMA_METAL_MOE_ACTIVATION_BATCH");
-    if (ok && (!activation_mode || strcmp(activation_mode,"0")!=0)) {
+    if (ok && h->moe_activation_batch) {
         // The intermediate slices are contiguous. One elementwise
         // launch covers the entire group instead of N small launches.
         unsigned char activation[48];
@@ -656,14 +708,13 @@ int ll_metal_run_moe(void *vh, const unsigned long long *ids, int count,
             ll_metal_set_err(err, cap, @"invalid MoE group shape");
             return 0;
         }
-        const char *mode = getenv("LIGHTLLAMA_METAL_MOE_PARALLEL");
-        if (!h->moe_concurrent_failed && (!mode || strcmp(mode,"0") != 0) && inter % 4 == 0) {
+        if (!h->moe_concurrent_failed && h->moe_parallel && inter % 4 == 0) {
             if (@available(macOS 10.14, *)) {
                 if (ll_metal_moe_concurrent(h,ids,count,gate_kernel,up_kernel,down_kernel,params,inter,x,x_count,0,out,out_count,err,cap)) return 1;
                 // A failed command is discarded; recompute every expert using
                 // the known serial implementation, no partial output accepted.
                 h->moe_concurrent_failed=1;
-                if (mode && strcmp(mode,"force")==0) { ll_metal_set_err(err,cap,@"concurrent MoE command failed (strict test)"); return 0; }
+                if (h->moe_parallel_force) { ll_metal_set_err(err,cap,@"concurrent MoE command failed (strict test)"); return 0; }
             }
         }
         size_t mid_bytes = (size_t)inter * sizeof(float);
@@ -678,6 +729,29 @@ int ll_metal_run_moe(void *vh, const unsigned long long *ids, int count,
         }
         memcpy([bx contents], x, x_count*sizeof(float));
         id<MTLCommandBuffer> cmd = [h->queue commandBuffer];
+        if (h->serial_single_encoder) {
+            if (@available(macOS 10.14, *)) {
+                // One serial encoder for all experts instead of four
+                // encoders per expert; barriers keep the scratch
+                // triplet reuse ordered exactly as before.
+                id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+                int ok = enc != nil;
+                for (int i = 0; i < count && ok; ++i) {
+                    const unsigned char *p = params + i*192;
+                    const unsigned long long *w = ids + i*3;
+                    ok = ll_metal_encode_parallel(h, enc, gate_kernel, ll_metal_resident(h, w[0]), 0, bx, 0, bg, 0, p, inter)
+                      && ll_metal_encode_parallel(h, enc, up_kernel, ll_metal_resident(h, w[1]), 0, bx, 0, bu, 0, p+48, inter);
+                    if (ok) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    ok = ok && ll_metal_encode_parallel(h, enc, "ll_silu_mul", bg, 0, bu, 0, bm, 0, p+96, (inter+255)/256);
+                    if (ok) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    ok = ok && ll_metal_encode_parallel(h, enc, down_kernel, ll_metal_resident(h, w[2]), 0, bm, 0, bo, (size_t)i*x_count*sizeof(float), p+144, (unsigned int)x_count);
+                    if (ok && i+1 < count) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                }
+                if (enc) [enc endEncoding];
+                if (!ok) { ll_metal_set_err(err, cap, @"MoE serial encode failed"); return 0; }
+                return ll_metal_group_finish(h, cmd, bo, out, out_count, err, cap);
+            }
+        }
         for (int i = 0; i < count; ++i) {
             const unsigned char *p = params + i*192;
             const unsigned long long *w = ids + i*3;
@@ -717,13 +791,10 @@ int ll_metal_run_mixed_moe(void *vh,const unsigned long long *ids,int count,
         id<MTLBuffer> bo=ll_metal_scratch(h,&h->scratch_out,&h->scratch_out_cap,out_count*sizeof(float));
         if(!bx||!bg||!bu||!bm||!bo)return 0;
         memcpy([bx contents],x,x_count*sizeof(float));
-        const char *mode=getenv("LIGHTLLAMA_METAL_MOE_PARALLEL");
         int *failed=separate?&h->mixed_moe_inputs_concurrent_failed:&h->mixed_moe_concurrent_failed;
         int *single_failed=separate?&h->mixed_moe_inputs_single_failed:&h->mixed_moe_single_failed;
         if(separate && count>9){failed=&h->mixed_moe_wide_concurrent_failed;single_failed=&h->mixed_moe_wide_single_failed;}
-        const char *single_mode=getenv("LIGHTLLAMA_METAL_MIXED_SINGLE_ENCODER");
-        const char *activation_mode=getenv("LIGHTLLAMA_METAL_MOE_ACTIVATION_BATCH");
-        int batch_activation=!activation_mode || strcmp(activation_mode,"0")!=0;
+        int batch_activation=h->moe_activation_batch;
         unsigned char activation[48];
         memcpy(activation,params+96,48);
         unsigned int flat_count=(unsigned int)total;
@@ -733,11 +804,11 @@ int ll_metal_run_mixed_moe(void *vh,const unsigned long long *ids,int count,
         // barriers between dependent phases. Retry the old three-encoder
         // command before disabling concurrent execution for this layout.
         for(int pass=0;pass<3;pass++){
-            int concurrent=(pass<2 && !*failed && (!mode||strcmp(mode,"0")!=0));
-            int single=(pass==0 && concurrent && !*single_failed && (!single_mode||strcmp(single_mode,"0")!=0));
+            int concurrent=(pass<2 && !*failed && h->moe_parallel);
+            int single=(pass==0 && concurrent && !*single_failed && h->mixed_single_encoder);
             if(pass==0 && !single)continue;
             if(pass==1 && !concurrent)continue;
-            if(pass==2 && mode && strcmp(mode,"force")==0)return 0;
+            if(pass==2 && h->moe_parallel_force)return 0;
             if(concurrent){if(@available(macOS 10.14,*)){}else{continue;}}
             id<MTLCommandBuffer> cmd=[h->queue commandBuffer];
             int ok=cmd!=nil;
@@ -855,7 +926,7 @@ int ll_metal_run_multi(void *vh, unsigned long long buffer_id, const char *kerne
         memcpy([bx contents],x,x_count*sizeof(float));
         // Retry with one ordered encoder if concurrent dispatch fails.
         for(int pass=0;pass<2;pass++) {
-            int concurrent=(pass==0 && !h->multi_concurrent_failed && ll_metal_projection_parallel_enabled());
+            int concurrent=(pass==0 && !h->multi_concurrent_failed && ll_metal_projection_parallel_enabled(h));
             id<MTLCommandBuffer> cmd=[h->queue commandBuffer];
             id<MTLComputeCommandEncoder> enc=nil;
             if(concurrent) {
@@ -871,7 +942,7 @@ int ll_metal_run_multi(void *vh, unsigned long long buffer_id, const char *kerne
             if(ok && ll_metal_group_finish(h,cmd,bo,out,out_count,err,cap)) return 1;
             if(!concurrent) return 0;
             h->multi_concurrent_failed=1;
-            if(ll_metal_projection_parallel_strict()) {ll_metal_set_err(err,cap,@"concurrent multi-vector failed (strict test)");return 0;}
+            if(ll_metal_projection_parallel_strict(h)) {ll_metal_set_err(err,cap,@"concurrent multi-vector failed (strict test)");return 0;}
         }
         return 0;
     }
@@ -906,7 +977,7 @@ int ll_metal_run_projection_multi(void *vh,const char *kernels,
         if(!bx || !bo) {ll_metal_set_err(err,cap,@"multi-projection scratch allocation failed");return 0;}
         memcpy([bx contents],x,x_count*sizeof(float));
         for(int pass=0;pass<2;pass++) {
-            int concurrent=(pass==0 && !h->projection_multi_concurrent_failed && ll_metal_projection_parallel_enabled());
+            int concurrent=(pass==0 && !h->projection_multi_concurrent_failed && ll_metal_projection_parallel_enabled(h));
             id<MTLCommandBuffer> cmd=[h->queue commandBuffer];
             id<MTLComputeCommandEncoder> enc=nil;
             if(concurrent) {
@@ -927,7 +998,7 @@ int ll_metal_run_projection_multi(void *vh,const char *kernels,
             if(ok && ll_metal_group_finish(h,cmd,bo,out,out_count,err,cap)) return 1;
             if(!concurrent) return 0;
             h->projection_multi_concurrent_failed=1;
-            if(ll_metal_projection_parallel_strict()) return 0;
+            if(ll_metal_projection_parallel_strict(h)) return 0;
         }
         return 0;
     }
@@ -941,7 +1012,7 @@ int ll_metal_run_ffn_multi(void *vh, const unsigned long long *ids,
     @autoreleasepool {
         if (!h || count<2 || count>16 || !inter || !hidden || inter%4 || hidden%4 ||
             inter>65535 || hidden>65535 || x_count!=(size_t)count*hidden || out_count!=x_count ||
-            !ll_metal_projection_parallel_enabled()) {
+            !ll_metal_projection_parallel_enabled(h)) {
             ll_metal_set_err(err,cap,@"unsupported multi-position FFN shape");return 0;
         }
         if (@available(macOS 10.14,*)) {

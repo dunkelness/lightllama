@@ -220,7 +220,7 @@ func (p *expertPredictor) predictProbs(layer int, current []ExpertChoice, limit 
 		limit = expectedK
 	}
 
-	score := map[int]float64{}
+	score := make(map[int]float64, 128)
 	if lp != nil {
 		stay := 0.45 // prior until measured
 		if lp.stayN > 0 {
@@ -231,14 +231,21 @@ func (p *expertPredictor) predictProbs(layer int, current []ExpertChoice, limit 
 		// cross-layer lift and marginals decide instead of
 		// blindly re-warming last token's set.
 		persistW := 1.1 + 2.3*stay
-		inLast := map[int]bool{}
 		for _, id := range lp.last {
-			inLast[id] = true
 			relW := lp.lastW[id] * float64(len(lp.last)) // avg 1
 			score[id] += persistW * (0.65 + 0.35*math.Min(relW, 2))
 		}
 		for _, id := range lp.prev {
-			if inLast[id] {
+			// last/prev are topK-sized: linear membership beats a
+			// map allocation per layer per token.
+			inLast := false
+			for _, lastID := range lp.last {
+				if lastID == id {
+					inLast = true
+					break
+				}
+			}
+			if inLast {
 				score[id] += predStableWeight
 			} else {
 				score[id] += predPrevWeight
@@ -269,6 +276,14 @@ func (p *expertPredictor) predictProbs(layer int, current []ExpertChoice, limit 
 		for _, from := range curIDs {
 			if rowN[from]>0 {for to:=range rows[from] {if _,ok:=score[to];!ok{score[to]=0}}}
 		}
+		// Negative evidence is the same constant for every candidate a
+		// row never produced. Accumulate it once (negSum) and subtract
+		// it back only for experts the row did produce, instead of
+		// scanning the whole candidate universe per row:
+		// O(candidates + row entries), not O(rows x candidates).
+		// Summation grouping changes at float64-ulp level; this only
+		// ranks speculative prefetch, exact demand routing is untouched.
+		negSum := 0.0
 		for _, from := range curIDs {
 			row := rows[from]
 			n := rowN[from]
@@ -276,6 +291,12 @@ func (p *expertPredictor) predictProbs(layer int, current []ExpertChoice, limit 
 				continue
 			}
 			wf := curW[from]
+			neg := 0.0
+			if n >= 8 {
+				// Negative evidence: log(alpha/(n+alpha)).
+				neg = predTransWeight * wf * clampFloat(math.Log(predTransSmooth/(n+predTransSmooth)), -1.5, 0)
+				negSum += neg
+			}
 			for to, c := range row {
 				marg, _ := marginalLocked(lp, to)
 				if marg <= 0 {
@@ -286,17 +307,12 @@ func (p *expertPredictor) predictProbs(layer int, current []ExpertChoice, limit 
 				}
 				pIncl := (c + predTransSmooth*marg) / (n + predTransSmooth)
 				lift := clampFloat(math.Log(pIncl/marg), -1.5, 2.0)
-				score[to] += predTransWeight * wf * lift
+				score[to] += predTransWeight*wf*lift - neg
 			}
-			if n >= 8 {
-				// Negative evidence, same for every candidate the
-				// row never produced: log(α/(n+α)).
-				neg := predTransWeight * wf * clampFloat(math.Log(predTransSmooth/(n+predTransSmooth)), -1.5, 0)
-				for id := range score {
-					if _,seen:=row[id];!seen {
-						score[id] += neg
-					}
-				}
+		}
+		if negSum != 0 {
+			for id := range score {
+				score[id] += negSum
 			}
 		}
 	}
@@ -320,7 +336,7 @@ func (p *expertPredictor) predictProbs(layer int, current []ExpertChoice, limit 
 		if len(out) > limit {
 			out = out[:limit]
 		}
-		p.lastProbs[layer] = append([]predictedExpert(nil), out...)
+		p.lastProbs[layer] = append(p.lastProbs[layer][:0], out...)
 		return out
 	}
 
@@ -328,17 +344,47 @@ func (p *expertPredictor) predictProbs(layer int, current []ExpertChoice, limit 
 	for id, s := range score {
 		ranked = append(ranked, predictedExpert{Expert: id, Score: s})
 	}
-	sort.Slice(ranked, func(i, j int) bool {
-		if ranked[i].Score != ranked[j].Score {
-			return ranked[i].Score > ranked[j].Score
-		}
-		return ranked[i].Expert < ranked[j].Expert
-	})
+	// Calibrate the whole universe (order-independent), then select
+	// only the returned prefix: a full sort of every candidate per
+	// layer per token bought nothing beyond the top-limit order,
+	// which exact insertion selection reproduces (score desc,
+	// expert asc on ties).
 	calibrateProbs(ranked, expectedK)
 	if len(ranked) > limit {
-		ranked = ranked[:limit]
+		top := make([]predictedExpert, 0, limit)
+		for _, pe := range ranked {
+			if len(top) == limit {
+				last := top[limit-1]
+				if pe.Score < last.Score || (pe.Score == last.Score && pe.Expert > last.Expert) {
+					continue
+				}
+			}
+			pos := len(top)
+			if pos == limit {
+				pos = limit - 1
+			} else {
+				top = append(top, pe)
+			}
+			for pos > 0 {
+				prev := top[pos-1]
+				if prev.Score > pe.Score || (prev.Score == pe.Score && prev.Expert < pe.Expert) {
+					break
+				}
+				top[pos] = prev
+				pos--
+			}
+			top[pos] = pe
+		}
+		ranked = top
+	} else {
+		sort.Slice(ranked, func(i, j int) bool {
+			if ranked[i].Score != ranked[j].Score {
+				return ranked[i].Score > ranked[j].Score
+			}
+			return ranked[i].Expert < ranked[j].Expert
+		})
 	}
-	p.lastProbs[layer] = append([]predictedExpert(nil), ranked...)
+	p.lastProbs[layer] = append(p.lastProbs[layer][:0], ranked...)
 	return ranked
 }
 
@@ -353,16 +399,24 @@ func (p *expertPredictor) predictProbs(layer int, current []ExpertChoice, limit 
 func calibrateProbs(ranked []predictedExpert,expectedK int) {
  if len(ranked)==0 || expectedK<=0 {return}
  phantoms:=max(0,min(3*expectedK,3*expectedK-len(ranked)))
- ref:=ranked[0].Score
- lo,hi:=ranked[len(ranked)-1].Score-20,ref+20
- if math.IsNaN(ref)||math.IsInf(ref,0)||hi-lo>600*predScoreTemp {calibrateProbsReference(ranked,expectedK);return}
+ // Order-independent: callers may calibrate an unsorted universe and
+ // select the top prefix afterwards. Sorted input gives identical
+ // ref/min to the previous ranked[0]/ranked[last] form.
+ ref,minScore:=ranked[0].Score,ranked[0].Score
+ for _,pe:=range ranked {
+  if math.IsNaN(pe.Score)||math.IsInf(pe.Score,0) {calibrateProbsReference(ranked,expectedK);return}
+  if pe.Score>ref {ref=pe.Score}
+  if pe.Score<minScore {minScore=pe.Score}
+ }
+ lo,hi:=minScore-20,ref+20
+ if hi-lo>600*predScoreTemp {calibrateProbsReference(ranked,expectedK);return}
  exps:=make([]float64,len(ranked))
  for i,p:=range ranked {
   e:=math.Exp((p.Score-ref)/predScoreTemp)
   if e==0 || math.IsInf(e,0) || math.IsNaN(e) {calibrateProbsReference(ranked,expectedK);return}
   exps[i]=e
  }
- ph:=math.Exp((ranked[len(ranked)-1].Score-1.5-ref)/predScoreTemp)
+ ph:=math.Exp((minScore-1.5-ref)/predScoreTemp)
  target:=float64(expectedK)
  // Safeguarded Newton: preserve the bracket and the same probability
  // tolerance, but use the logistic derivative to avoid dozens of scans.
@@ -400,7 +454,17 @@ func calibrateProbsReference(ranked []predictedExpert, expectedK int) {
 	if phantoms > 3*expectedK {
 		phantoms = 3 * expectedK
 	}
-	phantomScore := ranked[len(ranked)-1].Score - 1.5
+	// Order-independent max/min (sorted input: identical to first/last).
+	maxScore, minScore := ranked[0].Score, ranked[0].Score
+	for _, pe := range ranked {
+		if pe.Score > maxScore {
+			maxScore = pe.Score
+		}
+		if pe.Score < minScore {
+			minScore = pe.Score
+		}
+	}
+	phantomScore := minScore - 1.5
 	target := float64(expectedK)
 	sum := func(t float64) float64 {
 		s := float64(phantoms) / (1 + math.Exp(-(phantomScore-t)/predScoreTemp))
@@ -409,7 +473,7 @@ func calibrateProbsReference(ranked []predictedExpert, expectedK int) {
 		}
 		return s
 	}
-	lo, hi := ranked[len(ranked)-1].Score-20, ranked[0].Score+20
+	lo, hi := minScore-20, maxScore+20
 	for i := 0; i < 80; i++ {
 		mid := (lo + hi) / 2
 		if sum(mid) > target {

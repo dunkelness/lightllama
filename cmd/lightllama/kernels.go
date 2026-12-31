@@ -61,18 +61,20 @@ type ropeKey struct {
 }
 
 var ropeCache = struct {
-	sync.Mutex
+	sync.RWMutex
 	tables map[ropeKey][]float32 // interleaved cos,sin per pair
 }{tables: map[ropeKey][]float32{}}
 
 func ropeTable(dim, pos int, base float64) []float32 {
 	key := ropeKey{dim, base, pos}
-	ropeCache.Lock()
+	ropeCache.RLock()
 	if t, ok := ropeCache.tables[key]; ok {
-		ropeCache.Unlock()
+		ropeCache.RUnlock()
 		return t
 	}
-	if len(ropeCache.tables) >= 64 {
+	ropeCache.RUnlock()
+	ropeCache.Lock()
+	if len(ropeCache.tables) >= 512 {
 		clear(ropeCache.tables)
 	}
 	ropeCache.Unlock()
@@ -266,9 +268,10 @@ func moeRoute(logits []float32, cfg routerConfig, k int) []ExpertChoice {
 	if scale == 0 {
 		scale = 1
 	}
-	score := make([]float32, len(logits))  // selection score
-	weight := make([]float32, len(logits)) // pre-renorm expert weight
+	var score, weight []float32 // selection score / pre-renorm weight
 	if cfg.Mode == "sigmoid" || cfg.Mode == "sqrtsoftplus" {
+		score = make([]float32, len(logits))
+		weight = make([]float32, len(logits))
 		for i, v := range logits {
 			if cfg.Mode == "sigmoid" {
 				weight[i] = float32(1 / (1 + math.Exp(float64(-v))))
@@ -281,22 +284,57 @@ func moeRoute(logits []float32, cfg routerConfig, k int) []ExpertChoice {
 			}
 		}
 	} else {
+		// Selection score and weight are the same probabilities;
+		// alias instead of copying into a second slice.
 		probs := softmax(logits)
-		copy(score, probs)
-		copy(weight, probs)
+		score, weight = probs, probs
 	}
-	idx := make([]int, len(logits))
-	for i := range idx {
-		idx[i] = i
-	}
-	// Deterministic: score desc, expert index asc on ties.
-	sort.Slice(idx, func(a, b int) bool {
-		if score[idx[a]] != score[idx[b]] {
-			return score[idx[a]] > score[idx[b]]
+	// Deterministic: score desc, expert index asc on ties. For the
+	// usual topK<=16, exact insertion selection is O(n*k) with no
+	// index slice and no sort closure; large k keeps the full sort.
+	// The selected order is identical either way.
+	var idx []int
+	if k <= 16 {
+		var top [16]int
+		nTop := 0
+		for i := range logits {
+			if nTop == k {
+				last := top[k-1]
+				if score[i] < score[last] || (score[i] == score[last] && i > last) {
+					continue
+				}
+			}
+			pos := nTop
+			if pos == k {
+				pos = k - 1
+			}
+			for pos > 0 {
+				prev := top[pos-1]
+				if score[prev] > score[i] || (score[prev] == score[i] && prev < i) {
+					break
+				}
+				top[pos] = prev
+				pos--
+			}
+			top[pos] = i
+			if nTop < k {
+				nTop++
+			}
 		}
-		return idx[a] < idx[b]
-	})
-	idx = idx[:k]
+		idx = top[:nTop]
+	} else {
+		idx = make([]int, len(logits))
+		for i := range idx {
+			idx[i] = i
+		}
+		sort.Slice(idx, func(a, b int) bool {
+			if score[idx[a]] != score[idx[b]] {
+				return score[idx[a]] > score[idx[b]]
+			}
+			return idx[a] < idx[b]
+		})
+		idx = idx[:k]
+	}
 	var sum float64
 	for _, i := range idx {
 		sum += float64(weight[i])

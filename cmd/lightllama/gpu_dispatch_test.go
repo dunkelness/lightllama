@@ -1250,3 +1250,16 @@ func TestGPUSpecWideRouterCommandSavings(t *testing.T){
  for _,e:=range d.cache{if e.refs!=0{t.Fatal("leaked lease")}}
  t.Logf("synthetic 4-token/4-expert verified batch: %d -> %d commands, no host fetch and bitwise-identical fake backend output",n,w)
 }
+
+func TestGPUSharedUploadWantedTrunkGate(t *testing.T) {
+	if gpuSharedUploadWanted(true, true, false) || gpuSharedUploadWanted(false, true, true) || gpuSharedUploadWanted(false, false, true) {
+		t.Fatal("shared upload escaped opt-in/stable gates")
+	}
+	if !gpuSharedUploadWanted(true, true, true) || !gpuSharedUploadWanted(true, false, true) {
+		t.Fatal("shared upload should cover experts and trunk/head")
+	}
+	t.Setenv("LIGHTLLAMA_METAL_SHARED_TRUNK", "0")
+	if !gpuSharedUploadWanted(true, true, true) || gpuSharedUploadWanted(true, false, true) {
+		t.Fatal("LIGHTLLAMA_METAL_SHARED_TRUNK=0 must restore expert-only shared uploads")
+	}
+}

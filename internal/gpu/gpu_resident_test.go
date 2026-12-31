@@ -53,8 +53,14 @@ func TestReferenceResidentUploadCopyAndClose(t *testing.T) {
 	if _, err := ref.UploadMatVecQ(99, w, 1, 32); !errors.Is(err, ErrUnsupported) {
 		t.Fatalf("unknown type upload err=%v want ErrUnsupported", err)
 	}
-	if !MatVecSupportedType(TypeQ4_K) || MatVecSupportedType(13) {
-		t.Fatal("MatVecSupportedType wrong for Q4_K/Q5_K")
+	// Q5_K (13) has geometry, a reference decoder and a Metal kernel;
+	// only genuinely unknown types are unsupported, and Q5_K stays
+	// Metal/CPU-only for the native stacks without that kernel.
+	if !MatVecSupportedType(TypeQ4_K) || !MatVecSupportedType(TypeQ5_K) || MatVecSupportedType(99) {
+		t.Fatal("MatVecSupportedType wrong for Q4_K/Q5_K/unknown")
+	}
+	if !MatVecSupportedTypeFor(KindMetal, TypeQ5_K) || MatVecSupportedTypeFor(KindCUDA, TypeQ5_K) {
+		t.Fatal("MatVecSupportedTypeFor wrong for Q5_K")
 	}
 }
 

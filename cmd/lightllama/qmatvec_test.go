@@ -509,3 +509,79 @@ func TestF16ToF32Exhaustive(t *testing.T) {
 		}
 	}
 }
+
+// VM benchmarks (not M1) for kernels.go router / RoPE table and the
+// small-matvec parallel path.
+var moeRouteSink []ExpertChoice
+
+func BenchmarkMoERoute256Top8(b *testing.B) {
+	logits := make([]float32, 256)
+	rng := rand.New(rand.NewSource(7))
+	for i := range logits {
+		logits[i] = rng.Float32()*4 - 2
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		moeRouteSink = moeRoute(logits, routerConfig{Renorm: true}, 8)
+	}
+}
+
+func BenchmarkRopeTableHitParallel(b *testing.B) {
+	_ = ropeTable(128, 42, 10000)
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			if t := ropeTable(128, 42, 10000); len(t) != 128 {
+				b.Fatal(len(t))
+			}
+		}
+	})
+}
+
+func BenchmarkQuantMatvec512x2048(b *testing.B) {
+	data := quantTestData(8, 512, 2048, 4) // Q8_0 expert-gate shape
+	q, err := newQuantMatrix(8, data, 512, 2048)
+	if err != nil {
+		b.Fatal(err)
+	}
+	x := quantTestX(2048, 1)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		benchSink, err = q.matvec(x)
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// Exact top-k: ties break by expert index, weights are the renormed
+// softmax probabilities of the selected experts only.
+func TestMoERouteTopKTiesExact(t *testing.T) {
+	logits := []float32{1, 3, 3, 2, 3, -1, 2}
+	got := moeRoute(logits, routerConfig{Renorm: true}, 4)
+	want := []int{1, 2, 4, 3}
+	if len(got) != len(want) {
+		t.Fatal(got)
+	}
+	var sum float32
+	for i, e := range want {
+		if got[i].Expert != e {
+			t.Fatalf("got %v want experts %v", got, want)
+		}
+		sum += got[i].Weight
+	}
+	if math.Abs(float64(sum-1)) > 1e-6 {
+		t.Fatalf("renorm sum=%v", sum)
+	}
+	if got[0].Weight != got[1].Weight || got[1].Weight != got[2].Weight {
+		t.Fatalf("equal logits, unequal weights: %v", got)
+	}
+	// Large k keeps the full-sort path exact too.
+	all := moeRoute(logits, routerConfig{Renorm: true}, 7)
+	if len(all) != 7 || all[6].Expert != 5 {
+		t.Fatal(all)
+	}
+}

@@ -63,3 +63,38 @@ func TestQwen4SpeculativeDraftSources(t *testing.T){
  successor:=[]int{9,2,3,7,8,2,3,7,6,2,3,7,5,2,3,7,1}
  if d,s:=adaptiveNgramDraftSource(successor,2,2,true);len(d)!=2||s!=2{t.Fatal("successor",d,s)}
 }
+
+// A/B auto-off needs a normal baseline. Accepted speculative rounds
+// emit tokens without a normal forward, so without a calibration
+// pause a losing policy can run forever with samples<2 and the
+// cost comparison never fires.
+func TestQwen4SpeculativeCalibrationPause(t *testing.T){
+ var p speculativeCostPolicy
+ p.observeNormal(time.Second) // one baseline sample only
+ for i:=0;i<16;i++{
+  if !p.allow(){t.Fatalf("trial %d blocked before calibration bound",i)}
+  p.observeVerified(2,1,2*time.Second) // losing: 2s per committed token
+ }
+ if p.allow(){t.Fatal("no calibration pause: losing speculation never A/B-judged")}
+ // Caller emits normally during cooldown, producing baseline samples.
+ p.observeNormal(time.Second)
+ if p.allow(){t.Fatal("calibration pause shorter than 2 tokens")}
+ p.observeNormal(time.Second)
+ if !p.allow(){t.Fatal("speculation did not resume after calibration")}
+ // Now judged: repeated losing trials must auto-off.
+ for i:=0;i<4;i++{p.observeVerified(2,1,2*time.Second)}
+ if p.allow(){t.Fatal("losing speculation not auto-off after baseline")}
+}
+
+func BenchmarkAdaptiveNgramConsensus4096(b *testing.B){
+ b.Setenv("LIGHTLLAMA_SPEC_CONSENSUS","1");b.Setenv("LIGHTLLAMA_SPEC_SUCCESSOR","1")
+ // (9,2)->3 consensus with a unique preceding context each time, so
+ // the exact-context draft misses and the consensus scan runs.
+ history:=make([]int,0,4098)
+ for i:=0;i<1024;i++{history=append(history,1000+i,9,2,3)}
+ history=append(history,999999,9)
+ b.ReportAllocs();b.ResetTimer()
+ for i:=0;i<b.N;i++{
+  if d:=adaptiveNgramDraft(history,4,2,true);len(d)<2{b.Fatal(d)}
+ }
+}
