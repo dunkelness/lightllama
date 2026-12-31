@@ -1768,6 +1768,8 @@ type ds41ExpertEntry struct {
 type ds41ExpertCache struct {
 	inner  expertSource
 	residentLoader expertSource
+ gpuStage func(expertFFNWeights,time.Time)
+ gpuDeadline func(int)time.Time
 	stagedBytes int64
 	stagePending map[[2]int]bool
  stageFlights map[[2]int]*expertStageFlight
@@ -1988,11 +1990,19 @@ func (c *ds41ExpertCache) stagePredicted(layer int, ids []int) {
 	c.mu.Lock();allow:=c.stageProbeAllowedLocked();c.mu.Unlock()
 	if !allow {stageProbeSkipped.Add(int64(len(ids)));return}
 	for _, id := range ids {
-		key := [2]int{layer,id}
-		c.mu.Lock()
-		_, exists := c.entries[key]
-		exists = exists || c.stagePending[key]
-		if exists {c.mu.Unlock();continue}
+  key := [2]int{layer,id}
+  var deadline time.Time
+  if c.gpuDeadline!=nil {deadline=c.gpuDeadline(layer)}
+  c.mu.Lock()
+  existing:=c.entries[key]
+  exists:=existing!=nil||c.stagePending[key]
+  if exists {
+   var w expertFFNWeights
+   if existing!=nil && !deadline.IsZero(){select{case <-existing.ready:if existing.err==nil{w=existing.w};default:}}
+   c.mu.Unlock()
+   if w.quantized()&&c.gpuStage!=nil{c.gpuStage(w,deadline)}
+   continue
+  }
 		room := c.stagedBytes < c.stageLimitLocked(c.budget)
 		if room && c.bytes>=c.budget {_,victim:=c.stageVictimLocked(1);room=victim!=nil}
 		c.mu.Unlock()
@@ -2007,14 +2017,15 @@ func (c *ds41ExpertCache) stagePredicted(layer int, ids []int) {
 		epoch:=c.stageEpoch[layer]
 		c.mu.Unlock()
 		expertStageRequests.Add(1)
-		go func(key [2]int,epoch uint64,flight *expertStageFlight) {
+  go func(key [2]int,epoch uint64,flight *expertStageFlight,deadline time.Time) {
 			defer func(){ c.mu.Lock(); delete(c.stagePending,key); delete(c.stageFlights,key); c.mu.Unlock(); <-c.sem }()
 			w, st, err := c.residentLoader(key[0],key[1])
    flight.w,flight.stats,flight.err=w,st,err;close(flight.done)
 			if err != nil { c.mu.Lock();c.stageLost++;c.decayStageFeedbackLocked();c.mu.Unlock();expertStageMisses.Add(1); return }
 			size := expertWeightsBytes(w)
 			c.mu.Lock()
-			defer c.mu.Unlock()
+   admitted:=false
+   defer func(){c.mu.Unlock();if admitted&&c.gpuStage!=nil&&!deadline.IsZero(){c.gpuStage(w,deadline)}}()
 			budget := c.budget
 			if c.adaptive { budget=resourceScaledBudget(budget,nativeResources.level.Load()) }
 			if c.entries[key]!=nil || size<=0 || c.stageEpoch[key[0]]!=epoch || c.stagedBytes+size>c.stageLimitLocked(budget) || nativeResources.level.Load()>0 {
@@ -2033,8 +2044,9 @@ func (c *ds41ExpertCache) stagePredicted(layer int, ids []int) {
 			if c.stageKeys[key[0]]==nil {c.stageKeys[key[0]]=map[int]bool{}}
 			c.stageKeys[key[0]][key[1]]=true
 			c.bytes+=size; c.stagedBytes+=size
+   admitted=true
 			expertStageReady.Add(1)
-		}(key,epoch,flight)
+		}(key,epoch,flight,deadline)
 	}
 }
 

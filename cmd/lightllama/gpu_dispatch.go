@@ -79,6 +79,7 @@ type gpuCacheEntry struct {
 	refs    int
 	protected bool
 	frequent bool
+ speculative bool // uploaded by the low-priority residency planner
 	validated atomic.Bool // a full successful, verified GPU operation used this handle
 	fusedChecked,moeChecked,multiFFNChecked atomic.Bool
 	lru       *list.Element // only present while refs == 0
@@ -101,7 +102,12 @@ type gpuDispatcher struct {
 	bytes    int64
 	hotBytes int64
 	frequentBytes int64
-	hotLRU, transientLRU, frequentLRU list.List
+	hotLRU, transientLRU, frequentLRU, speculativeLRU list.List
+ speculativeBytes int64
+ residencyMu sync.Mutex
+ residencyQueue []gpuResidencyJob
+ residencyQueuedBytes int64
+ residencyRunning bool
 	verify   bool
 	checks   sync.Map // string -> *gpuVerification, per-op/type first use
 	disabled atomic.Bool
@@ -215,6 +221,13 @@ func (d *gpuDispatcher) acquireLocked(q *quantMatrix,key gpuCacheKey)(*gpuCacheE
 		if e.refs == 0 {
 			d.unlinkLocked(e)
 		}
+  wasSpeculative:=e.speculative
+  if e.speculative {
+   // Actual acquisition, not enqueue, earns credit. Numerical checks
+   // remain on the existing real dispatch path.
+   e.speculative=false;d.speculativeBytes-=e.bytes
+   gpuResidencyUsed.Add(1)
+  }
 		if !q.gpuTransient && !e.protected {
 			if e.frequent {
 				e.frequent = false
@@ -222,7 +235,7 @@ func (d *gpuDispatcher) acquireLocked(q *quantMatrix,key gpuCacheKey)(*gpuCacheE
 			}
 			e.protected = true
 			d.hotBytes += e.bytes
-		} else if q.gpuTransient && !e.protected && !e.frequent && speedEnvEnabled("LIGHTLLAMA_METAL_HOT_EXPERTS") {
+		} else if !wasSpeculative && q.gpuTransient && !e.protected && !e.frequent && speedEnvEnabled("LIGHTLLAMA_METAL_HOT_EXPERTS") {
 			// A second actual use (never prediction alone) earns a
 			// bounded frequent tier. Old frequent entries demote by LRU.
 			d.demoteFrequentLocked(d.frequentCapLocked() - e.bytes)
@@ -318,7 +331,7 @@ func (d *gpuDispatcher) unlinkLocked(e *gpuCacheEntry) {
 	if e.lru == nil {
 		return
 	}
-	if e.protected {
+ if e.speculative {d.speculativeLRU.Remove(e.lru)} else if e.protected {
 		d.hotLRU.Remove(e.lru)
 	} else if e.frequent {
 		d.frequentLRU.Remove(e.lru)
@@ -341,6 +354,7 @@ func (d *gpuDispatcher) demoteFrequentLocked(target int64) {
 }
 
 func (d *gpuDispatcher) evictOneLocked(allowProtected bool) bool {
+ if elem:=d.speculativeLRU.Back();elem!=nil{d.evictEntryLocked(elem.Value.(*gpuCacheEntry));return true}
 	elem := d.transientLRU.Back()
 	if elem == nil { elem = d.frequentLRU.Back() }
 	if elem == nil && allowProtected {
@@ -377,6 +391,7 @@ func (d *gpuDispatcher) evictEntryLocked(victim *gpuCacheEntry) {
 	delete(d.cache, victim.key)
 	if victim.key.identity.namespace!=0 && d.byIdentity[victim.key.identity]==victim {delete(d.byIdentity,victim.key.identity)}
 	d.bytes -= victim.bytes
+ if victim.speculative {d.speculativeBytes-=victim.bytes;gpuResidencyWasted.Add(1)}
 	if victim.protected {
 		d.hotBytes -= victim.bytes
 	}
@@ -403,7 +418,7 @@ func (d *gpuDispatcher) resizeBudget(target int64) {
 func (d *gpuDispatcher) releaseEntryLocked(e *gpuCacheEntry) {
 	e.refs--
 	if e.refs == 0 {
-		if e.protected {
+  if e.speculative {e.lru=d.speculativeLRU.PushFront(e)} else if e.protected {
 			e.lru = d.hotLRU.PushFront(e)
 		} else if e.frequent {
 			e.lru = d.frequentLRU.PushFront(e)

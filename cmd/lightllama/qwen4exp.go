@@ -175,6 +175,7 @@ type qwen4Model struct {
  earlyRoutes earlyExpertRoutes
  tokenRoutes tokenRouteHints
  tokenRouteCDNBusy atomic.Bool
+ residencyClock gpuResidencyClock
 	// Prompt-prefix state cache (exact reuse across chat turns):
 	// the state after cachedIDs were fed, plus the step (logits)
 	// that state produced. A new prompt with cachedIDs as a strict
@@ -2149,6 +2150,7 @@ func (m *qwen4Model) Forward(token int, st *qwen4State) (qwen4Step, error) {
 	defer frame.waitRoutePlan()
 	for layer := 0; layer < cfg.Layers; layer++ {
 		telemetrySetLayer(layer, cfg.Layers)
+  if gpuResidencyEnabled(){m.residencyClock.note(layer)}
 		m.prefetchLayer(layer + 1) // stream next trunk under this layer
 		p := fmt.Sprintf("blk.%d.", layer)
 		if cfg.PLE != nil && cfg.PLE.Layer == layer {
@@ -2364,6 +2366,8 @@ func (m *qwen4Model) prefillBatchJournal(prompt []int, st *qwen4State, progress 
   var tokenBatch *tokenRouteBatch
   if !collect && tokenRouteHintEnabled() {
    tokenBatch=m.startTokenRouteBatch(chunk,prevBefore)
+  }else if collect&&tokenRouteHintEnabled()&&gpuResidencyEnabled(){
+   m.stageDraftTokenRoutes(chunk,prevBefore)
   }
 		// All prompt IDs and their predecessor windows are exact. Overlap
 		// PLE page reads with embeddings and the early trunk, one chunk
@@ -2438,6 +2442,7 @@ func (m *qwen4Model) prefillBatchJournal(prompt []int, st *qwen4State, progress 
 		}
 		for layer := 0; layer < cfg.Layers; layer++ {
 			telemetrySetLayer(layer, cfg.Layers)
+  if gpuResidencyEnabled(){m.residencyClock.note(layer)}
 			m.prefetchLayer(layer + 1) // stream next trunk under this layer
 			p := fmt.Sprintf("blk.%d.", layer)
 			// Load the layer's whole trunk once for the chunk.
@@ -3507,6 +3512,10 @@ func loadQwen4ModelShards(set *shardSet) (*qwen4Model, error) {
  }
 	if speedEnvEnabled("LIGHTLLAMA_SPEC_LEARN_PERSIST")&&speedEnvEnabled("LIGHTLLAMA_SPEC_LEARNED_PERSIST")&&speedEnvEnabled("LIGHTLLAMA_SPEC_LEARNED"){m.specLearned.attachStore(specTransitionStorePath(set.Model,cfg.Vocab,cfg.Hidden,cfg.Layers),cfg.Vocab);if speedEnvEnabled("LIGHTLLAMA_SPEC_CONTEXT"){m.specContext.attach(specContextPath(set.Model,cfg.Vocab,cfg.Hidden,cfg.Layers),cfg.Vocab)}}
  m.gpuExpertNamespace=set.gpuNamespace.Load()
+ if expCache!=nil&&gpuResidencyEnabled(){
+  expCache.gpuDeadline=func(layer int)time.Time{return m.residencyClock.deadline(layer,cfg.Layers)}
+  expCache.gpuStage=func(w expertFFNWeights,deadline time.Time){if d:=activeGPUDispatcher.Load();d!=nil{d.queueResidency(w,deadline)}}
+ }
 	m.gpuTrunkNamespace=nextGPUWeightNamespace.Add(1)
 	return m, nil
 }

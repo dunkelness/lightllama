@@ -339,6 +339,12 @@ type ResidentBackend interface {
 	UploadMatVecQ(typ uint32, weights []byte, rows, cols int) (ResidentMatrix, error)
 }
 
+// OpportunisticResidentBackend is a low-priority, non-waiting admission
+// path. A nil matrix and nil error means the backend lock was busy.
+type OpportunisticResidentBackend interface {
+ TryUploadMatVecQ(typ uint32,weights []byte,rows,cols int,shared bool)(ResidentMatrix,error)
+}
+
 // ResidentGroupedBackend optionally encodes multiple projections in
 // one command buffer. MatVecBatchQ concatenates outputs in matrix
 // order (same input); FusedFFNQ computes down@(SiLU(gate@x)*(up@x)).
@@ -645,14 +651,17 @@ func (b *nativeBackend) ResidentSupported() bool { return b.factory.resident }
 // bindings (CUDA/Vulkan today) return ErrUnsupported so the engine
 // falls back to CPU rather than uploading per launch.
 func (b *nativeBackend) UploadMatVecQ(typ uint32, weights []byte, rows, cols int) (ResidentMatrix, error) {
- return b.uploadMatVecQ(typ,weights,rows,cols,false)
+ return b.uploadMatVecQ(typ,weights,rows,cols,false,false)
 }
 // UploadSharedMatVecQ requires immutable bytes for the resident's lifetime.
 // If the optional shared route refuses the allocation, use an ordinary copy.
 func (b *nativeBackend) UploadSharedMatVecQ(typ uint32, weights []byte, rows, cols int) (ResidentMatrix,error){
- return b.uploadMatVecQ(typ,weights,rows,cols,true)
+ return b.uploadMatVecQ(typ,weights,rows,cols,true,false)
 }
-func (b *nativeBackend) uploadMatVecQ(typ uint32, weights []byte, rows, cols int,shared bool) (ResidentMatrix, error) {
+func (b *nativeBackend) TryUploadMatVecQ(typ uint32,weights []byte,rows,cols int,shared bool)(ResidentMatrix,error){
+ return b.uploadMatVecQ(typ,weights,rows,cols,shared,true)
+}
+func (b *nativeBackend) uploadMatVecQ(typ uint32, weights []byte, rows, cols int,shared,opportunistic bool) (ResidentMatrix, error) {
 	p, err := MatVecShape(typ, len(weights), rows, cols, cols, rows)
 	if err != nil {
 		return nil, err
@@ -667,8 +676,12 @@ func (b *nativeBackend) uploadMatVecQ(typ uint32, weights []byte, rows, cols int
 	if !b.factory.resident {
 		return nil, fmt.Errorf("%w: %s binding has no resident-buffer path yet", ErrUnsupported, b.kind)
 	}
-	b.lockMeasured(false)
-	defer b.mu.Unlock()
+	if opportunistic {
+  if !b.mu.TryLock(){return nil,nil}
+ }else{b.lockMeasured(false)}
+ defer b.mu.Unlock()
+ // Speculation must not initialize a device or wait on its setup.
+ if opportunistic && b.runner==nil{return nil,nil}
 	if err := b.ensureRunnerLocked(); err != nil {
 		return nil, err
 	}

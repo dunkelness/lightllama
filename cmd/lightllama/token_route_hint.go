@@ -267,3 +267,35 @@ func (m *qwen4Model) learnAcceptedTokenRoutes(prefix, ids []int, steps []qwen4St
 		tokenRouteLearned.Add(1)
 	}
 }
+
+// Proposed tokens are useful I/O hints even before verification. Never
+// train the predictor or score precision from an unaccepted draft.
+func (m *qwen4Model) stageDraftTokenRoutes(ids, prev []int) {
+	var union [tokenRouteLayers][]int
+	for i, id := range ids[:min(len(ids), 4)] {
+		prefix := prev
+		if i > 0 {
+			prefix = ids[:i]
+		}
+		hints := m.tokenRoutes.predictBackoff(makeTokenRouteKey(id, prefix))
+		for l, cs := range hints {
+			for _, c := range cs {
+				found := false
+				for _, prior := range union[l] {
+					if prior == c {
+						found = true
+						break
+					}
+				}
+				if !found && len(union[l]) < 2 {
+					union[l] = append(union[l], c)
+				}
+			}
+		}
+	}
+	hints := limitTokenRouteHints(union)
+	for _, ids := range hints {
+		gpuResidencyDraftHints.Add(int64(len(ids)))
+	}
+	m.stageTokenRoutePlan(hints)
+}

@@ -464,6 +464,16 @@ func cacheDirBytes() int64 {
 // Pipeline counters are generation-only deltas. IO and GPU times can
 // overlap; summed waits are not mutually exclusive wall-clock phases.
 type metricsPipeline struct {
+ ResidencyQueued int64 `json:"residency_queued"`
+ ResidencyUploaded int64 `json:"residency_uploaded_matrices"`
+ ResidencyUsed int64 `json:"residency_used_matrices"`
+ ResidencyWasted int64 `json:"residency_unused_evicted"`
+ ResidencyBytes int64 `json:"residency_upload_bytes"`
+ ResidencyBusy int64 `json:"residency_busy"`
+ ResidencyExpired int64 `json:"residency_expired"`
+ ResidencyBudgetSkipped int64 `json:"residency_budget_skips"`
+ ResidencyDraftHints int64 `json:"residency_draft_hints"`
+
  GPUQueueCommandS float64 `json:"gpu_queue_command_sum_s"`
  GPUQueueMaintenanceS float64 `json:"gpu_queue_maintenance_sum_s"`
  TokenRouteQueries int64 `json:"token_route_queries"`
@@ -966,6 +976,7 @@ func runMetricsBenchOnce(s *nativeSession, ids []int, maxNew int, plan ContextPl
 	a,b:=perfBefore,perfAfter
 	run.Pipeline=&metricsPipeline{
   GPUQueueCommandS:float64(b.queueCommandNS-a.queueCommandNS)/1e9,GPUQueueMaintenanceS:float64(b.queueMaintenanceNS-a.queueMaintenanceNS)/1e9,
+  ResidencyQueued:b.residencyQueued-a.residencyQueued,ResidencyUploaded:b.residencyUploaded-a.residencyUploaded,ResidencyUsed:b.residencyUsed-a.residencyUsed,ResidencyWasted:b.residencyWasted-a.residencyWasted,ResidencyBytes:b.residencyBytes-a.residencyBytes,ResidencyBusy:b.residencyBusy-a.residencyBusy,ResidencyExpired:b.residencyExpired-a.residencyExpired,ResidencyBudgetSkipped:b.residencyBudgetSkipped-a.residencyBudgetSkipped,ResidencyDraftHints:b.residencyDraftHints-a.residencyDraftHints,
   TokenRouteQueries:b.tokenRouteQueries-a.tokenRouteQueries,TokenRoutePredicted:b.tokenRoutePredictions-a.tokenRoutePredictions,TokenRouteHits:b.tokenRouteHits-a.tokenRouteHits,TokenRouteStoreLoaded:b.tokenRouteStoreLoaded,TokenRouteStoreSaved:b.tokenRouteStoreSaved-a.tokenRouteStoreSaved,SpecCalibrationSkips:b.specCalibrationSkips-a.specCalibrationSkips,
   ModelEmbeddingHits:b.modelEmbeddingHits-a.modelEmbeddingHits,ModelPLEHits:b.modelPLEHits-a.modelPLEHits,
   QuietWarmPlans:b.quietPlans-a.quietPlans,PartialSharedMoEGroups:b.partialSharedGroups-a.partialSharedGroups,SSMCoreS:float64(b.ssmCoreNS-a.ssmCoreNS)/1e9,VectorCacheHits:b.vectorCacheHits-a.vectorCacheHits,

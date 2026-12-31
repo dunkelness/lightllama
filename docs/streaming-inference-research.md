@@ -133,3 +133,37 @@ successful target computation. Earlier benchtest medians 1.498, 1.473,
 matched token hash; this one prompt does not prove general equivalence.
 The objective is to get all required weights into a device-usable buffer
 just before computation, not maximize speculative bytes or worker counts.
+
+## Deadline-based GPU residency coordinator (experimental)
+
+Enable `LIGHTLLAMA_METAL_RESIDENCY_PLAN=1`. The Qwen4 expert staging
+workers share one per-dispatcher GPU queue, including token-route hints
+from persisted observations and proposed speculative batches. Only
+immutable, locally available quantized expert matrices are eligible.
+A layer-time EWMA supplies deadlines up to eight layers ahead; queue
+admission deduplicates identity and bounds pending work to 16 experts
+and 8 MiB. The worker selects the earliest deadline and skips busy
+dispatcher/backend locks, stale jobs and memory pressure. It never
+downloads weights itself or evicts actual-demand entries to make room.
+The speculative tier is at most 8 MiB (or 1/64 of device budget), reduced
+when observed use is low. Actual demand reuses and promotes eligible
+buffers through normal acquisition; unverified uploads never become
+verified expert shortcuts. Demand eviction removes speculative entries
+first. An upload already underway can briefly contend for the device
+lock; this is not fully asynchronous hardware DMA.
+
+This is the first GPU-residency phase for locally staged experts, not yet
+a unified deadline policy for all trunk/head/CDN work. Token-route
+learning remains model-specific, persistent and based on real accepted
+tokens. No new logits, router substitutions or weight changes are made.
+Compare `route-persist,residency-plan` with repeated prompts and novel
+prompts. The new `residency_*` counters report enqueue, uploaded and
+actually acquired matrices, unused evictions, bytes, busy/expired/budget
+skips and draft hints. Some admitted buffers remain alive at the end of
+a run, so uploaded minus used is not necessarily wasted.
+
+Latest supplied M1 log: 1.77 average tokens/s, 3.01 recent tokens/s,
+9.622 s TTFT, 85.134 s total, 28,426 commands, 10.497 s summed command
+queue waits, 30.750 s device time. 56 demand misses fetched 14.68 MiB
+of expert weights; total CDN traffic was 28.47 MiB. The end-of-run
+idle snapshot cannot establish GPU saturation during inference.
