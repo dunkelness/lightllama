@@ -92,6 +92,7 @@ type gpuDispatcher struct {
 	budget   int64 // estimated host pin + device weight footprint
 	baseBudget int64
 	adaptiveBudget bool
+ joinTune moeJoinPolicy
 
 	mu       sync.Mutex
 	cache    map[gpuCacheKey]*gpuCacheEntry
@@ -1045,6 +1046,55 @@ func (d *gpuDispatcher) runPinnedExperts(batch []pinnedGPUExpert,x []float32)([]
 	res:=make([][]float32,len(batch))
 	for i:=range res {res[i]=out[i*len(x):(i+1)*len(x)]}
 	return res,true
+}
+
+// Combine already pinned experts with freshly fetched siblings for the
+// very same input vector. On refusal before launch the caller still owns
+// the pinned batch; after launch all refs are consumed, even on failure.
+// The caller preserves router order when assembling the weighted sum.
+func (d *gpuDispatcher) tryJoinedMoE(pinned []pinnedGPUExpert,ws []expertFFNWeights,x []float32)(out [][]float32,consumed,ok bool){
+ if len(pinned)==0 || len(ws)==0 || len(pinned)+len(ws)>8 || !d.moeSupported(){return nil,false,false}
+ first:=pinned[0].entries
+ for _,p:=range pinned {for j,e:=range p.entries {
+  if e==nil || first[j]==nil || e.key.typ!=first[j].key.typ || e.key.rows!=first[j].key.rows || e.key.cols!=first[j].key.cols{return nil,false,false}
+ }}
+ qs:=make([]*quantMatrix,0,3*len(ws))
+ for _,w:=range ws {
+  if !w.quantized() || w.Hidden!=len(x) || !w.shapesOK(){return nil,false,false}
+  for j,q:=range []*quantMatrix{w.QGate.q,w.QUp.q,w.QDown.q}{
+   if q==nil || q.typ!=first[j].key.typ || q.rows!=first[j].key.rows || q.cols!=first[j].key.cols{return nil,false,false}
+   qs=append(qs,q)
+  }
+ }
+ fresh,yes:=d.acquireGroup(qs);if !yes{return nil,false,false}
+ entries:=make([]*gpuCacheEntry,0,3*len(pinned)+len(fresh))
+ for _,p:=range pinned {entries=append(entries,p.entries[:]...)}
+ entries=append(entries,fresh...)
+ mats:=make([]gpu.ResidentMatrix,len(entries))
+ for i,e:=range entries{mats[i]=e.mat}
+ n:=len(pinned)+len(ws)
+ flat:=make([]float32,len(x)*n)
+ start:=time.Now()
+ err:=d.backend.(gpu.ResidentMoEBackend).MoEFFNQ(context.Background(),mats,x,flat)
+ d.commandWallNS.Add(int64(time.Since(start)))
+ if !d.releaseGroup(entries,err){return nil,true,false}
+ if !d.verifyOnce(gpuVerificationKey{op:4,g:qs[0].typ,u:qs[1].typ,down:qs[2].typ},func()bool{
+  for i:=range ws {
+   gate,up,down:=qs[3*i],qs[3*i+1],qs[3*i+2]
+   g,u:=make([]float32,gate.rows),make([]float32,up.rows)
+   gate.matvecCPUInto(x,g,0);up.matvecCPUInto(x,u,0)
+   for j:=range g{g[j]=silu(g[j])*u[j]}
+   at:=(len(pinned)+i)*len(x)
+   if !gpuCheckRows(down,g,flat[at:at+len(x)]){return false}
+  }
+  return true
+ }){return nil,true,false}
+ for _,e:=range fresh{e.validated.Store(true);e.moeChecked.Store(true)}
+ d.dispatched.Add(int64(len(entries)));d.fusedFFN.Add(int64(n));d.commands.Add(1)
+ d.moeGroups.Add(1);d.moeExperts.Add(int64(n));d.residentExpertHits.Add(int64(len(pinned)))
+ res:=make([][]float32,n)
+ for i:=range res{res[i]=flat[i*len(x):(i+1)*len(x)]}
+ return res,true,true
 }
 
 func (d *gpuDispatcher) moeSupported() bool {

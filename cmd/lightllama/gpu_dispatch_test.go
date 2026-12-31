@@ -521,9 +521,14 @@ func TestGPUResidentExpertsSkipHostLoadAndFallback(t *testing.T) {
  pinned:=d.reserveResidentExperts(8,2,[]int{0},512)
  if len(pinned)!=1 {t.Fatal("singleton did not earn resident verification")}
  singleOut,ok:=d.runPinnedExperts(pinned,x);if !ok {t.Fatal("singleton resident reuse failed")};closeEnough(t,singleOut[0],one[0])
+ pinned=d.reserveResidentExperts(8,2,[]int{0},512)
+ joined,consumed,ok:=d.tryJoinedMoE(pinned,ws[1:],x)
+ if !ok || !consumed || len(joined)!=2{t.Fatal("joined cold and resident expert failed")}
+ closeEnough(t,joined[0],one[0])
  d.residentExpertHits.Store(0) // subsequent assertions measure the group only
  want,ok:=d.tryMoE(ws,x)
  if !ok {t.Fatal("normal group failed")}
+ closeEnough(t,joined[1],want[1])
  old:=activeGPUDispatcher.Swap(d)
  needed:=filterGPUResidentPredictions(8,2,[]int{0,99,1})
  activeGPUDispatcher.Store(old)

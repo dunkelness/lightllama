@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+ "sync/atomic"
 	"time"
 )
 
@@ -408,6 +409,8 @@ func moeForwardLogitsBatchOnRoute(xs, logitsAll [][]float32, topK, layer int, cf
 // Only a bounded number of experts are fetched. A short coalescing
 // window avoids waiting for a slow CDN request before dispatching ready
 // work. Output and errors are stored by route index, not arrival order.
+var moeJoinTries,moeJoinGroups,moeJoinWaitNS atomic.Int64
+
 func moeReadyExpertBatches(d *gpuDispatcher, x []float32, layer int, experts []int, src expertSource,namespace ...uint64) ([]fetchStats, [][]float32, []error) {
 	type readyExpert struct { index int; weights expertFFNWeights }
 	n := len(experts)
@@ -451,6 +454,43 @@ func moeReadyExpertBatches(d *gpuDispatcher, x []float32, layer int, experts []i
 			}
 		}()
 	}
+ // A mostly resident route with only one or two cold siblings can often
+ // execute as a single command. Wait only a bounded amount; cold network
+ // fetches still overlap the original resident command.
+ var early []readyExpert
+ if len(pinned)>0 && n<=maxBatch && n-len(pinned)>0 && n-len(pinned)<=2 && speedEnvEnabled("LIGHTLLAMA_METAL_MOE_JOIN_READY") && d.joinTune.allow() {
+  moeJoinTries.Add(1)
+  need:=n-len(pinned)
+  started:=time.Now()
+  us:=max(0,min(250,int(gpuEnvInt64("LIGHTLLAMA_METAL_MOE_JOIN_US",100))))
+  // First collect ready siblings without waiting, then a short deadline.
+  for len(early)<need {
+   select {case e:=<-ready:early=append(early,e);default:goto joinWait}
+  }
+ joinWait:
+  if len(early)<need && us>0 {
+   timer:=time.NewTimer(time.Duration(us)*time.Microsecond)
+  joinCollect:
+   for len(early)<need {select{case e:=<-ready:early=append(early,e);case <-timer.C:break joinCollect}}
+   timer.Stop()
+  }
+  wait:=time.Since(started)
+  moeJoinWaitNS.Add(int64(wait))
+  joined:=false
+  if len(early)==need {
+   ws:=make([]expertFFNWeights,len(early));for i,e:=range early{ws[i]=e.weights}
+   out,consumed,ok:=d.tryJoinedMoE(pinned,ws,x)
+   if ok {
+    for j,p:=range pinned{results[p.index]=out[j]}
+    for j,e:=range early{results[e.index]=out[len(pinned)+j]}
+    moeJoinGroups.Add(1);joined=true;early=nil;pinned=nil
+   }else if consumed {
+    for _,p:=range pinned{jobs<-p.index}
+    pinned=nil
+   }
+  }
+  d.joinTune.observe(wait,joined)
+ }
 	// Misses fetch while cached experts compute. A refused resident group
 	// re-enters the original demand pipeline and is recomputed fully.
 	for i:=0;i<len(pinned);i+=maxBatch {
@@ -486,8 +526,16 @@ func moeReadyExpertBatches(d *gpuDispatcher, x []float32, layer int, experts []i
 		}
 		wg.Wait()
 	}
-	for first := range ready {
+ // Siblings already collected before a refused/late join remain exact
+ // demand results, not new fetches.
+ for {
+  var first readyExpert
+  if len(early)>0{first=early[0];early=early[1:]}else{
+   var ok bool
+   first,ok=<-ready;if !ok{break}
+  }
 		batch := []readyExpert{first}
+  for len(early)>0 && len(batch)<maxBatch{batch=append(batch,early[0]);early=early[1:]}
 		// A short configurable coalescing interval helps slow SSD reads
 		// arrive in one GPU command instead of many singletons.
 		coalesce:=adaptiveMoECoalesceUS(d)

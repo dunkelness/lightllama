@@ -37,6 +37,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+ "time"
 )
 
 // Kind identifies a compute stack.
@@ -532,9 +533,23 @@ type nativeBackend struct {
 	runner     runner
 	generation uint64 // changes whenever the runner is recreated
 	gpuNS atomic.Uint64
+ queueCommandNS atomic.Uint64
+ queueMaintenanceNS atomic.Uint64
 }
 
 func (b *nativeBackend) Kind() Kind { return b.kind }
+
+// Measure time before the backend lock, separately from synchronous
+// device execution. These are summed contention durations, not wall time.
+func (b *nativeBackend) lockMeasured(command bool) {
+ start:=time.Now()
+ b.mu.Lock()
+ ns:=uint64(time.Since(start))
+ if command {b.queueCommandNS.Add(ns)}else{b.queueMaintenanceNS.Add(ns)}
+}
+func (b *nativeBackend) GPUQueueWaitNanoseconds()(uint64,uint64){
+ return b.queueCommandNS.Load(),b.queueMaintenanceNS.Load()
+}
 
 func (b *nativeBackend) recordGPUTimeLocked() {
 	if t, ok := b.runner.(timedRunner); ok {
@@ -575,7 +590,7 @@ func (b *nativeBackend) launch(kernel string, a []byte, x, out []float32, p Para
 	if err != nil {
 		return err
 	}
-	b.mu.Lock()
+	b.lockMeasured(true)
 	defer b.mu.Unlock()
 	if err := b.ensureRunnerLocked(); err != nil {
 		return err
@@ -616,7 +631,7 @@ func (b *nativeBackend) uploadMatVecQ(typ uint32, weights []byte, rows, cols int
 	if !b.factory.resident {
 		return nil, fmt.Errorf("%w: %s binding has no resident-buffer path yet", ErrUnsupported, b.kind)
 	}
-	b.mu.Lock()
+	b.lockMeasured(false)
 	defer b.mu.Unlock()
 	if err := b.ensureRunnerLocked(); err != nil {
 		return nil, err
@@ -674,7 +689,7 @@ func (m *nativeResident) MatVecQ(_ context.Context, x, out []float32) error {
 		return err
 	}
 	b := m.backend
-	b.mu.Lock()
+	b.lockMeasured(true)
 	defer b.mu.Unlock()
 	if m.closed || b.runner == nil || m.generation != b.generation {
 		return fmt.Errorf("gpu: resident matrix already closed or backend replaced")
@@ -689,7 +704,7 @@ func (m *nativeResident) MatVecQ(_ context.Context, x, out []float32) error {
 
 func (m *nativeResident) Close() error {
 	b := m.backend
-	b.mu.Lock()
+	b.lockMeasured(false)
 	defer b.mu.Unlock()
 	if m.closed {
 		return nil
@@ -720,7 +735,7 @@ func (b *nativeBackend) checkedResidentLocked(mat ResidentMatrix) (*nativeReside
 
 func (b *nativeBackend) FusedFFNMultiQ(_ context.Context,gate,up,down ResidentMatrix,x,out []float32,positions int) error {
  if !b.GroupedSupported() || positions<2 || positions>16 {return ErrUnsupported}
- b.mu.Lock();defer b.mu.Unlock()
+ b.lockMeasured(true);defer b.mu.Unlock()
  rr,ok:=b.runner.(multiFFNResidentRunner);if !ok{return ErrUnsupported}
  var mats [3]*nativeResident
  for i,m:=range []ResidentMatrix{gate,up,down}{
@@ -739,7 +754,7 @@ func (b *nativeBackend) FusedFFNMultiQ(_ context.Context,gate,up,down ResidentMa
 
 func (b *nativeBackend) MatVecMultiQ(_ context.Context, mat ResidentMatrix, x,out []float32, positions int) error {
     if b.kind!=KindMetal || positions<2 || positions>16 {return ErrUnsupported}
-    b.mu.Lock();defer b.mu.Unlock()
+    b.lockMeasured(true);defer b.mu.Unlock()
     rr,ok:=b.runner.(multiResidentRunner);if !ok {return ErrUnsupported}
     m,err:=b.checkedResidentLocked(mat);if err!=nil {return err}
     if m.cols<=0 || m.rows<=0 || m.cols%4!=0 || m.rows%4!=0 ||
@@ -752,7 +767,7 @@ func (b *nativeBackend) MatVecBatchQ(_ context.Context, matrices []ResidentMatri
 	if len(matrices) < 2 || len(matrices) > 64 || !b.GroupedSupported() {
 		return ErrUnsupported
 	}
-	b.mu.Lock()
+	b.lockMeasured(true)
 	defer b.mu.Unlock()
 	rr, ok := b.runner.(groupedResidentRunner)
 	if !ok {
@@ -793,7 +808,7 @@ func (b *nativeBackend) FusedFFNQ(_ context.Context, gate, up, down ResidentMatr
 	if !b.GroupedSupported() {
 		return ErrUnsupported
 	}
-	b.mu.Lock()
+	b.lockMeasured(true)
 	defer b.mu.Unlock()
 	rr, ok := b.runner.(groupedResidentRunner)
 	if !ok {
@@ -832,7 +847,7 @@ func (b *nativeBackend) MoEFFNQ(_ context.Context, matrices []ResidentMatrix, x,
 	if !b.MoESupported() || len(matrices)%3 != 0 || len(matrices) < 3 || len(matrices) > 24 {
 		return ErrUnsupported
 	}
-	b.mu.Lock()
+	b.lockMeasured(true)
 	defer b.mu.Unlock()
 	rr, ok := b.runner.(moeResidentRunner)
 	if !ok {
@@ -914,7 +929,7 @@ func (b *nativeBackend) SiLUMul(_ context.Context, gate, up, out []float32) erro
 }
 
 func (b *nativeBackend) Close() error {
-	b.mu.Lock()
+	b.lockMeasured(false)
 	defer b.mu.Unlock()
 	if b.runner != nil {
 		err := b.runner.close()
